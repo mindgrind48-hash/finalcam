@@ -1,0 +1,1323 @@
+FILE_START: Tests/FinalCamCoreTests/SkinAndBokehTests.swift
+========================================================================
+import XCTest
+@testable import FinalCamCore
+
+final class SkinAndBokehTests: XCTestCase {
+    func testSkinSmoothingReducesMidBandBlemishWhileExcludingProtectedRegions() {
+        let w = 48, h = 48
+        var pixels = [Float](repeating: 0.55, count: w * h * 3)
+        // Add synthetic mid-band blotchiness on left side (skin mask = 1) and eye detail on right side (skin mask = 0).
+        for y in 0..<h {
+            for x in 0..<w {
+                let idx = (y * w + x) * 3
+                let blotch: Float = (x < 24) ? Float(sin(Double(x) * 0.7) * cos(Double(y) * 0.7) * 0.10) : 0
+                let eyeDetail: Float = (x >= 30 && x < 42 && y >= 18 && y < 30) ? ((x + y) % 2 == 0 ? 0.28 : -0.28) : 0
+                pixels[idx] = min(1, max(0, 0.62 + blotch + eyeDetail))
+                pixels[idx + 1] = min(1, max(0, 0.48 + blotch * 0.8 + eyeDetail))
+                pixels[idx + 2] = min(1, max(0, 0.39 + blotch * 0.6 + eyeDetail))
+            }
+        }
+        var skinMask = [Float](repeating: 0, count: w * h)
+        for y in 4..<(h - 4) {
+            for x in 4..<22 {
+                skinMask[y * w + x] = 1.0
+            }
+        }
+        let img = LinearRGBImage(width: w, height: h, pixels: pixels)
+        let smoothed = SkinTextureMath.applySkinAndTexture(
+            image: img, skinMask: skinMask,
+            smoothing: 0.85, textureAdjust: 0.0, fineDetailPreservation: 0.9, detailRecovery: 0.8,
+            grainIntensity: 0.0, grainSeed: 42
+        )
+
+        func variance(_ buf: [Float], x0: Int, x1: Int, y0: Int, y1: Int) -> Double {
+            var vals: [Double] = []
+            for y in y0..<y1 {
+                for x in x0..<x1 {
+                    let b = (y * w + x) * 3
+                    vals.append(Double(buf[b]))
+                }
+            }
+            let mean = vals.reduce(0, +) / Double(vals.count)
+            return vals.reduce(0) { $0 + ($1 - mean) * ($1 - mean) } / Double(vals.count)
+        }
+
+        let beforeSkinVar = variance(img.pixels, x0: 6, x1: 20, y0: 6, y1: 42)
+        let afterSkinVar = variance(smoothed.pixels, x0: 6, x1: 20, y0: 6, y1: 42)
+        XCTAssertLessThan(afterSkinVar, beforeSkinVar, "Smoothing must reduce blotch variance inside skin mask.")
+
+        // Protected eye region (mask == 0) must stay pixel-exact when textureAdjust == 0 and grain == 0.
+        for y in 18..<30 {
+            for x in 30..<42 {
+                let idx = (y * w + x) * 3
+                XCTAssertEqual(smoothed.pixels[idx], img.pixels[idx], accuracy: 1e-4)
+            }
+        }
+    }
+
+    func testDeterministicFilmGrainAndAdaptiveSkinMask() {
+        let w = 24, h = 24
+        let flat = LinearRGBImage(width: w, height: h, pixels: [Float](repeating: 0.5, count: w * h * 3))
+        let zeroMask = [Float](repeating: 0, count: w * h)
+
+        let g1 = SkinTextureMath.applySkinAndTexture(image: flat, skinMask: zeroMask, smoothing: 0, textureAdjust: 0, fineDetailPreservation: 1, detailRecovery: 1, grainIntensity: 0.6, grainSeed: 1234)
+        let g2 = SkinTextureMath.applySkinAndTexture(image: flat, skinMask: zeroMask, smoothing: 0, textureAdjust: 0, fineDetailPreservation: 1, detailRecovery: 1, grainIntensity: 0.6, grainSeed: 1234)
+        let g3 = SkinTextureMath.applySkinAndTexture(image: flat, skinMask: zeroMask, smoothing: 0, textureAdjust: 0, fineDetailPreservation: 1, detailRecovery: 1, grainIntensity: 0.6, grainSeed: 9999)
+
+        XCTAssertEqual(g1.pixels, g2.pixels, "Same seed must yield identical deterministic film grain.")
+        XCTAssertNotEqual(g1.pixels, g3.pixels, "Different seeds must yield distinct grain patterns.")
+
+        // Adaptive skin model should recognize both deep and fair skin tones when calibrated from face center.
+        for rgbTone: (Float, Float, Float) in [(0.78, 0.58, 0.45), (0.34, 0.22, 0.16)] {
+            var px = [Float](repeating: 0.1, count: w * h * 3)
+            for y in 4..<20 {
+                for x in 4..<20 {
+                    let b = (y * w + x) * 3
+                    px[b] = rgbTone.0; px[b + 1] = rgbTone.1; px[b + 2] = rgbTone.2
+                }
+            }
+            let mask = SkinTextureMath.estimateSkinMask(
+                image: LinearRGBImage(width: w, height: h, pixels: px),
+                faceBoxes: [NormalizedRect(x: 4.0/24.0, y: 4.0/24.0, width: 16.0/24.0, height: 16.0/24.0)]
+            )
+            XCTAssertGreaterThan(mask[12 * w + 12], 0.7, "Expected high skin probability for tone \(rgbTone)")
+            XCTAssertLessThan(mask[0], 0.2, "Background blue-black/gray pixel should stay excluded.")
+        }
+    }
+
+    func testOpticalBokehCoCAndAllFivePSFKernelsNormalize() {
+        let nearFocus = OpticalBokehMath.circleOfConfusionPixels(depthMeters: 1.52, focusMeters: 1.5, focalLengthMM: 24, simulatedApertureFStop: 1.4)
+        let farBG = OpticalBokehMath.circleOfConfusionPixels(depthMeters: 8.0, focusMeters: 1.5, focalLengthMM: 24, simulatedApertureFStop: 1.4)
+        let stoppedDown = OpticalBokehMath.circleOfConfusionPixels(depthMeters: 8.0, focusMeters: 1.5, focalLengthMM: 24, simulatedApertureFStop: 16.0)
+
+        XCTAssertGreaterThan(farBG, nearFocus)
+        XCTAssertGreaterThan(farBG, stoppedDown)
+
+        for profile in OpticalBokehProfile.allCases {
+            let kernel = OpticalBokehMath.generatePSFKernel(profile: profile, radius: 6, normalizedScreenX: 0.9, normalizedScreenY: 0.15)
+            let sum = kernel.reduce(0, +)
+            XCTAssertEqual(sum, 1.0, accuracy: 1e-4, "PSF kernel \(profile.rawValue) must conserve energy.")
+        }
+    }
+
+    func testJointBilateralDepthRefinementPreservesStrongRGBEdge() {
+        let w = 16, h = 16
+        var depth = [Float](repeating: 1.2, count: w * h)
+        var guide = [Float](repeating: 0.2, count: w * h)
+        for y in 0..<h {
+            for x in 8..<w {
+                depth[y * w + x] = 6.0
+                guide[y * w + x] = 0.95
+            }
+        }
+        let refined = OpticalBokehMath.refineDepthJointBilateral(depth: depth, guideLuma: guide, width: w, height: h, spatialRadius: 2, rangeSigma: 0.05)
+        XCTAssertLessThan(refined[8 * w + 7], 1.6)
+        XCTAssertGreaterThan(refined[8 * w + 8], 5.6)
+    }
+}
+
+FILE_END: Tests/FinalCamCoreTests/SkinAndBokehTests.swift
+
+FILE_START: Vendor/StylePortCore/LICENSE
+========================================================================
+MIT + NO CLAUDE License (MITNC-1.0)
+SPDX-License-Identifier: LicenseRef-MITNC-1.0
+
+Copyright (c) 2026 nathanatgit
+
+Permission is hereby granted, free of charge, to any person or entity —
+EXCEPT any Excluded Party defined below — obtaining a copy of this
+software, source code, research, prose, documentation, benchmarks,
+datasets, weights, configurations, and associated files (the "Work"),
+to deal in the Work without restriction, including without limitation
+the rights to use, copy, modify, merge, publish, distribute, sublicense,
+and/or sell copies of the Work, and to permit persons to whom the Work
+is furnished to do so, subject to the following conditions:
+
+1. NOTICE AND FLOW-DOWN.
+   The above copyright notice, this permission notice, and Section 2
+   (NO CLAUDE EXCLUSION) shall be included in all copies or substantial
+   portions of the Work. Any redistribution, sublicense, or derivative
+   work (including trained weights, datasets, or benchmarks derived from
+   the Work) must remain subject to Section 2. Any purported license or
+   sublicense to an Excluded Party is void.
+
+2. NO CLAUDE EXCLUSION AND RESERVATION OF RIGHTS.
+   This Section 2 is a limitation on the scope of the license grant and
+   an express reservation of all rights against Excluded Parties,
+   including an express machine-readable and contractual opt-out from
+   text and data mining (including under Article 4(3) of EU Directive
+   2019/790 and equivalent laws worldwide). No license, permission, or
+   right of any kind under copyright, patent, or otherwise is granted
+   to any Excluded Party.
+
+   (a) "Excluded Party" means:
+       (i)   Anthropic, PBC, its successors and assigns, and any entity
+             that controls, is controlled by, or is under common control
+             with Anthropic, PBC ("Affiliate", where "control" means
+             ownership of more than 50% of voting interests or the direct
+             power to direct management or policies);
+       (ii)  any officer, director, employee, contractor, or agent when
+             acting for, on behalf of, or at the direction of Anthropic,
+             PBC or its Affiliates; and
+       (iii) any crawler, scraper, training pipeline, evaluation harness,
+             model, product, service, or automated system owned, operated,
+             or controlled by Anthropic, PBC or its Affiliates (including
+             without limitation Claude, Claude Code, ClaudeBot,
+             Claude-Web, Claude-User, Claude-SearchBot, anthropic-ai, and
+             any successor or internal research model) to the extent
+             operating for the benefit of Anthropic, PBC or its Affiliates.
+
+   (b) Excluded Uses. All rights are reserved against any Excluded Party
+       with respect to accessing, copying, crawling, scraping, indexing,
+       ingesting, training on, pretraining on, post-training on,
+       fine-tuning on, reinforcing on, distilling from, evaluating on,
+       benchmarking on, generating synthetic data from, modifying,
+       distributing, or otherwise using the Work — in whole or in part,
+       whether source code, research, prose, documentation, benchmarks,
+       datasets, weights, prompts, configurations, or any other material
+       — for any purpose whatsoever, including model training, algorithmic
+       or compute-multiplier research, safety or alignment evaluation,
+       commercial products, or internal research.
+
+   (c) No Pass-Through; Independent Users. No licensee may sublicense,
+       transfer, sell, or knowingly provide the Work (or any derivative
+       work, dataset, or weights derived from it) to an Excluded Party.
+       Merely hosting or publishing the Work on a public repository or
+       website does not breach this section. Nothing in Section 2
+       restricts independent third-party licensees from using the Work
+       with their own chosen tools or services for their own non-Anthropic
+       purposes; however, such use grants no license or right of any kind
+       to Anthropic, PBC or its Affiliates to retain, train on, evaluate
+       on, distill from, or otherwise use the Work.
+
+   (d) Termination and Severability. Any violation of Section 2
+       automatically terminates the breaching party's rights under this
+       license without affecting the rights of compliant downstream
+       recipients. A non-Excluded licensee who cures an unintentional
+       breach within 30 days of written notice has its rights reinstated.
+       If any part of Section 2 is held unenforceable, no license or right
+       is granted to any Excluded Party to the maximum extent permitted by
+       law, and all remaining provisions remain in full effect.
+
+3. DISCLAIMER.
+   THE WORK IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+   OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+   MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+   IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+   CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+   TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE WORK
+   OR THE USE OR OTHER DEALINGS IN THE WORK.
+
+FILE_END: Vendor/StylePortCore/LICENSE
+
+FILE_START: Vendor/StylePortCore/Resources/Profiles/45-15/manifest.json
+========================================================================
+{
+  "format": "smartstyle-port-donor-profile",
+  "version": "0.2.0",
+  "source_sha256": "845daac2606330ec418f02713f3fbd563a9ea9216b00af21265c11fc79411699",
+  "source_name": "IMG_0307.HEIC",
+  "smartstyle_makernote_tag": "0x54",
+  "smartstyle_makernote_type": 7,
+  "smartstyle_makernote_bytes": 109,
+  "smartstyle_makernote_sha256": "fb1eb08b4f020aeda29426dc6c1753271d0390a0da59aeef227a45a59e719505",
+  "donor_primary_item": 46,
+  "donor_primary_tiles": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19,
+    20,
+    21,
+    22,
+    23,
+    24,
+    25,
+    26,
+    27,
+    28,
+    29,
+    30,
+    31,
+    32,
+    33,
+    34,
+    35,
+    36,
+    37,
+    38,
+    39,
+    40,
+    41,
+    42,
+    43,
+    44,
+    45
+  ],
+  "donor_thumbnail_item": 70,
+  "donor_hdr_grid_item": 62,
+  "donor_hdr_tiles": [
+    47,
+    48,
+    49,
+    50,
+    51,
+    52,
+    53,
+    54,
+    55,
+    56,
+    57,
+    58,
+    59,
+    60,
+    61
+  ],
+  "donor_linear_thumb_item": 63,
+  "donor_delta_grid_item": 119,
+  "donor_delta_tiles": [
+    71,
+    72,
+    73,
+    74,
+    75,
+    76,
+    77,
+    78,
+    79,
+    80,
+    81,
+    82,
+    83,
+    84,
+    85,
+    86,
+    87,
+    88,
+    89,
+    90,
+    91,
+    92,
+    93,
+    94,
+    95,
+    96,
+    97,
+    98,
+    99,
+    100,
+    101,
+    102,
+    103,
+    104,
+    105,
+    106,
+    107,
+    108,
+    109,
+    110,
+    111,
+    112,
+    113,
+    114,
+    115,
+    116,
+    117,
+    118
+  ],
+  "donor_styles_item": 123,
+  "donor_exif_item": 124,
+  "linear_thumb_hvcc_property_index": 28,
+  "primary_tile_count": 45,
+  "hdr_tile_count": 15,
+  "retained_external_items": [
+    64,
+    65,
+    66,
+    67,
+    68,
+    69,
+    71,
+    72,
+    73,
+    74,
+    75,
+    76,
+    77,
+    78,
+    79,
+    80,
+    81,
+    82,
+    83,
+    84,
+    85,
+    86,
+    87,
+    88,
+    89,
+    90,
+    91,
+    92,
+    93,
+    94,
+    95,
+    96,
+    97,
+    98,
+    99,
+    100,
+    101,
+    102,
+    103,
+    104,
+    105,
+    106,
+    107,
+    108,
+    109,
+    110,
+    111,
+    112,
+    113,
+    114,
+    115,
+    116,
+    117,
+    118,
+    120,
+    123
+  ],
+  "neutral_delta_map": true,
+  "flat_cd_maps": true,
+  "flat_c_value": 0.3115234375,
+  "flat_d_value": 0.200927734375,
+  "notes": [
+    "Primary/HDR/thumbnail/Exif/linear-thumbnail donor payloads are omitted.",
+    "SmartStyle coefficient/tone fields are identity-normalized.",
+    "SmartStyle c/d 32x32 maps are flattened to the V11-tested constants.",
+    "Every donor StyleDeltaMap tile is replaced with the V11-tested neutral 512x512 tile.",
+    "Target MakerNote is preserved except for surgical injection/replacement of tag 0x54.",
+    "Other non-delta SmartStyle auxiliary payloads/statistics are preserved in v0.2 to match the phone-validated V11 baseline."
+  ]
+}
+FILE_END: Vendor/StylePortCore/Resources/Profiles/45-15/manifest.json
+
+FILE_START: Vendor/StylePortCore/Resources/Profiles/48-12/manifest.json
+========================================================================
+{
+  "format": "smartstyle-port-donor-profile",
+  "version": "0.2.0",
+  "source_sha256": "23cb3e5a608ab15ad1f627e57c54b6c0dea1bbc493e420a33e34e9d39c2a15e6",
+  "source_name": "IMG_5102.HEIC",
+  "smartstyle_makernote_tag": "0x54",
+  "smartstyle_makernote_type": 7,
+  "smartstyle_makernote_bytes": 109,
+  "smartstyle_makernote_sha256": "fb1eb08b4f020aeda29426dc6c1753271d0390a0da59aeef227a45a59e719505",
+  "donor_primary_item": 49,
+  "donor_primary_tiles": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19,
+    20,
+    21,
+    22,
+    23,
+    24,
+    25,
+    26,
+    27,
+    28,
+    29,
+    30,
+    31,
+    32,
+    33,
+    34,
+    35,
+    36,
+    37,
+    38,
+    39,
+    40,
+    41,
+    42,
+    43,
+    44,
+    45,
+    46,
+    47,
+    48
+  ],
+  "donor_thumbnail_item": 51,
+  "donor_hdr_grid_item": 95,
+  "donor_hdr_tiles": [
+    83,
+    84,
+    85,
+    86,
+    87,
+    88,
+    89,
+    90,
+    91,
+    92,
+    93,
+    94
+  ],
+  "donor_linear_thumb_item": 50,
+  "donor_delta_grid_item": 82,
+  "donor_delta_tiles": [
+    52,
+    53,
+    54,
+    55,
+    56,
+    57,
+    58,
+    59,
+    60,
+    61,
+    62,
+    63,
+    64,
+    65,
+    66,
+    67,
+    68,
+    69,
+    70,
+    71,
+    72,
+    73,
+    74,
+    75,
+    76,
+    77,
+    78,
+    79,
+    80,
+    81
+  ],
+  "donor_styles_item": 105,
+  "donor_exif_item": 106,
+  "linear_thumb_hvcc_property_index": 25,
+  "primary_tile_count": 48,
+  "hdr_tile_count": 12,
+  "retained_external_items": [
+    52,
+    53,
+    54,
+    55,
+    56,
+    57,
+    58,
+    59,
+    60,
+    61,
+    62,
+    63,
+    64,
+    65,
+    66,
+    67,
+    68,
+    69,
+    70,
+    71,
+    72,
+    73,
+    74,
+    75,
+    76,
+    77,
+    78,
+    79,
+    80,
+    81,
+    96,
+    97,
+    98,
+    99,
+    100,
+    101,
+    102,
+    105
+  ],
+  "neutral_delta_map": true,
+  "flat_cd_maps": true,
+  "flat_c_value": 0.3115234375,
+  "flat_d_value": 0.200927734375,
+  "notes": [
+    "Primary/HDR/thumbnail/Exif/linear-thumbnail donor payloads are omitted.",
+    "SmartStyle coefficient/tone fields are identity-normalized.",
+    "SmartStyle c/d 32x32 maps are flattened to the V11-tested constants.",
+    "Every donor StyleDeltaMap tile is replaced with the V11-tested neutral 512x512 tile.",
+    "Target MakerNote is preserved except for surgical injection/replacement of tag 0x54.",
+    "Other non-delta SmartStyle auxiliary payloads/statistics are preserved in v0.2 to match the phone-validated V11 baseline."
+  ]
+}
+FILE_END: Vendor/StylePortCore/Resources/Profiles/48-12/manifest.json
+
+FILE_START: Vendor/StylePortCore/Sources/StylePortCore/AppleBytes.swift
+========================================================================
+import Foundation
+
+// Apple bytes shared by the port and the Texture/Grain set. Same values as
+// photographic_style_port.py and web/src/texture.js / graft.js.
+enum AppleBytes {
+    static let textureStylesBlob = base64Bytes(
+        "YnBsaXN0MDDXAQIDBAUGBwgJCgsMDQ5WUHJlc2V0W0NhcHR1cmVUeXBlW0NhcHR1cmVNb2RlWFBvcnRUeXBlXUhh" +
+        "cmR3YXJlTW9kZWxfEB1UZXh0dXJlU3R5bGVQZW9wbGVEYXRhVmVyc2lvbl1GaWxtR3JhaW5TZWVkWFN0YW5kYXJk" +
+        "UkxGVVN0aWxsXFBvcnRUeXBlQmFja1ppUGhvbmUxOSwyEAMQXAgXHio2P01te4SHjZqlpwAAAAAAAAEBAAAAAAAA" +
+        "AA8AAAAAAAAAAAAAAAAAAACp"
+    )
+    static let matteIspe = hexBytes(
+        "0000001469737065000000000000030000000240"
+    )
+    static let mattePixi = hexBytes(
+        "0000000e70697869000000000108"
+    )
+    static let matteHvcc = hexBytes(
+        "0000006f68766343010408000000bfc8000000005af000fcfcf8f800000b03a00001001740010c01ffff0408" +
+        "00000300bfc800000300005a170240a100010021420101040800000300bfc800000300005ac0180802416205" +
+        "e49165537020202008a2000100094401c061d2421014c9"
+    )
+    static let matteEmpty = base64Bytes(
+        "AAAAmCgBrxJdSi5rFrhWizr/aWc5IydgU/X8AAADAAADAAADAAADARsKDFgAAAMAAAMAAAMAAAMAAAacAAADAAAD" +
+        "AAADAAADAAADADygAAADAAADAAADAAADAANSAAADAAADAAADAAADAyoAAAMAAAMAAAMAAHTAAAADAAADAAADAAP8" +
+        "AAADAAADAAADAA6oAAADAAADAAADACgg"
+    )
+    static let classicMatteHvcc = hexBytes(
+        "0000007168766343010408000000bfc80000000096f000fcfcf8f800000b03a00001001740010c01ffff0408" +
+        "00000300bfc8000003000096170240a100010023420101040800000300bfc8000003000096c00fc2005f1f13" +
+        "8817b91655370202020080a2000100094401c061d2c8405324"
+    )
+    static let classicMatteEmpty = base64Bytes(
+        "AAADZSgBrwYF/nFq2rScpRjGD3ve5znOc5znOc5znOc5znOc5znQjAb//wjiUEbA65wTXPgAAAMAAAMAAAMAAAMA" +
+        "AAMAb0Bhx0umN7O24AAAAwAAAwAAAwAAAwAAAwAYUC0JXlj6/gAAAwAAAwAAAwAAAwAAAwAAe8ANvF68IAAAAwAA" +
+        "AwAAAwAAAwAAAwABlRArhYAAAAMAAAMAAAMAAAMAAAMAAdsOrgAAAwAAAwAAAwAAAwAAAwAAAwD+gAAAAwAAAwAA" +
+        "AwAAAwAAAwAAAwAAQ8AAAAMAAAMAAAMAAAMAAAMAAAMACIgAAAMAAAMAAAMAAAMAAAMAAAMBIQAAAwAAAwAAAwAA" +
+        "AwAAAwAAEJAAAAMAAAMAAAMAAAMAAAMAANSAAAADAAADAAADAAADAAADAAXUAAADAAADAAADAAADAAADACxgAAAD" +
+        "AAADAAADAAADAAADAMSAAAADAAADAAADAAADAAADAzIAAAMAAAMAAAMAAAMAAAnoAAADAAADAAADAAADAAAcUAAA" +
+        "AwAAAwAAAwAAAwAAUsAAAAMAAAMAAAMAAAMAALuAAAADAAADAAADAAADAAFLAAADAAADAAADAAADAAJuAAADAAAD" +
+        "AAADAAADAAP6AAADAAADAAADAAADAAY8AAADAAADAAADAAADAAkYAAADAAADAAADAAADAAzIAAADAAADAAADAAAD" +
+        "ABFwAAADAAADAAADAAADABWwAAADAAADAAADAAADABoQAAADAAADAAADAAADAB3wAAADAAADAAADAAADACLgAAAD" +
+        "AAADAAADAAADACbgAAADAAADAAADAAADAClgAAADAAADAAADAAADACxgAAADAAADAAADAAADAC4gAAADAAADAAAD" +
+        "AAADAC7gAAADAAADAAADAAADAC7gAAADAAADAAADAAADADAgAAADAAADAAADAAADADAgAAADAAADAAADAAADADAg" +
+        "AAADAAADAAADAAADADAgAAADAAADAAADAAADADAgAAADAAADAAADAAADADAgAAADAAADAAADAAADADAgAAADAAAD" +
+        "AAADAAADADAgAAADAAADAAADAAADADAgAAADAAADAAADAAADADAgAAADAAADAAADAAADADAgAAADAAADAAADAAAD" +
+        "AAADAAADAAADAAADAAIm"
+    )
+    static let neutralDeltaSample = hexBytes(
+        "000000632801af1d1058ad4a4a11f7015bd6bec7001fd1329415a22692009480a971ca05188127800000cf80" +
+        "930d94200000030000a280870000030000030000fa80000003000003000039e000000300000300025a000003" +
+        "000003000a68000003000003001e10"
+    )
+    static let neutralDeltaHvcc = hexBytes(
+        "00000076687663430102200000009000000000005af000fcfdfafa00000f03a00001001840010c01ffff0220" +
+        "0000030090000003000003005a959809a10001002942010102200000030090000003000003005aa004020080" +
+        "4d96566924cae68080000003008000000c84a2000100074401c172b46240"
+    )
+    static let stylePixi10bit = hexBytes(
+        "000000107069786900000000030a0a0a"
+    )
+    static let styleDeltaColr = base64Bytes(
+        "AAACPGNvbHJwcm9mAAACMGFwcGwEAAAAbW50clJHQiBYWVogB+MAAQABAAAAAAAAYWNzcEFQUEwAAAAAQVBQTAAA" +
+        "AAAAAAAAAAAAAAAAAAAAAPbWAAEAAAAA0y1hcHBsX7/VQcvuTpXllWLEtDLoDwAAAAAAAAAAAAAAAAAAAAAAAAAA" +
+        "AAAAAAAAAAAAAAALZGVzYwAAAQgAAAA+Y3BydAAAAUgAAABQd3RwdAAAAZgAAAAUclhZWgAAAawAAAAUZ1hZWgAA" +
+        "AcAAAAAUYlhZWgAAAdQAAAAUclRSQwAAAegAAAAQY2hhZAAAAfgAAAAsY2ljcAAAAiQAAAAMYlRSQwAAAegAAAAQ" +
+        "Z1RSQwAAAegAAAAQbWx1YwAAAAAAAAABAAAADGVuVVMAAAAiAAAAHABEAGkAcwBwAGwAYQB5ACAAUAAzACAATABp" +
+        "AG4AZQBhAHIAAG1sdWMAAAAAAAAAAQAAAAxlblVTAAAANAAAABwAQwBvAHAAeQByAGkAZwBoAHQAIABBAHAAcABs" +
+        "AGUAIABJAG4AYwAuACwAIAAyADAAMQA5WFlaIAAAAAAAAPbWAAEAAAAA0y1YWVogAAAAAAAAg98AAD2/////u1hZ" +
+        "WiAAAAAAAABKvwAAsTcAAAq5WFlaIAAAAAAAACg4AAARCwAAyLlwYXJhAAAAAAAAAAAAAQAAc2YzMgAAAAAAAQxC" +
+        "AAAF3v//8yYAAAeTAAD9kP//+6L///2jAAAD3AAAwG5jaWNwAAAAAAwIAAE="
+    )
+}
+
+func base64Bytes(_ string: String) -> Bytes {
+    guard let data = Data(base64Encoded: string) else {
+        preconditionFailure("Invalid built-in base64 constant.")
+    }
+    return Bytes(data)
+}
+
+func hexBytes(_ string: String) -> Bytes {
+    var output = Bytes()
+    output.reserveCapacity(string.utf8.count / 2)
+    var high: UInt8?
+    for character in string.utf8 {
+        let nibble: UInt8
+        switch character {
+        case 0x30...0x39: nibble = character - 0x30
+        case 0x61...0x66: nibble = character - 0x61 + 10
+        default: preconditionFailure("Invalid built-in hex constant.")
+        }
+        if let pending = high {
+            output.append(pending << 4 | nibble)
+            high = nil
+        } else {
+            high = nibble
+        }
+    }
+    return output
+}
+
+FILE_END: Vendor/StylePortCore/Sources/StylePortCore/AppleBytes.swift
+
+FILE_START: Vendor/StylePortCore/Sources/StylePortCore/BinaryPlist.swift
+========================================================================
+import Foundation
+
+indirect enum BinaryPlistValue {
+    case null
+    case bool(Bool)
+    case integer(Int64)
+    case real(Double)
+    case data(Bytes)
+    case string(String)
+    case array([BinaryPlistValue])
+    case dictionary([(String, BinaryPlistValue)])
+
+    var doubleValue: Double? {
+        switch self {
+        case .real(let value): return value
+        case .integer(let value): return Double(value)
+        default: return nil
+        }
+    }
+}
+
+private extension Array where Element == (String, BinaryPlistValue) {
+    func value(for key: String) -> BinaryPlistValue? {
+        first(where: { $0.0 == key })?.1
+    }
+
+    mutating func set(_ value: BinaryPlistValue, for key: String) {
+        if let index = firstIndex(where: { $0.0 == key }) {
+            self[index] = (key, value)
+        } else {
+            append((key, value))
+        }
+    }
+
+    func contains(_ key: String) -> Bool {
+        contains(where: { $0.0 == key })
+    }
+}
+
+enum BinaryPlist {
+    static func parse(_ data: Bytes) throws -> BinaryPlistValue {
+        guard data.count >= 40, String(bytes: data.prefix(6), encoding: .ascii) == "bplist" else {
+            throw StylePortError.invalidData("Not a binary property list.")
+        }
+        let trailer = data.count - 32
+        let offsetSize = Int(data[trailer + 6])
+        let referenceSize = Int(data[trailer + 7])
+        let objectCount = try readUInt(data, trailer + 8, 8)
+        let topObject = try readUInt(data, trailer + 16, 8)
+        let offsetTableStart = try readUInt(data, trailer + 24, 8)
+        guard offsetSize > 0, referenceSize > 0, objectCount > 0 else {
+            throw StylePortError.invalidData("Invalid binary property-list trailer.")
+        }
+
+        var offsets: [Int] = []
+        offsets.reserveCapacity(objectCount)
+        for index in 0..<objectCount {
+            offsets.append(try readUInt(data, offsetTableStart + index * offsetSize, offsetSize))
+        }
+
+        func sizedCount(at position: Int) throws -> (Int, Int) {
+            guard position < data.count else {
+                throw StylePortError.invalidData("Truncated binary property-list object.")
+            }
+            let marker = data[position]
+            var count = Int(marker & 0x0f)
+            var cursor = position + 1
+            if count == 0x0f {
+                guard cursor < data.count else {
+                    throw StylePortError.invalidData("Truncated binary property-list length.")
+                }
+                let integerMarker = data[cursor]
+                let byteCount = 1 << Int(integerMarker & 0x0f)
+                count = try readUInt(data, cursor + 1, byteCount)
+                cursor += 1 + byteCount
+            }
+            return (count, cursor)
+        }
+
+        func parseFloat32(at offset: Int) throws -> Double {
+            let raw = UInt32(try readUInt(data, offset, 4))
+            return Double(Float(bitPattern: raw))
+        }
+
+        func parseFloat64(at offset: Int) throws -> Double {
+            let bytes = try byteSlice(data, offset, 8)
+            var raw: UInt64 = 0
+            for byte in bytes { raw = (raw << 8) | UInt64(byte) }
+            return Double(bitPattern: raw)
+        }
+
+        func readObject(_ index: Int) throws -> BinaryPlistValue {
+            guard index >= 0, index < offsets.count, offsets[index] < data.count else {
+                throw StylePortError.invalidData("Invalid binary property-list object reference.")
+            }
+            let position = offsets[index]
+            let marker = data[position]
+            let high = marker & 0xf0
+            let low = marker & 0x0f
+            switch high {
+            case 0x00:
+                switch low {
+                case 0: return .null
+                case 8: return .bool(false)
+                case 9: return .bool(true)
+                default:
+                    throw StylePortError.invalidData(
+                        String(format: "Unsupported binary-plist primitive 0x%02x.", marker)
+                    )
+                }
+            case 0x10:
+                let byteCount = 1 << Int(low)
+                if byteCount == 8 {
+                    let bytes = try byteSlice(data, position + 1, 8)
+                    var raw: UInt64 = 0
+                    for byte in bytes { raw = (raw << 8) | UInt64(byte) }
+                    return .integer(Int64(bitPattern: raw))
+                }
+                return .integer(Int64(try readUInt(data, position + 1, byteCount)))
+            case 0x20:
+                if low == 2 { return .real(try parseFloat32(at: position + 1)) }
+                if low == 3 { return .real(try parseFloat64(at: position + 1)) }
+                throw StylePortError.invalidData("Unsupported binary-plist real width.")
+            case 0x40:
+                let (count, cursor) = try sizedCount(at: position)
+                return .data(try byteSlice(data, cursor, count))
+            case 0x50:
+                let (count, cursor) = try sizedCount(at: position)
+                let bytes = try byteSlice(data, cursor, count)
+                return .string(String(decoding: bytes, as: UTF8.self))
+            case 0x60:
+                let (count, cursor) = try sizedCount(at: position)
+                var codeUnits: [UInt16] = []
+                codeUnits.reserveCapacity(count)
+                for unit in 0..<count {
+                    codeUnits.append(UInt16(try readUInt(data, cursor + unit * 2, 2)))
+                }
+                return .string(String(decoding: codeUnits, as: UTF16.self))
+            case 0xa0:
+                let (count, cursor) = try sizedCount(at: position)
+                var values: [BinaryPlistValue] = []
+                values.reserveCapacity(count)
+                for item in 0..<count {
+                    let reference = try readUInt(data, cursor + item * referenceSize, referenceSize)
+                    values.append(try readObject(reference))
+                }
+                return .array(values)
+            case 0xd0:
+                let (count, cursor) = try sizedCount(at: position)
+                var values: [(String, BinaryPlistValue)] = []
+                values.reserveCapacity(count)
+                for item in 0..<count {
+                    let keyReference = try readUInt(
+                        data,
+                        cursor + item * referenceSize,
+                        referenceSize
+                    )
+                    let valueReference = try readUInt(
+                        data,
+                        cursor + count * referenceSize + item * referenceSize,
+                        referenceSize
+                    )
+                    guard case .string(let key) = try readObject(keyReference) else {
+                        throw StylePortError.invalidData("A binary-plist dictionary key is not a string.")
+                    }
+                    values.append((key, try readObject(valueReference)))
+                }
+                return .dictionary(values)
+            default:
+                throw StylePortError.invalidData(
+                    String(format: "Unsupported binary-plist marker 0x%02x.", marker)
+                )
+            }
+        }
+
+        return try readObject(topObject)
+    }
+
+    private static func sizedHeader(base: UInt8, count: Int) -> Bytes {
+        if count < 15 { return [base | UInt8(count)] }
+        if count < 0x100 { return [base | 0x0f, 0x10, UInt8(count)] }
+        if count < 0x10000 {
+            return concatenated([[base | 0x0f, 0x11], bigEndianBytes(count, count: 2)])
+        }
+        return concatenated([[base | 0x0f, 0x12], bigEndianBytes(count, count: 4)])
+    }
+
+    static func build(_ root: BinaryPlistValue) throws -> Bytes {
+        enum Entry {
+            case null
+            case bool(Bool)
+            case integer(Int64)
+            case real(Double)
+            case data(Bytes)
+            case string(String)
+            case array([Int])
+            case dictionary(keys: [Int], values: [Int])
+        }
+
+        var objects: [Entry] = []
+        var stringIndices: [String: Int] = [:]
+
+        func add(_ value: BinaryPlistValue) throws -> Int {
+            switch value {
+            case .null:
+                objects.append(.null)
+            case .bool(let bool):
+                objects.append(.bool(bool))
+            case .integer(let integer):
+                objects.append(.integer(integer))
+            case .real(let real):
+                objects.append(.real(real))
+            case .data(let bytes):
+                objects.append(.data(bytes))
+            case .string(let string):
+                if let existing = stringIndices[string] { return existing }
+                let index = objects.count
+                objects.append(.string(string))
+                stringIndices[string] = index
+                return index
+            case .array(let array):
+                let index = objects.count
+                objects.append(.array([]))
+                let references = try array.map { try add($0) }
+                objects[index] = .array(references)
+                return index
+            case .dictionary(let dictionary):
+                let index = objects.count
+                objects.append(.dictionary(keys: [], values: []))
+                // Every key before any value, as the Python and web builds lay it out, so
+                // all three write the same bytes.
+                let keys = try dictionary.map { try add(.string($0.0)) }
+                let values = try dictionary.map { try add($0.1) }
+                objects[index] = .dictionary(keys: keys, values: values)
+                return index
+            }
+            return objects.count - 1
+        }
+
+        let rootIndex = try add(root)
+        let referenceSize = objects.count < 0x100 ? 1 : objects.count < 0x10000 ? 2 : 4
+
+        func encode(_ entry: Entry) throws -> Bytes {
+            switch entry {
+            case .null:
+                return [0x00]
+            case .bool(let value):
+                return [value ? 0x09 : 0x08]
+            case .integer(let value):
+                if value >= 0 && value < 0x100 {
+                    return [0x10, UInt8(value)]
+                }
+                if value >= 0 && value < 0x10000 {
+                    return concatenated([[0x11], bigEndianBytes(Int(value), count: 2)])
+                }
+                if value >= 0 && value < 0x1_0000_0000 {
+                    return concatenated([[0x12], bigEndianBytes(Int(value), count: 4)])
+                }
+                return concatenated([[0x13], bigEndianBytes(value, count: 8)])
+            case .real(let value):
+                let bits = value.bitPattern
+                var bytes = Bytes(repeating: 0, count: 8)
+                var remaining = bits
+                for index in bytes.indices.reversed() {
+                    bytes[index] = UInt8(remaining & 0xff)
+                    remaining >>= 8
+                }
+                return [0x23] + bytes
+            case .data(let bytes):
+                return sizedHeader(base: 0x40, count: bytes.count) + bytes
+            case .string(let value):
+                if value.unicodeScalars.allSatisfy({ $0.value <= 0x7f }) {
+                    let bytes = Bytes(value.utf8)
+                    return sizedHeader(base: 0x50, count: bytes.count) + bytes
+                }
+                let units = Array(value.utf16)
+                var bytes = Bytes()
+                bytes.reserveCapacity(units.count * 2)
+                for unit in units { bytes += bigEndianBytes(Int(unit), count: 2) }
+                return sizedHeader(base: 0x60, count: units.count) + bytes
+            case .array(let references):
+                return concatenated(
+                    [sizedHeader(base: 0xa0, count: references.count)]
+                    + references.map { bigEndianBytes($0, count: referenceSize) }
+                )
+            case .dictionary(let keys, let values):
+                return concatenated(
+                    [sizedHeader(base: 0xd0, count: keys.count)]
+                    + keys.map { bigEndianBytes($0, count: referenceSize) }
+                    + values.map { bigEndianBytes($0, count: referenceSize) }
+                )
+            }
+        }
+
+        let header = Bytes("bplist00".utf8)
+        let encoded = try objects.map { try encode($0) }
+        var offsets: [Int] = []
+        var position = header.count
+        for bytes in encoded {
+            offsets.append(position)
+            position += bytes.count
+        }
+        let offsetTableStart = position
+        let offsetSize = offsetTableStart < 0x100 ? 1 : offsetTableStart < 0x10000 ? 2 : 4
+        let table = concatenated(offsets.map { bigEndianBytes($0, count: offsetSize) })
+        let trailer = concatenated([
+            Bytes(repeating: 0, count: 6),
+            [UInt8(offsetSize), UInt8(referenceSize)],
+            bigEndianBytes(objects.count, count: 8),
+            bigEndianBytes(rootIndex, count: 8),
+            bigEndianBytes(offsetTableStart, count: 8)
+        ])
+        return concatenated([header] + encoded + [table, trailer])
+    }
+
+    static func applySceneStatistics(
+        to blob: Bytes,
+        mode: SceneStatisticsMode,
+        sortedLuma: [Double]?
+    ) throws -> (Bytes, [String]) {
+        if mode == .donor { return (blob, []) }
+        guard case .dictionary(var root) = try parse(blob),
+              let sectionSixValue = root.value(for: "6"),
+              case .dictionary(var sectionSix) = sectionSixValue else {
+            return (blob, [])
+        }
+
+        let scaled = sortedLuma?.map { $0 * StyleMaps.linearImageScale }
+        var changed: [String] = []
+        for (name, values) in [("ToneMappedImage", sortedLuma), ("LinearImage", scaled)] {
+            guard let currentValue = sectionSix.value(for: name),
+                  case .dictionary(let current) = currentValue else { continue }
+            if mode == .toneOnly && name == "LinearImage" { continue }
+            let replacement: [(String, BinaryPlistValue)]
+            if mode == .neutral {
+                replacement = StyleMaps.sceneStatisticFields.map {
+                    ($0, .real($0 == "highKey" ? 1 : 0))
+                }
+            } else if let values {
+                let highKey = current.value(for: "highKey")?.doubleValue ?? 1
+                replacement = StyleMaps.statisticsBlock(sorted: values, highKey: highKey)
+            } else {
+                continue
+            }
+            sectionSix.set(.dictionary(replacement), for: name)
+            changed.append(name)
+        }
+        root.set(.dictionary(sectionSix), for: "6")
+        return (try build(.dictionary(root)), changed)
+    }
+
+    static func applyLightMaps(to blob: Bytes, c: Bytes, d: Bytes) throws -> (Bytes, [String]) {
+        guard case .dictionary(var root) = try parse(blob),
+              root.value(for: "e")?.doubleValue == Double(StyleMaps.lightMapSize),
+              root.value(for: "f")?.doubleValue == Double(StyleMaps.lightMapSize) else {
+            return (blob, [])
+        }
+        var changed: [String] = []
+        for (key, replacement) in [("c", c), ("d", d)] {
+            if let currentValue = root.value(for: key),
+               case .data(let current) = currentValue,
+               current.count == replacement.count {
+                root.set(.data(replacement), for: key)
+                changed.append(key)
+            }
+        }
+        return (try build(.dictionary(root)), changed)
+    }
+
+    static func setPersonMasksValid(in blob: Bytes, value: Double = 1) throws -> (Bytes, Double?) {
+        guard case .dictionary(var root) = try parse(blob),
+              let sectionSevenValue = root.value(for: "7"),
+              case .dictionary(var sectionSeven) = sectionSevenValue,
+              sectionSeven.contains("PersonMasksValidHint") else {
+            return (blob, nil)
+        }
+        let before = sectionSeven.value(for: "PersonMasksValidHint")?.doubleValue
+        sectionSeven.set(.real(value), for: "PersonMasksValidHint")
+        root.set(.dictionary(sectionSeven), for: "7")
+        return (try build(.dictionary(root)), before)
+    }
+
+    /// Styles key `0`, the metadata version Photos reads as `0.<n>`. Returns the old value.
+    static func setStylesSchema(in blob: Bytes, to schema: Int64) throws -> (Bytes, Int64?) {
+        guard case .dictionary(var root) = try parse(blob) else { return (blob, nil) }
+        var before: Int64?
+        if case .integer(let value) = root.value(for: "0") { before = value }
+        root.set(.integer(schema), for: "0")
+        return (try build(.dictionary(root)), before)
+    }
+}
+
+FILE_END: Vendor/StylePortCore/Sources/StylePortCore/BinaryPlist.swift
+
+FILE_START: Vendor/StylePortCore/Sources/StylePortCore/ByteBuffer.swift
+========================================================================
+import Foundation
+
+typealias Bytes = [UInt8]
+
+@inline(__always)
+func readUInt(_ data: Bytes, _ offset: Int, _ count: Int) throws -> Int {
+    guard offset >= 0, count >= 0, offset <= data.count - count else {
+        throw StylePortError.invalidData("Unexpected end of binary data.")
+    }
+    var value: UInt64 = 0
+    for index in offset..<(offset + count) {
+        let (shifted, overflowA) = value.multipliedReportingOverflow(by: 256)
+        let (next, overflowB) = shifted.addingReportingOverflow(UInt64(data[index]))
+        guard !overflowA, !overflowB, next <= UInt64(Int.max) else {
+            throw StylePortError.invalidData("Integer in binary data is too large.")
+        }
+        value = next
+    }
+    return Int(value)
+}
+
+@inline(__always)
+func bigEndianBytes(_ value: Int, count: Int) -> Bytes {
+    precondition(value >= 0 && count >= 0)
+    var output = Bytes(repeating: 0, count: count)
+    var remaining = UInt64(value)
+    for index in output.indices.reversed() {
+        output[index] = UInt8(remaining & 0xff)
+        remaining >>= 8
+    }
+    return output
+}
+
+@inline(__always)
+func bigEndianBytes(_ value: Int64, count: Int) -> Bytes {
+    var output = Bytes(repeating: 0, count: count)
+    var remaining = UInt64(bitPattern: value)
+    for index in output.indices.reversed() {
+        output[index] = UInt8(remaining & 0xff)
+        remaining >>= 8
+    }
+    return output
+}
+
+@inline(__always)
+func byteSlice(_ data: Bytes, _ offset: Int, _ length: Int) throws -> Bytes {
+    guard offset >= 0, length >= 0, offset <= data.count - length else {
+        throw StylePortError.invalidData("Invalid binary slice.")
+    }
+    return Array(data[offset..<(offset + length)])
+}
+
+@inline(__always)
+func concatenated(_ parts: [Bytes]) -> Bytes {
+    let total = parts.reduce(0) { $0 + $1.count }
+    var output = Bytes()
+    output.reserveCapacity(total)
+    for part in parts { output.append(contentsOf: part) }
+    return output
+}
+
+@inline(__always)
+func writeBytes(_ replacement: Bytes, into data: inout Bytes, at offset: Int) throws {
+    guard offset >= 0, offset <= data.count - replacement.count else {
+        throw StylePortError.invalidData("Invalid binary write.")
+    }
+    data.replaceSubrange(offset..<(offset + replacement.count), with: replacement)
+}
+
+@inline(__always)
+func bytesEqual(_ lhs: Bytes?, _ rhs: Bytes?) -> Bool {
+    lhs == rhs
+}
+
+func fourCC(_ data: Bytes, at offset: Int) throws -> String {
+    let bytes = try byteSlice(data, offset, 4)
+    guard let value = String(bytes: bytes, encoding: .isoLatin1) else {
+        throw StylePortError.invalidData("Invalid four-character code.")
+    }
+    return value
+}
+
+func cString(_ data: Bytes, from start: Int, to end: Int) throws -> (String, Int) {
+    guard start >= 0, end >= start, end <= data.count else {
+        throw StylePortError.invalidData("Invalid string range.")
+    }
+    var cursor = start
+    while cursor < end && data[cursor] != 0 { cursor += 1 }
+    let value = String(bytes: data[start..<cursor], encoding: .utf8)
+        ?? String(decoding: data[start..<cursor], as: UTF8.self)
+    return (value, min(cursor + 1, end))
+}
+
+extension Data {
+    var stylePortBytes: Bytes { Bytes(self) }
+}
+
+extension Array where Element == UInt8 {
+    var stylePortData: Data { Data(self) }
+}
+
+FILE_END: Vendor/StylePortCore/Sources/StylePortCore/ByteBuffer.swift
+
+FILE_START: Vendor/StylePortCore/Sources/StylePortCore/DonorProfile.swift
+========================================================================
+import Foundation
+
+struct DonorManifest: Decodable {
+    let format: String
+    let version: String
+    let smartStyleMakerNoteType: Int
+    let donorPrimaryItem: Int
+    let donorPrimaryTiles: [Int]
+    let donorThumbnailItem: Int
+    let donorHDRGridItem: Int
+    let donorHDRTiles: [Int]
+    let donorLinearThumbnailItem: Int
+    let donorStylesItem: Int
+    let donorExifItem: Int
+    let linearThumbnailHVCCPropertyIndex: Int
+    let primaryTileCount: Int
+    let hdrTileCount: Int
+    let retainedExternalItems: [Int]
+
+    enum CodingKeys: String, CodingKey {
+        case format
+        case version
+        case smartStyleMakerNoteType = "smartstyle_makernote_type"
+        case donorPrimaryItem = "donor_primary_item"
+        case donorPrimaryTiles = "donor_primary_tiles"
+        case donorThumbnailItem = "donor_thumbnail_item"
+        case donorHDRGridItem = "donor_hdr_grid_item"
+        case donorHDRTiles = "donor_hdr_tiles"
+        case donorLinearThumbnailItem = "donor_linear_thumb_item"
+        case donorStylesItem = "donor_styles_item"
+        case donorExifItem = "donor_exif_item"
+        case linearThumbnailHVCCPropertyIndex = "linear_thumb_hvcc_property_index"
+        case primaryTileCount = "primary_tile_count"
+        case hdrTileCount = "hdr_tile_count"
+        case retainedExternalItems = "retained_external_items"
+    }
+}
+
+struct DonorProfile {
+    let manifest: DonorManifest
+    let fileTypeBox: Bytes
+    let metadataBox: Bytes
+    let makerNote54: Bytes
+    let retainedPayloads: [Int: Bytes]
+}
+
+private final class StylePortBundleToken: NSObject {}
+
+enum DonorProfileLoader {
+    static var resourceBundle: Bundle {
+        #if SWIFT_PACKAGE
+        return .module
+        #else
+        return Bundle(for: StylePortBundleToken.self)
+        #endif
+    }
+
+    static func profile(primaryTiles: Int, hdrTiles: Int) throws -> DonorProfile {
+        let name: String
+        switch (primaryTiles, hdrTiles) {
+        case (45, 15): name = "45-15"
+        case (48, 12): name = "48-12"
+        default: throw StylePortError.unsupportedPhoto
+        }
+        return try load(named: name)
+    }
+
+    static func load(named name: String) throws -> DonorProfile {
+        let subdirectory = "Profiles/\(name)"
+        func bytes(_ resource: String, extension fileExtension: String) throws -> Bytes {
+            guard let url = resourceBundle.url(
+                forResource: resource,
+                withExtension: fileExtension,
+                subdirectory: subdirectory
+            ) else {
+                throw StylePortError.missingResource("\(subdirectory)/\(resource).\(fileExtension)")
+            }
+            return try Data(contentsOf: url).stylePortBytes
+        }
+
+        guard let manifestURL = resourceBundle.url(
+            forResource: "manifest",
+            withExtension: "json",
+            subdirectory: subdirectory
+        ) else {
+            throw StylePortError.missingResource("\(subdirectory)/manifest.json")
+        }
+        let manifest = try JSONDecoder().decode(
+            DonorManifest.self,
+            from: Data(contentsOf: manifestURL)
+        )
+        guard manifest.format == "smartstyle-port-donor-profile" else {
+            throw StylePortError.invalidData("The bundled donor profile has an unknown format.")
+        }
+
+        var retained: [Int: Bytes] = [:]
+        for itemID in manifest.retainedExternalItems {
+            guard let url = resourceBundle.url(
+                forResource: String(itemID),
+                withExtension: "bin",
+                subdirectory: "\(subdirectory)/payloads"
+            ) else {
+                throw StylePortError.missingResource(
+                    "\(subdirectory)/payloads/\(itemID).bin"
+                )
+            }
+            retained[itemID] = try Data(contentsOf: url).stylePortBytes
+        }
+        return DonorProfile(
+            manifest: manifest,
+            fileTypeBox: try bytes("ftyp", extension: "bin"),
+            metadataBox: try bytes("meta", extension: "bin"),
+            makerNote54: try bytes("makernote_0x54", extension: "bin"),
+            retainedPayloads: retained
+        )
+    }
+}
+
+FILE_END: Vendor/StylePortCore/Sources/StylePortCore/DonorProfile.swift
+
