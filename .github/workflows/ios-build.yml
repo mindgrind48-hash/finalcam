@@ -67,7 +67,7 @@ jobs:
           toolchain-extras-asset: xcode-27.3-metal.tar.zst
           xcode-version: Xcode 27.3
           command: |
-            set -e
+            set -eo pipefail
             export USER=root LOGNAME=root HOME=/var/root
             cd /work/workspace
             mkdir -p build/CI

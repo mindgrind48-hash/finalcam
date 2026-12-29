@@ -58,7 +58,7 @@ targets:
     sources:
       - path: Sources/FinalCamApp
         excludes:
-          - Info.plist
+          - App/Info.plist
     dependencies:
       - target: FinalCamCore
         embed: true
@@ -69,7 +69,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.mindgrind.freshcam
         PRODUCT_NAME: FinalCam
         GENERATE_INFOPLIST_FILE: NO
-        INFOPLIST_FILE: Sources/FinalCamApp/Info.plist
+        INFOPLIST_FILE: Sources/FinalCamApp/App/Info.plist
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
         TARGETED_DEVICE_FAMILY: "1"

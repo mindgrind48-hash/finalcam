@@ -53,8 +53,8 @@ public enum OpticalBokehMath {
         var sum: Double = 0
         for ky in -r...r {
             for kx in -r...r {
-                var ux = Double(kx) / Double(r)
-                var uy = Double(ky) / Double(r)
+                let ux = Double(kx) / Double(r)
+                let uy = Double(ky) / Double(r)
                 var weight = 0.0
 
                 switch profile {
@@ -113,7 +113,7 @@ public enum OpticalBokehMath {
         guard count > 0, depth.count >= count, guideLuma.count >= count else { return depth }
 
         var out = [Float](repeating: 0, count: count)
-        let twoSpatial = Float(2.0 * max(1, spatialRadius) * max(1, spatialRadius))
+        let twoSpatial = Float(2 * max(1, spatialRadius) * max(1, spatialRadius))
         let twoRange = max(1e-5, 2.0 * rangeSigma * rangeSigma)
 
         for y in 0..<height {
