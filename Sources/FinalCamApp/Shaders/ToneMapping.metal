@@ -15,10 +15,8 @@ struct ToneMapParams {
 
 static inline float highlightShoulder(float x, float wp) {
     float v = max(0.0f, x);
-    if (wp <= 1.01f) {
-        return min(1.0f, v);
-    }
-    const float knee = 0.85f;
+    // Smooth continuous C1 shoulder parameterized by whitePoint (zero jump cliff at 1.001!).
+    float knee = clamp(0.85f - max(0.0f, wp - 1.5f) * 0.01f, 0.72f, 0.88f);
     if (v <= knee) {
         return v;
     }
@@ -38,8 +36,6 @@ static inline float mertensExposureWeight(float3 c, float localContrast) {
     return max(1e-5f, exp(-(dr * dr + dg * dg + db * db) * inv2Sig2 / 3.0f) * localContrast);
 }
 
-/// Synthetic 3-exposure local Mertens-inspired fusion balancing bright sun/sky highlights
-/// and dark shadow/portrait details without flat HDR halos.
 kernel void applyMertensLocalFusion(
     texture2d<float, access::read> inputRGB [[texture(0)]],
     texture2d<float, access::write> outputRGB [[texture(1)]],
@@ -60,7 +56,6 @@ kernel void applyMertensLocalFusion(
         return;
     }
 
-    // Generate 3 synthetic linear exposures: under (-1.6 EV), base (0 EV), over (+1.6 EV).
     float3 e0 = float3(
         highlightShoulder(base.r * 0.33f, 6.0f),
         highlightShoulder(base.g * 0.33f, 6.0f),
@@ -77,7 +72,6 @@ kernel void applyMertensLocalFusion(
         highlightShoulder(base.b * 3.03f, 6.0f)
     );
 
-    // Local Laplacian contrast weight on luminance.
     float cC = luma709(base);
     float cL = luma709(inputRGB.read(uint2(uint(max(0, int(gid.x) - 1)), gid.y)).rgb);
     float cR = luma709(inputRGB.read(uint2(uint(min(int(w) - 1, int(gid.x) + 1)), gid.y)).rgb);
@@ -86,7 +80,7 @@ kernel void applyMertensLocalFusion(
     float localContrast = clamp(abs(4.0f * cC - cL - cR - cU - cD) + 0.08f, 0.08f, 1.5f);
 
     float w0 = mertensExposureWeight(e0, localContrast);
-    float w1 = mertensExposureWeight(e1, localContrast) * 1.15f; // Favor faithful middle exposure slightly
+    float w1 = mertensExposureWeight(e1, localContrast) * 1.15f;
     float w2 = mertensExposureWeight(e2, localContrast);
     float invSum = 1.0f / (w0 + w1 + w2);
     float3 fused = (e0 * w0 + e1 * w1 + e2 * w2) * invSum;
@@ -112,30 +106,38 @@ kernel void applyBalancedToneMap(
     float3 rgb = max(float3(0.0f), src.rgb * gain);
     float lumaIn = luma709(rgb);
 
-    // Adaptive shadow lift biased gently by hdrBalance (keeps true blacks anchored).
+    // Adaptive shadow lift keeping true blacks anchored.
     float shadowMask = pow(clamp(1.0f - lumaIn, 0.0f, 1.0f), 2.4f);
     float shadowGain = 1.0f + (params.shadowLift * 0.65f + params.hdrBalance * 0.25f) * shadowMask;
     rgb *= shadowGain;
 
     // Smooth highlight recovery before shoulder roll-off.
     float hlMask = smoothstep(0.45f, 1.25f, lumaIn);
-    float hlCompress = mix(1.0f, 0.72f, clamp(params.highlightRecovery, 0.0f, 1.0f) * hlMask);
+    float hlAmt = clamp(params.highlightRecovery, 0.0f, 1.0f);
+    float hlCompress = mix(1.0f, 0.72f, hlAmt * hlMask);
     rgb *= hlCompress;
 
-    // Only compress highlights when explicitly requested (`highlightRecovery > 0`) or when gain pushed values > 1.0!
+    // Continuous monotonic shoulder (blends smoothly from raw clamp to soft-knee — ZERO discontinuity at 1.001!).
     float lumaMid = luma709(rgb);
-    float needsShoulder = (params.highlightRecovery > 0.001f || lumaMid > 1.0f) ? max(1.5f, params.highlightWhitePoint) : 1.0f;
-    float lumaOut = highlightShoulder(lumaMid, needsShoulder);
+    float lumaShoulder = highlightShoulder(lumaMid, max(1.5f, params.highlightWhitePoint));
+    float lumaBlend = clamp(hlAmt + (params.exposureEV > 0.05f ? min(1.0f, params.exposureEV * 0.6f) : 0.0f) + params.hdrBalance * 0.5f, 0.0f, 1.0f);
+    float lumaOut = mix(clamp(lumaMid, 0.0f, 1.0f), lumaShoulder, lumaBlend);
     float scale = lumaMid > 1e-6f ? (lumaOut / lumaMid) : 1.0f;
     rgb *= scale;
 
     // Mild desaturation in extreme highlights preserves natural sky/sun roll-off.
-    float desat = clamp((lumaOut - 0.78f) * 1.55f, 0.0f, 0.35f);
+    float desat = clamp((lumaOut - 0.80f) * 1.45f, 0.0f, 0.30f) * lumaBlend;
     rgb = mix(rgb, float3(lumaOut), desat);
 
-    // Subtle S-curve contrast centered on middle gray (0.18).
-    float cFactor = 1.0f + params.contrast * 0.45f;
-    rgb = clamp((rgb - 0.18f) * cFactor + 0.18f, 0.0f, 1.0f);
+    // Smooth perceptual S-curve contrast (never crushes linear shadows < 0.056 to solid black!).
+    if (fabs(params.contrast) > 0.001f) {
+        float3 p = pow(clamp(rgb, 0.0f, 1.0f), float3(1.0f / 2.2f));
+        float amt = clamp(params.contrast, -1.0f, 1.0f);
+        float3 sCurve = p - (amt * 0.14f) * sin(6.2831853f * p);
+        rgb = pow(clamp(sCurve, 0.0f, 1.0f), float3(2.2f));
+    } else {
+        rgb = clamp(rgb, 0.0f, 1.0f);
+    }
 
     // Vibrance protects already-saturated colors and natural skin tones.
     float mx = max(rgb.r, max(rgb.g, rgb.b));

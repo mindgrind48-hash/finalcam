@@ -615,7 +615,7 @@ struct PhotoEditorView: View {
                     cgImage: res.image,
                     quality: 0.94,
                     baseProperties: baseAux?.properties,
-                    auxiliaryItems: baseAux?.auxiliaryItems ?? [],
+                    auxiliaryItems: MetadataPreservationManager.removingGainMaps(baseAux?.auxiliaryItems ?? []),
                     stripSpatialAux: recipe.hasVisualEdits
                 )
             }
@@ -656,7 +656,7 @@ struct PhotoEditorView: View {
                             cgImage: res.image,
                             quality: 0.95,
                             baseProperties: baseAux?.properties,
-                            auxiliaryItems: baseAux?.auxiliaryItems ?? [],
+                            auxiliaryItems: MetadataPreservationManager.removingGainMaps(baseAux?.auxiliaryItems ?? []),
                             stripSpatialAux: true
                         ) else { return false }
                         return (try? data.write(to: exportURL, options: [.atomic])) != nil

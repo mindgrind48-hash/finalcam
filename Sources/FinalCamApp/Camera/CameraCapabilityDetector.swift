@@ -85,9 +85,12 @@ public enum CameraCapabilityDetector {
 
         let tempSession = AVCaptureSession()
         tempSession.beginConfiguration()
-        tempSession.sessionPreset = .photo
+        tempSession.sessionPreset = .inputPriority
         if let input = try? AVCaptureDeviceInput(device: device), tempSession.canAddInput(input) {
             tempSession.addInput(input)
+            try? device.lockForConfiguration()
+            device.activeFormat = format
+            device.unlockForConfiguration()
             let photoOut = AVCapturePhotoOutput()
             if tempSession.canAddOutput(photoOut) {
                 tempSession.addOutput(photoOut)
@@ -162,17 +165,35 @@ public enum CameraCapabilityDetector {
         )
     }
 
-    public static func bestPhotoFormat(for device: AVCaptureDevice) -> AVCaptureDevice.Format {
-        device.formats.max { a, b in
+    /// Selects a true high-quality 4:3 **still photo** format (never preferring `isVideoHDRSupported` video formats!).
+    /// Breaks ties by highest `maxISO` (e.g. ISO 20,000+) and longest `maxExposureDuration`.
+    /// When `preferHighISO12MP == true` (12MP Pro/Night), prioritizes highest `maxISO` among `>= 12 MP` photo formats!
+    public static func bestPhotoFormat(for device: AVCaptureDevice, preferHighISO12MP: Bool = false) -> AVCaptureDevice.Format {
+        let photoCandidates = device.formats.filter { fmt in
+            guard let maxD = fmt.supportedMaxPhotoDimensions.max(by: { (Int($0.width) * Int($0.height)) < (Int($1.width) * Int($1.height)) }) else {
+                return false
+            }
+            return Int(maxD.width) * Int(maxD.height) >= 8_000_000
+        }
+        let pool = photoCandidates.isEmpty ? device.formats : photoCandidates
+
+        return pool.max { a, b in
+            if preferHighISO12MP {
+                if abs(a.maxISO - b.maxISO) > 50 { return a.maxISO < b.maxISO }
+                if a.isHighestPhotoQualitySupported != b.isHighestPhotoQualitySupported {
+                    return !a.isHighestPhotoQualitySupported && b.isHighestPhotoQualitySupported
+                }
+            }
             let aMax = a.supportedMaxPhotoDimensions.map { Int($0.width) * Int($0.height) }.max() ?? 0
             let bMax = b.supportedMaxPhotoDimensions.map { Int($0.width) * Int($0.height) }.max() ?? 0
             if aMax != bMax { return aMax < bMax }
-            // Prefer highest hardware ISO ceiling (e.g., ISO 20,000+ vs 10,000) & longest shutter!
+            if a.isHighestPhotoQualitySupported != b.isHighestPhotoQualitySupported {
+                return !a.isHighestPhotoQualitySupported && b.isHighestPhotoQualitySupported
+            }
             if abs(a.maxISO - b.maxISO) > 50 { return a.maxISO < b.maxISO }
             let aDur = CMTimeGetSeconds(a.maxExposureDuration)
             let bDur = CMTimeGetSeconds(b.maxExposureDuration)
-            if abs(aDur - bDur) > 0.01 { return aDur < bDur }
-            return a.isVideoHDRSupported == false && b.isVideoHDRSupported == true
+            return aDur < bDur
         } ?? device.activeFormat
     }
 }

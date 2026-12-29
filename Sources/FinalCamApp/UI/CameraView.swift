@@ -51,6 +51,7 @@ struct CameraView: View {
                                 session: engine.session,
                                 device: engine.activeCaptureDevice,
                                 currentZoom: engine.zoomFactor,
+                                isFrontMirrored: settings.sessionMirrorFront,
                                 liveFXOverlay: settings.sessionLiveFX ? engine.liveFXOverlayImage : nil,
                                 onFocus: { devPt, uiPt in
                                     engine.focus(at: devPt, uiPoint: uiPt)
@@ -61,8 +62,12 @@ struct CameraView: View {
                             )
 
                             if let ratio = settings.sessionFrontAspectRatio.portraitWidthOverHeight {
-                                AspectCropOverlay(containerSize: geo.size, widthOverHeight: ratio)
-                                    .allowsHitTesting(false)
+                                AspectCropOverlay(
+                                    containerSize: geo.size,
+                                    widthOverHeight: ratio,
+                                    sensorRatio: engine.activeSensorAspectRatio
+                                )
+                                .allowsHitTesting(false)
                             }
                         }
                     }
@@ -250,12 +255,14 @@ struct CameraView: View {
                 let all = ComputationalToggle.allCases
                 if let i = all.firstIndex(of: settings.sessionHDRToggle) {
                     settings.sessionHDRToggle = all[(i + 1) % all.count]
+                    engine.syncLiveFXParams()
                 }
             }
             cyclePill(title: "Night", value: settings.sessionNightToggle.displayLabel, activeColor: .indigo, isOn: settings.sessionNightToggle != .off) {
                 let all = ComputationalToggle.allCases
                 if let i = all.firstIndex(of: settings.sessionNightToggle) {
                     settings.sessionNightToggle = all[(i + 1) % all.count]
+                    engine.syncLiveFXParams()
                 }
             }
             cyclePill(title: "Frames", value: settings.sessionFrameCount.displayLabel, activeColor: .cyan, isOn: settings.sessionFrameCount != .auto) {
@@ -296,7 +303,7 @@ struct CameraView: View {
             }
             .padding(10)
         }
-        .frame(maxHeight: 190)
+        .frame(maxHeight: activeDeckTab == .ev ? 245 : 195)
         .background(Color(white: 0.10), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Color.white.opacity(0.14), lineWidth: 1))
     }
@@ -455,6 +462,9 @@ struct CameraView: View {
                 Toggle("Mirror Front", isOn: $settings.sessionMirrorFront)
                     .font(.caption2.weight(.semibold))
                     .foregroundColor(.white)
+                    .onChange(of: settings.sessionMirrorFront) { _, enabled in
+                        engine.setLiveMirrorFront(enabled)
+                    }
                 Spacer()
                 Picker("Export", selection: $settings.sessionPhotosExportMode) {
                     ForEach(PhotosExportMode.allCases) { m in Text(m.displayLabel).tag(m) }
@@ -498,8 +508,9 @@ struct CameraView: View {
                     }
                     .buttonStyle(.bordered).font(.caption2)
                 }
-                ForEach(settings.sessionManualEVOffsets.indices, id: \.self) { idx in
+                ForEach(0..<settings.sessionManualEVOffsets.count, id: \.self) { idx in
                     let isPinned = settings.sessionPinnedRefIndex == idx
+                    let safeVal = idx < settings.sessionManualEVOffsets.count ? settings.sessionManualEVOffsets[idx] : 0.0
                     HStack(spacing: 6) {
                         Button {
                             settings.sessionPinnedRefIndex = isPinned ? -1 : idx
@@ -511,14 +522,17 @@ struct CameraView: View {
                         Text("F\(idx + 1)").font(.caption2.monospacedDigit()).foregroundColor(isPinned ? .yellow : .white).frame(width: 24, alignment: .leading)
                         Slider(
                             value: Binding(
-                                get: { Double(settings.sessionManualEVOffsets[idx]) },
-                                set: { settings.sessionManualEVOffsets[idx] = Float($0) }
+                                get: { idx < settings.sessionManualEVOffsets.count ? Double(settings.sessionManualEVOffsets[idx]) : 0.0 },
+                                set: { newVal in
+                                    guard idx < settings.sessionManualEVOffsets.count else { return }
+                                    settings.sessionManualEVOffsets[idx] = Float(newVal)
+                                }
                             ),
                             in: -3.0...3.0,
                             step: 0.1
                         )
                         .tint(isPinned ? .yellow : .cyan)
-                        Text(String(format: "%+.1f", settings.sessionManualEVOffsets[idx]))
+                        Text(String(format: "%+.1f", safeVal))
                             .font(.caption2.monospacedDigit()).foregroundColor(isPinned ? .yellow : .cyan).frame(width: 36, alignment: .trailing)
                     }
                 }
@@ -664,6 +678,7 @@ struct CameraView: View {
                     .frame(width: 52, height: 52)
                     .background(Color.white.opacity(0.14), in: Circle())
             }
+            .disabled(isBusy)
         }
     }
 
@@ -725,6 +740,7 @@ struct CameraView: View {
     }
 
     private var resolutionShortLabel: String {
+        if engine.isZoomLockedToOneX { return "12MP" }
         switch settings.sessionResolution {
         case .auto: return "AUTO"
         case .mp12: return "12MP"
@@ -734,6 +750,7 @@ struct CameraView: View {
     }
 
     private var isBusy: Bool {
+        if case .configuring = engine.state { return true }
         if case .capturing = engine.state { return true }
         if case .processing = engine.state { return true }
         return false
@@ -766,25 +783,26 @@ struct CameraView: View {
     }
 }
 
-/// Visualizes the exact capture aspect-ratio crop relative to the active **3:4 portrait sensor frame**
+/// Visualizes the exact capture aspect-ratio crop relative to the active sensor frame
 /// (matching `AVCaptureVideoPreviewLayer.videoGravity = .resizeAspect` pixel-for-pixel).
 private struct AspectCropOverlay: View {
     let containerSize: CGSize
     let widthOverHeight: Double
+    let sensorRatio: Double
 
     var body: some View {
         let cw = containerSize.width
         let ch = containerSize.height
         if cw > 0 && ch > 0 {
-            let sensorRatio = 3.0 / 4.0
+            let safeSensor = max(0.3, min(1.5, sensorRatio))
             let containerRatio = Double(cw / ch)
-            let sensorW: CGFloat = containerRatio > sensorRatio ? ch * CGFloat(sensorRatio) : cw
-            let sensorH: CGFloat = containerRatio > sensorRatio ? ch : cw / CGFloat(sensorRatio)
+            let sensorW: CGFloat = containerRatio > safeSensor ? ch * CGFloat(safeSensor) : cw
+            let sensorH: CGFloat = containerRatio > safeSensor ? ch : cw / CGFloat(safeSensor)
             let sensorX = (cw - sensorW) * 0.5
             let sensorY = (ch - sensorH) * 0.5
 
-            let cropW: CGFloat = sensorRatio > widthOverHeight ? sensorH * CGFloat(widthOverHeight) : sensorW
-            let cropH: CGFloat = sensorRatio > widthOverHeight ? sensorH : sensorW / CGFloat(widthOverHeight)
+            let cropW: CGFloat = safeSensor > widthOverHeight ? sensorH * CGFloat(widthOverHeight) : sensorW
+            let cropH: CGFloat = safeSensor > widthOverHeight ? sensorH : sensorW / CGFloat(widthOverHeight)
             ZStack {
                 Path { path in
                     path.addRect(CGRect(x: sensorX, y: sensorY, width: sensorW, height: sensorH))

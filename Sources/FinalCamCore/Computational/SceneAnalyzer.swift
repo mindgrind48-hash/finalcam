@@ -256,13 +256,13 @@ public enum SceneAnalyzer {
     public static func buildBracketBiases(count: Int, backlit: Bool) -> [Float] {
         switch count {
         case ...1: return [0.0]
-        case 2: return backlit ? [-1.5, 0.3] : [-1.2, 0.0]
-        case 3: return backlit ? [-2.0, -0.4, 0.7] : [-1.5, 0.0, 0.7]
-        case 4: return backlit ? [-2.0, -0.7, 0.0, 0.7] : [-1.8, -0.6, 0.0, 0.7]
-        case 5, 6: return [-2.2, -1.2, -0.5, 0.0, 0.5, 1.0].prefix(count).map { $0 }
-        case 7, 8: return [-2.5, -1.7, -1.0, -0.5, 0.0, 0.4, 0.8, 1.2].prefix(count).map { $0 }
+        case 2: return backlit ? [-1.6, 0.2] : [-1.2, 0.0]
+        case 3: return backlit ? [-2.0, -0.5, 0.3] : [-1.6, -0.2, 0.3]
+        case 4: return backlit ? [-2.0, -0.8, -0.2, 0.4] : [-1.8, -0.6, 0.0, 0.4]
+        case 5, 6: return [-2.2, -1.2, -0.6, -0.1, 0.3, 0.6].prefix(count).map { $0 }
+        case 7, 8: return [-2.5, -1.8, -1.1, -0.5, -0.1, 0.2, 0.5, 0.8].prefix(count).map { $0 }
         default:
-            var list: [Float] = [-2.5, -1.8, -1.2, -0.6, 0.0, 0.0, 0.5, 1.0]
+            var list: [Float] = [-2.5, -1.8, -1.2, -0.6, -0.1, 0.0, 0.3, 0.6]
             while list.count < count { list.append(list.count % 2 == 0 ? -0.7 : 0.0) }
             return Array(list.prefix(count))
         }

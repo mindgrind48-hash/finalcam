@@ -69,10 +69,26 @@ public enum MetadataPreservationManager {
         )
     }
 
+    /// Removes HDR/ISO gain maps when pixels were modified or re-merged so Apple Photos never applies
+    /// a stale gain map over altered tone curves (prevents colour/brightness shifts).
+    public static func removingGainMaps(_ items: [(CFString, [CFString: Any])]) -> [(CFString, [CFString: Any])] {
+        items.filter { type, _ in
+            if type == kCGImageAuxiliaryDataTypeHDRGainMap { return false }
+            if #available(iOS 18.0, *), type == kCGImageAuxiliaryDataTypeISOGainMap { return false }
+            return true
+        }
+    }
+
+    private static let linearMatteCIContext = CIContext(options: [
+        .workingColorSpace: NSNull(),
+        .outputColorSpace: NSNull(),
+        .useSoftwareRenderer: false
+    ])
+
     /// Encodes a Display P3 HEIC preserving properties and optional auxiliary items from a reference capture.
     /// Always clears nested TIFF Orientation when writing an upright CGImage so Apple Photos never displays 90° sideways.
-    /// Set `stripSpatialAux = true` whenever the output pixels were edited, resized, or cropped so Apple Photos
-    /// never applies misaligned full-res depth/disparity data onto faces or noses.
+    /// Set `stripSpatialAux = true` whenever the output pixels were edited, resized, rotated upright, or cropped so
+    /// Apple Photos never attaches unrotated landscape depth/gain-map/matte data onto an upright `Orientation = 1` HEIC.
     public static func encodeHEIC(
         cgImage: CGImage,
         quality: CGFloat = 0.94,
@@ -102,9 +118,21 @@ public enum MetadataPreservationManager {
 
         let filteredAux: [(CFString, [CFString: Any])] = stripSpatialAux
             ? auxiliaryItems.filter { type, _ in
-                type != kCGImageAuxiliaryDataTypeDepth
-                    && type != kCGImageAuxiliaryDataTypeDisparity
-                    && type != kCGImageAuxiliaryDataTypePortraitEffectsMatte
+                if type == kCGImageAuxiliaryDataTypeDepth
+                    || type == kCGImageAuxiliaryDataTypeDisparity
+                    || type == kCGImageAuxiliaryDataTypePortraitEffectsMatte
+                    || type == kCGImageAuxiliaryDataTypeHDRGainMap
+                    || type == kCGImageAuxiliaryDataTypeSemanticSegmentationSkinMatte
+                    || type == kCGImageAuxiliaryDataTypeSemanticSegmentationHairMatte
+                    || type == kCGImageAuxiliaryDataTypeSemanticSegmentationTeethMatte
+                    || type == kCGImageAuxiliaryDataTypeSemanticSegmentationGlassesMatte
+                    || type == kCGImageAuxiliaryDataTypeSemanticSegmentationSkyMatte {
+                    return false
+                }
+                if #available(iOS 18.0, *), type == kCGImageAuxiliaryDataTypeISOGainMap {
+                    return false
+                }
+                return true
             }
             : auxiliaryItems
 
@@ -212,12 +240,13 @@ public enum MetadataPreservationManager {
         return (out, outW, outH)
     }
 
-    /// Persists a `CVPixelBuffer` single-channel matte (0...255) as lossless PNG sidecar, optionally cropped.
+    /// Persists a `CVPixelBuffer` single-channel matte (0...255) as lossless **linear** PNG sidecar
+    /// (uses color-unmanaged `linearMatteCIContext` so 0.25 soft hair edges never gamma-bloat to 0.54!).
     public static func saveMattePNG(pixelBuffer: CVPixelBuffer, portraitRatio: Double? = nil, to url: URL) throws {
         let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
-        let context = MetalContext.shared?.ciContext ?? CIContext(options: [.useSoftwareRenderer: false])
-        guard let cg = context.createCGImage(ciImage, from: ciImage.extent) else {
-            throw NSError(domain: "FinalCam.Metadata", code: -1, userInfo: [NSLocalizedDescriptionKey: "Failed to render matte CGImage"])
+        let graySpace = CGColorSpaceCreateDeviceGray()
+        guard let cg = linearMatteCIContext.createCGImage(ciImage, from: ciImage.extent, format: .L8, colorSpace: graySpace) else {
+            throw NSError(domain: "FinalCam.Metadata", code: -1, userInfo: [NSLocalizedDescriptionKey: "Failed to render linear matte CGImage"])
         }
         let finalCG = cropToAspectRatio(cg, portraitRatio: portraitRatio)
         try saveCGImagePNG(finalCG, to: url)

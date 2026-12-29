@@ -31,10 +31,10 @@ struct SettingsView: View {
                 }
 
                 Section("HDR+ & Night Sight Multi-Frame") {
-                    Picker("HDR+ Toggle", selection: $settings.defaults.hdrToggle) {
+                    Picker("Fresh Launch HDR+ Mode", selection: $settings.defaults.hdrToggle) {
                         ForEach(ComputationalToggle.allCases) { t in Text(t.displayLabel).tag(t) }
                     }
-                    Picker("Night Sight Toggle", selection: $settings.defaults.nightToggle) {
+                    Picker("Fresh Launch Night Mode", selection: $settings.defaults.nightToggle) {
                         ForEach(ComputationalToggle.allCases) { t in Text(t.displayLabel).tag(t) }
                     }
                     Picker("Burst Frame Count", selection: $settings.defaults.frameCountPreference) {
@@ -50,7 +50,7 @@ struct SettingsView: View {
                     Toggle("Manual Per-Frame EV Mode", isOn: $settings.defaults.manualEVMode)
                     Toggle("Mirror Front Camera Selfies", isOn: $settings.defaults.mirrorFrontCamera)
                     Toggle("Apply Viewfinder Preset to Gallery (Off = Original)", isOn: $settings.defaults.applyViewfinderPresetToGallery)
-                    Toggle("Live Viewfinder FX Preview", isOn: $settings.defaults.liveViewfinderFX)
+                    Toggle("Live Viewfinder FX Preview (Off = Full Res)", isOn: $settings.defaults.liveViewfinderFX)
                 }
 
                 Section("Auto vs Manual Processing") {

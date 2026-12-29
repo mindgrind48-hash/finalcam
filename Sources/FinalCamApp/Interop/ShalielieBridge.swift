@@ -119,7 +119,8 @@ public final class ShalielieBridge: Sendable {
         }
 
         let baseName = (photoRes.originalFilename as NSString).deletingPathExtension
-        let outName = baseName + "_PhotographicStyle.HEIC"
+        let isAddTex = StylePorter.eligibility(of: rawData, allowSDR: allowSDR) == .addTexture
+        let outName = baseName + (isAddTex ? "_TextureGrain.HEIC" : "_PhotographicStyle.HEIC")
         let outURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("FinalCam_Import_\(UUID().uuidString)_\(outName)")
         defer { try? FileManager.default.removeItem(at: outURL) }

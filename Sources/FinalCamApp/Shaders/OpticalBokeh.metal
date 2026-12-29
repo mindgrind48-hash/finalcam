@@ -45,8 +45,10 @@ static inline float computeCoC(float z, constant OpticalBokehParams &p) {
     float N = max(1.0f, p.simulatedApertureFStop);
     float denom = max(0.02f, N * max(0.05f, focus - f));
     float optical = (f * f / denom) * fabs(depth - focus) / depth;
-    float radius = optical * 145000.0f * max(0.35f, p.scaleFactor) * p.depthStrength * p.bokehIntensity;
-    radius = pow(max(0.0f, radius), clamp(p.blurFalloff, 0.2f, 2.0f));
+    // Scale AFTER pow(falloff) so preview (1200 px) and full-res export scale linearly by `scaleFactor`!
+    float baseRadius = optical * 145000.0f * p.depthStrength * p.bokehIntensity;
+    float shaped = pow(max(0.0f, baseRadius), clamp(p.blurFalloff, 0.2f, 2.0f));
+    float radius = shaped * max(0.35f, p.scaleFactor);
     if (depth < focus) {
         radius *= p.foregroundBlur;
     }
@@ -108,7 +110,13 @@ kernel void applyOpticalBokeh(
     float4 orig = inputRGB.read(gid);
     float centerDepth = depthTex.read(gid).r;
     float centerCoC = computeCoC(centerDepth, params);
-    float subjProtect = clamp(subjectMatte.read(gid).r, 0.0f, 1.0f) * clamp(params.subjectEdgeRefinement, 0.0f, 1.0f);
+    // Gate subject protection on whether the subject is actually near `focusDepth`
+    // so tapping the background blurs the foreground person properly!
+    float relFocusDiff = fabs(centerDepth - params.focusDepth) / max(0.5f, params.focusDepth);
+    float subjectInFocusGate = 1.0f - smoothstep(0.08f, 0.35f, relFocusDiff);
+    float subjProtect = clamp(subjectMatte.read(gid).r, 0.0f, 1.0f)
+        * clamp(params.subjectEdgeRefinement, 0.0f, 1.0f)
+        * subjectInFocusGate;
     float coc = centerCoC * (1.0f - subjProtect * 0.90f);
 
     if (coc < 0.75f) {
@@ -123,7 +131,7 @@ kernel void applyOpticalBokeh(
     float ca = cos(-swirlAngle);
     float sa = sin(-swirlAngle);
 
-    const int kTapCount = 96;
+    const int kTapCount = coc > 42.0f ? 144 : 96;
     const float kGoldenAngle = 2.39996323f;
     float baseAngle = interleavedGradientNoise(gid) * 6.2831853f;
 

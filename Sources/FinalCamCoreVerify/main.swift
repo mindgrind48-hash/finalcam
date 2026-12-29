@@ -248,7 +248,7 @@ runTest("v3 Real multi-EV HDR brackets, Night EV offsets & v1->v2 settings migra
     // Legacy v1 JSON (missing v2/v3 fields) must decode cleanly with safe defaults!
     let v1JSON = "{\"version\":1,\"defaultMode\":\"photo\",\"defaultLens\":\"main\"}".data(using: .utf8)!
     let migrated = try JSONDecoder().decode(CameraSettingsProfile.self, from: v1JSON)
-    check(migrated.photosExportMode == .styles3Native && migrated.enableShalielieCompatibilityExport && migrated.hdrToggle == .auto, "v1->v3 settings migration failed")
+    check(migrated.photosExportMode == .styles3Native && migrated.enableShalielieCompatibilityExport && migrated.hdrToggle == .off && migrated.nightToggle == .off && !migrated.liveViewfinderFX, "v1->v3 settings migration failed")
     check(FrontAspectRatioChoice.ratio16x9.portraitWidthOverHeight != nil && FrontAspectRatioChoice.ratio1x1.portraitWidthOverHeight == 1.0, "aspect ratios invalid")
 }
 

@@ -9,6 +9,7 @@ struct CameraPreviewView: UIViewRepresentable {
     let session: AVCaptureSession
     let device: AVCaptureDevice?
     let currentZoom: CGFloat
+    let isFrontMirrored: Bool
     let liveFXOverlay: UIImage?
     let onFocus: (CGPoint, CGPoint) -> Void
     let onZoom: (CGFloat) -> Void
@@ -34,6 +35,11 @@ struct CameraPreviewView: UIViewRepresentable {
         uiView.onFocus = onFocus
         uiView.onZoom = onZoom
         uiView.updateRotationCoordinator(for: device)
+        if let conn = uiView.previewLayer.connection, conn.isVideoMirroringSupported {
+            conn.automaticallyAdjustsVideoMirroring = false
+            let isFront = (device?.position == .front)
+            conn.isVideoMirrored = isFront && isFrontMirrored
+        }
         uiView.fxImageView.image = liveFXOverlay
         uiView.fxImageView.isHidden = (liveFXOverlay == nil)
     }

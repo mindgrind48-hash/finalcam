@@ -46,7 +46,8 @@ public final class PortraitBokehEngine: Sendable {
             return nil
         }
 
-        let upsampledDepth = resample(depthValues, srcW: depthWidth, srcH: depthHeight, dstW: input.width, dstH: input.height, fallback: 2.0)
+        let cleanedDepth = inpaintDepthHoles(depthValues, width: depthWidth, height: depthHeight)
+        let upsampledDepth = resample(cleanedDepth, srcW: depthWidth, srcH: depthHeight, dstW: input.width, dstH: input.height, fallback: 2.0)
         let upsampledMatte = resample(subjectMatte, srcW: matteWidth, srcH: matteHeight, dstW: input.width, dstH: input.height, fallback: 0.0)
 
         guard let rawDepthTex = metal.makeR32FloatTexture(values: upsampledDepth, width: input.width, height: input.height),
@@ -122,6 +123,51 @@ public final class PortraitBokehEngine: Sendable {
         cmd.commit()
         cmd.waitUntilCompleted()
         return outTex
+    }
+
+    /// Dilates valid neighbor depths into `<= 0` missing/NaN holes (dark hair, glasses, reflections)
+    /// so `OpticalBokeh.metal` never turns holes into fake 0.15 m foreground blur or 20 m halos!
+    private func inpaintDepthHoles(_ src: [Float], width: Int, height: Int) -> [Float] {
+        guard width > 0, height > 0, src.count >= width * height else { return src }
+        var cur = src
+        var next = src
+        let maxPasses = 4
+        for _ in 0..<maxPasses {
+            var holesLeft = 0
+            for y in 0..<height {
+                for x in 0..<width {
+                    let idx = y * width + x
+                    if cur[idx] > 0.05 && cur[idx].isFinite {
+                        next[idx] = cur[idx]
+                        continue
+                    }
+                    var sum: Float = 0
+                    var cnt: Float = 0
+                    for dy in -1...1 {
+                        let ny = y + dy
+                        guard ny >= 0 && ny < height else { continue }
+                        for dx in -1...1 {
+                            let nx = x + dx
+                            guard nx >= 0 && nx < width else { continue }
+                            let v = cur[ny * width + nx]
+                            if v > 0.05 && v.isFinite {
+                                sum += v
+                                cnt += 1
+                            }
+                        }
+                    }
+                    if cnt > 0 {
+                        next[idx] = sum / cnt
+                    } else {
+                        next[idx] = 0
+                        holesLeft += 1
+                    }
+                }
+            }
+            cur = next
+            if holesLeft == 0 { break }
+        }
+        return cur
     }
 
     private func resample(_ src: [Float], srcW: Int, srcH: Int, dstW: Int, dstH: Int, fallback: Float) -> [Float] {

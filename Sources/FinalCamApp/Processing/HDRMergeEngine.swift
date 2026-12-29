@@ -58,12 +58,16 @@ public final class HDRMergeEngine: Sendable {
     }
 
     /// Decodes a DNG/ProRAW file into an upright, color-calibrated **Display P3** `CGImage`.
-    public func decodeLinearRAW(dngData: Data, draftMode: Bool = false, maxLongEdge: Int? = nil) -> CGImage? {
+    /// When `linear == false` (ProRAW / Bayer RAW preview), keeps Apple's natural tone mapping enabled.
+    /// Does NOT re-apply EXIF `.oriented` on top of `CIRAWFilter`, avoiding double-rotation on portrait DNGs.
+    public func decodeLinearRAW(dngData: Data, draftMode: Bool = false, maxLongEdge: Int? = nil, linear: Bool = true) -> CGImage? {
         guard let filter = CIRAWFilter(imageData: dngData, identifierHint: nil) else { return nil }
         filter.isDraftModeEnabled = draftMode
-        filter.boostAmount = 0.0
-        filter.localToneMapAmount = 0.0
-        filter.extendedDynamicRangeAmount = 0.0
+        if linear {
+            filter.boostAmount = 0.0
+            filter.localToneMapAmount = 0.0
+            filter.extendedDynamicRangeAmount = 0.0
+        }
         filter.isGamutMappingEnabled = true
         filter.isLensCorrectionEnabled = true
 
@@ -79,11 +83,7 @@ public final class HDRMergeEngine: Sendable {
             }
         }
 
-        guard var output = filter.outputImage else { return nil }
-        if let props = imgProps,
-           let ori = (props[kCGImagePropertyOrientation] as? NSNumber)?.int32Value, ori != 1 {
-            output = output.oriented(forExifOrientation: ori)
-        }
+        guard let output = filter.outputImage else { return nil }
         let ctx = MetalContext.shared?.ciContext ?? CIContext(options: [
             .workingColorSpace: CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3) as Any,
             .outputColorSpace: CGColorSpace(name: CGColorSpace.displayP3) as Any
@@ -204,6 +204,7 @@ public final class HDRMergeEngine: Sendable {
                 isoEstimate: manifest.isoEstimate,
                 isNightMode: manifest.isNightMode,
                 hdrStrength: manifest.hdrStrength,
+                faceBoxes: manifest.faceBoxes ?? [],
                 targetPortraitAspectRatio: manifest.targetPortraitAspectRatio,
                 pinnedReferenceIndex: manifest.pinnedReferenceIndex
             )
@@ -214,6 +215,7 @@ public final class HDRMergeEngine: Sendable {
                 isoEstimate: manifest.isoEstimate,
                 isNightMode: manifest.isNightMode,
                 hdrStrength: manifest.hdrStrength,
+                faceBoxes: manifest.faceBoxes ?? [],
                 targetPortraitAspectRatio: manifest.targetPortraitAspectRatio,
                 pinnedReferenceIndex: manifest.pinnedReferenceIndex,
                 sourceTag: "disk_burst_heic"
@@ -279,11 +281,13 @@ public final class HDRMergeEngine: Sendable {
 
         for k in 0..<frameCount {
             autoreleasepool {
-                guard let img = decodeFrame(k, workingEdge) else { return }
+                // Pass 1 only builds a 240 px grayscale alignment proxy -> decode at 480 px (2x+ faster & cooler!).
+                guard let img = decodeFrame(k, min(workingEdge, 480)) else { return }
                 if targetW == 0 {
-                    let s = min(1.0, Double(workingEdge) / Double(max(1, max(img.width, img.height))))
-                    targetW = max(64, Int((Double(img.width) * s).rounded()))
-                    targetH = max(64, Int((Double(img.height) * s).rounded()))
+                    // Use Pass 1 aspect ratio; exact targetW/H is set to workingEdge ceiling (refined on Pass 2 ref).
+                    let longRef = max(1, max(img.width, img.height))
+                    targetW = max(64, Int((Double(img.width) * Double(workingEdge) / Double(longRef)).rounded()))
+                    targetH = max(64, Int((Double(img.height) * Double(workingEdge) / Double(longRef)).rounded()))
                     let pScale = Double(proxyLongEdge) / Double(max(1, max(targetW, targetH)))
                     pw = max(24, Int((Double(targetW) * pScale).rounded()))
                     ph = max(24, Int((Double(targetH) * pScale).rounded()))
@@ -547,12 +551,12 @@ public final class HDRMergeEngine: Sendable {
 
     // MARK: - Night Brightness & Face-Lift Helpers (Unit-Preserving Soft Knee)
 
-    /// Lifts dark Night Sight scenes genuinely brighter than preview (`+0.80...+1.75 EV`)
-    /// while leaving already-bright scenes near `0.0 EV` so highlights never blow out!
+    /// Lifts dark Night Sight scenes moderately brighter than preview (`+0.20...+1.15 EV`)
+    /// so auto Night Sight keeps clean dynamic range without overexposing highlights!
     private func computeNightLiftEV(sceneP50: Double) -> Double {
-        if sceneP50 >= 0.32 { return 0.0 }
-        let darkness = max(0.0, min(1.0, (0.32 - sceneP50) / 0.27))
-        return 0.35 + darkness * 1.35 // 0.35 EV dim indoor -> 1.70 EV very dark night!
+        if sceneP50 >= 0.30 { return 0.0 }
+        let darkness = max(0.0, min(1.0, (0.30 - sceneP50) / 0.25))
+        return 0.20 + darkness * 0.95
     }
 
     private func applyNaturalNightLift(perceptualRGB: LinearRGBImage, liftEV: Double) -> LinearRGBImage {
@@ -574,7 +578,7 @@ public final class HDRMergeEngine: Sendable {
         return LinearRGBImage(width: perceptualRGB.width, height: perceptualRGB.height, pixels: out)
     }
 
-    /// Looks up the nearest tile's `(dx, dy)` in full-res pixel space (clamped safely to image).
+    /// Bilinearly interpolates adjacent tile shift vectors to eliminate 16 px block seams on moving scenes!
     private func lookupTileShift(
         tileAlignment: FrameAlignmentResult,
         x: Int,
@@ -584,10 +588,27 @@ public final class HDRMergeEngine: Sendable {
         scaleX: Float,
         scaleY: Float
     ) -> (dx: Int, dy: Int, rejected: Bool) {
-        let tx = max(0, min(tileAlignment.tilesX - 1, (x * tileAlignment.tilesX) / max(1, width)))
-        let ty = max(0, min(tileAlignment.tilesY - 1, (y * tileAlignment.tilesY) / max(1, height)))
-        let s = tileAlignment.shifts[ty * tileAlignment.tilesX + tx]
-        return (Int((s.dx * scaleX).rounded()), Int((s.dy * scaleY).rounded()), s.residualError > 0.28)
+        let txF = max(0.0, min(Float(tileAlignment.tilesX - 1), (Float(x) + 0.5) * Float(tileAlignment.tilesX) / Float(max(1, width)) - 0.5))
+        let tyF = max(0.0, min(Float(tileAlignment.tilesY - 1), (Float(y) + 0.5) * Float(tileAlignment.tilesY) / Float(max(1, height)) - 0.5))
+        let tx0 = Int(floor(txF)), ty0 = Int(floor(tyF))
+        let tx1 = min(tileAlignment.tilesX - 1, tx0 + 1)
+        let ty1 = min(tileAlignment.tilesY - 1, ty0 + 1)
+        let wx = txF - Float(tx0), wy = tyF - Float(ty0)
+
+        let s00 = tileAlignment.shifts[ty0 * tileAlignment.tilesX + tx0]
+        let s10 = tileAlignment.shifts[ty0 * tileAlignment.tilesX + tx1]
+        let s01 = tileAlignment.shifts[ty1 * tileAlignment.tilesX + tx0]
+        let s11 = tileAlignment.shifts[ty1 * tileAlignment.tilesX + tx1]
+
+        let dxTop = s00.dx * (1 - wx) + s10.dx * wx
+        let dxBot = s01.dx * (1 - wx) + s11.dx * wx
+        let dyTop = s00.dy * (1 - wx) + s10.dy * wx
+        let dyBot = s01.dy * (1 - wx) + s11.dy * wx
+        let dx = dxTop * (1 - wy) + dxBot * wy
+        let dy = dyTop * (1 - wy) + dyBot * wy
+        let res = (s00.residualError * (1 - wx) + s10.residualError * wx) * (1 - wy)
+            + (s01.residualError * (1 - wx) + s11.residualError * wx) * wy
+        return (Int((dx * scaleX).rounded()), Int((dy * scaleY).rounded()), res > 0.28)
     }
 
     /// Per-tile aligned + exposure-compensated ghost rejection for Mertens fusion.

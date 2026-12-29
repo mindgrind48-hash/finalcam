@@ -174,6 +174,7 @@ public final class PhotoAssetManager: ObservableObject {
         hdrStrength: Double,
         pinnedReferenceIndex: Int?,
         targetPortraitAspectRatio: Double?,
+        faceBoxes: [FinalCamCore.NormalizedRect]? = nil,
         isMerged: Bool = false
     ) throws -> BurstManifest {
         let fileMgr = FileManager.default
@@ -196,6 +197,7 @@ public final class PhotoAssetManager: ObservableObject {
             hdrStrength: hdrStrength,
             pinnedReferenceIndex: pinnedReferenceIndex,
             targetPortraitAspectRatio: targetPortraitAspectRatio,
+            faceBoxes: faceBoxes,
             isMerged: isMerged
         )
         let enc = JSONEncoder()
@@ -274,12 +276,13 @@ public final class PhotoAssetManager: ObservableObject {
             let effW = swapped ? baseH : baseW
             let effH = swapped ? baseW : baseH
             let dimsChanged = (effW != merged.image.width || effH != merged.image.height)
-            let stripSpatial = (manifest.targetPortraitAspectRatio != nil) || dimsChanged
+            let oriChanged = (baseOri != 1)
+            let stripSpatial = (manifest.targetPortraitAspectRatio != nil) || dimsChanged || oriChanged
             guard let encoded = MetadataPreservationManager.encodeHEIC(
                 cgImage: merged.image,
                 quality: 0.95,
                 baseProperties: auxInspect?.properties,
-                auxiliaryItems: auxInspect?.auxiliaryItems ?? [],
+                auxiliaryItems: MetadataPreservationManager.removingGainMaps(auxInspect?.auxiliaryItems ?? []),
                 preserveAuxIfAspectMatches: true,
                 stripSpatialAux: stripSpatial
             ) else {
@@ -310,7 +313,7 @@ public final class PhotoAssetManager: ObservableObject {
                 colorSpaceName: "Display P3",
                 pixelDimensions: PhotoDimension(width: merged.image.width, height: merged.image.height),
                 rawKind: baseMeta.rawKind,
-                hasHDRGainMap: baseMeta.hasHDRGainMap,
+                hasHDRGainMap: false,
                 depthSource: baseMeta.depthSource,
                 hasPortraitEffectsMatte: baseMeta.hasPortraitEffectsMatte,
                 capturedSemanticMattes: baseMeta.capturedSemanticMattes,
