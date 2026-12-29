@@ -1,0 +1,2866 @@
+FILE_START: Vendor/StylePortCore/Sources/StylePortCore/Exif.swift
+========================================================================
+import Foundation
+
+public enum AppleExif {
+    private struct MakerNoteLocation {
+        let tiffStart: Int
+        let tiff: Bytes
+        let littleEndian: Bool
+        let entryOffset: Int
+    }
+
+    private static func tiffUInt(
+        _ data: Bytes,
+        at offset: Int,
+        count: Int,
+        littleEndian: Bool
+    ) throws -> Int {
+        let bytes = try byteSlice(data, offset, count)
+        let ordered = littleEndian ? Bytes(bytes.reversed()) : bytes
+        var value = 0
+        for byte in ordered { value = value * 256 + Int(byte) }
+        return value
+    }
+
+    private static func tiffBytes(_ value: Int, count: Int, littleEndian: Bool) -> Bytes {
+        let bytes = bigEndianBytes(value, count: count)
+        return littleEndian ? Bytes(bytes.reversed()) : bytes
+    }
+
+    private static func locateMakerNote(in exifPayload: Bytes) throws -> MakerNoteLocation {
+        let tiffStart = try tiffUInt(exifPayload, at: 0, count: 4, littleEndian: false) + 4
+        guard tiffStart <= exifPayload.count else {
+            throw StylePortError.invalidData("Exif TIFF offset is invalid.")
+        }
+        let tiff = try byteSlice(exifPayload, tiffStart, exifPayload.count - tiffStart)
+        guard tiff.count >= 8 else {
+            throw StylePortError.invalidData("Exif TIFF offset is invalid.")
+        }
+        let order = String(bytes: tiff.prefix(2), encoding: .ascii)
+        guard order == "II" || order == "MM" else {
+            throw StylePortError.invalidData("Unknown TIFF byte order.")
+        }
+        let littleEndian = order == "II"
+        let ifd0 = try tiffUInt(tiff, at: 4, count: 4, littleEndian: littleEndian)
+        let ifd0Count = try tiffUInt(tiff, at: ifd0, count: 2, littleEndian: littleEndian)
+        var cursor = ifd0 + 2
+        var exifIFD: Int?
+        for _ in 0..<ifd0Count {
+            if try tiffUInt(tiff, at: cursor, count: 2, littleEndian: littleEndian) == 0x8769 {
+                exifIFD = try tiffUInt(tiff, at: cursor + 8, count: 4, littleEndian: littleEndian)
+                break
+            }
+            cursor += 12
+        }
+        guard let exifIFD else {
+            throw StylePortError.invalidData("ExifIFD pointer 0x8769 was not found.")
+        }
+        let exifCount = try tiffUInt(tiff, at: exifIFD, count: 2, littleEndian: littleEndian)
+        cursor = exifIFD + 2
+        for _ in 0..<exifCount {
+            if try tiffUInt(tiff, at: cursor, count: 2, littleEndian: littleEndian) == 0x927c {
+                return MakerNoteLocation(
+                    tiffStart: tiffStart,
+                    tiff: tiff,
+                    littleEndian: littleEndian,
+                    entryOffset: cursor
+                )
+            }
+            cursor += 12
+        }
+        throw StylePortError.invalidData("Apple MakerNote tag 0x927c was not found.")
+    }
+
+    private static func makerNoteBlob(from exifPayload: Bytes) throws -> Bytes {
+        let location = try locateMakerNote(in: exifPayload)
+        let type = try tiffUInt(
+            location.tiff,
+            at: location.entryOffset + 2,
+            count: 2,
+            littleEndian: location.littleEndian
+        )
+        let count = try tiffUInt(
+            location.tiff,
+            at: location.entryOffset + 4,
+            count: 4,
+            littleEndian: location.littleEndian
+        )
+        let total = (HEIF.tiffTypeSizes[type] ?? 1) * count
+        if total <= 4 {
+            return try byteSlice(location.tiff, location.entryOffset + 8, total)
+        }
+        let offset = try tiffUInt(
+            location.tiff,
+            at: location.entryOffset + 8,
+            count: 4,
+            littleEndian: location.littleEndian
+        )
+        return try byteSlice(location.tiff, offset, total)
+    }
+
+    /// One Apple MakerNote entry's value bytes, or nil when the tag is absent.
+    static func makerNoteTag(in exifPayload: Bytes, tag wantedTag: Int) throws -> Bytes? {
+        let makerNote = try makerNoteBlob(from: exifPayload)
+        guard makerNote.count >= 16,
+              String(bytes: makerNote.prefix(9), encoding: .ascii) == "Apple iOS" else {
+            return nil
+        }
+        let littleEndian = String(bytes: makerNote[12..<14], encoding: .ascii) == "II"
+        let entryCount = try tiffUInt(makerNote, at: 14, count: 2, littleEndian: littleEndian)
+        for index in 0..<entryCount {
+            let position = 16 + index * 12
+            guard try tiffUInt(makerNote, at: position, count: 2, littleEndian: littleEndian)
+                    == wantedTag else { continue }
+            let type = try tiffUInt(makerNote, at: position + 2, count: 2, littleEndian: littleEndian)
+            let count = try tiffUInt(makerNote, at: position + 4, count: 4, littleEndian: littleEndian)
+            let total = (HEIF.tiffTypeSizes[type] ?? 1) * count
+            if total <= 4 { return try byteSlice(makerNote, position + 8, total) }
+            // MakerNote value offsets count from the start of the MakerNote.
+            let offset = try tiffUInt(makerNote, at: position + 8, count: 4, littleEndian: littleEndian)
+            return try byteSlice(makerNote, offset, total)
+        }
+        return nil
+    }
+
+    /// The Live Photo content identifier (MakerNote 0x11), which the paired video carries as
+    /// com.apple.quicktime.content.identifier.
+    public static func contentIdentifier(ofHEIC data: Data) -> String? {
+        let bytes = data.stylePortBytes
+        guard let discovery = try? HEIF.discover(bytes), let exif = discovery.exifItem,
+              let payload = try? HEIF.extractItem(bytes, locations: discovery.locations, itemID: exif),
+              let value = try? makerNoteTag(in: payload, tag: 0x11) else { return nil }
+        let text = String(decoding: value.prefix { $0 != 0 }, as: UTF8.self)
+        return text.isEmpty ? nil : text
+    }
+
+    static func injectMakerNoteTag(
+        into exifPayload: Bytes,
+        payload: Bytes,
+        tag wantedTag: Int = 0x54,
+        type: Int = 7
+    ) throws -> Bytes {
+        let location = try locateMakerNote(in: exifPayload)
+        let oldMakerNote = try makerNoteBlob(from: exifPayload)
+        guard oldMakerNote.count >= 20,
+              String(bytes: oldMakerNote.prefix(9), encoding: .ascii) == "Apple iOS" else {
+            throw StylePortError.invalidData("Unsupported Apple MakerNote.")
+        }
+        let makerLittleEndian = String(
+            bytes: oldMakerNote[12..<14],
+            encoding: .ascii
+        ) == "II"
+        let entryCount = try tiffUInt(
+            oldMakerNote,
+            at: 14,
+            count: 2,
+            littleEndian: makerLittleEndian
+        )
+        let tableStart = 16
+        let oldDataStart = tableStart + entryCount * 12 + 4
+        guard oldDataStart <= oldMakerNote.count else {
+            throw StylePortError.invalidData("Truncated Apple MakerNote table.")
+        }
+
+        struct Entry {
+            let tag: Int
+            var raw: Bytes
+            let total: Int
+        }
+        var entries: [Entry] = []
+        var found = false
+        for index in 0..<entryCount {
+            let position = tableStart + index * 12
+            let raw = try byteSlice(oldMakerNote, position, 12)
+            let tag = try tiffUInt(raw, at: 0, count: 2, littleEndian: makerLittleEndian)
+            let entryType = try tiffUInt(raw, at: 2, count: 2, littleEndian: makerLittleEndian)
+            let count = try tiffUInt(raw, at: 4, count: 4, littleEndian: makerLittleEndian)
+            let total = (HEIF.tiffTypeSizes[entryType] ?? 0) * count
+            if tag == wantedTag {
+                found = true
+                continue
+            }
+            entries.append(Entry(tag: tag, raw: raw, total: total))
+        }
+
+        let growth = found ? 0 : 12
+        if growth > 0 {
+            for index in entries.indices where entries[index].total > 4 {
+                let offset = try tiffUInt(
+                    entries[index].raw,
+                    at: 8,
+                    count: 4,
+                    littleEndian: makerLittleEndian
+                )
+                if offset >= oldDataStart {
+                    try writeBytes(
+                        tiffBytes(offset + growth, count: 4, littleEndian: makerLittleEndian),
+                        into: &entries[index].raw,
+                        at: 8
+                    )
+                }
+            }
+        }
+
+        let oldNextPosition = tableStart + entryCount * 12
+        let oldNext = try tiffUInt(
+            oldMakerNote,
+            at: oldNextPosition,
+            count: 4,
+            littleEndian: makerLittleEndian
+        )
+        let newNext = growth > 0 && oldNext >= oldDataStart && oldNext != 0
+            ? oldNext + growth
+            : oldNext
+        let oldData = try byteSlice(
+            oldMakerNote,
+            oldDataStart,
+            oldMakerNote.count - oldDataStart
+        )
+        let newCount = found ? entryCount : entryCount + 1
+        let newDataStart = tableStart + newCount * 12 + 4
+        let payloadOffset = newDataStart + oldData.count
+        var newEntry = Bytes(repeating: 0, count: 12)
+        try writeBytes(
+            tiffBytes(wantedTag, count: 2, littleEndian: makerLittleEndian),
+            into: &newEntry,
+            at: 0
+        )
+        try writeBytes(
+            tiffBytes(type, count: 2, littleEndian: makerLittleEndian),
+            into: &newEntry,
+            at: 2
+        )
+        try writeBytes(
+            tiffBytes(payload.count, count: 4, littleEndian: makerLittleEndian),
+            into: &newEntry,
+            at: 4
+        )
+        if payload.count <= 4 {
+            try writeBytes(payload, into: &newEntry, at: 8)
+        } else {
+            try writeBytes(
+                tiffBytes(payloadOffset, count: 4, littleEndian: makerLittleEndian),
+                into: &newEntry,
+                at: 8
+            )
+        }
+        entries.append(Entry(tag: wantedTag, raw: newEntry, total: payload.count))
+        entries.sort { $0.tag < $1.tag }
+
+        let rebuilt = concatenated([
+            try byteSlice(oldMakerNote, 0, 14),
+            tiffBytes(newCount, count: 2, littleEndian: makerLittleEndian)
+        ] + entries.map(\.raw) + [
+            tiffBytes(newNext, count: 4, littleEndian: makerLittleEndian),
+            oldData,
+            payload.count > 4 ? payload : []
+        ])
+
+        let newMakerNoteOffset = location.tiff.count
+        var newTIFF = location.tiff + rebuilt
+        try writeBytes(
+            tiffBytes(7, count: 2, littleEndian: location.littleEndian),
+            into: &newTIFF,
+            at: location.entryOffset + 2
+        )
+        try writeBytes(
+            tiffBytes(rebuilt.count, count: 4, littleEndian: location.littleEndian),
+            into: &newTIFF,
+            at: location.entryOffset + 4
+        )
+        try writeBytes(
+            tiffBytes(newMakerNoteOffset, count: 4, littleEndian: location.littleEndian),
+            into: &newTIFF,
+            at: location.entryOffset + 8
+        )
+        return concatenated([
+            try byteSlice(exifPayload, 0, location.tiffStart),
+            newTIFF
+        ])
+    }
+}
+
+FILE_END: Vendor/StylePortCore/Sources/StylePortCore/Exif.swift
+
+FILE_START: Vendor/StylePortCore/Sources/StylePortCore/Graft.swift
+========================================================================
+import Foundation
+
+// v0.6.2: the style items go into the photo's OWN item graph. Port of graft_style_graph /
+// rebuild_heic in photographic_style_port.py via web/src/graft.js; every step runs in the
+// same order with the same bytes, so all three builds write identical files.
+//
+// Native style files differ from an iPhone 15 photo only by a linear thumbnail, a
+// StyleDeltaMap grid, the styles item, MakerNote 0x54 and two ftyp brands; tiles, HDR, tmap,
+// Exif, mattes, depth and sidecars are the photo's own already. So those are added and
+// nothing else moves, and any tile layout works as long as the StyleDeltaMap size is known.
+enum Graft {
+    static let styleBrands = ["MiHA", "heix"]
+    /// StyleDeltaMap size per primary size (stored orientation), as native files have it.
+    /// 48 MP natives tile their 5760x4320 map 640x896; 512x512 tiles trimmed by the grid
+    /// cover it equally, and reuse the one neutral tile.
+    static let styleDeltaSizes: [(Int, Int, Int, Int)] = [
+        (4032, 3024, 2880, 2160), (5712, 4284, 4096, 3072), (3088, 2316, 2240, 1680),
+        (8064, 6048, 5760, 4320)
+    ]
+
+    struct LinearThumbnail {
+        let sample: Bytes
+        let hvcC: Bytes
+        let ispe: Bytes
+        let pixi: Bytes
+    }
+
+    /// StyleDeltaMap size for a primary of this stored size, or nil when none is known.
+    /// For a converted picture of any size (RasterImport): the native 2880x2160 map (2160x2880
+    /// upright) fitted to its aspect ratio and never larger than it, as PR #4 does. Native files
+    /// of other sizes have not been seen, so this is a guess.
+    static func fittedStyleDeltaSize(width: Int, height: Int) -> (Int, Int) {
+        let landscape = width >= height
+        let (boundW, boundH) = landscape ? (2880.0, 2160.0) : (2160.0, 2880.0)
+        let scale = min(boundW / Double(width), boundH / Double(height), 1)
+        func even(_ value: Int) -> Int { max(2, Int((Double(value) * scale / 2).rounded()) * 2) }
+        return (even(width), even(height))
+    }
+
+    static func styleDeltaSize(width: Int?, height: Int?) -> (Int, Int)? {
+        guard let width, let height else { return nil }
+        for (w, h, dw, dh) in styleDeltaSizes {
+            if w == width && h == height { return (dw, dh) }
+            if h == width && w == height { return (dh, dw) }
+        }
+        return nil
+    }
+
+    /// Add MiHA and heix right after MiHB, where native style files list them.
+    static func ftypWithStyleBrands(_ ftyp: Bytes) throws -> Bytes {
+        var brands: [String] = []
+        for offset in stride(from: 16, to: ftyp.count, by: 4) {
+            brands.append(try fourCC(ftyp, at: offset))
+        }
+        let missing = styleBrands.filter { !brands.contains($0) }
+        guard !missing.isEmpty else { return ftyp }
+        let at = brands.firstIndex(of: "MiHB").map { $0 + 1 } ?? brands.count
+        let ordered = Array(brands[..<at]) + missing + Array(brands[at...])
+        return makeBox("ftyp", payload: concatenated(
+            [try byteSlice(ftyp, 8, 8)] + ordered.map { Bytes($0.utf8) }
+        ))
+    }
+
+    /// Write a new ftyp + meta in front of the photo's own payloads. Untouched payloads stay
+    /// byte for byte where they were, moved only by the header growth; items in `payloads`
+    /// go into one mdat appended at the end.
+    static func rebuild(
+        _ data: Bytes,
+        discovery: HEIF.Discovery,
+        ftyp: Bytes,
+        meta: Bytes,
+        payloads: [Int: Bytes]
+    ) throws -> Bytes {
+        let fileType = try topBox(data, type: "ftyp")
+        let metaOffset = discovery.meta.offset
+        let metaSize = discovery.meta.size
+        guard fileType.offset == 0, metaOffset >= fileType.size else {
+            throw StylePortError.invalidData("Expected ftyp first and meta after it.")
+        }
+        let old = discovery.locations.items
+        for location in old.values where location.constructionMethod == 0 {
+            for extent in location.extents where extent.offset < metaOffset + metaSize {
+                throw StylePortError.invalidData("An item payload sits before the end of meta.")
+            }
+        }
+        let shift = (ftyp.count - fileType.size) + (meta.count - metaSize)
+        let head = ftyp + Array(data[fileType.size..<metaOffset])
+        let tail = Array(data[(metaOffset + metaSize)...])
+        var outputMeta = meta
+        let newLocations = try HEIF.parseLocations(outputMeta, meta: topBox(outputMeta, type: "meta"))
+        guard newLocations.offsetSize == 4, newLocations.lengthSize == 4 else {
+            throw StylePortError.invalidData("Unsupported iloc layout.")
+        }
+        let cursor = head.count + outputMeta.count + tail.count + 8
+        var extra = Bytes()
+        for itemID in newLocations.items.keys.sorted() {
+            guard let location = newLocations.items[itemID], location.constructionMethod == 0,
+                  !location.extents.isEmpty else { continue }
+            if let payload = payloads[itemID] {
+                guard location.extents.count == 1 else {
+                    throw StylePortError.invalidData("Item \(itemID) is not single-extent.")
+                }
+                let extent = location.extents[0]
+                try writeBytes(
+                    bigEndianBytes(cursor + extra.count, count: 4),
+                    into: &outputMeta,
+                    at: extent.offsetPosition
+                )
+                try writeBytes(
+                    bigEndianBytes(payload.count, count: 4),
+                    into: &outputMeta,
+                    at: extent.lengthPosition
+                )
+                extra += payload
+            } else if let original = old[itemID] {
+                for (extent, oldExtent) in zip(location.extents, original.extents) {
+                    try writeBytes(
+                        bigEndianBytes(oldExtent.offset + shift, count: 4),
+                        into: &outputMeta,
+                        at: extent.offsetPosition
+                    )
+                }
+            }
+        }
+        guard cursor + extra.count < 1 << 32 else {
+            throw StylePortError.invalidData("File too large for 32-bit offsets.")
+        }
+        var parts = [head, outputMeta, tail]
+        if !extra.isEmpty {
+            parts += [bigEndianBytes(8 + extra.count, count: 4), Bytes("mdat".utf8), extra]
+        }
+        let result = concatenated(parts)
+
+        // Self-check: every untouched payload re-extracts byte-identical, every new one as written.
+        let check = try HEIF.discover(result)
+        for (itemID, location) in old where location.constructionMethod == 0 && payloads[itemID] == nil {
+            guard try HEIF.extractItem(result, locations: check.locations, itemID: itemID)
+                    == HEIF.extractItem(data, locations: discovery.locations, itemID: itemID) else {
+                throw StylePortError.invalidData("Self-check failed: item \(itemID) changed.")
+            }
+        }
+        for (itemID, payload) in payloads {
+            guard try HEIF.extractItem(result, locations: check.locations, itemID: itemID)
+                    == payload else {
+                throw StylePortError.invalidData("Self-check failed: item \(itemID) unreadable.")
+            }
+        }
+        return result
+    }
+
+    /// graft_style_graph: the photo plus the style items. Returns the bytes, the
+    /// StyleDeltaMap geometry and the Texture/Grain summary.
+    static func graftStyleGraph(
+        _ data: Bytes,
+        discovery: HEIF.Discovery,
+        styles: Bytes,
+        makerNote54: Bytes,
+        makerNoteType: Int,
+        linearThumbnail: LinearThumbnail,
+        texture: Bool,
+        deltaSize: (Int, Int)? = nil,
+        detectPeople: Bool = false
+    ) throws -> (Bytes, [Int], String) {
+        let properties = discovery.properties
+        let primary = discovery.primary
+        let dimensions = HEIF.dimensions(properties, itemID: primary)
+        guard let size = deltaSize ?? styleDeltaSize(width: dimensions.0, height: dimensions.1),
+              let exifItem = discovery.exifItem else {
+            throw StylePortError.unsupportedPhoto
+        }
+        let (deltaWidth, deltaHeight) = size
+        let columns = (deltaWidth + 511) / 512
+        let rows = (deltaHeight + 511) / 512
+        let rotation = HEIF.property(properties, itemID: primary, type: "irot")
+            .map { [($0.index, true)] } ?? []
+        let targets = [primary] + HEIF.items(ofType: "tmap", in: discovery.infos).prefix(1)
+        var meta = try byteSlice(data, discovery.meta.offset, discovery.meta.size)
+        guard try HEIF.parseProperties(meta, meta: topBox(meta, type: "meta")).flags & 1 == 0 else {
+            throw StylePortError.invalidData("Wide ipma is not supported.")
+        }
+
+        // Properties, appended so no existing index moves; associated in native order.
+        func append(_ box: Bytes) throws -> Int {
+            let appended = try HEIF.appendProperty(in: meta, box: box)
+            meta = appended.0
+            return appended.1
+        }
+        let colorIndex = try append(AppleBytes.styleDeltaColr)
+        let pixiIndex = try append(AppleBytes.stylePixi10bit)
+        let deltaISPE = try append(HEIF.dimensionsBox(width: deltaWidth, height: deltaHeight))
+        let deltaAuxC = try append(HEIF.auxiliaryTypeBox(HEIF.styleDeltaURI))
+        let tileISPE = try append(HEIF.dimensionsBox(width: 512, height: 512))
+        let tileHVCC = try append(AppleBytes.neutralDeltaHvcc)
+        let linearISPE = try append(linearThumbnail.ispe)
+        var linearPixi = pixiIndex
+        if linearThumbnail.pixi != AppleBytes.stylePixi10bit {
+            linearPixi = try append(linearThumbnail.pixi)
+        }
+        let linearAuxC = try append(HEIF.auxiliaryTypeBox(HEIF.linearThumbnailURI))
+        let linearHVCC = try append(linearThumbnail.hvcC)
+
+        let linear = try HEIF.addItems(to: meta, specs: [HEIF.ItemSpec(
+            key: "lt",
+            uri: nil,
+            referenceType: "auxl",
+            referenceTargets: targets,
+            reusedProperties: [(linearISPE, false)] + rotation
+                + [(linearPixi, false), (linearAuxC, true), (linearHVCC, true)]
+        )])
+        meta = linear.0
+        let tiles = try HEIF.addItems(to: meta, specs: (0..<(rows * columns)).map {
+            HEIF.ItemSpec(
+                key: "t\($0)",
+                uri: nil,
+                reusedProperties: [(tileISPE, true), (colorIndex, true), (tileHVCC, true)]
+            )
+        })
+        meta = tiles.0
+        let tileIDs = (0..<(rows * columns)).map { tiles.1["t\($0)"]! }
+        let grid = try HEIF.addItems(to: meta, specs: [HEIF.ItemSpec(
+            key: "grid",
+            uri: nil,
+            itemType: "grid",
+            referenceType: "auxl",
+            referenceTargets: targets,
+            reusedProperties: [(colorIndex, true), (deltaISPE, false)] + rotation
+                + [(pixiIndex, false), (deltaAuxC, true)]
+        )])
+        meta = grid.0
+        let gridID = grid.1["grid"]!
+        meta = try HEIF.appendReference(
+            in: meta,
+            box: HEIF.referenceBox(type: "dimg", from: gridID, targets: tileIDs)
+        )
+        // ImageGrid descriptor: version 0, 16-bit sizes, rows-1, columns-1, width, height.
+        meta = try HEIF.moveItemToIdat(
+            in: meta,
+            itemID: gridID,
+            payload: [0, 0, UInt8(rows - 1), UInt8(columns - 1)]
+                + bigEndianBytes(deltaWidth, count: 2) + bigEndianBytes(deltaHeight, count: 2)
+        )
+        let stylesItem = try HEIF.addItems(to: meta, specs: [HEIF.ItemSpec(
+            key: "styles",
+            uri: nil,
+            itemType: "uri ",
+            itemName: "metadata",
+            contentType: HEIF.stylesURI,
+            referenceType: "cdsc",
+            referenceTargets: targets
+        )])
+        meta = stylesItem.0
+
+        var payloads: [Int: Bytes] = [
+            linear.1["lt"]!: linearThumbnail.sample,
+            stylesItem.1["styles"]!: styles,
+            exifItem: try AppleExif.injectMakerNoteTag(
+                into: HEIF.extractItem(data, locations: discovery.locations, itemID: exifItem),
+                payload: makerNote54,
+                type: makerNoteType
+            )
+        ]
+        for tile in tileIDs { payloads[tile] = AppleBytes.neutralDeltaSample }
+        var textureSummary = "off"
+        if texture {
+            var skippedReason: String?
+            let added = try Texture.addItems(
+                to: meta,
+                primary: primary,
+                people: Texture.softSkinPeople(data, discovery, detect: detectPeople) { skippedReason = $0 },
+                grainSeed: Texture.filmGrainSeed(data, discovery)
+            )
+            meta = added.0
+            payloads.merge(added.1) { _, new in new }
+            textureSummary = added.2 + Texture.skippedNote(skippedReason)
+        }
+        let fileType = try topBox(data, type: "ftyp")
+        let ftyp = try ftypWithStyleBrands(byteSlice(data, 0, fileType.size))
+        return (
+            try rebuild(data, discovery: discovery, ftyp: ftyp, meta: meta, payloads: payloads),
+            [deltaWidth, deltaHeight, rows, columns],
+            textureSummary
+        )
+    }
+}
+
+FILE_END: Vendor/StylePortCore/Sources/StylePortCore/Graft.swift
+
+FILE_START: Vendor/StylePortCore/Sources/StylePortCore/HEIF.swift
+========================================================================
+import Foundation
+
+enum HEIF {
+    static let hdrGainURI = "urn:com:apple:photo:2020:aux:hdrgainmap"
+    static let linearThumbnailURI = "tag:apple.com,2023:photo:aux:linearthumbnail"
+    static let styleDeltaURI = "tag:apple.com,2023:photo:aux:styledeltamap"
+    static let stylesURI = "tag:apple.com,2023:photo:metadata:styles"
+    static let depthURI = "urn:mpeg:hevc:2015:auxid:2"
+
+    static let matteURIs: [String: String] = [
+        "portraiteffectsmatte": "urn:com:apple:photo:2018:aux:portraiteffectsmatte",
+        "semanticskinmatte": "urn:com:apple:photo:2019:aux:semanticskinmatte",
+        "semantichairmatte": "urn:com:apple:photo:2019:aux:semantichairmatte",
+        "semanticteethmatte": "urn:com:apple:photo:2019:aux:semanticteethmatte",
+        "semanticglassesmatte": "urn:com:apple:photo:2020:aux:semanticglassesmatte",
+        "semanticskymatte": "urn:com:apple:photo:2020:aux:semanticskymatte"
+    ]
+    static let matteURISet = Set(matteURIs.values)
+    static let identityRotation = makeBox("irot", payload: [0])
+
+    static let tiffTypeSizes: [Int: Int] = [
+        1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 6: 1,
+        7: 1, 8: 2, 9: 4, 10: 8, 11: 4, 12: 8
+    ]
+
+    struct Extent {
+        let offset: Int
+        let length: Int
+        let offsetPosition: Int
+        let lengthPosition: Int
+    }
+
+    struct Location {
+        let constructionMethod: Int
+        let baseOffset: Int
+        let extents: [Extent]
+    }
+
+    struct LocationTable {
+        let box: ISOBox
+        let version: Int
+        let offsetSize: Int
+        let lengthSize: Int
+        let baseOffsetSize: Int
+        let indexSize: Int
+        let items: [Int: Location]
+    }
+
+    struct ItemInfo {
+        let type: String
+        let name: String
+        let uri: String?
+        let contentType: String?
+    }
+
+    struct Reference {
+        let type: String
+        let from: Int
+        let to: [Int]
+    }
+
+    struct PropertyAssociation {
+        let index: Int
+        let essential: Bool
+    }
+
+    struct Property {
+        let index: Int
+        let type: String
+        let box: ISOBox
+        let auxiliaryURI: String?
+        let width: Int?
+        let height: Int?
+    }
+
+    struct PropertyTable {
+        let iprpBox: ISOBox
+        let ipcoBox: ISOBox
+        let ipmaBox: ISOBox
+        let properties: [Property]
+        let associations: [Int: [PropertyAssociation]]
+        let version: Int
+        let flags: Int
+    }
+
+    struct Discovery {
+        let meta: ISOBox
+        let locations: LocationTable
+        let infos: [Int: ItemInfo]
+        let references: [Reference]
+        let properties: PropertyTable
+        let primary: Int
+        let primaryTiles: [Int]
+        let thumbnail: Int?
+        let hdrGrid: Int?
+        let hdrTiles: [Int]
+        let linearThumbnail: Int?
+        let deltaGrid: Int?
+        let deltaTiles: [Int]
+        let stylesItem: Int?
+        let exifItem: Int?
+    }
+
+    struct ItemSpec {
+        var key: String
+        var uri: String?
+        var itemType: String = "hvc1"
+        var itemName: String = ""
+        var contentType: String?
+        var referenceType: String = "auxl"
+        var referenceTargets: [Int] = []
+        var reusedProperties: [(Int, Bool)] = []
+        var boxes: [Bytes] = []
+        var auxiliaryBox: Bytes?
+    }
+
+    static func parsePrimaryItem(_ data: Bytes, meta: ISOBox) throws -> Int {
+        let box = try findChild(metaChildren(data, meta: meta), type: "pitm")
+        let version = Int(data[box.offset + box.headerSize])
+        return try readUInt(data, box.offset + box.headerSize + 4, version == 0 ? 2 : 4)
+    }
+
+    static func parseLocations(_ data: Bytes, meta: ISOBox) throws -> LocationTable {
+        let box = try findChild(metaChildren(data, meta: meta), type: "iloc")
+        var cursor = box.offset + box.headerSize
+        let version = Int(data[cursor])
+        cursor += 4
+        let first = data[cursor]
+        let second = data[cursor + 1]
+        cursor += 2
+        let offsetSize = Int(first >> 4)
+        let lengthSize = Int(first & 0x0f)
+        let baseOffsetSize = Int(second >> 4)
+        let indexSize = version == 1 || version == 2 ? Int(second & 0x0f) : 0
+        let itemCountSize = version < 2 ? 2 : 4
+        let itemCount = try readUInt(data, cursor, itemCountSize)
+        cursor += itemCountSize
+        var items: [Int: Location] = [:]
+
+        for _ in 0..<itemCount {
+            let itemIDSize = version < 2 ? 2 : 4
+            let itemID = try readUInt(data, cursor, itemIDSize)
+            cursor += itemIDSize
+            var constructionMethod = 0
+            if version == 1 || version == 2 {
+                constructionMethod = try readUInt(data, cursor, 2) & 0x0f
+                cursor += 2
+            }
+            cursor += 2
+            let baseOffset = baseOffsetSize > 0 ? try readUInt(data, cursor, baseOffsetSize) : 0
+            cursor += baseOffsetSize
+            let extentCount = try readUInt(data, cursor, 2)
+            cursor += 2
+            var extents: [Extent] = []
+            for _ in 0..<extentCount {
+                if (version == 1 || version == 2) && indexSize > 0 { cursor += indexSize }
+                let offsetPosition = cursor
+                let extentOffset = offsetSize > 0 ? try readUInt(data, cursor, offsetSize) : 0
+                cursor += offsetSize
+                let lengthPosition = cursor
+                let extentLength = lengthSize > 0 ? try readUInt(data, cursor, lengthSize) : 0
+                cursor += lengthSize
+                extents.append(Extent(
+                    offset: extentOffset,
+                    length: extentLength,
+                    offsetPosition: offsetPosition,
+                    lengthPosition: lengthPosition
+                ))
+            }
+            items[itemID] = Location(
+                constructionMethod: constructionMethod,
+                baseOffset: baseOffset,
+                extents: extents
+            )
+        }
+        return LocationTable(
+            box: box,
+            version: version,
+            offsetSize: offsetSize,
+            lengthSize: lengthSize,
+            baseOffsetSize: baseOffsetSize,
+            indexSize: indexSize,
+            items: items
+        )
+    }
+
+    static func extractItem(_ data: Bytes, locations: LocationTable, itemID: Int) throws -> Bytes {
+        guard let item = locations.items[itemID] else {
+            throw StylePortError.invalidData("No iloc entry for item \(itemID).")
+        }
+        guard item.constructionMethod == 0 else {
+            throw StylePortError.invalidData(
+                "Item \(itemID) uses construction_method=\(item.constructionMethod)."
+            )
+        }
+        return try concatenated(item.extents.map {
+            try byteSlice(data, item.baseOffset + $0.offset, $0.length)
+        })
+    }
+
+    static func parseItemInfo(_ data: Bytes, meta: ISOBox) throws -> [Int: ItemInfo] {
+        let box = try findChild(metaChildren(data, meta: meta), type: "iinf")
+        let version = Int(data[box.offset + box.headerSize])
+        let start = box.offset + box.headerSize + 4 + (version == 0 ? 2 : 4)
+        var result: [Int: ItemInfo] = [:]
+        for entry in try siblingBoxes(data, from: start, to: box.offset + box.size) {
+            guard entry.type == "infe" else { continue }
+            var cursor = entry.offset + entry.headerSize
+            let itemVersion = Int(data[cursor])
+            cursor += 4
+            guard itemVersion == 2 || itemVersion == 3 else { continue }
+            let itemIDSize = itemVersion == 2 ? 2 : 4
+            let itemID = try readUInt(data, cursor, itemIDSize)
+            cursor += itemIDSize + 2
+            let itemType = try fourCC(data, at: cursor)
+            cursor += 4
+            let (name, next) = try cString(data, from: cursor, to: entry.offset + entry.size)
+            var uri: String?
+            var contentType: String?
+            if itemType == "mime" {
+                contentType = try cString(data, from: next, to: entry.offset + entry.size).0
+            } else if itemType == "uri " {
+                uri = try cString(data, from: next, to: entry.offset + entry.size).0
+            }
+            result[itemID] = ItemInfo(
+                type: itemType,
+                name: name,
+                uri: uri,
+                contentType: contentType
+            )
+        }
+        return result
+    }
+
+    static func parseReferences(_ data: Bytes, meta: ISOBox) throws -> [Reference] {
+        let box = try findChild(metaChildren(data, meta: meta), type: "iref")
+        let version = Int(data[box.offset + box.headerSize])
+        let itemIDSize = version == 0 ? 2 : 4
+        var result: [Reference] = []
+        let entries = try siblingBoxes(
+            data,
+            from: box.offset + box.headerSize + 4,
+            to: box.offset + box.size
+        )
+        for entry in entries {
+            var cursor = entry.offset + entry.headerSize
+            let from = try readUInt(data, cursor, itemIDSize)
+            cursor += itemIDSize
+            let count = try readUInt(data, cursor, 2)
+            cursor += 2
+            var targets: [Int] = []
+            for _ in 0..<count {
+                targets.append(try readUInt(data, cursor, itemIDSize))
+                cursor += itemIDSize
+            }
+            result.append(Reference(type: entry.type, from: from, to: targets))
+        }
+        return result
+    }
+
+    static func parseProperties(_ data: Bytes, meta: ISOBox? = nil) throws -> PropertyTable {
+        let metaBox: ISOBox
+        if let meta {
+            metaBox = meta
+        } else {
+            metaBox = try topBox(data, type: "meta")
+        }
+        let iprp = try findChild(metaChildren(data, meta: metaBox), type: "iprp")
+        let iprpChildren = try siblingBoxes(
+            data,
+            from: iprp.offset + iprp.headerSize,
+            to: iprp.offset + iprp.size
+        )
+        let ipco = try findChild(iprpChildren, type: "ipco")
+        let ipma = try findChild(iprpChildren, type: "ipma")
+        var properties: [Property] = []
+        let boxes = try siblingBoxes(
+            data,
+            from: ipco.offset + ipco.headerSize,
+            to: ipco.offset + ipco.size
+        )
+        for (zeroIndex, box) in boxes.enumerated() {
+            var auxiliaryURI: String?
+            var width: Int?
+            var height: Int?
+            if box.type == "auxC" {
+                auxiliaryURI = try cString(
+                    data,
+                    from: box.offset + box.headerSize + 4,
+                    to: box.offset + box.size
+                ).0
+            } else if box.type == "ispe" {
+                width = try readUInt(data, box.offset + box.headerSize + 4, 4)
+                height = try readUInt(data, box.offset + box.headerSize + 8, 4)
+            }
+            properties.append(Property(
+                index: zeroIndex + 1,
+                type: box.type,
+                box: box,
+                auxiliaryURI: auxiliaryURI,
+                width: width,
+                height: height
+            ))
+        }
+
+        var cursor = ipma.offset + ipma.headerSize
+        let version = Int(data[cursor])
+        let flags = try readUInt(data, cursor + 1, 3)
+        cursor += 4
+        let entryCount = try readUInt(data, cursor, 4)
+        cursor += 4
+        let wide = flags & 1 != 0
+        var associations: [Int: [PropertyAssociation]] = [:]
+        for _ in 0..<entryCount {
+            let itemIDSize = version == 0 ? 2 : 4
+            let itemID = try readUInt(data, cursor, itemIDSize)
+            cursor += itemIDSize
+            let associationCount = Int(data[cursor])
+            cursor += 1
+            var values: [PropertyAssociation] = []
+            for _ in 0..<associationCount {
+                let essential: Bool
+                let propertyIndex: Int
+                if wide {
+                    let raw = try readUInt(data, cursor, 2)
+                    cursor += 2
+                    essential = raw & 0x8000 != 0
+                    propertyIndex = raw & 0x7fff
+                } else {
+                    let raw = Int(data[cursor])
+                    cursor += 1
+                    essential = raw & 0x80 != 0
+                    propertyIndex = raw & 0x7f
+                }
+                if propertyIndex != 0 {
+                    values.append(PropertyAssociation(index: propertyIndex, essential: essential))
+                }
+            }
+            associations[itemID] = values
+        }
+        return PropertyTable(
+            iprpBox: iprp,
+            ipcoBox: ipco,
+            ipmaBox: ipma,
+            properties: properties,
+            associations: associations,
+            version: version,
+            flags: flags
+        )
+    }
+
+    static func property(_ table: PropertyTable, itemID: Int, type: String) -> Property? {
+        for association in table.associations[itemID] ?? [] {
+            let index = association.index - 1
+            if table.properties.indices.contains(index), table.properties[index].type == type {
+                return table.properties[index]
+            }
+        }
+        return nil
+    }
+
+    static func propertyBytes(
+        _ data: Bytes,
+        table: PropertyTable,
+        itemID: Int,
+        type: String
+    ) throws -> Bytes? {
+        guard let property = property(table, itemID: itemID, type: type) else { return nil }
+        return try byteSlice(data, property.box.offset, property.box.size)
+    }
+
+    static func dimensions(_ table: PropertyTable, itemID: Int) -> (Int?, Int?) {
+        guard let value = property(table, itemID: itemID, type: "ispe") else {
+            return (nil, nil)
+        }
+        return (value.width, value.height)
+    }
+
+    static func auxiliaryURI(_ table: PropertyTable, itemID: Int) -> String? {
+        property(table, itemID: itemID, type: "auxC")?.auxiliaryURI
+    }
+
+    static func rotationAngle(_ data: Bytes, table: PropertyTable, itemID: Int) throws -> Int {
+        guard let bytes = try propertyBytes(data, table: table, itemID: itemID, type: "irot") else {
+            return 0
+        }
+        guard bytes.count > 8 else { throw StylePortError.invalidData("Invalid irot property.") }
+        return Int(bytes[8] & 3) * 90
+    }
+
+    static func mirrorAxis(_ data: Bytes, table: PropertyTable, itemID: Int) throws -> Int? {
+        guard let bytes = try propertyBytes(data, table: table, itemID: itemID, type: "imir") else {
+            return nil
+        }
+        guard bytes.count > 8 else { throw StylePortError.invalidData("Invalid imir property.") }
+        return Int(bytes[8] & 1)
+    }
+
+    static func displayDimensions(width: Int, height: Int, angle: Int) -> (Int, Int) {
+        angle == 90 || angle == 270 ? (height, width) : (width, height)
+    }
+
+    static func items(ofType type: String, in infos: [Int: ItemInfo]) -> [Int] {
+        infos.filter { $0.value.type == type }.map(\.key).sorted()
+    }
+
+    static func discover(_ data: Bytes) throws -> Discovery {
+        let meta = try topBox(data, type: "meta")
+        let locations = try parseLocations(data, meta: meta)
+        let infos = try parseItemInfo(data, meta: meta)
+        let references = try parseReferences(data, meta: meta)
+        let properties = try parseProperties(data, meta: meta)
+        let primary = try parsePrimaryItem(data, meta: meta)
+        var derivedImages: [Int: [Int]] = [:]
+        for reference in references where reference.type == "dimg" {
+            derivedImages[reference.from] = reference.to
+        }
+        let primaryTiles = derivedImages[primary] ?? []
+        guard !primaryTiles.isEmpty else {
+            throw StylePortError.invalidData("Primary image is not a grid/dimg image.")
+        }
+
+        let thumbnail = references.first {
+            $0.type == "thmb" && $0.to.contains(primary)
+        }?.from
+        var hdrGrid: Int?
+        var linearThumbnail: Int?
+        var deltaGrid: Int?
+        for itemID in infos.keys {
+            switch auxiliaryURI(properties, itemID: itemID) {
+            case hdrGainURI: hdrGrid = itemID
+            case linearThumbnailURI: linearThumbnail = itemID
+            case styleDeltaURI: deltaGrid = itemID
+            default: break
+            }
+        }
+
+        var stylesItem: Int?
+        var exifItem: Int?
+        for (itemID, info) in infos {
+            if info.type == "uri ", info.uri == stylesURI { stylesItem = itemID }
+            if info.type == "Exif" { exifItem = itemID }
+        }
+        return Discovery(
+            meta: meta,
+            locations: locations,
+            infos: infos,
+            references: references,
+            properties: properties,
+            primary: primary,
+            primaryTiles: primaryTiles,
+            thumbnail: thumbnail,
+            hdrGrid: hdrGrid,
+            hdrTiles: hdrGrid.flatMap { derivedImages[$0] } ?? [],
+            linearThumbnail: linearThumbnail,
+            deltaGrid: deltaGrid,
+            deltaTiles: deltaGrid.flatMap { derivedImages[$0] } ?? [],
+            stylesItem: stylesItem,
+            exifItem: exifItem
+        )
+    }
+
+    static func replaceProperty(
+        in meta: Bytes,
+        propertyIndex: Int,
+        with newBox: Bytes,
+        expectedType: String? = nil
+    ) throws -> Bytes {
+        let metaBox = try topBox(meta, type: "meta")
+        let properties = try parseProperties(meta, meta: metaBox)
+        let ipco = properties.ipcoBox
+        let entries = try siblingBoxes(
+            meta,
+            from: ipco.offset + ipco.headerSize,
+            to: ipco.offset + ipco.size
+        )
+        guard propertyIndex >= 1, propertyIndex <= entries.count else {
+            throw StylePortError.invalidData("Property index \(propertyIndex) is out of range.")
+        }
+        let old = entries[propertyIndex - 1]
+        if let expectedType, old.type != expectedType {
+            throw StylePortError.invalidData(
+                "Property \(propertyIndex) is \(old.type), expected \(expectedType)."
+            )
+        }
+        let delta = newBox.count - old.size
+        var rebuilt = concatenated([
+            try byteSlice(meta, 0, old.offset),
+            newBox,
+            try byteSlice(meta, old.offset + old.size, meta.count - old.offset - old.size)
+        ])
+        for box in [metaBox, properties.iprpBox, ipco] {
+            try writeBytes(bigEndianBytes(box.size + delta, count: 4), into: &rebuilt, at: box.offset)
+        }
+        return rebuilt
+    }
+
+    static func replaceItemProperty(
+        in meta: Bytes,
+        itemID: Int,
+        type: String,
+        sourceBox: Bytes?
+    ) throws -> Bytes {
+        guard let sourceBox else { return meta }
+        let properties = try parseProperties(meta, meta: topBox(meta, type: "meta"))
+        guard let target = property(properties, itemID: itemID, type: type) else { return meta }
+        return try replaceProperty(
+            in: meta,
+            propertyIndex: target.index,
+            with: sourceBox,
+            expectedType: type
+        )
+    }
+
+    static func appendProperty(in meta: Bytes, box newBox: Bytes) throws -> (Bytes, Int) {
+        let metaBox = try topBox(meta, type: "meta")
+        let properties = try parseProperties(meta, meta: metaBox)
+        let ipco = properties.ipcoBox
+        let newIPCO = makeBox("ipco", payload: concatenated([
+            try byteSlice(meta, ipco.offset + ipco.headerSize, ipco.size - ipco.headerSize),
+            newBox
+        ]))
+        let iprp = properties.iprpBox
+        var iprpParts: [Bytes] = []
+        for child in try siblingBoxes(
+            meta,
+            from: iprp.offset + iprp.headerSize,
+            to: iprp.offset + iprp.size
+        ) {
+            iprpParts.append(
+                child.type == "ipco"
+                    ? newIPCO
+                    : try byteSlice(meta, child.offset, child.size)
+            )
+        }
+        let newIPRP = makeBox("iprp", payload: concatenated(iprpParts))
+        var rebuilt: [Bytes] = [
+            try byteSlice(meta, metaBox.offset + metaBox.headerSize, 4)
+        ]
+        for child in try siblingBoxes(
+            meta,
+            from: metaBox.offset + metaBox.headerSize + 4,
+            to: metaBox.offset + metaBox.size
+        ) {
+            rebuilt.append(
+                child.type == "iprp"
+                    ? newIPRP
+                    : try byteSlice(meta, child.offset, child.size)
+            )
+        }
+        return (
+            makeBox("meta", payload: concatenated(rebuilt)),
+            properties.properties.count + 1
+        )
+    }
+
+    static func repointProperty(
+        in meta: Bytes,
+        itemID: Int,
+        oldIndex: Int,
+        newIndex: Int
+    ) throws -> Bytes {
+        let properties = try parseProperties(meta, meta: topBox(meta, type: "meta"))
+        guard properties.flags & 1 == 0 else {
+            throw StylePortError.invalidData("Wide ipma editing is not supported.")
+        }
+        guard newIndex <= 0x7f else {
+            throw StylePortError.invalidData("Property index \(newIndex) needs a wide ipma.")
+        }
+        let ipma = properties.ipmaBox
+        var output = meta
+        var cursor = ipma.offset + ipma.headerSize + 8
+        let itemIDSize = properties.version == 0 ? 2 : 4
+        let entryCount = try readUInt(meta, ipma.offset + ipma.headerSize + 4, 4)
+        for _ in 0..<entryCount {
+            let current = try readUInt(meta, cursor, itemIDSize)
+            cursor += itemIDSize
+            let count = Int(output[cursor])
+            cursor += 1
+            for _ in 0..<count {
+                if current == itemID, Int(output[cursor] & 0x7f) == oldIndex {
+                    output[cursor] = (output[cursor] & 0x80) | UInt8(newIndex)
+                }
+                cursor += 1
+            }
+        }
+        return output
+    }
+
+    // A 'mime' entry carries its content type, and a 'uri ' entry its URI, as a second
+    // null-terminated string after the item name.
+    private static func itemInfoBox(
+        itemID: Int,
+        itemType: String = "hvc1",
+        name: String = "",
+        contentType: String? = nil
+    ) -> Bytes {
+        var parts: [Bytes] = [
+            [2, 0, 0, 1],
+            bigEndianBytes(itemID, count: 2),
+            [0, 0],
+            Bytes(itemType.utf8),
+            Bytes(name.utf8) + [0]
+        ]
+        if let contentType { parts.append(Bytes(contentType.utf8) + [0]) }
+        return makeBox("infe", payload: concatenated(parts))
+    }
+
+    static func referenceBox(type: String, from: Int, targets: [Int]) -> Bytes {
+        makeBox(type, payload: concatenated(
+            [bigEndianBytes(from, count: 2), bigEndianBytes(targets.count, count: 2)]
+            + targets.map { bigEndianBytes($0, count: 2) }
+        ))
+    }
+
+    static func auxiliaryTypeBox(_ uri: String) -> Bytes {
+        makeBox("auxC", payload: Bytes(repeating: 0, count: 4) + Bytes(uri.utf8) + [0])
+    }
+
+    private static func associationEntry(
+        itemID: Int,
+        associations: [(Int, Bool)]
+    ) throws -> Bytes {
+        var values: Bytes = []
+        for (index, essential) in associations {
+            guard index <= 0x7f else {
+                throw StylePortError.invalidData("Property index \(index) needs a wide ipma.")
+            }
+            values.append(UInt8((essential ? 0x80 : 0) | index))
+        }
+        return bigEndianBytes(itemID, count: 2) + [UInt8(associations.count)] + values
+    }
+
+    private static func locationEntryV1(itemID: Int) -> Bytes {
+        concatenated([
+            bigEndianBytes(itemID, count: 2),
+            bigEndianBytes(0, count: 2),
+            bigEndianBytes(0, count: 2),
+            bigEndianBytes(1, count: 2),
+            bigEndianBytes(0, count: 4),
+            bigEndianBytes(0, count: 4)
+        ])
+    }
+
+    static func dimensionsBox(width: Int, height: Int) -> Bytes {
+        makeBox("ispe", payload: concatenated([
+            Bytes(repeating: 0, count: 4),
+            bigEndianBytes(width, count: 4),
+            bigEndianBytes(height, count: 4)
+        ]))
+    }
+
+    static func addItems(to meta: Bytes, specs: [ItemSpec]) throws -> (Bytes, [String: Int]) {
+        guard !specs.isEmpty else { return (meta, [:]) }
+        let metaBox = try topBox(meta, type: "meta")
+        let children = try metaChildren(meta, meta: metaBox)
+        let properties = try parseProperties(meta, meta: metaBox)
+        let infos = try parseItemInfo(meta, meta: metaBox)
+        let locations = try parseLocations(meta, meta: metaBox)
+        guard let maximumID = infos.keys.max() else {
+            throw StylePortError.invalidData("The donor profile contains no items.")
+        }
+        let nextItemID = maximumID + 1
+        let nextProperty = properties.properties.count + 1
+        var infoBoxes: [Bytes] = []
+        var referenceBoxes: [Bytes] = []
+        var associationEntries: [Bytes] = []
+        var locationEntries: [Bytes] = []
+        var newProperties: [Bytes] = []
+        var assigned: [String: Int] = [:]
+
+        for (offset, spec) in specs.enumerated() {
+            let itemID = nextItemID + offset
+            assigned[spec.key] = itemID
+            infoBoxes.append(itemInfoBox(
+                itemID: itemID,
+                itemType: spec.itemType,
+                name: spec.itemName,
+                contentType: spec.contentType
+            ))
+            if !spec.referenceTargets.isEmpty {
+                referenceBoxes.append(referenceBox(
+                    type: spec.referenceType,
+                    from: itemID,
+                    targets: spec.referenceTargets
+                ))
+            }
+            locationEntries.append(locationEntryV1(itemID: itemID))
+            var associations = spec.reusedProperties
+            var boxes = spec.boxes
+            if let auxiliary = spec.auxiliaryBox {
+                boxes.append(auxiliary)
+            } else if let uri = spec.uri {
+                boxes.append(auxiliaryTypeBox(uri))
+            }
+            for box in boxes {
+                newProperties.append(box)
+                let type = try fourCC(box, at: 4)
+                associations.append((nextProperty + newProperties.count - 1, type != "ispe"))
+            }
+            if !associations.isEmpty {
+                associationEntries.append(try associationEntry(
+                    itemID: itemID,
+                    associations: associations
+                ))
+            }
+        }
+
+        let iinf = try findChild(children, type: "iinf")
+        var iinfBody = try byteSlice(meta, iinf.offset + iinf.headerSize, iinf.size - iinf.headerSize)
+        let countSize = iinfBody[0] == 0 ? 2 : 4
+        let oldInfoCount = try readUInt(iinfBody, 4, countSize)
+        try writeBytes(
+            bigEndianBytes(oldInfoCount + specs.count, count: countSize),
+            into: &iinfBody,
+            at: 4
+        )
+        let newIINF = makeBox("iinf", payload: concatenated([iinfBody] + infoBoxes))
+
+        let iref = try findChild(children, type: "iref")
+        let newIREF = makeBox("iref", payload: concatenated([
+            try byteSlice(meta, iref.offset + iref.headerSize, iref.size - iref.headerSize)
+        ] + referenceBoxes))
+
+        let iloc = try findChild(children, type: "iloc")
+        var ilocBody = try byteSlice(meta, iloc.offset + iloc.headerSize, iloc.size - iloc.headerSize)
+        let locationCountSize = locations.version < 2 ? 2 : 4
+        let oldLocationCount = try readUInt(ilocBody, 6, locationCountSize)
+        try writeBytes(
+            bigEndianBytes(oldLocationCount + specs.count, count: locationCountSize),
+            into: &ilocBody,
+            at: 6
+        )
+        let newILOC = makeBox("iloc", payload: concatenated([ilocBody] + locationEntries))
+
+        let ipco = properties.ipcoBox
+        let newIPCO = makeBox("ipco", payload: concatenated([
+            try byteSlice(meta, ipco.offset + ipco.headerSize, ipco.size - ipco.headerSize)
+        ] + newProperties))
+        let ipma = properties.ipmaBox
+        var ipmaBody = try byteSlice(meta, ipma.offset + ipma.headerSize, ipma.size - ipma.headerSize)
+        let oldAssociationCount = try readUInt(ipmaBody, 4, 4)
+        try writeBytes(
+            bigEndianBytes(oldAssociationCount + associationEntries.count, count: 4),
+            into: &ipmaBody,
+            at: 4
+        )
+        let newIPMA = makeBox("ipma", payload: concatenated([ipmaBody] + associationEntries))
+
+        let iprp = properties.iprpBox
+        var iprpParts: [Bytes] = []
+        for child in try siblingBoxes(
+            meta,
+            from: iprp.offset + iprp.headerSize,
+            to: iprp.offset + iprp.size
+        ) {
+            if child.type == "ipco" { iprpParts.append(newIPCO) }
+            else if child.type == "ipma" { iprpParts.append(newIPMA) }
+            else { iprpParts.append(try byteSlice(meta, child.offset, child.size)) }
+        }
+        let newIPRP = makeBox("iprp", payload: concatenated(iprpParts))
+
+        let replacements: [String: Bytes] = [
+            "iinf": newIINF,
+            "iref": newIREF,
+            "iloc": newILOC,
+            "iprp": newIPRP
+        ]
+        var rebuilt: [Bytes] = [
+            try byteSlice(meta, metaBox.offset + metaBox.headerSize, 4)
+        ]
+        for child in try siblingBoxes(
+            meta,
+            from: metaBox.offset + metaBox.headerSize + 4,
+            to: metaBox.offset + metaBox.size
+        ) {
+            if let replacement = replacements[child.type] {
+                rebuilt.append(replacement)
+            } else {
+                rebuilt.append(try byteSlice(meta, child.offset, child.size))
+            }
+        }
+        return (makeBox("meta", payload: concatenated(rebuilt)), assigned)
+    }
+}
+
+// v0.5.1-v0.6.2 additions: idat items and the edits the photo's-own-graph path needs.
+extension HEIF {
+    /// Payload of a construction-method-1 item, which lives inside meta/idat; nil otherwise.
+    static func idatItemBytes(_ data: Bytes, itemID: Int) throws -> Bytes? {
+        let meta = try topBox(data, type: "meta")
+        guard let item = try parseLocations(data, meta: meta).items[itemID],
+              item.constructionMethod == 1, item.extents.count == 1 else { return nil }
+        let idat = try findChild(metaChildren(data, meta: meta), type: "idat")
+        let extent = item.extents[0]
+        return try byteSlice(
+            data,
+            idat.offset + idat.headerSize + item.baseOffset + extent.offset,
+            extent.length
+        )
+    }
+
+    /// Replace the payload of a single-extent idat item. Items stored after it move by the
+    /// size difference; iloc is patched first (size neutral), then idat is spliced and the
+    /// meta/idat sizes repaired. Mirrors replace_idat_item in the Python tool.
+    static func replaceIdatItem(in meta: Bytes, itemID: Int, payload: Bytes) throws -> Bytes {
+        let locations = try parseLocations(meta, meta: topBox(meta, type: "meta"))
+        guard let item = locations.items[itemID], item.constructionMethod == 1,
+              item.extents.count == 1 else {
+            throw StylePortError.invalidData("Item \(itemID) is not a single-extent idat item.")
+        }
+        let old = item.extents[0]
+        let start = item.baseOffset + old.offset
+        let delta = payload.count - old.length
+        var data = meta
+        if delta != 0 {
+            for (other, location) in locations.items
+                where other != itemID && location.constructionMethod == 1 {
+                for extent in location.extents where location.baseOffset + extent.offset > start {
+                    guard locations.offsetSize > 0 else {
+                        throw StylePortError.invalidData(
+                            "Cannot move idat items without iloc offset fields."
+                        )
+                    }
+                    try writeBytes(
+                        bigEndianBytes(extent.offset + delta, count: locations.offsetSize),
+                        into: &data,
+                        at: extent.offsetPosition
+                    )
+                }
+            }
+        }
+        try writeBytes(
+            bigEndianBytes(payload.count, count: locations.lengthSize),
+            into: &data,
+            at: old.lengthPosition
+        )
+
+        let metaBox = try topBox(data, type: "meta")
+        let idat = try findChild(metaChildren(data, meta: metaBox), type: "idat")
+        guard idat.headerSize == 8, metaBox.headerSize == 8 else {
+            throw StylePortError.invalidData("64-bit meta/idat box sizes are not supported.")
+        }
+        let position = idat.offset + idat.headerSize + start
+        var output = concatenated([
+            try byteSlice(data, 0, position),
+            payload,
+            try byteSlice(data, position + old.length, data.count - position - old.length)
+        ])
+        try writeBytes(bigEndianBytes(idat.size + delta, count: 4), into: &output, at: idat.offset)
+        try writeBytes(
+            bigEndianBytes(metaBox.size + delta, count: 4),
+            into: &output,
+            at: metaBox.offset
+        )
+        return output
+    }
+
+    /// Append one reference box to iref (version 0, 16-bit item IDs).
+    static func appendReference(in meta: Bytes, box referenceBox: Bytes) throws -> Bytes {
+        let metaBox = try topBox(meta, type: "meta")
+        let iref = try findChild(metaChildren(meta, meta: metaBox), type: "iref")
+        let newIREF = makeBox("iref", payload: concatenated([
+            try byteSlice(meta, iref.offset + iref.headerSize, iref.size - iref.headerSize),
+            referenceBox
+        ]))
+        var rebuilt: [Bytes] = [try byteSlice(meta, metaBox.offset + metaBox.headerSize, 4)]
+        for child in try siblingBoxes(
+            meta,
+            from: metaBox.offset + metaBox.headerSize + 4,
+            to: metaBox.offset + metaBox.size
+        ) {
+            rebuilt.append(child.type == "iref" ? newIREF : try byteSlice(meta, child.offset, child.size))
+        }
+        return makeBox("meta", payload: concatenated(rebuilt))
+    }
+
+    /// Store a freshly added single-extent item in idat (construction method 1), as Apple
+    /// stores grid descriptors. The iloc fields are size neutral and edited first; the idat
+    /// append and the meta size repair follow.
+    static func moveItemToIdat(in meta: Bytes, itemID: Int, payload: Bytes) throws -> Bytes {
+        let metaBox = try topBox(meta, type: "meta")
+        let locations = try parseLocations(meta, meta: metaBox)
+        guard locations.version == 1, locations.baseOffsetSize == 0, locations.indexSize == 0,
+              let extent = locations.items[itemID]?.extents.first else {
+            throw StylePortError.invalidData("Unsupported iloc layout for an idat item.")
+        }
+        let idat = try findChild(metaChildren(meta, meta: metaBox), type: "idat")
+        guard idat.headerSize == 8, metaBox.headerSize == 8 else {
+            throw StylePortError.invalidData("64-bit meta/idat box sizes are not supported.")
+        }
+        var data = meta
+        // item_ID, construction_method, data_reference_index, extent_count
+        let methodPosition = extent.offsetPosition - 6
+        data[methodPosition + 1] = (data[methodPosition + 1] & 0xf0) | 1
+        try writeBytes(
+            bigEndianBytes(idat.size - idat.headerSize, count: locations.offsetSize),
+            into: &data,
+            at: extent.offsetPosition
+        )
+        try writeBytes(
+            bigEndianBytes(payload.count, count: locations.lengthSize),
+            into: &data,
+            at: extent.lengthPosition
+        )
+        let end = idat.offset + idat.size
+        var output = Array(data[0..<end]) + payload + Array(data[end...])
+        try writeBytes(
+            bigEndianBytes(idat.size + payload.count, count: 4),
+            into: &output,
+            at: idat.offset
+        )
+        try writeBytes(
+            bigEndianBytes(metaBox.size + payload.count, count: 4),
+            into: &output,
+            at: metaBox.offset
+        )
+        return output
+    }
+
+    /// The property boxes associated with an item, in association order.
+    static func associatedProperties(
+        _ data: Bytes,
+        table: PropertyTable,
+        itemID: Int
+    ) throws -> [(association: PropertyAssociation, property: Property, bytes: Bytes)] {
+        try (table.associations[itemID] ?? []).compactMap { association in
+            let index = association.index - 1
+            guard table.properties.indices.contains(index) else { return nil }
+            let property = table.properties[index]
+            return (
+                association,
+                property,
+                try byteSlice(data, property.box.offset, property.box.size)
+            )
+        }
+    }
+}
+
+FILE_END: Vendor/StylePortCore/Sources/StylePortCore/HEIF.swift
+
+FILE_START: Vendor/StylePortCore/Sources/StylePortCore/ISOBoxes.swift
+========================================================================
+import Foundation
+
+struct ISOBox: Equatable {
+    let offset: Int
+    let size: Int
+    let headerSize: Int
+    let type: String
+}
+
+func siblingBoxes(_ data: Bytes, from start: Int, to end: Int) throws -> [ISOBox] {
+    guard start >= 0, end >= start, end <= data.count else {
+        throw StylePortError.invalidData("Invalid ISO box range.")
+    }
+    var cursor = start
+    var result: [ISOBox] = []
+    while cursor + 8 <= end {
+        var size = try readUInt(data, cursor, 4)
+        let type = try fourCC(data, at: cursor + 4)
+        var headerSize = 8
+        if size == 1 {
+            guard cursor + 16 <= end else { break }
+            size = try readUInt(data, cursor + 8, 8)
+            headerSize = 16
+        } else if size == 0 {
+            size = end - cursor
+        }
+        guard size >= headerSize, cursor <= end - size else { break }
+        result.append(ISOBox(offset: cursor, size: size, headerSize: headerSize, type: type))
+        cursor += size
+    }
+    return result
+}
+
+func topBox(_ data: Bytes, type: String) throws -> ISOBox {
+    guard let box = try siblingBoxes(data, from: 0, to: data.count).first(where: { $0.type == type }) else {
+        throw StylePortError.invalidData("Missing top-level \(type) box.")
+    }
+    return box
+}
+
+func metaChildren(_ data: Bytes, meta: ISOBox? = nil) throws -> [ISOBox] {
+    let parent: ISOBox
+    if let meta {
+        parent = meta
+    } else {
+        parent = try topBox(data, type: "meta")
+    }
+    return try siblingBoxes(
+        data,
+        from: parent.offset + parent.headerSize + 4,
+        to: parent.offset + parent.size
+    )
+}
+
+func findChild(_ children: [ISOBox], type: String) throws -> ISOBox {
+    guard let child = children.first(where: { $0.type == type }) else {
+        throw StylePortError.invalidData("Missing child box \(type).")
+    }
+    return child
+}
+
+func makeBox(_ type: String, payload: Bytes) -> Bytes {
+    precondition(type.utf8.count == 4)
+    return concatenated([
+        bigEndianBytes(8 + payload.count, count: 4),
+        Bytes(type.utf8),
+        payload
+    ])
+}
+
+FILE_END: Vendor/StylePortCore/Sources/StylePortCore/ISOBoxes.swift
+
+FILE_START: Vendor/StylePortCore/Sources/StylePortCore/LinearThumbnailEncoder.swift
+========================================================================
+#if canImport(AVFoundation) && canImport(VideoToolbox)
+import AVFoundation
+import VideoToolbox
+
+/// Encodes a Live Photo video's linear thumbnail on the device: every frame of the main
+/// video, in stored orientation, at 128x96 as HEVC Main 10 without frame reordering and a key
+/// frame at least every 30 frames, as `mov_style_tracks.py` does with ffmpeg.
+public enum LinearThumbnailEncoder {
+    public static let width = 128
+    public static let height = 96
+
+    public static func encode(videoURL: URL) async throws -> LivePhotoVideo.LinearThumbnail {
+        return try await encode(videoURL: videoURL, width: width, height: height, aperture: nil)
+    }
+
+    /// Re-encode only cropped main videos; untouched/full-aperture videos remain byte-identical.
+    public static func normalizeAperture(videoURL: URL) async throws -> Data {
+        let original = try Data(contentsOf: videoURL)
+        let aperture = try LivePhotoVideo.cleanAperture(of: original)
+        guard aperture.needsNormalization else { return original }
+        let encoded = try await encode(videoURL: videoURL, width: aperture.width,
+                                       height: aperture.height, aperture: aperture)
+        return try LivePhotoVideo.replacingMainVideo(in: original, with: encoded)
+    }
+
+    private static func encode(videoURL: URL, width: Int, height: Int,
+                               aperture: LivePhotoVideo.CleanAperture?) async throws -> LivePhotoVideo.LinearThumbnail {
+        let asset = AVURLAsset(url: videoURL)
+        guard let track = try await asset.loadTracks(withMediaType: .video).first else {
+            throw StylePortError.invalidData("The Live Photo video has no video track.")
+        }
+        let reader = try AVAssetReader(asset: asset)
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+        ])
+        output.alwaysCopiesSampleData = false
+        guard reader.canAdd(output) else {
+            throw StylePortError.invalidData("The Live Photo video can't be decoded.")
+        }
+        reader.add(output)
+
+        let encoder = try Encoder(width: width, height: height, aperture: aperture)
+        defer { encoder.invalidate() }
+        guard reader.startReading() else {
+            throw reader.error ?? StylePortError.invalidData("The Live Photo video can't be read.")
+        }
+        while let sample = output.copyNextSampleBuffer() {
+            guard let image = CMSampleBufferGetImageBuffer(sample) else { continue }
+            try encoder.encode(
+                image,
+                presentationTime: CMSampleBufferGetPresentationTimeStamp(sample),
+                duration: CMSampleBufferGetDuration(sample)
+            )
+        }
+        if reader.status == .failed {
+            throw reader.error ?? StylePortError.invalidData("The Live Photo video can't be read.")
+        }
+        return try encoder.finish()
+    }
+
+    private final class Encoder: @unchecked Sendable {
+        private let aperture: LivePhotoVideo.CleanAperture?
+        private let outputWidth: Int
+        private let outputHeight: Int
+        private let session: VTCompressionSession
+        private let transfer: VTPixelTransferSession
+        private let pool: CVPixelBufferPool
+        private let lock = NSLock()
+        /// Frames handed to the encoder, and what came back for each, by input index.
+        private var pendingCount = 0
+        private var collected: [Int: (Data, Bool)] = [:]
+        private var hvcC: Data?
+        private var failure: OSStatus = noErr
+
+        init(width: Int, height: Int, aperture: LivePhotoVideo.CleanAperture?) throws {
+            self.aperture = aperture
+            self.outputWidth = width
+            self.outputHeight = height
+            var session: VTCompressionSession?
+            try check(VTCompressionSessionCreate(
+                allocator: nil,
+                width: Int32(width),
+                height: Int32(height),
+                codecType: kCMVideoCodecType_HEVC,
+                encoderSpecification: nil,
+                imageBufferAttributes: nil,
+                compressedDataAllocator: nil,
+                outputCallback: nil,
+                refcon: nil,
+                compressionSessionOut: &session
+            ), "create the HEVC encoder")
+            guard let session else { throw StylePortError.invalidData("No HEVC encoder.") }
+            self.session = session
+            try check(VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel,
+                                           value: kVTProfileLevel_HEVC_Main10_AutoLevel), "select Main 10")
+            try check(VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering,
+                                           value: kCFBooleanFalse), "turn off frame reordering")
+            try check(VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameInterval,
+                                           value: 30 as CFNumber), "set the key frame interval")
+            try check(VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime,
+                                           value: kCFBooleanFalse), "turn off real-time encoding")
+
+            var transfer: VTPixelTransferSession?
+            try check(VTPixelTransferSessionCreate(allocator: nil, pixelTransferSessionOut: &transfer),
+                      "create the scaler")
+            guard let transfer else { throw StylePortError.invalidData("No scaler.") }
+            self.transfer = transfer
+            if aperture != nil {
+                try check(VTSessionSetProperty(transfer, key: kVTPixelTransferPropertyKey_ScalingMode,
+                    value: kVTScalingMode_CropSourceToCleanAperture), "select clean-aperture scaling")
+                try check(VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate,
+                    value: max(width * height * 8, 4_000_000) as CFNumber), "set video quality")
+            }
+
+            var pool: CVPixelBufferPool?
+            let attributes: [String: Any] = [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+                kCVPixelBufferWidthKey as String: width,
+                kCVPixelBufferHeightKey as String: height,
+                kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()
+            ]
+            try check(CVPixelBufferPoolCreate(nil, nil, attributes as CFDictionary, &pool),
+                      "create the frame pool")
+            guard let pool else { throw StylePortError.invalidData("No frame pool.") }
+            self.pool = pool
+        }
+
+        func encode(_ image: CVImageBuffer, presentationTime: CMTime, duration: CMTime) throws {
+            var scaled: CVPixelBuffer?
+            try check(CVPixelBufferPoolCreatePixelBuffer(nil, pool, &scaled), "allocate a frame")
+            guard let scaled else { throw StylePortError.invalidData("No frame.") }
+            if let aperture {
+                let w = CVPixelBufferGetWidth(image), h = CVPixelBufferGetHeight(image)
+                let alreadyCropped = abs(Double(w) - aperture.cleanWidth) < 0.000001
+                    && abs(Double(h) - aperture.cleanHeight) < 0.000001
+                guard alreadyCropped || (w == aperture.width && h == aperture.height) else {
+                    throw StylePortError.invalidData("Unexpected decoded clean-aperture dimensions.")
+                }
+                let source: [String: Any] = [
+                    kCVImageBufferCleanApertureWidthKey as String: alreadyCropped ? Double(w) : aperture.cleanWidth,
+                    kCVImageBufferCleanApertureHeightKey as String: alreadyCropped ? Double(h) : aperture.cleanHeight,
+                    kCVImageBufferCleanApertureHorizontalOffsetKey as String: alreadyCropped ? 0 : aperture.horizontalOffset,
+                    kCVImageBufferCleanApertureVerticalOffsetKey as String: alreadyCropped ? 0 : aperture.verticalOffset
+                ]
+                CVBufferSetAttachment(image, kCVImageBufferCleanApertureKey, source as CFDictionary, .shouldPropagate)
+                CVBufferPropagateAttachments(image, scaled)
+                let full: [String: Any] = [
+                    kCVImageBufferCleanApertureWidthKey as String: outputWidth,
+                    kCVImageBufferCleanApertureHeightKey as String: outputHeight,
+                    kCVImageBufferCleanApertureHorizontalOffsetKey as String: 0,
+                    kCVImageBufferCleanApertureVerticalOffsetKey as String: 0
+                ]
+                CVBufferSetAttachment(scaled, kCVImageBufferCleanApertureKey, full as CFDictionary, .shouldPropagate)
+            }
+            try check(VTPixelTransferSessionTransferImage(transfer, from: image, to: scaled), "scale a frame")
+            let index = lock.withLock {
+                defer { pendingCount += 1 }
+                return pendingCount
+            }
+            try check(VTCompressionSessionEncodeFrame(
+                session,
+                imageBuffer: scaled,
+                presentationTimeStamp: presentationTime,
+                duration: duration,
+                frameProperties: nil,
+                infoFlagsOut: nil
+            ) { [self] status, _, sample in
+                self.collect(status: status, sample: sample, index: index)
+            }, "encode a frame")
+        }
+
+        private func collect(status: OSStatus, sample: CMSampleBuffer?, index: Int) {
+            lock.lock()
+            defer { lock.unlock() }
+            guard status == noErr, let sample, let block = CMSampleBufferGetDataBuffer(sample) else {
+                if failure == noErr { failure = status == noErr ? -1 : status }
+                return
+            }
+            var bytes = Data(count: CMBlockBufferGetDataLength(block))
+            let copied = bytes.withUnsafeMutableBytes {
+                CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: $0.count, destination: $0.baseAddress!)
+            }
+            guard copied == noErr else {
+                if failure == noErr { failure = copied }
+                return
+            }
+            let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false)
+                as? [[CFString: Any]]
+            let notSync = attachments?.first?[kCMSampleAttachmentKey_NotSync] as? Bool ?? false
+            collected[index] = (bytes, !notSync)
+            if hvcC == nil, let format = CMSampleBufferGetFormatDescription(sample),
+               let atoms = CMFormatDescriptionGetExtension(
+                   format, extensionKey: kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms
+               ) as? [String: Any] {
+                hvcC = atoms["hvcC"] as? Data
+            }
+        }
+
+        func finish() throws -> LivePhotoVideo.LinearThumbnail {
+            try check(VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: .invalid),
+                      "finish encoding")
+            return try lock.withLock {
+                guard failure == noErr else { throw encoderError(failure, "encode a frame") }
+                guard let hvcC else { throw StylePortError.invalidData("The HEVC encoder gave no hvcC.") }
+                guard collected.count == pendingCount else {
+                    throw StylePortError.invalidData(
+                        "The HEVC encoder returned \(collected.count) of \(pendingCount) frames."
+                    )
+                }
+                let ordered = (0..<pendingCount).map { collected[$0]! }
+                return LivePhotoVideo.LinearThumbnail(
+                    samples: ordered.map(\.0),
+                    hvcC: hvcC,
+                    syncSamples: ordered.indices.filter { ordered[$0].1 }
+                )
+            }
+        }
+
+        func invalidate() {
+            VTCompressionSessionInvalidate(session)
+            VTPixelTransferSessionInvalidate(transfer)
+        }
+    }
+}
+
+private func check(_ status: OSStatus, _ action: String) throws {
+    guard status == noErr else { throw encoderError(status, action) }
+}
+
+private func encoderError(_ status: OSStatus, _ action: String) -> StylePortError {
+    .invalidData("Couldn't \(action) for the Live Photo video (\(status)).")
+}
+#endif
+
+FILE_END: Vendor/StylePortCore/Sources/StylePortCore/LinearThumbnailEncoder.swift
+
+FILE_START: Vendor/StylePortCore/Sources/StylePortCore/LivePhotoAperture.swift
+========================================================================
+import Foundation
+
+extension LivePhotoVideo {
+    public struct CleanAperture: Sendable, Equatable {
+        public let width: Int
+        public let height: Int
+        public let cleanWidth: Double
+        public let cleanHeight: Double
+        public let horizontalOffset: Double
+        public let verticalOffset: Double
+
+        public var needsNormalization: Bool {
+            cleanWidth != Double(width) || cleanHeight != Double(height)
+                || horizontalOffset != 0 || verticalOffset != 0
+        }
+    }
+
+    /// Read the visible rectangle, including signed offsets from the picture center.
+    public static func cleanAperture(of video: Data) throws -> CleanAperture {
+        let movie = try Movie(video.stylePortBytes)
+        let main = try movie.mainVideo()
+        guard let sd = try movie.sampleTables(main)["stsd"] else {
+            throw StylePortError.invalidData("The video has no sample description.")
+        }
+        let entry = sd.offset + sd.headerSize + 8
+        guard try readUInt(movie.data, sd.offset + sd.headerSize + 4, 4) == 1 else {
+            throw StylePortError.invalidData("Multiple video sample descriptions are not supported.")
+        }
+        let size = try readUInt(movie.data, entry, 4)
+        guard size >= 86, entry + size <= sd.offset + sd.size else {
+            throw StylePortError.invalidData("Invalid video sample description.")
+        }
+        let w = try readUInt(movie.data, entry + 32, 2)
+        let h = try readUInt(movie.data, entry + 34, 2)
+        guard w > 0, h > 0 else { throw StylePortError.invalidData("Invalid video dimensions.") }
+        let boxes = try siblingBoxes(movie.data, from: entry + 86, to: entry + size)
+        guard let clap = boxes.first(where: { $0.type == "clap" }) else {
+            return CleanAperture(width: w, height: h, cleanWidth: Double(w), cleanHeight: Double(h),
+                                 horizontalOffset: 0, verticalOffset: 0)
+        }
+        guard clap.size - clap.headerSize == 32 else {
+            throw StylePortError.invalidData("Invalid clean aperture.")
+        }
+        func fraction(_ index: Int, signed: Bool = false) throws -> Double {
+            let start = clap.offset + clap.headerSize + index * 8
+            let raw = try readUInt(movie.data, start, 4)
+            let numerator = signed ? Double(Int32(bitPattern: UInt32(raw))) : Double(raw)
+            let denominator = try readUInt(movie.data, start + 4, 4)
+            guard denominator > 0 else {
+                throw StylePortError.invalidData("Zero clean-aperture denominator.")
+            }
+            return numerator / Double(denominator)
+        }
+        let cw = try fraction(0), ch = try fraction(1)
+        let x = try fraction(2, signed: true), y = try fraction(3, signed: true)
+        guard cw > 0, ch > 0, cw <= Double(w), ch <= Double(h),
+              abs(x) + cw / 2 <= Double(w) / 2 + 0.000001,
+              abs(y) + ch / 2 <= Double(h) / 2 + 0.000001 else {
+            throw StylePortError.invalidData("Clean aperture is outside the coded picture.")
+        }
+        return CleanAperture(width: w, height: h, cleanWidth: cw, cleanHeight: ch,
+                             horizontalOffset: x, verticalOffset: y)
+    }
+
+    /// Replace only the main video's compressed samples after baking its clean aperture.
+    /// Keep coded dimensions, track transforms, timing, audio and Live Photo metadata.
+    public static func replacingMainVideo(in video: Data, with encoded: LinearThumbnail) throws -> Data {
+        let target = try Movie(video.stylePortBytes)
+        let main = try target.mainVideo()
+        let geometry = try cleanAperture(of: video)
+        let deltas = try target.sampleDeltas(main)
+        guard !encoded.samples.isEmpty, encoded.samples.count == deltas.count,
+              !encoded.hvcC.isEmpty,
+              encoded.syncSamples.first == 0,
+              encoded.syncSamples.allSatisfy({ $0 >= 0 && $0 < encoded.samples.count }) else {
+            throw StylePortError.invalidData("The normalized video's samples do not match the original timeline.")
+        }
+        func u32(_ n: Int) -> Bytes { bigEndianBytes(n, count: 4) }
+        // Keep existing offsets valid even for previously styled files with media after moov.
+        var head = target.data
+        if target.moov.offset + target.moov.size == head.count {
+            head = Array(head[..<target.moov.offset])
+        } else {
+            try writeBytes(Bytes("free".utf8), into: &head, at: target.moov.offset + 4)
+        }
+        let offset = head.count + 8
+        guard offset < Int(UInt32.max) else { throw StylePortError.invalidData("MOV is too large.") }
+        func rebuilt(_ start: Int, _ end: Int) throws -> Bytes {
+            var result: [Bytes] = []
+            for box in try siblingBoxes(target.data, from: start, to: end) {
+                let body = box.offset + box.headerSize
+                switch box.type {
+                case "mdia", "minf", "stbl":
+                    result.append(makeBox(box.type, payload: try rebuilt(body, box.offset + box.size)))
+                case "stsd":
+                    let entry = body + 8
+                    let size = try readUInt(target.data, entry, 4)
+                    let extras = try siblingBoxes(target.data, from: entry + 86, to: entry + size).map { child -> Bytes in
+                        if child.type == "hvcC" { return makeBox("hvcC", payload: encoded.hvcC.stylePortBytes) }
+                        if child.type == "clap" {
+                            return makeBox("clap", payload: concatenated(
+                                [geometry.width, 1, geometry.height, 1, 0, 1, 0, 1].map(u32)))
+                        }
+                        return try byteSlice(target.data, child.offset, child.size)
+                    }
+                    let visual = try byteSlice(target.data, entry + 4, 82) + concatenated(extras)
+                    result.append(makeBox("stsd", payload: concatenated(
+                        [[0,0,0,0], u32(1), u32(visual.count + 4), visual])))
+                case "stts":
+                    result.append(try byteSlice(target.data, box.offset, box.size))
+                case "stsc":
+                    result.append(makeBox("stsc", payload: concatenated(
+                        [[0,0,0,0], u32(1), u32(1), u32(encoded.samples.count), u32(1)])))
+                case "stsz":
+                    result.append(makeBox("stsz", payload: concatenated(
+                        [[0,0,0,0], u32(0), u32(encoded.samples.count)] + encoded.samples.map { u32($0.count) })))
+                    if encoded.syncSamples.count < encoded.samples.count {
+                        result.append(makeBox("stss", payload: concatenated(
+                            [[0,0,0,0], u32(encoded.syncSamples.count)] + encoded.syncSamples.map { u32($0 + 1) })))
+                    }
+                case "stco", "co64":
+                    result.append(makeBox("stco", payload: concatenated([[0,0,0,0], u32(1), u32(offset)])))
+                case "stss", "ctts", "sdtp", "sgpd", "sbgp", "cslg":
+                    break // These describe the old encoder's frame dependencies/reordering.
+                default:
+                    result.append(try byteSlice(target.data, box.offset, box.size))
+                }
+            }
+            return concatenated(result)
+        }
+        let newMain = makeBox("trak", payload: try rebuilt(main.offset + main.headerSize, main.offset + main.size))
+        let children = try target.moovChildren().map { child in
+            child == main ? newMain : try byteSlice(target.data, child.offset, child.size)
+        }
+        let media = makeBox("mdat", payload: concatenated(encoded.samples.map(\.stylePortBytes)))
+        let output = Data(concatenated([head, media, makeBox("moov", payload: concatenated(children))]))
+        let check = try Movie(output.stylePortBytes)
+        guard try check.samples(check.mainVideo()) == encoded.samples.map(\.stylePortBytes) else {
+            throw StylePortError.invalidData("Normalized video sample verification failed.")
+        }
+        return output
+    }
+}
+
+FILE_END: Vendor/StylePortCore/Sources/StylePortCore/LivePhotoAperture.swift
+
+FILE_START: Vendor/StylePortCore/Sources/StylePortCore/LivePhotoVideo.swift
+========================================================================
+import Foundation
+
+/// The Photographic Style parts of a Live Photo video, added the way
+/// `tools/live-photo/mov_style_tracks.py` adds them: tracks cloned from a native iPhone 18 Pro
+/// template (`Resources/Profiles/live-photo-video/template.mov`), fitted to the target's own
+/// frames. The target's boxes and payloads stay byte for byte; new samples go into a second
+/// mdat after moov.
+public enum LivePhotoVideo {
+    public struct Parts: OptionSet, Sendable {
+        public let rawValue: Int
+        public init(rawValue: Int) { self.rawValue = rawValue }
+
+        /// `video-map.smart-style-linear-thumbnail`: the video at 128x96, every frame.
+        public static let linearThumbnail = Parts(rawValue: 1 << 0)
+        /// `video-map.sky` / `.person` / `.skin`: empty mattes, every second frame.
+        public static let mattes = Parts(rawValue: 1 << 1)
+        /// `smartstyle-info` timed metadata and the moov `smartstyle.*` keys.
+        public static let styleInfo = Parts(rawValue: 1 << 2)
+        /// `texturestyle-info` timed metadata and the moov `texturestyle.*` keys, which Photos
+        /// connects to when the still has Texture/Grain.
+        public static let textureInfo = Parts(rawValue: 1 << 3)
+
+        public static let style: Parts = [.linearThumbnail, .mattes, .styleInfo]
+    }
+
+    /// The linear thumbnail's samples, encoded by the caller (HEVC Main 10, 128x96, one per
+    /// main-video frame in decode order, length-prefixed NAL units).
+    public struct LinearThumbnail: Sendable {
+        public let samples: [Data]
+        /// The sample description's `hvcC` payload, without the box header.
+        public let hvcC: Data
+        /// Zero-based indices of sync samples.
+        public let syncSamples: [Int]
+
+        public init(samples: [Data], hvcC: Data, syncSamples: [Int]) {
+            self.samples = samples
+            self.hvcC = hvcC
+            self.syncSamples = syncSamples
+        }
+    }
+
+    static let linearThumbnailTag = "com.apple.quicktime.video-map.smart-style-linear-thumbnail"
+    static let matteTags = [
+        "com.apple.quicktime.video-map.sky",
+        "com.apple.quicktime.video-map.person",
+        "com.apple.quicktime.video-map.skin"
+    ]
+    static let styleInfoTag = "com.apple.quicktime.smartstyle-info"
+    static let textureInfoTag = "com.apple.quicktime.texturestyle-info"
+    static let styleKeyPrefix = "com.apple.quicktime.smartstyle."
+    static let textureKeyPrefix = "com.apple.quicktime.texturestyle."
+
+    /// The parts a video has, read from its track names.
+    public static func parts(of video: Data) throws -> Parts {
+        let movie = try Movie(video.stylePortBytes)
+        var parts: Parts = []
+        if movie.track(tagged: linearThumbnailTag) != nil { parts.insert(.linearThumbnail) }
+        if matteTags.allSatisfy({ movie.track(tagged: $0) != nil }) { parts.insert(.mattes) }
+        if movie.track(tagged: styleInfoTag) != nil { parts.insert(.styleInfo) }
+        if movie.track(tagged: textureInfoTag) != nil { parts.insert(.textureInfo) }
+        return parts
+    }
+
+    /// The main video's sample count, which the linear thumbnail has to match.
+    public static func frameCount(of video: Data) throws -> Int {
+        let movie = try Movie(video.stylePortBytes)
+        return try movie.sampleDeltas(movie.mainVideo()).count
+    }
+
+    /// Adds the `wanted` parts the video lacks. `linearThumbnail` is required when that part
+    /// is wanted and missing. Returns the new video and the parts added.
+    public static func add(
+        _ wanted: Parts,
+        to video: Data,
+        linearThumbnail: LinearThumbnail?
+    ) throws -> (Data, Parts) {
+        let target = try Movie(video.stylePortBytes)
+        let template = try Movie(LivePhotoVideoTemplate.bytes())
+        let have = try parts(of: video)
+        let adding = wanted.subtracting(have)
+        guard !adding.isEmpty else { return (video, []) }
+        guard target.boxes.last?.type == "moov" else {
+            throw StylePortError.invalidData("The Live Photo video's moov box is not last.")
+        }
+
+        let mainVideo = try target.mainVideo()
+        let deltas = try target.sampleDeltas(mainVideo)
+        let frames = deltas.count
+        var nextID = try target.nextTrackID()
+        var auxTracks: [PendingTrack] = []
+        var metadataTracks: [PendingTrack] = []
+
+        if adding.contains(.linearThumbnail) {
+            guard let linearThumbnail else {
+                throw StylePortError.invalidData("The linear thumbnail was not encoded.")
+            }
+            guard linearThumbnail.samples.count == frames else {
+                throw StylePortError.invalidData(
+                    "The linear thumbnail has \(linearThumbnail.samples.count) frames, the video \(frames)."
+                )
+            }
+            auxTracks.append(PendingTrack(
+                template: try template.requiredTrack(tagged: linearThumbnailTag),
+                samples: linearThumbnail.samples.map(\.stylePortBytes),
+                deltas: deltas,
+                hvcC: makeBox("hvcC", payload: linearThumbnail.hvcC.stylePortBytes),
+                syncSamples: linearThumbnail.syncSamples
+            ))
+        }
+        if adding.contains(.mattes) {
+            // Every second frame, each sample spanning two main frames, like native videos.
+            let pairDeltas = stride(from: 0, to: frames, by: 2).map {
+                deltas[$0..<min($0 + 2, frames)].reduce(0, +)
+            }
+            for tag in matteTags where target.track(tagged: tag) == nil {
+                let track = try template.requiredTrack(tagged: tag)
+                guard let black = try template.samples(track).first else {
+                    throw StylePortError.missingResource("live-photo-video template matte sample")
+                }
+                // The template's matte is one all-intra picture, so every copy is a sync sample.
+                auxTracks.append(PendingTrack(
+                    template: track,
+                    samples: Array(repeating: black, count: pairDeltas.count),
+                    deltas: pairDeltas,
+                    hvcC: nil,
+                    syncSamples: nil
+                ))
+            }
+        }
+        for (part, tag) in [(Parts.styleInfo, styleInfoTag), (.textureInfo, textureInfoTag)]
+        where adding.contains(part) {
+            // The template's per-frame samples, spread over the target's frames.
+            let track = try template.requiredTrack(tagged: tag)
+            let native = try template.samples(track)
+            guard !native.isEmpty else {
+                throw StylePortError.missingResource("live-photo-video template \(tag) samples")
+            }
+            metadataTracks.append(PendingTrack(
+                template: track,
+                samples: (0..<frames).map { native[min(native.count - 1, $0 * native.count / frames)] },
+                deltas: deltas,
+                hvcC: nil,
+                syncSamples: nil
+            ))
+        }
+
+        var prefixes: [String] = []
+        if wanted.contains(.styleInfo) { prefixes.append(styleKeyPrefix) }
+        if wanted.contains(.textureInfo) { prefixes.append(textureKeyPrefix) }
+        let pending = auxTracks + metadataTracks
+        for index in pending.indices { pending[index].trackID = nextID; nextID += 1 }
+
+        // Offsets don't change moov's size, so build it once to measure and once for real.
+        func buildMoov(firstSampleOffset: Int) throws -> Bytes {
+            var cursor = firstSampleOffset
+            var built: [Bytes] = []
+            for track in pending {
+                built.append(try cloneTrack(track, template: template, target: target,
+                                            mainVideo: mainVideo, chunkOffset: cursor))
+                cursor += track.samples.reduce(0) { $0 + $1.count }
+            }
+            var parts: [Bytes] = []
+            for child in try target.moovChildren() {
+                var chunk = try byteSlice(target.data, child.offset, child.size)
+                if child.type == "mvhd" {
+                    try writeBytes(bigEndianBytes(nextID, count: 4), into: &chunk, at: chunk.count - 4)
+                } else if child.type == "meta", let templateMeta = try template.moovChild("meta") {
+                    chunk = try mergedMeta(target: target, meta: child, template: template,
+                                           templateMeta: templateMeta, prefixes: prefixes)
+                }
+                parts.append(chunk)
+                if child == mainVideo { parts += built.prefix(auxTracks.count) }
+            }
+            parts += built.suffix(metadataTracks.count)
+            return makeBox("moov", payload: concatenated(parts))
+        }
+
+        let moov = target.boxes.last!
+        let head = Array(target.data[..<moov.offset])
+        let measured = try buildMoov(firstSampleOffset: 0)
+        let finalMoov = try buildMoov(firstSampleOffset: head.count + measured.count + 8)
+        guard finalMoov.count == measured.count else {
+            throw StylePortError.invalidData("The rebuilt moov changed size.")
+        }
+        let payload = concatenated(pending.flatMap(\.samples))
+        let output = concatenated([head, finalMoov, makeBox("mdat", payload: payload)])
+        return (Data(output), adding)
+    }
+}
+
+/// A new track: a template track rebuilt around new samples and timing.
+private final class PendingTrack {
+    let template: ISOBox
+    let samples: [Bytes]
+    let deltas: [Int]
+    let hvcC: Bytes?
+    /// Zero-based; nil when every sample is a sync sample.
+    let syncSamples: [Int]?
+    var trackID = 0
+
+    init(template: ISOBox, samples: [Bytes], deltas: [Int], hvcC: Bytes?, syncSamples: [Int]?) {
+        self.template = template
+        self.samples = samples
+        self.deltas = deltas
+        self.hvcC = hvcC
+        self.syncSamples = syncSamples
+    }
+}
+
+enum LivePhotoVideoTemplate {
+    static func bytes() throws -> Bytes {
+        let subdirectory = "Profiles/live-photo-video"
+        guard let url = DonorProfileLoader.resourceBundle.url(
+            forResource: "template",
+            withExtension: "mov",
+            subdirectory: subdirectory
+        ) else {
+            throw StylePortError.missingResource("\(subdirectory)/template.mov")
+        }
+        return try Data(contentsOf: url).stylePortBytes
+    }
+}
+
+/// Just enough QuickTime reading for the style tracks.
+struct Movie {
+    let data: Bytes
+    let boxes: [ISOBox]
+    let moov: ISOBox
+
+    init(_ data: Bytes) throws {
+        self.data = data
+        boxes = try siblingBoxes(data, from: 0, to: data.count)
+        guard let moov = boxes.first(where: { $0.type == "moov" }) else {
+            throw StylePortError.invalidData("The Live Photo video has no moov box.")
+        }
+        self.moov = moov
+    }
+
+    func children(_ box: ISOBox) throws -> [ISOBox] {
+        try siblingBoxes(data, from: box.offset + box.headerSize, to: box.offset + box.size)
+    }
+
+    func child(_ box: ISOBox, _ path: String...) throws -> ISOBox? {
+        var current = box
+        for type in path {
+            guard let next = try children(current).first(where: { $0.type == type }) else { return nil }
+            current = next
+        }
+        return current
+    }
+
+    func moovChildren() throws -> [ISOBox] { try children(moov) }
+
+    func moovChild(_ type: String) throws -> ISOBox? { try moovChildren().first { $0.type == type } }
+
+    func tracks() throws -> [ISOBox] { try moovChildren().filter { $0.type == "trak" } }
+
+    func handler(_ track: ISOBox) throws -> String? {
+        guard let hdlr = try child(track, "mdia", "hdlr") else { return nil }
+        return try fourCC(data, at: hdlr.offset + hdlr.headerSize + 8)
+    }
+
+    func mainVideo() throws -> ISOBox {
+        guard let track = try tracks().first(where: { try handler($0) == "vide" }) else {
+            throw StylePortError.invalidData("The Live Photo video has no video track.")
+        }
+        return track
+    }
+
+    /// The track whose bytes name `tag`: a trak-level `udta` name or a `mebx` key.
+    func track(tagged tag: String) -> ISOBox? {
+        let needle = Bytes(tag.utf8)
+        return (try? tracks())?.first { track in
+            let bytes = data[track.offset..<(track.offset + track.size)]
+            return bytes.firstRange(of: needle) != nil
+        }
+    }
+
+    func requiredTrack(tagged tag: String) throws -> ISOBox {
+        guard let track = track(tagged: tag) else {
+            throw StylePortError.missingResource("live-photo-video template track \(tag)")
+        }
+        return track
+    }
+
+    func nextTrackID() throws -> Int {
+        guard let mvhd = try moovChild("mvhd") else {
+            throw StylePortError.invalidData("The Live Photo video has no mvhd box.")
+        }
+        return try readUInt(data, mvhd.offset + mvhd.size - 4, 4)
+    }
+
+    func trackID(_ track: ISOBox) throws -> Int {
+        guard let tkhd = try child(track, "tkhd") else {
+            throw StylePortError.invalidData("A Live Photo video track has no tkhd box.")
+        }
+        let version = data[tkhd.offset + tkhd.headerSize]
+        return try readUInt(data, tkhd.offset + tkhd.headerSize + 4 + (version == 1 ? 16 : 8), 4)
+    }
+
+    func sampleTables(_ track: ISOBox) throws -> [String: ISOBox] {
+        guard let stbl = try child(track, "mdia", "minf", "stbl") else {
+            throw StylePortError.invalidData("A Live Photo video track has no sample table.")
+        }
+        return Dictionary(try children(stbl).map { ($0.type, $0) }) { first, _ in first }
+    }
+
+    /// Each sample's duration, in decode order.
+    func sampleDeltas(_ track: ISOBox) throws -> [Int] {
+        guard let stts = try sampleTables(track)["stts"] else {
+            throw StylePortError.invalidData("A Live Photo video track has no stts box.")
+        }
+        let body = stts.offset + stts.headerSize
+        var deltas: [Int] = []
+        for entry in 0..<(try readUInt(data, body + 4, 4)) {
+            let count = try readUInt(data, body + 8 + 8 * entry, 4)
+            let delta = try readUInt(data, body + 12 + 8 * entry, 4)
+            deltas += Array(repeating: delta, count: count)
+        }
+        return deltas
+    }
+
+    /// Every sample's bytes, in decode order, from stsz/stsc/stco (co64).
+    func samples(_ track: ISOBox) throws -> [Bytes] {
+        let tables = try sampleTables(track)
+        guard let stsz = tables["stsz"], let stsc = tables["stsc"],
+              let offsets = tables["stco"] ?? tables["co64"] else {
+            throw StylePortError.invalidData("A Live Photo video track has an incomplete sample table.")
+        }
+        var body = stsz.offset + stsz.headerSize
+        let fixedSize = try readUInt(data, body + 4, 4)
+        let count = try readUInt(data, body + 8, 4)
+        let sizes = try fixedSize != 0
+            ? Array(repeating: fixedSize, count: count)
+            : (0..<count).map { try readUInt(data, body + 12 + 4 * $0, 4) }
+        body = stsc.offset + stsc.headerSize
+        let runs = try (0..<(try readUInt(data, body + 4, 4))).map {
+            (first: try readUInt(data, body + 8 + 12 * $0, 4), perChunk: try readUInt(data, body + 12 + 12 * $0, 4))
+        }
+        body = offsets.offset + offsets.headerSize
+        let width = offsets.type == "co64" ? 8 : 4
+        let chunkOffsets = try (0..<(try readUInt(data, body + 4, 4))).map {
+            try readUInt(data, body + 8 + width * $0, width)
+        }
+        var output: [Bytes] = []
+        for (index, start) in chunkOffsets.enumerated() {
+            let perChunk = runs.last { $0.first <= index + 1 }?.perChunk ?? 0
+            var offset = start
+            for _ in 0..<perChunk where output.count < count {
+                output.append(try byteSlice(data, offset, sizes[output.count]))
+                offset += sizes[output.count - 1]
+            }
+        }
+        guard output.count == count else {
+            throw StylePortError.invalidData("A Live Photo video track's sample table doesn't add up.")
+        }
+        return output
+    }
+}
+
+private func fullBoxHeader() -> Bytes { [0, 0, 0, 0] }
+
+private func uint32(_ value: Int) -> Bytes { bigEndianBytes(value, count: 4) }
+
+private func sttsBox(_ deltas: [Int]) -> Bytes {
+    var runs: [(count: Int, delta: Int)] = []
+    for delta in deltas {
+        if let last = runs.last, last.delta == delta {
+            runs[runs.count - 1].count += 1
+        } else {
+            runs.append((1, delta))
+        }
+    }
+    return makeBox("stts", payload: concatenated(
+        [fullBoxHeader(), uint32(runs.count)] + runs.map { uint32($0.count) + uint32($0.delta) }
+    ))
+}
+
+/// The template track rebuilt around new samples, the target's timing and one chunk at
+/// `chunkOffset`.
+private func cloneTrack(
+    _ track: PendingTrack,
+    template: Movie,
+    target: Movie,
+    mainVideo: ISOBox,
+    chunkOffset: Int
+) throws -> Bytes {
+    let mainID = try target.trackID(mainVideo)
+    let source = template.data
+
+    func rebuild(_ start: Int, _ end: Int) throws -> Bytes {
+        var output: [Bytes] = []
+        for box in try siblingBoxes(source, from: start, to: end) {
+            let body = box.offset + box.headerSize
+            switch box.type {
+            case "trak", "mdia", "minf", "stbl", "tref", "dinf":
+                output.append(makeBox(box.type, payload: try rebuild(body, box.offset + box.size)))
+            case "edts":
+                if let edts = try target.child(mainVideo, "edts") {
+                    output.append(try byteSlice(target.data, edts.offset, edts.size))
+                }
+            case "vmap", "cdsc", "cdep":
+                let references = (box.size - box.headerSize) / 4
+                output.append(makeBox(box.type, payload: concatenated(
+                    Array(repeating: uint32(mainID), count: references)
+                )))
+            case "tkhd":
+                var tkhd = try byteSlice(source, box.offset, box.size)
+                let version = tkhd[box.headerSize]
+                let idOffset = box.headerSize + 4 + (version == 1 ? 16 : 8)
+                guard let mainTkhd = try target.child(mainVideo, "tkhd") else {
+                    throw StylePortError.invalidData("The Live Photo video track has no tkhd box.")
+                }
+                let mainVersion = target.data[mainTkhd.offset + mainTkhd.headerSize]
+                let durationOffset = mainTkhd.headerSize + 4 + (mainVersion == 1 ? 16 : 8) + 8
+                let duration = try readUInt(target.data, mainTkhd.offset + durationOffset,
+                                            mainVersion == 1 ? 8 : 4)
+                try writeBytes(uint32(track.trackID), into: &tkhd, at: idOffset)
+                try writeBytes(bigEndianBytes(duration, count: version == 1 ? 8 : 4),
+                               into: &tkhd, at: idOffset + 8)
+                output.append(tkhd)
+            case "mdhd":
+                guard let mdhd = try target.child(mainVideo, "mdia", "mdhd") else {
+                    throw StylePortError.invalidData("The Live Photo video track has no mdhd box.")
+                }
+                output.append(try byteSlice(target.data, mdhd.offset, mdhd.size))
+            case "stsd" where track.hvcC != nil:
+                // One visual sample entry: an 86-byte head, then child boxes; swap its hvcC.
+                let entry = body + 8
+                let entrySize = try readUInt(source, entry, 4)
+                let head = try byteSlice(source, entry + 4, 82)
+                let extras = try siblingBoxes(source, from: entry + 86, to: entry + entrySize).map {
+                    $0.type == "hvcC" ? track.hvcC! : try byteSlice(source, $0.offset, $0.size)
+                }
+                let newEntry = concatenated([head] + extras)
+                output.append(makeBox("stsd", payload: concatenated(
+                    [fullBoxHeader(), uint32(1), uint32(4 + newEntry.count), newEntry]
+                )))
+            case "stts":
+                output.append(sttsBox(track.deltas))
+            case "stss":
+                break
+            case "stsc":
+                output.append(makeBox("stsc", payload: concatenated(
+                    [fullBoxHeader(), uint32(1), uint32(1), uint32(track.samples.count), uint32(1)]
+                )))
+            case "stsz":
+                output.append(makeBox("stsz", payload: concatenated(
+                    [fullBoxHeader(), uint32(0), uint32(track.samples.count)]
+                        + track.samples.map { uint32($0.count) }
+                )))
+                if let sync = track.syncSamples, sync.count < track.samples.count {
+                    output.append(makeBox("stss", payload: concatenated(
+                        [fullBoxHeader(), uint32(sync.count)] + sync.map { uint32($0 + 1) }
+                    )))
+                }
+            case "stco", "co64":
+                output.append(makeBox("stco", payload: concatenated(
+                    [fullBoxHeader(), uint32(1), uint32(chunkOffset)]
+                )))
+            case "sdtp", "ctts", "sgpd", "sbgp", "cslg":
+                break
+            default:
+                output.append(try byteSlice(source, box.offset, box.size))
+            }
+        }
+        return concatenated(output)
+    }
+
+    let box = track.template
+    return makeBox("trak", payload: try rebuild(box.offset + box.headerSize, box.offset + box.size))
+}
+
+/// (key, item body) pairs of a QuickTime `mdta` meta box: keys are full `keys` entries
+/// (namespace + name), items are `ilst` children keyed by 1-based key index.
+private func metaItems(_ movie: Movie, _ meta: ISOBox) throws -> (keys: [Bytes], items: [(Int, Bytes)]) {
+    var keys: [Bytes] = []
+    var items: [(Int, Bytes)] = []
+    for box in try movie.children(meta) {
+        let body = box.offset + box.headerSize
+        if box.type == "keys" {
+            var cursor = body + 8
+            for _ in 0..<(try readUInt(movie.data, body + 4, 4)) {
+                let size = try readUInt(movie.data, cursor, 4)
+                keys.append(try byteSlice(movie.data, cursor, size))
+                cursor += size
+            }
+        } else if box.type == "ilst" {
+            for item in try movie.children(box) {
+                items.append((
+                    try readUInt(movie.data, item.offset + 4, 4),
+                    try byteSlice(movie.data, item.offset + item.headerSize, item.size - item.headerSize)
+                ))
+            }
+        }
+    }
+    return (keys, items)
+}
+
+/// The target's moov `meta` with the template's keys under `prefixes` that it lacks.
+private func mergedMeta(
+    target: Movie,
+    meta: ISOBox,
+    template: Movie,
+    templateMeta: ISOBox,
+    prefixes: [String]
+) throws -> Bytes {
+    var (keys, items) = try metaItems(target, meta)
+    let (templateKeys, templateItems) = try metaItems(template, templateMeta)
+    // A keys entry is size (4) + namespace (4) + name.
+    let name = { (entry: Bytes) in Array(entry.dropFirst(8)) }
+    let have = Set(keys.map(name))
+    for (index, body) in templateItems where index >= 1 && index <= templateKeys.count {
+        let key = templateKeys[index - 1]
+        let keyName = name(key)
+        guard !have.contains(keyName),
+              prefixes.contains(where: { keyName.starts(with: Bytes($0.utf8)) }) else { continue }
+        keys.append(key)
+        items.append((keys.count, body))
+    }
+    var parts: [Bytes] = []
+    for box in try target.children(meta) {
+        switch box.type {
+        case "keys":
+            parts.append(makeBox("keys", payload: concatenated(
+                [fullBoxHeader(), uint32(keys.count)] + keys
+            )))
+        case "ilst":
+            parts.append(makeBox("ilst", payload: concatenated(
+                items.map { uint32(8 + $0.1.count) + uint32($0.0) + $0.1 }
+            )))
+        default:
+            parts.append(try byteSlice(target.data, box.offset, box.size))
+        }
+    }
+    return makeBox("meta", payload: concatenated(parts))
+}
+
+FILE_END: Vendor/StylePortCore/Sources/StylePortCore/LivePhotoVideo.swift
+
+FILE_START: Vendor/StylePortCore/Sources/StylePortCore/PeopleDetection.swift
+========================================================================
+#if canImport(Vision)
+import CoreGraphics
+import CoreVideo
+import Foundation
+import ImageIO
+import UniformTypeIdentifiers
+import Vision
+
+/// Experimental, off by default (`StylePortOptions.detectPeople`): what Soft Skin needs, for a
+/// photo that lacks Apple's own people data. Apple's Vision framework finds the faces and the
+/// person matte on the device, and a skin matte is estimated from each face's colour inside the
+/// person matte. Nothing leaves the device, but none of it comes from the camera: it is
+/// estimated, which is why it stays experimental. Whatever the photo has itself (face regions,
+/// skin matte, Portrait matte) is used instead of an estimate.
+enum PeopleDetection {
+    struct Found {
+        let faces: [Texture.Face]
+        let skin: Texture.MatteSource
+        let person: Texture.MatteSource
+    }
+
+    /// The long edge of a generated matte; iOS 27's own 2026 mattes are 768x576.
+    static let matteLongEdge = 768
+    /// Vision works on a downscaled, upright copy of the photo.
+    static let analysisEdge = 1536
+
+    /// Why nothing was estimated; shown in the Texture summary so a skipped estimate is not silent.
+    enum Failure: Error {
+        case unreadable
+        case visionFailed
+        case noFace
+        case segmentation
+        case mattePixels
+        case skinEncoding
+        case personEncoding
+        case modelsMissing
+        case engine(String)
+
+        var message: String {
+            switch self {
+            case .unreadable: return "could not read the picture"
+            case .visionFailed: return "Vision could not analyse the picture"
+            case .noFace: return "no face found"
+            case .segmentation: return "person segmentation failed"
+            case .mattePixels: return "could not prepare the mattes"
+            case .skinEncoding: return "this iOS would not write the skin matte"
+            case .personEncoding: return "this iOS would not write the person matte"
+            case .modelsMissing: return "the Find Faces models are not in the app"
+            case .engine(let detail): return "MediaPipe failed: \(detail)"
+            }
+        }
+    }
+
+    /// `faces`: the photo's own face regions, if it has any (then no faces are detected).
+    static func detect(
+        _ data: Bytes,
+        irot: Int,
+        width: Int,
+        height: Int,
+        faces knownFaces: [Texture.Face]
+    ) -> Result<Found, Failure> {
+        guard [0, 90, 180, 270].contains(irot), width > 0, height > 0,
+              let upright = uprightImage(data) else { return .failure(.unreadable) }
+        #if canImport(MediaPipeTasksVision) && canImport(UIKit)
+        // The same method as the command line's --find-faces, when its models are bundled.
+        if MediaPipeFaces.available {
+            return MediaPipeFaces.detect(upright: upright, irot: irot, width: width, height: height,
+                                         known: knownFaces)
+        }
+        #endif
+        let handler = VNImageRequestHandler(cgImage: upright, options: [:])
+        var faces = knownFaces
+        if faces.isEmpty {
+            let request = VNDetectFaceRectanglesRequest()
+            request.revision = VNDetectFaceRectanglesRequestRevision3
+            guard (try? handler.perform([request])) != nil else { return .failure(.visionFailed) }
+            faces = (request.results ?? [])
+                .filter { $0.confidence >= 0.5 && min($0.boundingBox.width, $0.boundingBox.height) >= 0.03 }
+                .sorted { $0.boundingBox.width * $0.boundingBox.height > $1.boundingBox.width * $1.boundingBox.height }
+                .prefix(Texture.softSkinInstanceKeys.count)
+                .map { storedFace(box: $0.boundingBox, yaw: $0.yaw?.doubleValue, roll: $0.roll?.doubleValue, irot: irot) }
+        }
+        guard !faces.isEmpty else { return .failure(.noFace) }
+
+        let segmentation = VNGeneratePersonSegmentationRequest()
+        segmentation.qualityLevel = .accurate
+        segmentation.outputPixelFormat = kCVPixelFormatType_OneComponent8
+        guard (try? handler.perform([segmentation])) != nil,
+              let mask = segmentation.results?.first?.pixelBuffer else { return .failure(.segmentation) }
+
+        let (matteWidth, matteHeight) = matteSize(width: width, height: height)
+        let turned = irot % 180 != 0
+        let (uprightWidth, uprightHeight) = turned ? (matteHeight, matteWidth) : (matteWidth, matteHeight)
+        guard let uprightPerson = grayPixels(of: mask, width: uprightWidth, height: uprightHeight),
+              let uprightColour = pixels(of: upright, width: uprightWidth, height: uprightHeight, channels: 4)
+        else { return .failure(.mattePixels) }
+        let person = toStored(uprightPerson, channels: 1, uprightWidth: uprightWidth,
+                              uprightHeight: uprightHeight, irot: irot)
+        let colour = toStored(uprightColour, channels: 4, uprightWidth: uprightWidth,
+                              uprightHeight: uprightHeight, irot: irot)
+        let skin = skinMatte(colour: colour, person: person, width: matteWidth, height: matteHeight, faces: faces)
+        guard let skinSource = encodeMatte(skin, width: matteWidth, height: matteHeight) else {
+            return .failure(.skinEncoding)
+        }
+        guard let personSource = encodeMatte(person, width: matteWidth, height: matteHeight) else {
+            return .failure(.personEncoding)
+        }
+        return .success(Found(faces: faces, skin: skinSource, person: personSource))
+    }
+
+    // MARK: Geometry (stored orientation is the photo's pixels before irot)
+
+    /// A matte at the photo's aspect with the long edge native mattes have; even sides.
+    static func matteSize(width: Int, height: Int) -> (Int, Int) {
+        let long = matteLongEdge
+        let short = max(2, Int((Double(long) * Double(min(width, height)) / Double(max(width, height)) / 2).rounded()) * 2)
+        return width >= height ? (long, short) : (short, long)
+    }
+
+    /// An upright (displayed) normalized point, top-left origin, in stored orientation. irot
+    /// turns the stored pixels anticlockwise into the displayed picture.
+    static func storedPoint(_ x: Double, _ y: Double, irot: Int) -> (Double, Double) {
+        switch irot {
+        case 90: return (1 - y, x)
+        case 180: return (1 - x, 1 - y)
+        case 270: return (y, 1 - x)
+        default: return (x, y)
+        }
+    }
+
+    /// A Vision face (normalized, bottom-left origin, upright) as the photo's MWG face region
+    /// would give it: centre and size in stored orientation, angles in degrees as Apple's
+    /// AngleInfoYaw / AngleInfoRoll, whose roll includes the photo's rotation.
+    static func storedFace(box: CGRect, yaw: Double?, roll: Double?, irot: Int) -> Texture.Face {
+        let (x, y) = storedPoint(Double(box.midX), 1 - Double(box.midY), irot: irot)
+        let turned = irot % 180 != 0
+        let w = Double(turned ? box.height : box.width)
+        let h = Double(turned ? box.width : box.height)
+        let degrees = 180 / Double.pi
+        return Texture.Face(
+            x: x, y: y, w: w, h: h,
+            yaw: (yaw ?? 0) * degrees,
+            roll: Double(irot) - (roll ?? 0) * degrees
+        )
+    }
+
+    /// Upright pixels turned back into stored orientation.
+    static func toStored(
+        _ pixels: [UInt8],
+        channels: Int,
+        uprightWidth: Int,
+        uprightHeight: Int,
+        irot: Int
+    ) -> [UInt8] {
+        guard irot != 0 else { return pixels }
+        let turned = irot % 180 != 0
+        let width = turned ? uprightHeight : uprightWidth
+        let height = turned ? uprightWidth : uprightHeight
+        var out = [UInt8](repeating: 0, count: pixels.count)
+        for y in 0..<height {
+            for x in 0..<width {
+                let (dx, dy): (Int, Int)
+                switch irot {
+                case 90: (dx, dy) = (y, width - 1 - x)
+                case 180: (dx, dy) = (width - 1 - x, height - 1 - y)
+                default: (dx, dy) = (height - 1 - y, x)
+                }
+                let from = (dy * uprightWidth + dx) * channels
+                let to = (y * width + x) * channels
+                for channel in 0..<channels { out[to + channel] = pixels[from + channel] }
+            }
+        }
+        return out
+    }
+
+    // MARK: Skin
+
+    /// Skin inside the person matte: how close each pixel's chroma is to the faces' own skin
+    /// colour, sampled from the middle of each face.
+    static func skinMatte(colour: [UInt8], person: [UInt8], width: Int, height: Int, faces: [Texture.Face]) -> [UInt8] {
+        func chroma(_ index: Int) -> (luma: Double, cb: Double, cr: Double) {
+            let r = Double(colour[index * 4]), g = Double(colour[index * 4 + 1]), b = Double(colour[index * 4 + 2])
+            return (0.299 * r + 0.587 * g + 0.114 * b,
+                    128 - 0.168736 * r - 0.331264 * g + 0.5 * b,
+                    128 + 0.5 * r - 0.418688 * g - 0.081312 * b)
+        }
+        struct Model { let cb: Double; let cr: Double; let sb: Double; let sr: Double }
+        var models: [Model] = []
+        for face in faces {
+            // The middle of the box (nose and cheeks) in any orientation.
+            let x0 = max(0, Int((face.x - face.w * 0.18) * Double(width)))
+            let x1 = min(width, Int((face.x + face.w * 0.18) * Double(width)))
+            let y0 = max(0, Int((face.y - face.h * 0.18) * Double(height)))
+            let y1 = min(height, Int((face.y + face.h * 0.18) * Double(height)))
+            var n = 0.0, sb = 0.0, sr = 0.0, qb = 0.0, qr = 0.0
+            for y in y0..<max(y0, y1) {
+                for x in x0..<max(x0, x1) {
+                    let index = y * width + x
+                    let c = chroma(index)
+                    guard c.luma > 30, c.luma < 245 else { continue }
+                    n += 1; sb += c.cb; sr += c.cr; qb += c.cb * c.cb; qr += c.cr * c.cr
+                }
+            }
+            guard n >= 16 else { continue }
+            let mb = sb / n, mr = sr / n
+            models.append(Model(
+                cb: mb, cr: mr,
+                sb: max(4, (max(0, qb / n - mb * mb)).squareRoot() * 1.5),
+                sr: max(4, (max(0, qr / n - mr * mr)).squareRoot() * 1.5)
+            ))
+        }
+        var skin = [UInt8](repeating: 0, count: width * height)
+        guard !models.isEmpty else { return skin }
+        for index in 0..<(width * height) where person[index] > 0 {
+            let c = chroma(index)
+            guard c.luma > 20 else { continue }
+            var best = 0.0
+            for model in models {
+                let db = (c.cb - model.cb) / model.sb, dr = (c.cr - model.cr) / model.sr
+                best = max(best, exp(-0.5 * (db * db + dr * dr)))
+            }
+            let likelihood = min(1, max(0, (best - 0.1) / 0.5))
+            skin[index] = UInt8((likelihood * Double(person[index])).rounded())
+        }
+        return blurred(skin, width: width, height: height)
+    }
+
+    /// A 3x3 box blur, which softens the per-pixel colour decision.
+    static func blurred(_ pixels: [UInt8], width: Int, height: Int) -> [UInt8] {
+        var out = pixels
+        for y in 0..<height {
+            for x in 0..<width {
+                var sum = 0, count = 0
+                for dy in -1...1 {
+                    let yy = y + dy
+                    guard yy >= 0, yy < height else { continue }
+                    for dx in -1...1 {
+                        let xx = x + dx
+                        guard xx >= 0, xx < width else { continue }
+                        sum += Int(pixels[yy * width + xx])
+                        count += 1
+                    }
+                }
+                out[y * width + x] = UInt8(sum / count)
+            }
+        }
+        return out
+    }
+
+    // MARK: Pixels
+
+    /// The photo upright (irot applied), downscaled for Vision.
+    static func uprightImage(_ data: Bytes) -> CGImage? {
+        guard let source = CGImageSourceCreateWithData(Data(data) as CFData, nil) else { return nil }
+        return CGImageSourceCreateThumbnailAtIndex(source, CGImageSourceGetPrimaryImageIndex(source), [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: analysisEdge,
+            kCGImageSourceShouldCacheImmediately: true
+        ] as CFDictionary)
+    }
+
+    /// `image` drawn at the given size, 8 bits per channel: grey (1) or RGBX (4).
+    static func pixels(of image: CGImage, width: Int, height: Int, channels: Int) -> [UInt8]? {
+        var buffer = [UInt8](repeating: 0, count: width * height * channels)
+        let drawn = buffer.withUnsafeMutableBytes { raw -> Bool in
+            let space = channels == 1 ? CGColorSpaceCreateDeviceGray() : CGColorSpace(name: CGColorSpace.sRGB)
+            guard let space, let context = CGContext(
+                data: raw.baseAddress, width: width, height: height, bitsPerComponent: 8,
+                bytesPerRow: width * channels, space: space,
+                bitmapInfo: channels == 1 ? CGImageAlphaInfo.none.rawValue : CGImageAlphaInfo.noneSkipLast.rawValue
+            ) else { return false }
+            context.interpolationQuality = .medium
+            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+            return true
+        }
+        return drawn ? buffer : nil
+    }
+
+    /// Vision's one-channel mask scaled to the given size.
+    static func grayPixels(of mask: CVPixelBuffer, width: Int, height: Int) -> [UInt8]? {
+        CVPixelBufferLockBaseAddress(mask, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(mask, .readOnly) }
+        guard CVPixelBufferGetPixelFormatType(mask) == kCVPixelFormatType_OneComponent8,
+              let base = CVPixelBufferGetBaseAddress(mask),
+              let context = CGContext(
+                data: base, width: CVPixelBufferGetWidth(mask), height: CVPixelBufferGetHeight(mask),
+                bitsPerComponent: 8, bytesPerRow: CVPixelBufferGetBytesPerRow(mask),
+                space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue
+              ),
+              let image = context.makeImage() else { return nil }
+        return pixels(of: image, width: width, height: height, channels: 1)
+    }
+
+    // MARK: Encoding
+
+    /// One matte as a single monochrome HEVC image, the way Apple stores its mattes: ImageIO
+    /// writes it as a skin matte next to a tiny primary, and its item is taken from there.
+    /// nil when this system writes it any other way (a grid, or no hvcC).
+    static func encodeMatte(_ pixels: [UInt8], width: Int, height: Int) -> Texture.MatteSource? {
+        guard let primary = grayImage([UInt8](repeating: 0, count: 64 * 48), width: 64, height: 48),
+              let skinURI = HEIF.matteURIs["semanticskinmatte"] else { return nil }
+        let output = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(
+            output, UTType.heic.identifier as CFString, 1, nil) else { return nil }
+        CGImageDestinationAddImage(destination, primary, nil)
+        let description: [CFString: Any] = [
+            kCGImagePropertyWidth: width,
+            kCGImagePropertyHeight: height,
+            kCGImagePropertyBytesPerRow: width,
+            kCGImagePropertyPixelFormat: kCVPixelFormatType_OneComponent8
+        ]
+        CGImageDestinationAddAuxiliaryDataInfo(destination, kCGImageAuxiliaryDataTypeSemanticSegmentationSkinMatte, [
+            kCGImageAuxiliaryDataInfoData: Data(pixels),
+            kCGImageAuxiliaryDataInfoDataDescription: description
+        ] as CFDictionary)
+        guard CGImageDestinationFinalize(destination) else { return nil }
+        let bytes = (output as Data).stylePortBytes
+        guard let meta = try? topBox(bytes, type: "meta"),
+              let infos = try? HEIF.parseItemInfo(bytes, meta: meta),
+              let properties = try? HEIF.parseProperties(bytes, meta: meta),
+              let locations = try? HEIF.parseLocations(bytes, meta: meta),
+              let item = infos.keys.sorted().first(where: { HEIF.auxiliaryURI(properties, itemID: $0) == skinURI }),
+              infos[item]?.type == "hvc1",
+              let ispe = try? HEIF.propertyBytes(bytes, table: properties, itemID: item, type: "ispe"),
+              ispe.count >= 20, (try? readUInt(ispe, 12, 4)) == width, (try? readUInt(ispe, 16, 4)) == height,
+              let hvcC = try? HEIF.propertyBytes(bytes, table: properties, itemID: item, type: "hvcC"),
+              let payload = try? HEIF.extractItem(bytes, locations: locations, itemID: item) else { return nil }
+        let pixi = (try? HEIF.propertyBytes(bytes, table: properties, itemID: item, type: "pixi")) ?? AppleBytes.mattePixi
+        return Texture.MatteSource(payload: payload, ispe: ispe, pixi: pixi, hvcC: hvcC)
+    }
+
+    static func grayImage(_ pixels: [UInt8], width: Int, height: Int) -> CGImage? {
+        guard let provider = CGDataProvider(data: Data(pixels) as CFData) else { return nil }
+        return CGImage(
+            width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 8, bytesPerRow: width,
+            space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue),
+            provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent
+        )
+    }
+}
+#endif
+
+FILE_END: Vendor/StylePortCore/Sources/StylePortCore/PeopleDetection.swift
+
