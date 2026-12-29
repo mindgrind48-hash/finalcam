@@ -1,0 +1,838 @@
+FILE_START: Sources/FinalCamApp/Processing/SubjectSegmentationEngine.swift
+========================================================================
+import CoreGraphics
+import CoreVideo
+import FinalCamCore
+import Foundation
+import ImageIO
+import Vision
+
+/// Builds reliable person, skin, hair, teeth, and glasses masks by prioritizing Apple's
+/// captured semantic mattes and falling back to Vision (always explicitly flagging estimated masks).
+public final class SubjectSegmentationEngine: Sendable {
+    public struct SegmentationResult: Sendable {
+        public let width: Int
+        public let height: Int
+        public let personMask: [Float]
+        public let skinMask: [Float]
+        public let hairMask: [Float]?
+        public let teethMask: [Float]?
+        public let glassesMask: [Float]?
+        public let isEstimated: Bool
+    }
+
+    public init() {}
+
+    /// Generates a person silhouette mask using Vision when no native `AVPortraitEffectsMatte` exists.
+    public func estimatePersonMask(from cgImage: CGImage, width: Int, height: Int) -> [Float]? {
+        let req = VNGeneratePersonSegmentationRequest()
+        req.qualityLevel = .accurate
+        req.outputPixelFormat = kCVPixelFormatType_OneComponent8
+        let handler = VNImageRequestHandler(cgImage: cgImage, orientation: .up, options: [:])
+        guard (try? handler.perform([req])) != nil,
+              let pb = req.results?.first?.pixelBuffer else {
+            return nil
+        }
+        return loadResizedGrayFloats(from: pb, width: width, height: height)
+    }
+
+    public func loadMattePNG(from url: URL, width: Int, height: Int) -> [Float]? {
+        guard FileManager.default.fileExists(atPath: url.path),
+              let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
+            return nil
+        }
+        return loadResizedGrayFloats(from: cg, width: width, height: height)
+    }
+
+    /// Combines captured sidecar mattes (if present) or Vision person segmentation + adaptive YCbCr skin model
+    /// + landmark exclusions for eyes, eyebrows, eyelashes, lips, teeth, hair, and glasses.
+    public func buildMasks(
+        for cgImage: CGImage,
+        assetLayout: AssetBundleLayout?,
+        faceAnalysis: FaceDetectionEngine.FaceAnalysis,
+        width: Int,
+        height: Int
+    ) -> SegmentationResult {
+        var isEstimated = false
+
+        let nativePortrait = assetLayout.flatMap { loadMattePNG(from: $0.portraitMatteURL, width: width, height: height) }
+        let nativeSkin = assetLayout.flatMap { loadMattePNG(from: $0.skinMatteURL, width: width, height: height) }
+        let nativeHair = assetLayout.flatMap { loadMattePNG(from: $0.hairMatteURL, width: width, height: height) }
+        let nativeTeeth = assetLayout.flatMap { loadMattePNG(from: $0.teethMatteURL, width: width, height: height) }
+        let nativeGlasses = assetLayout.flatMap { loadMattePNG(from: $0.glassesMatteURL, width: width, height: height) }
+
+        let personMask: [Float]
+        if let np = nativePortrait {
+            personMask = np
+        } else if let est = estimatePersonMask(from: cgImage, width: width, height: height) {
+            personMask = est
+            isEstimated = true
+        } else {
+            personMask = [Float](repeating: 0, count: width * height)
+            isEstimated = true
+        }
+
+        // Build unified exclusion mask (1 = keep crisp, never smooth!).
+        var exclusion = [Float](repeating: 0, count: width * height)
+        if let lmEx = faceAnalysis.landmarkExclusionMask, lmEx.count == width * height {
+            for i in 0..<(width * height) { exclusion[i] = max(exclusion[i], lmEx[i]) }
+        }
+        for protectMatte in [nativeHair, nativeTeeth, nativeGlasses] {
+            if let m = protectMatte, m.count == width * height {
+                for i in 0..<(width * height) { exclusion[i] = max(exclusion[i], m[i]) }
+            }
+        }
+
+        let skinMask: [Float]
+        if let ns = nativeSkin, ns.count == width * height {
+            var refined = [Float](repeating: 0, count: width * height)
+            for i in 0..<(width * height) {
+                refined[i] = ns[i] * (1.0 - exclusion[i])
+            }
+            skinMask = refined
+        } else if let rgb = extractRGBFloats(from: cgImage, width: width, height: height) {
+            skinMask = SkinTextureMath.estimateSkinMask(
+                image: LinearRGBImage(width: width, height: height, pixels: rgb),
+                faceBoxes: faceAnalysis.faceBoxes,
+                personMask: personMask,
+                exclusionMask: exclusion
+            )
+            isEstimated = true
+        } else {
+            skinMask = [Float](repeating: 0, count: width * height)
+            isEstimated = true
+        }
+
+        return SegmentationResult(
+            width: width,
+            height: height,
+            personMask: personMask,
+            skinMask: skinMask,
+            hairMask: nativeHair,
+            teethMask: nativeTeeth,
+            glassesMask: nativeGlasses,
+            isEstimated: isEstimated
+        )
+    }
+
+    private func loadResizedGrayFloats(from pb: CVPixelBuffer, width: Int, height: Int) -> [Float]? {
+        CVPixelBufferLockBaseAddress(pb, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(pb),
+              let ctx = CGContext(
+                data: base,
+                width: CVPixelBufferGetWidth(pb),
+                height: CVPixelBufferGetHeight(pb),
+                bitsPerComponent: 8,
+                bytesPerRow: CVPixelBufferGetBytesPerRow(pb),
+                space: CGColorSpaceCreateDeviceGray(),
+                bitmapInfo: CGImageAlphaInfo.none.rawValue
+              ),
+              let cg = ctx.makeImage() else {
+            return nil
+        }
+        return loadResizedGrayFloats(from: cg, width: width, height: height)
+    }
+
+    private func loadResizedGrayFloats(from cg: CGImage, width: Int, height: Int) -> [Float]? {
+        var bytes = [UInt8](repeating: 0, count: width * height)
+        let ok = bytes.withUnsafeMutableBytes { raw -> Bool in
+            guard let ctx = CGContext(
+                data: raw.baseAddress,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: width,
+                space: CGColorSpaceCreateDeviceGray(),
+                bitmapInfo: CGImageAlphaInfo.none.rawValue
+            ) else { return false }
+            ctx.interpolationQuality = .medium
+            ctx.draw(cg, in: CGRect(x: 0, y: 0, width: width, height: height))
+            return true
+        }
+        return ok ? bytes.map { Float($0) / 255.0 } : nil
+    }
+
+    private func extractRGBFloats(from cg: CGImage, width: Int, height: Int) -> [Float]? {
+        var bytes = [UInt8](repeating: 0, count: width * height * 4)
+        let ok = bytes.withUnsafeMutableBytes { raw -> Bool in
+            guard let space = CGColorSpace(name: CGColorSpace.displayP3),
+                  let ctx = CGContext(
+                    data: raw.baseAddress,
+                    width: width,
+                    height: height,
+                    bitsPerComponent: 8,
+                    bytesPerRow: width * 4,
+                    space: space,
+                    bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+                  ) else { return false }
+            ctx.interpolationQuality = .medium
+            ctx.draw(cg, in: CGRect(x: 0, y: 0, width: width, height: height))
+            return true
+        }
+        guard ok else { return nil }
+        var rgb = [Float](repeating: 0, count: width * height * 3)
+        for i in 0..<(width * height) {
+            let s = i * 4
+            let d = i * 3
+            rgb[d] = Float(bytes[s]) / 255.0
+            rgb[d + 1] = Float(bytes[s + 1]) / 255.0
+            rgb[d + 2] = Float(bytes[s + 2]) / 255.0
+        }
+        return rgb
+    }
+}
+
+FILE_END: Sources/FinalCamApp/Processing/SubjectSegmentationEngine.swift
+
+FILE_START: Sources/FinalCamApp/Processing/ToneMappingEngine.swift
+========================================================================
+import Foundation
+import Metal
+
+/// GPU wrapper for `ToneMapping.metal` (`applyMertensLocalFusion` + `applyBalancedToneMap`).
+public final class ToneMappingEngine: Sendable {
+    private struct Params {
+        var exposureEV: Float
+        var highlightWhitePoint: Float
+        var highlightRecovery: Float
+        var shadowLift: Float
+        var contrast: Float
+        var vibrance: Float
+        var faceLiftEV: Float
+        var hdrBalance: Float
+        var hasFaceMask: UInt32
+    }
+
+    public init() {}
+
+    public func applyMertensLocalFusion(input: MTLTexture, strength: Double) -> MTLTexture? {
+        guard strength > 0.001,
+              let metal = MetalContext.shared,
+              let pipeline = try? metal.pipeline(named: "applyMertensLocalFusion"),
+              let outTex = metal.makeTexture(width: input.width, height: input.height, pixelFormat: .rgba32Float),
+              let cmd = metal.commandQueue.makeCommandBuffer(),
+              let enc = cmd.makeComputeCommandEncoder() else {
+            return nil
+        }
+
+        var amt = Float(min(max(strength, 0.0), 1.0))
+        enc.setComputePipelineState(pipeline)
+        enc.setTexture(input, index: 0)
+        enc.setTexture(outTex, index: 1)
+        enc.setBytes(&amt, length: MemoryLayout<Float>.stride, index: 0)
+        metal.dispatch(enc, pipeline: pipeline, width: input.width, height: input.height)
+        enc.endEncoding()
+        cmd.commit()
+        cmd.waitUntilCompleted()
+        return outTex
+    }
+
+    public func applyToneMap(
+        input: MTLTexture,
+        faceMask: MTLTexture?,
+        exposureEV: Double,
+        highlightRecovery: Double,
+        shadowLift: Double,
+        hdrBalance: Double,
+        contrast: Double,
+        vibrance: Double,
+        faceLiftEV: Double = 0.0,
+        whitePoint: Double = 4.5
+    ) -> MTLTexture? {
+        guard let metal = MetalContext.shared,
+              let pipeline = try? metal.pipeline(named: "applyBalancedToneMap"),
+              let outTex = metal.makeTexture(width: input.width, height: input.height, pixelFormat: .rgba32Float),
+              let cmd = metal.commandQueue.makeCommandBuffer(),
+              let enc = cmd.makeComputeCommandEncoder() else {
+            return nil
+        }
+
+        let maskTex = faceMask ?? metal.makeConstantMaskTexture(value: 0, width: 1, height: 1)
+        guard let safeMask = maskTex else { return nil }
+
+        var params = Params(
+            exposureEV: Float(exposureEV),
+            highlightWhitePoint: Float(whitePoint),
+            highlightRecovery: Float(highlightRecovery),
+            shadowLift: Float(shadowLift),
+            contrast: Float(contrast),
+            vibrance: Float(vibrance),
+            faceLiftEV: Float(faceLiftEV),
+            hdrBalance: Float(hdrBalance),
+            hasFaceMask: faceMask != nil ? 1 : 0
+        )
+
+        enc.setComputePipelineState(pipeline)
+        enc.setTexture(input, index: 0)
+        enc.setTexture(safeMask, index: 1)
+        enc.setTexture(outTex, index: 2)
+        enc.setBytes(&params, length: MemoryLayout<Params>.stride, index: 0)
+        metal.dispatch(enc, pipeline: pipeline, width: input.width, height: input.height)
+        enc.endEncoding()
+        cmd.commit()
+        cmd.waitUntilCompleted()
+        return outTex
+    }
+}
+
+FILE_END: Sources/FinalCamApp/Processing/ToneMappingEngine.swift
+
+FILE_START: Sources/FinalCamApp/Resources/Assets.xcassets/AccentColor.colorset/Contents.json
+========================================================================
+{
+  "colors" : [
+    {
+      "color" : {
+        "color-space" : "srgb",
+        "components" : {
+          "alpha" : "1.000",
+          "blue" : "0.200",
+          "green" : "0.800",
+          "red" : "0.980"
+        }
+      },
+      "idiom" : "universal"
+    }
+  ],
+  "info" : {
+    "author" : "xcode",
+    "version" : 1
+  }
+}
+
+FILE_END: Sources/FinalCamApp/Resources/Assets.xcassets/AccentColor.colorset/Contents.json
+
+FILE_START: Sources/FinalCamApp/Resources/Assets.xcassets/AppIcon.appiconset/Contents.json
+========================================================================
+{
+  "images" : [
+    {
+      "filename" : "AppIcon.png",
+      "idiom" : "universal",
+      "platform" : "ios",
+      "size" : "1024x1024"
+    }
+  ],
+  "info" : {
+    "author" : "xcode",
+    "version" : 1
+  }
+}
+
+FILE_END: Sources/FinalCamApp/Resources/Assets.xcassets/AppIcon.appiconset/Contents.json
+
+FILE_START: Sources/FinalCamApp/Resources/Assets.xcassets/Contents.json
+========================================================================
+{
+  "info" : {
+    "author" : "xcode",
+    "version" : 1
+  }
+}
+
+FILE_END: Sources/FinalCamApp/Resources/Assets.xcassets/Contents.json
+
+FILE_START: Sources/FinalCamApp/Shaders/Demosaic.metal
+========================================================================
+#include <metal_stdlib>
+using namespace metal;
+
+struct DemosaicParams {
+    uint width;
+    uint height;
+    uint pattern; // 0=RGGB, 1=BGGR, 2=GRBG, 3=GBRG
+    float wbR;
+    float wbG;
+    float wbB;
+};
+
+static inline uint bayerChannel(uint x, uint y, uint pattern) {
+    bool evenX = (x & 1u) == 0u;
+    bool evenY = (y & 1u) == 0u;
+    if (pattern == 0u) { // RGGB
+        return evenY ? (evenX ? 0u : 1u) : (evenX ? 1u : 2u);
+    } else if (pattern == 1u) { // BGGR
+        return evenY ? (evenX ? 2u : 1u) : (evenX ? 1u : 0u);
+    } else if (pattern == 2u) { // GRBG
+        return evenY ? (evenX ? 1u : 0u) : (evenX ? 2u : 1u);
+    } else { // GBRG
+        return evenY ? (evenX ? 1u : 2u) : (evenX ? 0u : 1u);
+    }
+}
+
+static inline float readClamped(texture2d<float, access::read> tex, int x, int y, uint w, uint h) {
+    uint cx = uint(clamp(x, 0, int(w) - 1));
+    uint cy = uint(clamp(y, 0, int(h) - 1));
+    return tex.read(uint2(cx, cy)).r;
+}
+
+/// Pass 1: Gradient-directed green plane reconstruction (RCD-inspired).
+kernel void demosaicGreenPass(
+    texture2d<float, access::read> bayer [[texture(0)]],
+    texture2d<float, access::write> greenOut [[texture(1)]],
+    constant DemosaicParams &params [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= params.width || gid.y >= params.height) {
+        return;
+    }
+    int x = int(gid.x);
+    int y = int(gid.y);
+    uint ch = bayerChannel(gid.x, gid.y, params.pattern);
+    if (ch == 1u) {
+        greenOut.write(float4(bayer.read(gid).r, 0.0f, 0.0f, 1.0f), gid);
+        return;
+    }
+
+    float c = readClamped(bayer, x, y, params.width, params.height);
+    float gL = readClamped(bayer, x - 1, y, params.width, params.height);
+    float gR = readClamped(bayer, x + 1, y, params.width, params.height);
+    float gU = readClamped(bayer, x, y - 1, params.width, params.height);
+    float gD = readClamped(bayer, x, y + 1, params.width, params.height);
+    float cL2 = readClamped(bayer, x - 2, y, params.width, params.height);
+    float cR2 = readClamped(bayer, x + 2, y, params.width, params.height);
+    float cU2 = readClamped(bayer, x, y - 2, params.width, params.height);
+    float cD2 = readClamped(bayer, x, y + 2, params.width, params.height);
+
+    float lapH = 2.0f * c - cL2 - cR2;
+    float lapV = 2.0f * c - cU2 - cD2;
+    float gradH = abs(gL - gR) + abs(lapH);
+    float gradV = abs(gU - gD) + abs(lapV);
+
+    float eps = 1e-5f;
+    float wH = 1.0f / (gradH * gradH + eps);
+    float wV = 1.0f / (gradV * gradV + eps);
+    float gEstH = 0.5f * (gL + gR) + 0.25f * lapH;
+    float gEstV = 0.5f * (gU + gD) + 0.25f * lapV;
+
+    float g = clamp((wH * gEstH + wV * gEstV) / (wH + wV), 0.0f, 1.0f);
+    greenOut.write(float4(g, 0.0f, 0.0f, 1.0f), gid);
+}
+
+/// Pass 2: Color-difference (R-G, B-G) interpolation preventing zippering & color fringing.
+kernel void demosaicColorPass(
+    texture2d<float, access::read> bayer [[texture(0)]],
+    texture2d<float, access::read> greenTex [[texture(1)]],
+    texture2d<float, access::write> rgbOut [[texture(2)]],
+    constant DemosaicParams &params [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= params.width || gid.y >= params.height) {
+        return;
+    }
+    int x = int(gid.x);
+    int y = int(gid.y);
+    uint ch = bayerChannel(gid.x, gid.y, params.pattern);
+    float g = greenTex.read(gid).r;
+    float r = g;
+    float b = g;
+
+    if (ch == 0u) { // Red site
+        r = bayer.read(gid).r;
+        float bd = 0.25f * (
+            (readClamped(bayer, x - 1, y - 1, params.width, params.height) - readClamped(greenTex, x - 1, y - 1, params.width, params.height)) +
+            (readClamped(bayer, x + 1, y - 1, params.width, params.height) - readClamped(greenTex, x + 1, y - 1, params.width, params.height)) +
+            (readClamped(bayer, x - 1, y + 1, params.width, params.height) - readClamped(greenTex, x - 1, y + 1, params.width, params.height)) +
+            (readClamped(bayer, x + 1, y + 1, params.width, params.height) - readClamped(greenTex, x + 1, y + 1, params.width, params.height))
+        );
+        b = g + bd;
+    } else if (ch == 2u) { // Blue site
+        b = bayer.read(gid).r;
+        float rd = 0.25f * (
+            (readClamped(bayer, x - 1, y - 1, params.width, params.height) - readClamped(greenTex, x - 1, y - 1, params.width, params.height)) +
+            (readClamped(bayer, x + 1, y - 1, params.width, params.height) - readClamped(greenTex, x + 1, y - 1, params.width, params.height)) +
+            (readClamped(bayer, x - 1, y + 1, params.width, params.height) - readClamped(greenTex, x - 1, y + 1, params.width, params.height)) +
+            (readClamped(bayer, x + 1, y + 1, params.width, params.height) - readClamped(greenTex, x + 1, y + 1, params.width, params.height))
+        );
+        r = g + rd;
+    } else { // Green site
+        uint leftCh = bayerChannel(uint(max(0, x - 1)), gid.y, params.pattern);
+        uint rightCh = bayerChannel(uint(min(int(params.width) - 1, x + 1)), gid.y, params.pattern);
+        bool hIsRed = (leftCh == 0u || rightCh == 0u);
+        float hd = 0.5f * (
+            (readClamped(bayer, x - 1, y, params.width, params.height) - readClamped(greenTex, x - 1, y, params.width, params.height)) +
+            (readClamped(bayer, x + 1, y, params.width, params.height) - readClamped(greenTex, x + 1, y, params.width, params.height))
+        );
+        float vd = 0.5f * (
+            (readClamped(bayer, x, y - 1, params.width, params.height) - readClamped(greenTex, x, y - 1, params.width, params.height)) +
+            (readClamped(bayer, x, y + 1, params.width, params.height) - readClamped(greenTex, x, y + 1, params.width, params.height))
+        );
+        if (hIsRed) {
+            r = g + hd;
+            b = g + vd;
+        } else {
+            b = g + hd;
+            r = g + vd;
+        }
+    }
+
+    r = clamp(r * params.wbR, 0.0f, 4.0f);
+    g = clamp(g * params.wbG, 0.0f, 4.0f);
+    b = clamp(b * params.wbB, 0.0f, 4.0f);
+    rgbOut.write(float4(r, g, b, 1.0f), gid);
+}
+
+FILE_END: Sources/FinalCamApp/Shaders/Demosaic.metal
+
+FILE_START: Sources/FinalCamApp/Shaders/HDRPlus.metal
+========================================================================
+#include <metal_stdlib>
+using namespace metal;
+
+struct BayerNormParams {
+    float blackLevel;
+    float invRange;
+    uint width;
+    uint height;
+};
+
+struct TemporalMergeParams {
+    float shotAlpha;
+    float readBeta;
+    float shrinkageC;
+    float blendWeight;
+    uint width;
+    uint height;
+    uint tileStride;
+    uint tilesX;
+    uint tilesY;
+};
+
+kernel void normalizeBayer(
+    texture2d<float, access::read> rawInput [[texture(0)]],
+    texture2d<float, access::write> normOutput [[texture(1)]],
+    constant BayerNormParams &params [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= params.width || gid.y >= params.height) {
+        return;
+    }
+    float v = rawInput.read(gid).r;
+    float normalized = clamp((v - params.blackLevel) * params.invRange, 0.0f, 1.0f);
+    normOutput.write(float4(normalized, 0.0f, 0.0f, 1.0f), gid);
+}
+
+kernel void buildBayerProxy(
+    texture2d<float, access::read> bayer [[texture(0)]],
+    texture2d<float, access::write> proxy [[texture(1)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint pw = proxy.get_width();
+    uint ph = proxy.get_height();
+    if (gid.x >= pw || gid.y >= ph) {
+        return;
+    }
+    uint bx = gid.x * 2u;
+    uint by = gid.y * 2u;
+    float s00 = bayer.read(uint2(bx, by)).r;
+    float s10 = bayer.read(uint2(min(bx + 1u, bayer.get_width() - 1u), by)).r;
+    float s01 = bayer.read(uint2(bx, min(by + 1u, bayer.get_height() - 1u))).r;
+    float s11 = bayer.read(uint2(min(bx + 1u, bayer.get_width() - 1u), min(by + 1u, bayer.get_height() - 1u))).r;
+    float avg = 0.25f * (s00 + s10 + s01 + s11);
+    proxy.write(float4(avg, 0.0f, 0.0f, 1.0f), gid);
+}
+
+/// Per-tile aligned noise-aware Wiener shrinkage accumulator for HDR+ and Night Sight Bayer bursts.
+/// Reads per-tile `(dx, dy)` displacements from `tileShifts` (RG32Float) and enforces even-parity
+/// Bayer CFA phase preservation when sampling alternate frames so color channels never cross-swap.
+kernel void wienerTemporalAccumulate(
+    texture2d<float, access::read> refTex [[texture(0)]],
+    texture2d<float, access::read> altTex [[texture(1)]],
+    texture2d<float, access::read> prevAccum [[texture(2)]],
+    texture2d<float, access::write> nextAccum [[texture(3)]],
+    texture2d<float, access::read> prevWeight [[texture(4)]],
+    texture2d<float, access::write> nextWeight [[texture(5)]],
+    texture2d<float, access::read> tileShifts [[texture(6)]],
+    constant TemporalMergeParams &params [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= params.width || gid.y >= params.height) {
+        return;
+    }
+
+    uint safeStride = max(1u, params.tileStride);
+    uint tx = params.tilesX > 0u ? min(params.tilesX - 1u, gid.x / safeStride) : 0u;
+    uint ty = params.tilesY > 0u ? min(params.tilesY - 1u, gid.y / safeStride) : 0u;
+    float2 shift = tileShifts.read(uint2(tx, ty)).rg;
+
+    // Snap Bayer offset to an even integer so R aligns with R, G with G, B with B.
+    int dx = int(rint(shift.x * 0.5f)) * 2;
+    int dy = int(rint(shift.y * 0.5f)) * 2;
+
+    int altX = clamp(int(gid.x) + dx, 0, int(params.width) - 1);
+    int altY = clamp(int(gid.y) + dy, 0, int(params.height) - 1);
+    // Preserve exact CFA phase parity even when border clamping hits 0 or width/height - 1.
+    if (((altX ^ int(gid.x)) & 1) != 0 && params.width > 1u) {
+        altX += (altX == 0) ? 1 : -1;
+    }
+    if (((altY ^ int(gid.y)) & 1) != 0 && params.height > 1u) {
+        altY += (altY == 0) ? 1 : -1;
+    }
+
+    float refCenter = refTex.read(gid).r;
+    float altCenter = altTex.read(uint2(uint(altX), uint(altY))).r;
+
+    // Evaluate same-phase 3x3 patch difference (stride 2) against noise model to suppress ghosts.
+    float diffSqSum = 0.0f;
+    float meanSum = 0.0f;
+    for (int py = -2; py <= 2; py += 2) {
+        for (int px = -2; px <= 2; px += 2) {
+            uint rx = uint(clamp(int(gid.x) + px, 0, int(params.width) - 1));
+            uint ry = uint(clamp(int(gid.y) + py, 0, int(params.height) - 1));
+            uint ax = uint(clamp(altX + px, 0, int(params.width) - 1));
+            uint ay = uint(clamp(altY + py, 0, int(params.height) - 1));
+            float rv = refTex.read(uint2(rx, ry)).r;
+            float av = altTex.read(uint2(ax, ay)).r;
+            float d = av - rv;
+            diffSqSum += d * d;
+            meanSum += rv;
+        }
+    }
+
+    float meanPatch = meanSum / 9.0f;
+    float meanDiffSq = diffSqSum / 9.0f;
+    float sigma2 = max(1e-7f, params.shotAlpha * max(0.0f, meanPatch) + params.readBeta);
+    float ghostA = meanDiffSq / (meanDiffSq + params.shrinkageC * sigma2);
+    float keepW = (1.0f - ghostA) * params.blendWeight;
+
+    float mergedVal = prevAccum.read(gid).r + altCenter * keepW;
+    float totalW = prevWeight.read(gid).r + keepW;
+
+    if (totalW < 1e-5f) {
+        mergedVal = refCenter;
+        totalW = 1.0f;
+    }
+
+    nextAccum.write(float4(mergedVal, 0.0f, 0.0f, 1.0f), gid);
+    nextWeight.write(float4(totalW, 0.0f, 0.0f, 1.0f), gid);
+}
+
+kernel void wienerNormalizeOutput(
+    texture2d<float, access::read> accum [[texture(0)]],
+    texture2d<float, access::read> weights [[texture(1)]],
+    texture2d<float, access::write> output [[texture(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= output.get_width() || gid.y >= output.get_height()) {
+        return;
+    }
+    float w = max(1e-5f, weights.read(gid).r);
+    float val = clamp(accum.read(gid).r / w, 0.0f, 1.0f);
+    output.write(float4(val, 0.0f, 0.0f, 1.0f), gid);
+}
+
+FILE_END: Sources/FinalCamApp/Shaders/HDRPlus.metal
+
+FILE_START: Sources/FinalCamApp/Shaders/OpticalBokeh.metal
+========================================================================
+#include <metal_stdlib>
+using namespace metal;
+
+struct DepthRefineParams {
+    int radius;
+    float rangeSigma;
+};
+
+struct OpticalBokehParams {
+    float focusDepth;
+    float focalLengthMM;
+    float simulatedApertureFStop;
+    float bokehIntensity;
+    float foregroundBlur;
+    float blurFalloff;
+    float depthStrength;
+    float subjectEdgeRefinement;
+    uint profile; // 0=neutralRound, 1=creamyClassic, 2=swirlyVintage, 3=hexSpatial, 4=cineTriangle
+    float maxRadiusPX;
+    float scaleFactor;
+};
+
+static inline float rgbLuma(float3 c) {
+    return dot(c, float3(0.2126f, 0.7152f, 0.0722f));
+}
+
+/// Interleaved Gradient Noise (Jimenez 2014) for ring-free per-pixel spiral rotation jitter.
+static inline float interleavedGradientNoise(uint2 p) {
+    float f = 0.06711056f * float(p.x) + 0.00583715f * float(p.y);
+    return fract(52.9829189f * fract(f));
+}
+
+static inline float polygonRadius(float2 p, float sides, float rounding) {
+    float angle = atan2(p.y, p.x) + 1.5707963f;
+    float sector = 6.2831853f / sides;
+    float a = angle - sector * floor(angle / sector) - sector * 0.5f;
+    float polyR = length(p) * cos(a) / cos(sector * 0.5f);
+    return mix(polyR, length(p), rounding);
+}
+
+static inline float computeCoC(float z, constant OpticalBokehParams &p) {
+    float depth = max(0.15f, z);
+    float focus = max(0.20f, p.focusDepth);
+    float f = max(0.004f, p.focalLengthMM * 0.001f);
+    float N = max(1.0f, p.simulatedApertureFStop);
+    float denom = max(0.02f, N * max(0.05f, focus - f));
+    float optical = (f * f / denom) * fabs(depth - focus) / depth;
+    float radius = optical * 145000.0f * max(0.35f, p.scaleFactor) * p.depthStrength * p.bokehIntensity;
+    radius = pow(max(0.0f, radius), clamp(p.blurFalloff, 0.2f, 2.0f));
+    if (depth < focus) {
+        radius *= p.foregroundBlur;
+    }
+    return clamp(radius, 0.0f, p.maxRadiusPX);
+}
+
+kernel void jointBilateralDepthRefine(
+    texture2d<float, access::read> rawDepth [[texture(0)]],
+    texture2d<float, access::read> guideRGB [[texture(1)]],
+    texture2d<float, access::write> refinedDepth [[texture(2)]],
+    constant DepthRefineParams &params [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint w = refinedDepth.get_width();
+    uint h = refinedDepth.get_height();
+    if (gid.x >= w || gid.y >= h) {
+        return;
+    }
+
+    int r = clamp(params.radius, 1, 4);
+    float cLuma = rgbLuma(guideRGB.read(gid).rgb);
+    float twoSpace = max(1.0f, 2.0f * float(r * r));
+    float twoRange = max(1e-5f, 2.0f * params.rangeSigma * params.rangeSigma);
+
+    float acc = 0.0f;
+    float wSum = 0.0f;
+    for (int dy = -r; dy <= r; ++dy) {
+        int ny = clamp(int(gid.y) + dy, 0, int(h) - 1);
+        for (int dx = -r; dx <= r; ++dx) {
+            int nx = clamp(int(gid.x) + dx, 0, int(w) - 1);
+            uint2 coord = uint2(uint(nx), uint(ny));
+            float dl = rgbLuma(guideRGB.read(coord).rgb) - cLuma;
+            float wt = exp(-float(dx * dx + dy * dy) / twoSpace - (dl * dl) / twoRange);
+            acc += rawDepth.read(coord).r * wt;
+            wSum += wt;
+        }
+    }
+    float dOut = wSum > 1e-6f ? (acc / wSum) : rawDepth.read(gid).r;
+    refinedDepth.write(float4(dOut, 0.0f, 0.0f, 1.0f), gid);
+}
+
+/// 64-tap Golden-Angle Vogel Spiral scatter-as-gather optical bokeh kernel.
+/// Eliminates grid/ring artifacts, preserves sharp hair/glasses via subjectMatte + CoC depth guard,
+/// renders 5 original lens optical PSF shapes, and boosts linear specular highlights into luminous orbs.
+kernel void applyOpticalBokeh(
+    texture2d<float, access::read> inputRGB [[texture(0)]],
+    texture2d<float, access::read> depthTex [[texture(1)]],
+    texture2d<float, access::read> subjectMatte [[texture(2)]],
+    texture2d<float, access::write> outputRGB [[texture(3)]],
+    constant OpticalBokehParams &params [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint w = outputRGB.get_width();
+    uint h = outputRGB.get_height();
+    if (gid.x >= w || gid.y >= h) {
+        return;
+    }
+
+    float4 orig = inputRGB.read(gid);
+    float centerDepth = depthTex.read(gid).r;
+    float centerCoC = computeCoC(centerDepth, params);
+    float subjProtect = clamp(subjectMatte.read(gid).r, 0.0f, 1.0f) * clamp(params.subjectEdgeRefinement, 0.0f, 1.0f);
+    float coc = centerCoC * (1.0f - subjProtect * 0.90f);
+
+    if (coc < 0.75f) {
+        outputRGB.write(orig, gid);
+        return;
+    }
+
+    float2 uv = float2(float(gid.x) / float(max(1u, w - 1u)), float(gid.y) / float(max(1u, h - 1u)));
+    float2 edgeVec = uv - float2(0.5f);
+    float radialDist = clamp(length(edgeVec) * 2.0f, 0.0f, 1.0f);
+    float swirlAngle = atan2(edgeVec.y, edgeVec.x) + 1.5707963f;
+    float ca = cos(-swirlAngle);
+    float sa = sin(-swirlAngle);
+
+    const int kTapCount = 96;
+    const float kGoldenAngle = 2.39996323f;
+    float baseAngle = interleavedGradientNoise(gid) * 6.2831853f;
+
+    float3 sumCol = orig.rgb * 0.12f;
+    float sumWeight = 0.12f;
+    // Slight peripheral optical vignetting on Swirly Vintage only (mimics mechanical lens barrel).
+    float barrelVig = (params.profile == 2u) ? (1.0f - radialDist * radialDist * 0.14f) : 1.0f;
+
+    for (int i = 0; i < kTapCount; ++i) {
+        float t = (float(i) + 0.5f) / float(kTapCount);
+        float rNorm = sqrt(t);
+        float theta = float(i) * kGoldenAngle + baseAngle;
+        float2 u = float2(cos(theta), sin(theta)) * rNorm;
+
+        // Evaluate original optical PSF aperture shape, smooth apodization & specular outer-ring bias.
+        float psf = 0.0f;
+        float dShape = 1.0f;
+        if (params.profile == 0u) { // Neutral Round (symmetrical flat-field clean discs)
+            dShape = length(u);
+            psf = dShape <= 1.0f ? (1.0f - smoothstep(0.84f, 1.0f, dShape)) : 0.0f;
+        } else if (params.profile == 1u) { // Creamy Classic (smooth Gaussian apodized transition)
+            dShape = length(u);
+            psf = dShape <= 1.0f ? exp(-1.95f * dShape * dShape) * (1.0f - smoothstep(0.82f, 1.0f, dShape)) : 0.0f;
+        } else if (params.profile == 2u) { // Swirly Vintage (strong tangential cat-eye + barrel swirl)
+            float2 ru = float2(u.x * ca - u.y * sa, u.x * sa + u.y * ca);
+            float squeeze = 1.0f + radialDist * 1.35f;
+            dShape = length(float2(ru.x * squeeze, ru.y));
+            if (dShape <= 1.0f) {
+                float edgeRim = 1.0f + 0.35f * smoothstep(0.58f, 0.88f, dShape) * (1.0f - smoothstep(0.88f, 1.0f, dShape));
+                psf = (1.0f - smoothstep(0.80f, 1.0f, dShape)) * edgeRim;
+            }
+        } else if (params.profile == 3u) { // Hex Spatial (6-blade structured iris with crisp rim)
+            dShape = polygonRadius(u, 6.0f, 0.06f);
+            if (dShape <= 1.0f) {
+                float edgeRim = 1.0f + 0.28f * smoothstep(0.62f, 0.88f, dShape) * (1.0f - smoothstep(0.88f, 1.0f, dShape));
+                psf = (1.0f - smoothstep(0.82f, 1.0f, dShape)) * edgeRim;
+            }
+        } else { // Cine Triangle (3-blade rounded cinema iris with pronounced bubble edge)
+            dShape = polygonRadius(u, 3.0f, 0.22f);
+            if (dShape <= 1.0f) {
+                float edgeRim = 1.0f + 0.42f * smoothstep(0.60f, 0.86f, dShape) * (1.0f - smoothstep(0.86f, 1.0f, dShape));
+                psf = (1.0f - smoothstep(0.78f, 1.0f, dShape)) * edgeRim;
+            }
+        }
+
+        if (psf <= 0.001f) {
+            continue;
+        }
+
+        int sx = clamp(int(rint(float(gid.x) + u.x * coc)), 0, int(w) - 1);
+        int sy = clamp(int(rint(float(gid.y) + u.y * coc)), 0, int(h) - 1);
+        uint2 sc = uint2(uint(sx), uint(sy));
+        float sDepth = depthTex.read(sc).r;
+        float sCoC = computeCoC(sDepth, params);
+
+        // CoC-based depth guard preventing sharp foreground subject color from bleeding onto blurry background.
+        float depthGate = 1.0f;
+        if (centerDepth > params.focusDepth && sDepth + 0.12f < centerDepth) {
+            depthGate = clamp(sCoC / max(1.0f, coc), 0.0f, 1.0f);
+        }
+
+        float3 sCol = inputRGB.read(sc).rgb;
+        float sLuma = rgbLuma(sCol);
+        float highlightBoost = 1.0f + pow(clamp(sLuma, 0.0f, 1.0f), 2.5f) * 3.4f;
+
+        // Subtle longitudinal chromatic bokeh edge fringe on bright highlights (vintage & cinema glass).
+        if ((params.profile == 2u || params.profile == 4u) && sLuma > 0.65f && dShape > 0.72f) {
+            float fringe = (params.profile == 4u ? 0.06f : 0.04f) * smoothstep(0.72f, 0.96f, dShape);
+            sCol.g *= (1.0f + fringe);
+            sCol.r *= (1.0f - fringe * 0.4f);
+        }
+
+        float wt = psf * depthGate * highlightBoost;
+        sumCol += sCol * wt;
+        sumWeight += wt;
+    }
+
+    float3 result = (sumWeight > 1e-5f ? (sumCol / sumWeight) : orig.rgb) * barrelVig;
+    outputRGB.write(float4(clamp(result, 0.0f, 1.0f), orig.a), gid);
+}
+
+FILE_END: Sources/FinalCamApp/Shaders/OpticalBokeh.metal
+
