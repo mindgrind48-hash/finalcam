@@ -1267,7 +1267,7 @@ extension CameraCaptureEngine: AVCaptureVideoDataOutputSampleBufferDelegate {
             segReq.qualityLevel = .fast
             segReq.outputPixelFormat = kCVPixelFormatType_OneComponent8
             let handler = VNImageRequestHandler(cvPixelBuffer: pb, orientation: .up, options: [:])
-            if (try? handler.perform([segReq])),
+            if (try? handler.perform([segReq])) != nil,
                let maskPB = segReq.results?.first?.pixelBuffer {
                 let radius = Double(fx.previewBlurIntensity) * 14.0
                 let blurred = ci.clampedToExtent()

@@ -265,15 +265,23 @@ public final class PhotoAssetManager: ObservableObject {
 
             let auxInspect = (try? Data(contentsOf: originalHEICURL))
                 .flatMap { MetadataPreservationManager.inspectAuxiliaryData(in: $0) }
-            // Strip spatial aux on merged HEIC if aspect ratio changed or frame dimensions differ.
-            let aspectChanged = manifest.targetPortraitAspectRatio != nil
+            // Strip spatial aux on merged HEIC if aspect ratio OR exact pixel dimensions changed
+            // (e.g., Jetsam RAM budgeter downscaled 24MP -> 3200px) so Apple Photos never mis-blurs faces!
+            let baseW = (auxInspect?.properties[kCGImagePropertyPixelWidth] as? Int) ?? merged.image.width
+            let baseH = (auxInspect?.properties[kCGImagePropertyPixelHeight] as? Int) ?? merged.image.height
+            let baseOri = (auxInspect?.properties[kCGImagePropertyOrientation] as? Int) ?? 1
+            let swapped = (baseOri >= 5 && baseOri <= 8)
+            let effW = swapped ? baseH : baseW
+            let effH = swapped ? baseW : baseH
+            let dimsChanged = (effW != merged.image.width || effH != merged.image.height)
+            let stripSpatial = (manifest.targetPortraitAspectRatio != nil) || dimsChanged
             guard let encoded = MetadataPreservationManager.encodeHEIC(
                 cgImage: merged.image,
                 quality: 0.95,
                 baseProperties: auxInspect?.properties,
                 auxiliaryItems: auxInspect?.auxiliaryItems ?? [],
                 preserveAuxIfAspectMatches: true,
-                stripSpatialAux: aspectChanged
+                stripSpatialAux: stripSpatial
             ) else {
                 Task { @MainActor [weak self] in
                     self?.mergingAssetIDs.remove(assetID)
