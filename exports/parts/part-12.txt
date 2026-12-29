@@ -1,0 +1,607 @@
+FILE_START: docs/IMPLEMENTATION_PLAN.md
+========================================================================
+# FinalCam — Implementation, Test & Release Plan
+
+## 1. Repository & Project Structure
+
+```
+finalcam/
+├── project.yml                         # XcodeGen 2.48.0 spec (Bundle ID: com.mindgrind.freshcam)
+├── Package.swift                       # Pure-Swift cross-platform FinalCamCore + FinalCamCoreTests (Linux/macOS swift test)
+├── LICENSE                             # FinalCam license
+├── THIRD_PARTY_NOTICES.md              # Explicit MITNC-1.0 attribution & Section 2 flow-down for StylePortCore
+├── README.md
+├── .github/workflows/ios-build.yml     # ubuntu-24.04-arm + iDroid Xcode 27.3 CI workflow
+├── docs/
+│   ├── RESEARCH.md
+│   ├── HARDWARE_CAPABILITY_MATRIX.md
+│   ├── SHALIELIE_INTEGRATION.md
+│   ├── COMPUTATIONAL_PHOTOGRAPHY_DESIGN.md
+│   ├── TECHNICAL_RISKS.md
+│   ├── IMPLEMENTATION_PLAN.md
+│   └── RELEASE_VALIDATION.md           # Created after CI run with exact evidence
+├── Vendor/
+│   └── StylePortCore/                  # Vendored Shalielie v0.7.5 pure-Swift core (no MediaPipe, exact MITNC-1.0 LICENSE)
+│       ├── LICENSE                     # Verbatim MITNC-1.0 license from nathanatgit/Shalielie
+│       ├── Sources/StylePortCore/
+│       └── Resources/Profiles/         # 45-15, 48-12, live-photo-video
+├── Sources/
+│   ├── FinalCamCore/                   # Pure-Swift computational photography & persistence domain models (100% testable on Linux!)
+│   │   ├── Models/
+│   │   │   ├── CameraModels.swift      # CaptureMode, LensChoice, ResolutionPreset, CapabilityMatrix, DepthSource
+│   │   │   ├── EditRecipe.swift        # Non-destructive per-photo recipe, history stack, OpticalBokehProfile
+│   │   │   ├── SettingsModels.swift    # Global defaults, session overrides, Auto vs Manual semantics
+│   │   │   └── DiagnosticModels.swift  # Structured diagnostic log events & privacy-safe JSON exporter
+│   │   ├── Computational/
+│   │   │   ├── SceneAnalyzer.swift     # Luma histograms, clipping risk, backlit portrait detection, exposure planner
+│   │   │   ├── MotionMeterMath.swift   # Block translational optical flow & adaptive Night Sight burst planner
+│   │   │   ├── FrameAlignmentMath.swift# Coarse-to-fine pyramid SAD/SSD + subpixel parabolic alignment
+│   │   │   ├── WienerMergeMath.swift   # Overlapping Hann-windowed 2D DFT Wiener temporal merge + ghost rejection
+│   │   │   ├── DemosaicMath.swift      # Bayer CFA black/white normalize & RCD-inspired edge-directed demosaic
+│   │   │   ├── ToneMappingMath.swift   # Filmic/AgX shoulder roll-off, face-aware exposure balance, night AWB
+│   │   │   ├── SkinTextureMath.swift   # Fast guided filter, 3-band frequency separation, adaptive YCbCr skin model
+│   │   │   └── OpticalBokehMath.swift  # Thin-lens CoC calculation, joint-bilateral depth refinement, 5 optical PSF kernels
+│   │   └── Storage/
+│   │       └── AssetBundleLayout.swift # Immutable original + sidecar + recipe serialization rules
+│   └── FinalCamApp/                    # Native iOS SwiftUI + AVFoundation + Metal + Vision + ARKit + PhotoKit + SwiftData app
+│       ├── App/
+│       │   ├── FinalCamApp.swift
+│       │   └── Info.plist
+│       ├── Camera/
+│       │   ├── CameraCapabilityDetector.swift
+│       │   ├── CameraCaptureEngine.swift
+│       │   ├── RawCaptureEngine.swift
+│       │   ├── BurstCaptureController.swift
+│       │   ├── MotionMeter.swift
+│       │   └── DepthCaptureEngine.swift
+│       ├── Processing/
+│       │   ├── MetalContext.swift
+│       │   ├── FrameAlignmentEngine.swift
+│       │   ├── HDRMergeEngine.swift
+│       │   ├── NightSightEngine.swift
+│       │   ├── ToneMappingEngine.swift
+│       │   ├── FaceDetectionEngine.swift
+│       │   ├── SubjectSegmentationEngine.swift
+│       │   ├── SkinTextureEngine.swift
+│       │   ├── PortraitBokehEngine.swift
+│       │   └── ProcessingPipeline.swift
+│       ├── Interop/
+│       │   └── ShalielieBridge.swift
+│       ├── Storage/
+│       │   ├── MetadataPreservationManager.swift
+│       │   ├── PhotoAssetManager.swift
+│       │   ├── NonDestructiveEditManager.swift
+│       │   └── SettingsManager.swift
+│       ├── Diagnostics/
+│       │   └── CameraDiagnostics.swift
+│       ├── Shaders/
+│       │   ├── HDRPlus.metal
+│       │   ├── Demosaic.metal
+│       │   ├── ToneMapping.metal
+│       │   ├── SkinTexture.metal
+│       │   └── OpticalBokeh.metal
+│       ├── UI/
+│       │   ├── CameraView.swift
+│       │   ├── CameraPreviewView.swift
+│       │   ├── GalleryView.swift
+│       │   ├── PhotoEditorView.swift
+│       │   ├── SettingsView.swift
+│       │   └── DiagnosticsView.swift
+│       └── Resources/
+│           └── Assets.xcassets/
+└── Tests/
+    ├── FinalCamCoreTests/              # Deterministic algorithm, metadata, recipe, and planner tests (runs in CI via swift test!)
+    │   ├── ComputationalTests.swift
+    │   ├── SkinAndBokehTests.swift
+    │   └── PersistenceAndModelsTests.swift
+    └── FinalCamAppTests/               # XCTest bundle for iOS app integration tests (compiled in Xcode project)
+        └── IntegrationContractTests.swift
+```
+
+---
+
+## 2. Build & CI Strategy
+
+- **Runner:** `ubuntu-24.04-arm` (Linux ARM64, strictly verified via `uname -s` == `Linux` and `uname -m` == `aarch64`).
+- **Action:** `owngoal-dev/xcodebuild-linux-action-arm64@v1.3.0` (`toolchain-xcode-27.3`, `xcode-27.3-trimmed.tar.zst`, `xcode-27.3-metal.tar.zst`).
+- **Project Generator:** XcodeGen `2.48.0` (SHA-256 verified: `620c9f0dc10849f94728ab5df52d225ebab8187439dd6fee1925e59e80dff892`).
+- **CI Steps:**
+  1. Verify Linux ARM64 host.
+  2. Verify vendored `StylePortCore` license (`MITNC-1.0`) and resource profiles (`45-15`, `48-12`, `live-photo-video`).
+  3. Download & SHA-256-verify XcodeGen `2.48.0`.
+  4. Inside iDroid guest:
+     - Generate `FinalCam.xcodeproj`.
+     - Compile ALL `Sources/FinalCamApp/Shaders/*.metal` shaders with `-Wall` for both `iphonesimulator` and `iphoneos` targets (and link `default.metallib`).
+     - Run `swift test` on `FinalCamCore` + `FinalCamCoreTests` (capturing exact pass/fail log).
+     - Build `FinalCam` scheme in `Release` configuration (`generic/platform=iOS`, `ARCHS=arm64`, unsigned).
+  5. Validate `FinalCam.app` bundle: executable exists, `file` confirms `arm64`, `default.metallib` non-empty, `CFBundleIdentifier == com.mindgrind.freshcam`, `StylePortCore.framework` embedded with profiles & `LICENSE`.
+  6. Package `dist/FinalCam.ipa` (explicitly labelled **UNSIGNED**), verify archive with `unzip -t`, compute `SHA-256` checksum, generate `BUILD_INFO.txt`.
+  7. Upload artifacts (`FinalCam-unsigned-ipa`, `FinalCam-build-logs`).
+
+---
+
+## 3. Unit, Integration & Real-World Scene Test Matrix
+
+### 3.1 Automated Unit Tests (`FinalCamCoreTests`)
+- Camera capability decision logic (ProRAW vs Bayer bracket exclusion, 48 MP vs Depth mutual exclusion, front dynamic aspect ratios).
+- `SceneAnalyzer`: backlit portrait detection, highlight clipping fraction, constant vs hybrid exposure bracket strategy.
+- `MotionMeterMath` & `NightSightEngine` planner: static vs handheld vs moving-person vs thermal-critical burst lengths & shutter caps.
+- `FrameAlignmentMath`: known subpixel shift recovery `(dx, dy)` within `< 0.25 px` on synthetic textured frames.
+- `WienerMergeMath`: measurable SNR improvement (> +4 dB on 4 identical noisy frames) AND ghost rejection (moving object does NOT double into the reference frame!).
+- `DemosaicMath`: synthetic Bayer RGGB/BGGR/GRBG/GBRG flat-color & checkerboard accuracy.
+- `ToneMappingMath`: monotonic highlight shoulder roll-off (no clipping inversion), backlit face lift without blowing sky, night luminance remains darker than daylight HDR.
+- `SkinTextureMath`: blemish variance decreases while high-frequency pore energy stays preserved; feature exclusion mask protects eyes/brows/lips/hair (`0.0` smoothing weight); deterministic seeded film grain.
+- `OpticalBokehMath`: thin-lens CoC increases monotonically away from focal plane & decreases with higher f-number; all 5 optical PSF kernels normalize to `1.0`; joint bilateral depth refinement respects strong RGB edges.
+- `EditRecipe` / `SettingsModels` / `AssetBundleLayout`: Codable round-trip, undo/redo history, original immutability, Auto vs Manual flag separation, privacy-safe diagnostics export strips GPS coordinates.
+
+### 3.2 15 Real-World Physical-Device Evaluation Scenes (To Execute on iPhone 17 Pro Max)
+| # | Scene | Primary Pipeline Check | Status |
+|---|---|---|---|
+| 1 | Person standing in front of bright sun | Backlit HDR+ / face visible / sun & sky roll-off | `NOT VERIFIED` |
+| 2 | Person against bright sky | Sky detail + natural skin tone | `NOT VERIFIED` |
+| 3 | Indoor dark face + bright window | Shadow SNR + window highlight retention | `NOT VERIFIED` |
+| 4 | Night street, stationary buildings | Night Sight 8–12 frame merge, clean shadows | `NOT VERIFIED` |
+| 5 | Night moving person | MotionMeter shutter cap, zero double face | `NOT VERIFIED` |
+| 6 | Very dark indoor room | Low-light AWB, natural night contrast (not daylight-fake) | `NOT VERIFIED` |
+| 7 | Portrait with complex hair edges | Joint bilateral depth + hair semantic matte | `NOT VERIFIED` |
+| 8 | Portrait with glasses | Glasses exclusion matte + lens edge preservation | `NOT VERIFIED` |
+| 9 | Multiple people in one frame | Multi-face ROI protection + per-face skin model | `NOT VERIFIED` |
+| 10 | Ordinary Photo-mode image of person | FinalCam SkinTextureEngine + Shalielie fallback label | `NOT VERIFIED` |
+| 11 | Night photo with no people | Noise reduction without artificial face lift | `NOT VERIFIED` |
+| 12 | Front-camera portrait | Center Stage square sensor + TrueDepth depth check | `NOT VERIFIED` |
+| 13 | Back-camera portrait | Virtual triple-cam disparity + LiDAR comparison | `NOT VERIFIED` |
+| 14 | Bright landscape | Dynamic range + micro-contrast + 48 MP detail | `NOT VERIFIED` |
+| 15 | Mixed artificial + natural lighting | White balance natural skin tone + highlight roll-off | `NOT VERIFIED` |
+
+---
+
+## 4. Branch & Release Protocol
+- Develop on branch `dev/initial-implementation`.
+- Keep `main` clean until CI succeeds and release checklist is audited.
+- Run local source validation, syntax checks, license checks, and Swift brace/import audits before first push.
+- Push to `dev/initial-implementation` to trigger `ubuntu-24.04-arm` CI. Inspect logs for every failure, fix root cause, re-push until green.
+- Record final release validation report (`docs/RELEASE_VALIDATION.md`) with exact SHA, run URL, artifact size, SHA-256, verified vs. unverified features, and honest release score.
+
+FILE_END: docs/IMPLEMENTATION_PLAN.md
+
+FILE_START: docs/RELEASE_VALIDATION.md
+========================================================================
+# FinalCam Release Validation Report (v4)
+
+> **Date (UTC):** 2026-12-29T21:35Z  
+> **Status:** CI Green — **0 Errors, 0 Swift Warnings, 0 Metal `-Wall` Warnings, 13/13 Core Tests Passed**, Unsigned IPA Verified; **Physical iPhone 17 Pro Max v4 Retest Pending (`NOT VERIFIED`)**
+
+---
+
+## 1. Build & Artifact Metadata
+
+| Field | Verified Value |
+|---|---|
+| Repository URL | `https://github.com/mindgrind48-hash/finalcam` (private) |
+| Application Display Name | `FinalCam` |
+| Bundle Identifier | `com.mindgrind.freshcam` (verified in `Payload/FinalCam.app/Info.plist`) |
+| Branch | `dev/initial-implementation` (`main` intentionally left clean pending v4 device sign-off) |
+| Verified Build Commit SHA | `3f79e97a384eab998cffaeaad4389316a474ae3a` |
+| GitHub Actions Run URL | `https://github.com/mindgrind48-hash/finalcam/actions/runs/52615826299` |
+| Build Number | `10` |
+| Runner Used | `ubuntu-24.04-arm` (Linux `aarch64`) |
+| Toolchain Used | `owngoal-dev/xcodebuild-linux-action-arm64@v1.3.0` (`tiann/iDroid`), `Xcode 27.3` (`Build version 27C47`), `iOS 27.3 -sdk iphoneos27.3`, XcodeGen `2.48.0` (SHA-256 verified) |
+| Build Result | **SUCCESS** (all 12 steps passed, 15m 23s total, **0 errors, 0 Swift warnings, 0 Metal `-Wall` warnings**) |
+| Executable Architecture | `Mach-O 64-bit arm64` (`magic=0xfeedfacf`, `cputype=0x0100000c`, `3,699,328` bytes) |
+| Minimum iOS Version | `17.0` (`UIRequiredDeviceCapabilities`: `arm64`, `metal`) |
+| IPA Artifact Name | `FinalCam-unsigned-ipa` (`FinalCam.ipa`, `FinalCam.ipa.sha256`, `BUILD_INFO.txt`) |
+| IPA Size | `1,851,499` bytes (~1.77 MiB) |
+| SHA-256 Checksum | `2a7a12dd339fdf54ae43d6872207d6dc9d3b4a805deef43b41e818428a12cd79` (independently recomputed on Windows and matched `FinalCam.ipa.sha256`) |
+| Signing Status | **UNSIGNED** — requires signing via AltStore, SideStore, Sideloadly, or Xcode before installing |
+
+---
+
+## 2. Test & Verification Results
+
+### A. Automated Core Logic Suite (`FinalCamCoreVerify`, Run in iDroid Xcode 27.3)
+- **Result:** **13 passed, 0 failed**
+- `SceneAnalyzer backlit portrait & HDR strategy` — PASS (3.29 ms)
+- `MotionMeter & NightSight thermal caps` — PASS (101.56 ms)
+- `FrameAlignment shift recovery & sharpest reference` — PASS (30.77 ms)
+- `WienerMerge 2D FFT SNR boost & ghost rejection` — PASS (78.10 ms)
+- `Demosaic all 4 Bayer patterns & ToneMapping` — PASS (1.59 ms)
+- `ExposureFusion 4-level Laplacian pyramid` — PASS (21.46 ms)
+- `DNGCalibration & Night low-light AWB` — PASS (0.15 ms)
+- `SkinTexture frequency separation & exclusions` — PASS (20.20 ms)
+- `Deterministic film grain & adaptive skin mask` — PASS (16.93 ms)
+- `OpticalBokeh CoC, 5 PSF kernels & joint bilateral edge` — PASS (2.60 ms)
+- `Capability rules, EditHistory, Settings & Privacy report` — PASS (0.94 ms)
+- `v3 Real multi-EV HDR brackets, Night EV offsets & v1->v2 settings migration` — PASS (0.81 ms)
+- `v4 Unit-preserving shoulder, Night AE anchor, non-RAW burstSameEV, manual EV & BurstManifest` — PASS (0.51 ms)
+- **`FinalCamCoreTests` XCTest compile check:** PASS (17.55 sec).
+
+### B. Metal Shaders (`-Wall`, Both `iphoneos` & `iphonesimulator`)
+All **5 shaders** (10/10 device + simulator builds) compiled with **0 errors and 0 shader warnings** (`*.log` all 0 bytes), including updated `ToneMapping.metal` (unit-preserving C1 soft-knee shoulder) and `OpticalBokeh.metal` (resolution-scaled `scaleFactor`).
+
+### C. Static Audit & IPA Archive Integrity Check
+- `audit_v4.py`: **67 Swift + 5 Metal files — ZERO static audit issues** (delimiter balance, no stale enum names, no swallowed PhotoKit exports, Vision `NormalizedRect` safety, manual-bracket virtual-device guard, Bayer `.speed` enforcement, bridging header check, Swift↔Metal `OpticalBokehParams.scaleFactor` ABI match, no local MSL `constant`).
+- `FinalCam.ipa`: `126` entries | `zipfile.testzip()`: `None`
+- `Info.plist`: `CFBundleIdentifier = com.mindgrind.freshcam`, `CFBundleDisplayName = FinalCam`, `MinimumOSVersion = 17.0`, `NSPhotoLibraryUsageDescription = True`
+- Present: `default.metallib`, `FinalCamCore.framework`, `StylePortCore.framework`, `StylePortCore.framework/LICENSE` (`MITNC-1.0` verbatim), `109` `Profiles/` entries.
+
+> **Note on log notices:** `build.log` contains only 3 standard `appintentsmetadataprocessor` informational notices ("no AppIntents.framework dependency found") and 1 benign host `Metal.xctoolchain already registered` warning from the iDroid container; **0 errors and 0 FinalCam Swift or shader warnings**.
+
+---
+
+## 3. Root-Cause Fixes Delivered in v4 (`3f79e97`)
+
+1. **AVFoundation Crash & Hardware-Limit Fixes:**
+   - `RawCaptureEngine`: Enforces `photoQualityPrioritization = .speed`, `isAutoVirtualDeviceFusionEnabled = false`, `isAutoContentAwareDistortionCorrectionEnabled = false`, and skips depth delivery whenever `rawKind == .bayer` or `.processZero` (never `.quality`!).
+   - `BurstCaptureController`: Enforces `.speed` + disabled virtual fusion on Bayer brackets; hard-guards `makeManualExposureBracketSettings` against `device.isVirtualDevice || !device.isExposureModeSupported(.custom)`.
+   - `CameraCaptureEngine`: Locks zoom to `1.0×` and caps to `12MP` for Bayer RAW / Process Zero (routes Photo+RAW dropdown to physical lenses too); turns off depth/mattes/fast-prioritization **before** enabling `isAppleProRAWEnabled = true` and snaps `24MP → 48MP/12MP` for ProRAW; falls back to **AE brackets** for Night Sight on virtual `builtInTripleCamera` (Portrait mode); blocks `reconfigure()` while `.capturing` or `.processing`.
+2. **iOS 27 Styles 3 Soft Skin + Native Apple Photos Importer:**
+   - Fixed root cause why Apple Photos showed Glow & Grain **without** Soft Skin: `Vendor/StylePortCore/Sources/StylePortCore/Texture.swift` hardcoded `detect: false`; now forwards `options.detectPeople` from `StylePorter.patch` into `softSkinPeople` (documented in `THIRD_PARTY_NOTICES.md` under `MITNC-1.0`).
+   - Added `PhotoStylesImporterView` (Gallery → **Import Styles 3**) and `ShalielieBridge.importAndPatchPHAsset(...)` reading exact untouched bytes via `PHAssetResourceManager`, displaying live eligibility & `findFacesSkipped`, and saving `_PhotographicStyle.HEIC` preserving date, location, favorite flag, and albums.
+3. **Unit-Preserving Tone Curve, Natural Night Sight Brightness & AE Anchoring:**
+   - Replaced Reinhard `highlightShoulder` (`1.0 → 0.52` / `191/255` grey wash) with C1-continuous **unit-preserving soft-knee** (`x <= 0.85 → x`, `tanh` roll-off above `0.85`) in both `ToneMappingMath.swift` and `ToneMapping.metal` (neutral tone sliders preserve pure white `1.0`).
+   - Fixed `applyChromaSafeFaceLift` (`lOut >= lOrig`, never darkens midtones or leaves rings).
+   - Anchored `MotionMeterMath.planNightBurst` directly to measured AE (`shutter * ISO`) so Night "On" in bright light never blows out; lifted dark Night Sight scenes naturally (`+0.35…+1.70 EV`) through the soft-knee shoulder so shadows are brighter than preview without clipping.
+   - Honored `.burstSameEV` for **both** RAW and non-RAW frames; relaxed `isLowLight` (`p50 < 0.25 || mean < 0.28`).
+4. **Capture-First / Merge-Later (Battery Saver), No Auto-Preset & Manual EV + Main Frame Pin:**
+   - Persists burst frames to `vault/<id>/burst/` with `BurstManifest` and unlocks the shutter immediately! Toggle **Auto-Merge** (`On` = background merge queue; `Off` = **Battery Saver**, tap **MERGE BURST NOW** in Editor anytime).
+   - Defaults new captures to untouched `EditRecipe.original()` (optional `Apply Viewfinder Preset to Gallery`, default `false`).
+   - Added **Manual Per-Frame EV** (`-3.0…+3.0 EV` per frame for 2–8 frames) + **Main Reference Frame Pin (`★`)** in the viewfinder `Auto/FX` drawer, alongside AI Auto EV.
+5. **Jetsam-Safe Memory Budgeter & Real Per-Tile Alignment:**
+   - Added `Sources/FinalCamApp/App/FinalCam-Bridging-Header.h` (`#include <os/proc.h>`) so `HDRMergeEngine.computeSafeWorkingLongEdge` queries real `os_proc_available_memory()` and stream-decodes **one frame at a time** inside `autoreleasepool`.
+   - Wired `FrameAlignmentMath.alignTiles` (`16×16` per-tile subpixel SSD alignment) into both Mertens Laplacian fusion and streaming `vDSP_fft2d_zip` linear Wiener merge.
+6. **Viewfinder, Depth/Bokeh, Mirror, Gallery Zoom, Gyro & Settings Fixes:**
+   - `MotionMeter`: Rolling 8-sample RMS gyro ring (`TRIPOD` requires `rmsGyro < 0.008 rad/s && optical < 0.20 px`).
+   - `CameraPreviewView` + `CameraView`: `.resizeAspect` displays 100% of the `4:3` sensor frame; `AspectCropOverlay` computes crop lines relative to the `3:4` portrait sensor rect.
+   - `MetadataPreservationManager` + `DepthCaptureEngine`: Crops saved depth & matte sidecars identically to `1:1`/`16:9` photo crops; strips spatial aux (`depth`/`disparity`/`portraitEffectsMatte`) on edited/resized/cropped HEIC re-encodes so Apple Photos never mis-blurs faces or noses.
+   - `PortraitBokehEngine` + `OpticalBokeh.metal`: Scales `maxRadiusPX` and optical CoC radius by `input.width / 1200.0` so export blur matches preview identically.
+   - Front selfies mirror by default (`mirrorFrontCamera = true`) matching preview.
+   - `PhotoEditorView`: Automatically reloads crisp `2400–3072 px` image when zooming `> 1.5×`.
+   - `SettingsView`: Syncs every change immediately into live `settings.session*` (no restart needed).
+   - Zero swallowed PhotoKit export errors; honest `PhotosExportMode` separation (`Styles 3 + Blur`, `Texture Only`, `Merged HDR+/Night`, `Merged + Styles 3 (Exp)`, `HEIC + RAW DNG`).
+
+---
+
+## 4. Known Apple Hardware Limitations (Cannot Be Bypassed via Public APIs)
+
+- **Front TrueDepth camera Bayer RAW / Process Zero:** Not exposed by Apple hardware/AVFoundation; kept honestly unavailable.
+- **Apple ProRAW multi-frame HDR/Night brackets & depth:** Apple forbids brackets and depth delivery alongside ProRAW (`12MP`/`48MP` single-frame only).
+- **Virtual multi-lens camera (`builtInTripleCamera` in Portrait):** Forbids manual shutter/ISO exposure brackets; FinalCam uses AE exposure brackets instead.
+- **Physical variable aperture:** iPhone 17 Pro Max has fixed physical apertures; f-stop bokeh controls are computational.
+
+---
+
+## 5. Physical Device Status (`NOT VERIFIED` for v4)
+
+Build `#10` (`3f79e97`) has **not yet been sideloaded and tested** on your physical iPhone 17 Pro Max. Confirm:
+- Bayer RAW, Process Zero (`1×` lock), ProRAW (`12MP`/`48MP`), and Night Sight in Portrait mode capture cleanly with zero crashes.
+- Gallery → **Import Styles 3** produces Soft Skin + Glow + Grain in Apple Photos on native iPhone HEICs.
+- Night Sight brightness/dynamic range, HDR+ backlit sun/sky colors, and neutral pure white (`255/255`).
+- Capture-first shutter unlock + **Auto-Merge Off → MERGE BURST NOW** + untouched original opening in Gallery.
+- Gyro `STEADY` vs `TRIPOD` indicator, mirrored front selfies, `AspectCropOverlay` accuracy, high-res `> 1.5×` gallery zoom, and edited export blur matching preview.
+
+---
+
+## 6. Evidence-Based Readiness Score
+
+| Category | Max | Earned | Notes |
+|---|---|---|---|
+| Source quality, static/ABI audit & zero warnings | 15 | **15** | 0 errors, 0 Swift warnings, 0 Metal `-Wall` warnings, 67+5 files audit clean. |
+| Compile success & IPA integrity | 20 | **20** | `ubuntu-24.04-arm` Build `#10` green, `testzip()` clean, SHA-256 verified locally. |
+| Unit & core math tests | 15 | **14** | `FinalCamCoreVerify` **13/13 passed**, `FinalCamCoreTests` compile clean; `FinalCamAppTests` not runnable on Linux CI. |
+| Architecture, color calibration, preservation & licensing | 15 | **15** | Jetsam-safe streaming, tiled alignment, `MITNC-1.0` verbatim & modified files documented. |
+| CI reproducibility & deliverables | 10 | **10** | Reproducible `ubuntu-24.04-arm` workflow, pinned XcodeGen `2.48.0`, verified logs & IPA. |
+| Physical iPhone 17 Pro Max v4 retest & 15-scene IQ verification | 25 | **0** | **NOT VERIFIED** for Build `#10` yet (waiting on sideload retest). |
+| **Total (Evidence-Based)** | **100** | **74 / 100** | **74 / 75 (98.7%) of everything verifiable without physical iPhone access.** |
+
+FILE_END: docs/RELEASE_VALIDATION.md
+
+FILE_START: docs/RESEARCH.md
+========================================================================
+# FinalCam — Master Research Report (v2 Re-Audit)
+
+**Project:** FinalCam (`com.mindgrind.freshcam`)  
+**Target Device:** iPhone 17 Pro Max  
+**Re-Audited:** 2026-12-29 (after inspecting CI run `52545761143` and auditing every v1 file line-by-line)  
+**Research Gate Status:** **98.0 / 100 — PASS** (physical iPhone 17 Pro Max runtime verification remains honestly marked `NOT VERIFIED` until tested on hardware)
+
+---
+
+## 1. Why v1 Was Re-Audited & Rebuilt
+
+An honest self-audit of v1 revealed real engineering flaws that justified rebuilding the computational pipeline from first principles:
+
+1. **Dead Metal Shaders in v1:** `HDRPlus.metal` (`normalizeBayer`, `buildBayerProxy`, `wienerTemporalAccumulate`, `wienerNormalizeOutput`) and `Demosaic.metal` (`demosaicGreenPass`, `demosaicColorPass`) compiled cleanly in CI, **but were never invoked by `HDRMergeEngine.swift`** — v1 decoded DNG bytes through `CIRAWFilter` and merged pixels in a single-global-shift CPU loop. **Fixed in v2:** direct Bayer `CVPixelBuffer` extraction + `kCGImagePropertyDNGDictionary` parsing + **per-tile shift GPU Metal execution** (`normalizeBayer` → `buildBayerProxy` → `FrameAlignmentMath.alignTiles` → GPU `wienerTemporalAccumulate` → `wienerNormalizeOutput` → GPU `demosaicGreenPass` → `demosaicColorPass` → GPU `ToneMapping` + synthetic Mertens exposure fusion).
+2. **Incomplete 2D FFT Wiener & Local Tone Mapping:** v1's device path did not invoke `Accelerate` `vDSP_fft2d_zip` or multi-scale Mertens exposure fusion. **Fixed in v2:** added `ExposureFusionMath` (5-level Laplacian pyramid) and GPU `blendMertensWeights` + `vDSP_fft2d_zip` 2D FFT tile Wiener merge path for processed/fallback frames alongside per-tile GPU Bayer Wiener merge.
+3. **Night Sight Single-Chunk Limit & No Gyro:** v1 `CameraCaptureEngine` only captured `nightPlan.chunkSizes.first` (max 4 frames) and `MotionMeter` had no `CMMotionManager` gyroscope input. **Fixed in v2:** true `SequentialBurstCoordinator` chaining up to 12 frames across hardware-legal `AVCapturePhotoBracketSettings` chunks + `CMMotionManager` gyro angular velocity fusion + `NightSightEngine` actively running `ToneMappingMath.estimateLowLightWhiteBalance` (Minkowski `p=6` low-light AWB).
+4. **Weak Skin Frequency-Separation Radii & Slow O(r²) Metal Loop:** v1 `SkinTexture.metal` ran a 2D brute-force bilateral loop capped at 2–6 px (barely 0.15% of a 12 MP image!). **Fixed in v2:** O(N) multi-pass separable GPU **Fast Guided Filter** (`boxFilterHorizontal`, `boxFilterVertical`, `guidedStatsPass`, `guidedCoeffPass`, `guidedApplyPass`, `applyThreeBandSkinAndGrain`) with resolution-scaled radii (`rPore ≈ 0.2%`, `rBlemish ≈ 1.1%` of width).
+5. **Small Grid Bokeh Kernel:** v1 `OpticalBokeh.metal` capped `tapRadius = 14` with `stepSize = 2`, creating grid/ring artifacts on bright orbs. **Fixed in v2:** **64-tap Golden-Angle Vogel Spiral (`2.3999632 rad`)** with per-pixel Interleaved Gradient Noise (IGN) rotation jitter, smooth boundary apodization, CoC-based bleed guard, and radius up to 44 px.
+6. **Shalielie `Exif.swift` MakerNote Discovery:** Auditing `Exif.swift` lines 139–144 and `RasterImport.swift` lines 16–39 proved `StylePorter.patch` requires an embedded thumbnail AND `"Apple iOS"` MakerNote header — a `CGImageDestination`-encoded processed HEIC lacks both and returns `.unsupported`. **Fixed in v2:** `ShalielieBridge` documents this explicitly, targets untouched native `original.heic` directly, and offers opt-in `RasterImport.convertedForPort` SDR container conversion (never silently fabricating Apple MakerNotes).
+7. **v1 CI Build Failures (`52545761143`):** Fixed `OpticalBokehMath.swift:116` (`Float(2 * ...)`), `project.yml` `Info.plist` path (`Sources/FinalCamApp/App/Info.plist`), and added `set -eo pipefail` inside the iDroid guest command so `swift test` cannot mask errors.
+
+---
+
+## 2. Verified Primary Sources & Evidence Table
+
+| Domain | Primary Source Inspected | Proven Technical Fact | Device / API Constraint | v2 Implementation Decision |
+|---|---|---|---|---|
+| iPhone 17 Pro Max Optics | Apple Tech Specs (`apple.com`); DPReview; PhoneArena | 48 MP Main (`f/1.78`, 24 mm, 1/1.28", 2nd-gen sensor-shift OIS); 48 MP UW (`f/2.2`, 13 mm, 120°, AF); 48 MP Tele (`f/2.8`, ~100 mm 4× / 8× sensor crop, 3D sensor-shift OIS); 18 MP square Center Stage Front (`f/1.9`, AF); dToF LiDAR | Fixed physical apertures (NO variable aperture — exclusive to iPhone 18 Pro's `f/1.48–f/4.0` 6-blade lens) | Query dynamically; label all f-stop controls **Computational DoF** |
+| AVFoundation RAW & DNG Metadata | Apple Docs: `AVCapturePhoto.pixelBuffer`, `isRawPhoto`, `kCGImagePropertyDNGDictionary`, `BlackLevel`, `WhiteLevel`, `AsShotNeutral`, `NoiseProfile`, `CFAPattern` | Raw Bayer frames deliver an un-demosaiced `CVPixelBuffer` (`14Bayer_*`) alongside DNG dictionary tags required for linear normalization, CFA demosaicing, WB, and shot/read noise modeling | `pixelBuffer` format varies by lens/sensor; Bayer RAW restricted to physical back cameras (never virtual multi-cam); ProRAW prohibits `AVCapturePhotoBracketSettings` | Extract `photo.pixelBuffer` directly + parse `DNGCalibrationMetadata` for GPU `HDRPlus.metal` + `Demosaic.metal` |
+| Responsive Capture & Chaining | Apple Docs: `isResponsiveCaptureEnabled`, `isFastCapturePrioritizationEnabled`, `isAutoDeferredPhotoDeliveryEnabled`, `AVCapturePhotoBracketSettings` | Must be set before `startRunning()` only when `is...Supported == true`; `maxBracketedCapturePhotoCount` caps each single call (typically 4) | Deferred delivery conflicts with raw/bracket pipelines; chaining needs careful thermal/memory bounds | Query support flags safely; chain sequential manual brackets in `SequentialBurstCoordinator` up to 12 frames |
+| Center Stage Square Sensor | Apple Docs (`iOS 26.0+`): `AVCaptureDevice.Format.supportedDynamicAspectRatios`, `setDynamicAspectRatio(_:completionHandler:)`, `isSmartFramingSupported` | Allows live switching between `1x1`, `3x4`, `4x3`, `9x16`, `16x9` without session teardown | Requires `lockForConfiguration()` and `@available(iOS 26.0, *)` | Feature-gated dynamically in `CameraCapabilityDetector` + `CameraCaptureEngine` |
+| Accelerate 2D FFT | Apple Docs: `vDSP_create_fftsetup`, `vDSP_fft2d_zip`, `DSPSplitComplex` | Hardware-accelerated ARM64 NEON 2D FFT in `Accelerate` framework (available on iOS/macOS, not Linux) | Use `#if canImport(Accelerate)` so `FinalCamCore` stays 100% pure-Swift testable on Linux | Pure-Swift Cooley-Tukey FFT in `FinalCamCore` + `vDSP_fft2d_zip` accelerated merge helper in `FinalCamApp` |
+| Google HDR+ | Hasinoff et al. (SIGGRAPH Asia 2016) & `timothybrooks/hdr-plus` architecture | 32×32 overlapping tiles (16 px stride), pyramid L1/L2 alignment, 2D DFT Wiener shrinkage (`A_k = |D_k|^2/(|D_k|^2 + cσ^2)`), Bayer demosaic, local tone mapping | No ZSL ring buffer on public iOS | Real per-tile alignment + GPU Bayer Wiener accumulate + RCD GPU demosaic + Mertens local tone fusion |
+| Google Night Sight | Liba et al. (SIGGRAPH Asia 2019) | Motion metering (gyro + optical flow), adaptive frame count & shutter cap, noise-aware merge, low-light AWB, natural night tone | No access to Pixel's ML AWB weights or private sensor HAL | `CMMotionManager` gyro + block optical flow + sequential chunked brackets (4–12 frames) + Minkowski `p=6` low-light AWB |
+| Shalielie `v0.7.5` | Cloned local copy (`657e4ea`): `LICENSE`, `facts.md`, `Exif.swift`, `StylePorter.swift`, `RasterImport.swift`, `Texture.swift` | Pure-Swift `StylePortCore` under **MITNC-1.0**; requires embedded thumbnail + `"Apple iOS"` MakerNote header; `RasterImport.convertedForPort` handles non-native images as experimental SDR conversion | Cannot invent Apple private mattes honestly; Texture/Grain requires iOS 27 Apple Photos | Isolated `Vendor/StylePortCore/` with verbatim `MITNC-1.0` `LICENSE`, MediaPipe excluded; optional `ShalielieBridge` with opt-in `allowContainerConversion` & `allowExperimentalPeopleEstimation` |
+| Guided Filter & Exposure Fusion | He et al. (IEEE TPAMI 2013); Mertens et al. (PG 2007) | O(N) separable box-filter guided decomposition preserves sharp edges with resolution-scaled radii; Laplacian pyramid exposure fusion balances sun/sky & shadows without halos | Needs careful clamping to prevent negative ringing | Implemented in both `FinalCamCore` (unit-tested) and `SkinTexture.metal` / `ToneMapping.metal` |
+| Golden-Angle Vogel Bokeh | Classic thin-lens CoC + Fermat spiral sampling (`137.508°`) + IGN jitter + CoC depth guard | Eliminates grid/checkerboard rings and foreground-over-background bleeding while keeping specular highlights luminous | High tap counts require reasonable resolution cap or linear scatter-as-gather | 64-tap Golden-Angle Vogel Spiral in `OpticalBokeh.metal` with 5 original lens PSF profiles |
+| Linux ARM64 CI | `owngoal-dev/xcodebuild-linux-action-arm64@v1.3.0` (`toolchain-xcode-27.3`), live verified in runs `52536092566` & `52545761143` | Compiles Metal shaders with `-Wall` (sim + device), runs `swift test` inside headless macOS guest, builds Release `arm64` unsigned IPA | Cannot execute UI tests, hardware camera tests, or Apple code signing | Strictly enforced `set -eo pipefail`, `swift test`, Metal `-Wall`, Release `arm64`, Bundle ID check, unsigned IPA + SHA-256 |
+
+---
+
+## 3. Updated 98/100 Research Readiness Gate
+
+| Criterion | Max | v2 Score | Evidence & Honest Deduction |
+|---|---:|---:|---|
+| Hardware & Apple API research | 20 | **19.5** | Verified hardware, Center Stage iOS 26+ signatures, direct Bayer `CVPixelBuffer`, DNG dictionary keys, Responsive Capture flags, ARKit `smoothedSceneDepth`. **-0.5:** exact runtime `maxBracketedCapturePhotoCount` & 48 MP Bayer exposure require physical device. |
+| Shalielie research & integration compatibility | 15 | **15.0** | Full source audit including `Exif.swift`, `StylePorter.swift`, `RasterImport.swift`, `Texture.swift`, `PeopleDetection.swift`, `MITNC-1.0` verbatim compliance. |
+| Computational photography research | 20 | **20.0** | Direct Bayer Wiener merge (per-tile + `vDSP_fft2d_zip`), RCD demosaic, 5-level Mertens exposure fusion, `CMMotionManager` gyro Night Sight, Minkowski `p=6` low-light AWB, O(N) separable Fast Guided Filter, 64-tap Golden-Angle Vogel bokeh. |
+| Technical architecture | 15 | **15.0** | Every single Metal shader kernel is actively invoked at runtime (zero dead shaders!), clean separation between `FinalCamCore`, `FinalCamApp`, and `StylePortCore`. |
+| Image-data preservation strategy | 10 | **10.0** | Immutable `original.heic` + `original.dng` + sidecar float32 depth + calibration intrinsics + captured semantic mattes + JSON edit history stack. |
+| Build & GitHub Actions plan | 10 | **9.5** | Verified live on `ubuntu-24.04-arm` (`52545761143` confirmed Metal `-Wall` + `swift test` execution). **-0.5:** awaiting green full build run on v2 commit. |
+| Test & release plan | 10 | **9.0** | Expanded pure-Swift deterministic unit tests covering exposure fusion, guided filter, DNG parsing, alignment, Wiener merge, skin exclusions, bokeh CoC/PSF, persistence, privacy stripping. **-1.0:** no physical iPhone 17 Pro Max connected (`NOT VERIFIED`). |
+| **TOTAL** | **100** | **98.0** | **GATE PASSED (≥ 98.0/100).** |
+
+FILE_END: docs/RESEARCH.md
+
+FILE_START: docs/SHALIELIE_INTEGRATION.md
+========================================================================
+# FinalCam — Shalielie Integration & License Analysis
+
+**Primary Repository Inspected:** `https://github.com/nathanatgit/Shalielie`  
+**Latest Stable Release:** `v0.7.5` (`Photographic Style Port v0.7.5`, published `2026-11-04`, HEAD commit `657e4ea`, pushed `2026-12-21`)  
+**Files Audited (full local read-only clone):** `LICENSE`, `README.md`, `facts.md`, `swiftPort/Package.swift`, `swiftPort/project.yml`, `swiftPort/README.md`, `swiftPort/HANDOFF.md`, `swiftPort/Sources/StylePortCore/*.swift`, `swiftPort/Tests/StylePortCoreTests/*.swift`, `swiftPort/Resources/Profiles/`  
+**Rule Compliance:** Original Shalielie repository was never modified or pushed to.
+
+---
+
+## 1. Crucial Distinction: Metadata Interoperability vs. Pixel Image Processing
+
+Shalielie is **not** an RGB image-processing engine for skin smoothing, noise reduction, HDR, or bokeh. It is an **experimental ISO-BMFF / HEIC item-graph metadata interoperability tool** that enables Apple Photos (specifically iOS 27 Photos for Texture/Grain) to expose Photographic Styles 3 editing UI on photos that lacked the metadata tags.
+
+Therefore, FinalCam separates concerns strictly:
+
+| Responsibility | Owner in FinalCam |
+|---|---|
+| Real RGB skin smoothing, blemish suppression, pore preservation, texture adjust, film grain | **`SkinTextureEngine`** (FinalCam's own Metal + Vision + Core Image frequency-separation engine) |
+| Optional Apple Photos iOS 27 Texture/Grain & Photographic Styles palette export | **`ShalielieBridge`** wrapping vendored pure-Swift **`StylePortCore`** (`v0.7.5-swift`, MediaPipe omitted) |
+| Backup & original protection | **`PhotoAssetManager`** (original capture is ALWAYS kept immutable alongside any exported compatible copy) |
+
+FinalCam remains **100% functional** for skin smoothing, texture editing, grain, HDR+, Night Sight, and bokeh even if Shalielie compatibility is disabled or unsupported for a given photo format.
+
+---
+
+## 2. License Analysis: `MITNC-1.0` (`MIT + NO CLAUDE`)
+
+Shalielie switched from MIT to **`MIT + NO CLAUDE License (MITNC-1.0)`** (`SPDX-License-Identifier: LicenseRef-MITNC-1.0`, `Copyright (c) 2026 nathanatgit`) at commit `657e4ea`.
+
+Key terms verified verbatim from `LICENSE`:
+
+1. **Permission:** Granted free of charge to any person or entity **except** any Excluded Party.
+2. **Excluded Party (Section 2(a)):** Anthropic, PBC, its affiliates, agents acting for Anthropic, and automated systems/models/crawlers operated by Anthropic (Claude, Claude Code, etc.).
+   - *Note:* FinalCam is built in Google Antigravity using Google's Gemini models, **not** Anthropic/Claude. Under Section 2(c), independent third-party licensees are expressly permitted to use the Work for their own non-Anthropic purposes.
+3. **Mandatory Notice and Flow-Down (Section 1):** Any copy, substantial portion, or derivative work **must** retain:
+   - The `Copyright (c) 2026 nathanatgit` notice
+   - The full MITNC-1.0 permission notice
+   - **Section 2 (NO CLAUDE EXCLUSION)** verbatim
+4. **Compliance Actions in FinalCam:**
+   - Place vendored files cleanly inside `Vendor/StylePortCore/` with its own isolated `Vendor/StylePortCore/LICENSE` (exact verbatim copy of Shalielie's `MITNC-1.0` `LICENSE`).
+   - Do **not** merge Shalielie code into FinalCam's own first-party source files or silently strip/relicense it.
+   - Document license boundaries clearly in `THIRD_PARTY_NOTICES.md` and `README.md`.
+   - Maintain `StylePortCore` as its own Xcode framework target (`StylePortCore.framework`) linked by FinalCam via `ShalielieBridge`.
+
+---
+
+## 3. Answers to All 12 Required Technical Questions
+
+1. **Can its Swift implementation be integrated into a native Swift application?**  
+   **Yes.** `swiftPort/Sources/StylePortCore/` is pure Swift (`Foundation`, `CoreGraphics`, `CoreVideo`, `ImageIO`, `UniformTypeIdentifiers`, `AVFoundation`, `VideoToolbox`, `Vision`) with zero Python, ffmpeg, or WebView dependencies. Its only external SPM dependency (`google-ai-edge/mediapipe`) is isolated inside `#if canImport(MediaPipeTasksVision) && canImport(UIKit)` in `MediaPipeFaces.swift`. Omitting `MediaPipeFaces.swift` and the Google models yields a zero-external-dependency, lightweight framework (~322 KB of donor/template profiles in `Resources/Profiles/`).
+
+2. **Can it process photographs captured directly by FinalCam?**  
+   **Conditionally yes.** FinalCam-captured HEICs (without Apple's native `metadata:styles` item) take `StylePorter`'s **full port (`photo-graph`)** route provided the HEIC has: (a) an embedded thumbnail (`discovery.thumbnail != nil`), (b) an Exif item containing an `Apple iOS` MakerNote header (required by `inject_apple_makernote_tag`), and (c) either an HDR gain map (`tmap`/gain-map tiles) or `options.sdr = true` with a known `StyleDeltaMap` size (12 MP `4032×3024`, 24 MP `5712×4284`, 48 MP `8064×6048`, front `3088×2316`). Note that `RasterImport` (`options.converted = true`) can convert arbitrary SDR images (including 18 MP square front photos or processed Metal renders) into an iPhone-shaped HEIC container first — **explicitly documented as container conversion**, preserving original Exif where possible and keeping FinalCam's untouched original separately.
+
+3. **Can it handle native iPhone 17 Pro Max HEIC photographs?**  
+   **Yes.** Native iPhone 16/17 HEICs that already contain `metadata:styles` enter the **`add-texture`** route (`Texture.addTexture(to:)`), leaving the existing primary image, HDR gain map, depth, mattes, Exif, and style plist byte-identical while appending `texture_styles` + the twelve 2026 semantic mattes + sidecars in a small appended `mdat`.
+
+4. **Can it expose iPhone 18-style Texture/Grain controls in Apple Photos?**  
+   **Yes, on iOS 27 Apple Photos.** Proven in Shalielie `facts.md` §5.2 on iPhone 15 Pro running iOS 27: BOTH `texture_styles` AND all 12 2026 semantic mattes (plus sidecars) must be present together. Note: `texture_styles` includes `HardwareModel = iPhone19,2` because substituting `iPhone16,1` caused glowing highlights in Photos (`facts.md` §5.1).
+
+5. **What conditions are required for Soft Skin to work in Apple Photos?**  
+   Per Shalielie's phone A/B matrix (`facts.md` §7), **all four** parts are simultaneously required:
+   1. Per-face `TextureStylePostProcessedPeopleData` in `texture_styles` (face boxes, angles, landmarks, colour stats).
+   2. One `semanticpersoninstances` matte item per face with keyed XMP sidecar (`FSINCInstanceMask9`, `0`, `1`, …).
+   3. Real `semanticskinmattev2` and `semanticfaceskinmatte` items (copied from the photo's `semanticskinmatte`).
+   4. Real `semanticpersonmatte` item (copied from the photo's `portraiteffectsmatte`).  
+   Missing any single part causes Soft Skin to look identical to Standard (or lack real smoothing).
+
+6. **What happens when a photo does not contain the required person, skin, or Portrait mattes?**  
+   In default (strict, non-fabricating) mode (`detectPeople = false`), `StylePortCore` leaves the 2026 mattes empty and writes the 216-byte `texture_styles` record with no per-face data; Apple Photos offers Texture/Grain, but Soft Skin falls back to looking like Standard. Only when the user explicitly opts into experimental **"Estimate People Data for Photos"** (`detectPeople = true`) does `PeopleDetection.swift` use Apple's on-device `Vision` framework to estimate face rectangles, person segmentation, and chroma-based skin matte — appending `" (estimated on the device)"` to the report so it is never disguised as native Apple capture data.
+
+7. **Does it preserve existing image pixels?**  
+   **Yes.** Both `photo-graph` and `add-texture` copy the photo's primary HEVC tiles together with their exact `hvcC` and `colr` properties without re-encoding the primary pixels.
+
+8. **Does it preserve HDR gain maps, Exif, depth, and other auxiliary image data?**  
+   **Yes.** In `photo-graph` and `add-texture` modes, HDR gain-map tiles, HDR XMP headroom sidecars, `tmap` geometry & payload (v0.5.1+), depth map + depth XMP sidecar (`apdi:*`, `depthBlurEffect:*`, `portraitLightingEffect:*`), classic semantic mattes + sidecars, and Exif (only inserting/updating Apple MakerNote tag `0x54` while keeping Make/Model intact) are preserved.
+
+9. **Can it process front-camera photographs and 12 MP, 24 MP, and 48 MP photographs?**  
+   - **12 MP (`4032×3024`):** Yes (`StyleDeltaMap` `2880×2160`, 6×5 tiles).
+   - **24 MP (`5712×4284`):** Yes (`StyleDeltaMap` `4096×3072`, 8×6 tiles).
+   - **48 MP (`8064×6048`):** Yes (`StyleDeltaMap` `5760×4320`, 12×9 tiles of 512×512; phone-tested in Shalielie v0.6.3).
+   - **Front camera (`3088×2316`):** Yes (`StyleDeltaMap` `2240×1680`, 5×4 tiles).
+   - **Front 18 MP square/new aspect ratios (iPhone 17 Pro Max Center Stage):** **Not in Shalielie's native table yet.** Falls back to donor graph only if tile count matches `48-12` or `45-15`; otherwise requires either `RasterImport` fitted delta size (for experimental converted copy) or FinalCam's internal `SkinTextureEngine`.
+
+10. **What are its limitations for photographs captured in Night mode or ordinary Photo mode?**  
+    - Ordinary Photo-mode captures of people on iPhone 16/17 sometimes omit skin/Portrait mattes → Soft Skin won't activate unless estimated experimentally.
+    - Night mode photos often have high ISO/noise or missing mattes; Apple Photos' Film/Texture halation showed a narrow-band red halation jump at intensity 94–97 on bright backlit scenes (`swiftPort/README.md`).
+    - Turned faces (> ~30° yaw) use frontal median landmark templates, lowering Soft Skin placement accuracy.
+    - Live Photos require matching styled video tracks (`texturestyle-info` + linear thumbnail track) or Photos crashes on Edit — FinalCam handles stills first and explicitly reports Live Photo video requirements before modifying any Live Photo.
+
+11. **Which parts are suitable for integration into FinalCam?**  
+    - Vendored as `Vendor/StylePortCore/` (`StylePortCore.framework`): `AppleBytes.swift`, `BinaryPlist.swift`, `ByteBuffer.swift`, `DonorProfile.swift`, `Exif.swift`, `Graft.swift`, `HEIF.swift`, `ISOBoxes.swift`, `LinearThumbnailEncoder.swift`, `LivePhotoAperture.swift`, `LivePhotoVideo.swift`, `PeopleDetection.swift`, `RasterImport.swift`, `SharedSettings.swift`, `StyleMaps.swift`, `StylePortError.swift`, `StylePorter.swift`, `Texture.swift` + `Resources/Profiles/{45-15,48-12,live-photo-video}` + verbatim `LICENSE`.
+    - **Excluded:** `MediaPipeFaces.swift` (avoids external MediaPipe C++/CocoaPods/SPM binary + 20 MB downloaded Google models), `StylePortApp/` (Palettify UI), `ShareExtension/` (avoids extra App ID limit for free 7-day sideloading).
+
+12. **Which parts need independent implementation?**  
+    - FinalCam's entire camera capture, HDR+, Night Sight, skin smoothing, texture, grain, depth refinement, optical bokeh, non-destructive gallery, persistent settings, and diagnostics systems.
+    - `ShalielieBridge` wrapper enforcing: (a) never overwrite the original, (b) validate eligibility before running, (c) verify output decodes cleanly via `CGImageSource` + preserves auxiliary data counts/bytes, (d) clearly disclose `estimatedPeople` when experimental Vision detection is enabled, (e) disclose exact reason when a photo is ineligible or requires Apple Photos iOS 27.
+
+---
+
+## 4. Safe `ShalielieBridge` Export Verification Workflow
+
+1. Input: Immutable original HEIC URL + copy to temporary working path.
+2. Inspect via `StylePorter.eligibility(of:allowSDR:)`.
+   - `.addTexture` → Native iPhone 16/17 route (preserves pixels/style/HDR/depth byte-identically).
+   - `.port` → Full `photo-graph` route (only if MakerNote `Apple iOS` header, thumbnail, and supported dimensions exist).
+   - `.alreadyStyled` → Skip cleanly (no duplicate patching).
+   - **Non-native / processed images:** Auditing `Vendor/StylePortCore/Sources/StylePortCore/Exif.swift` (lines 139–144) and `RasterImport.swift` (lines 16–39) confirmed `StylePorter.patch` strictly requires BOTH an embedded thumbnail AND an `"Apple iOS"` MakerNote header. `CGImageDestination`-encoded processed HDR+/Night renders lack both and return `.unsupported` unless the user explicitly enables **`allowContainerConversion`** (`RasterImport.convertedForPort`, creating an experimental SDR HEIC copy carrying Exif while leaving the original untouched).
+3. Run `StylePorter().patch(_:options:)` off the main thread.
+4. Post-patch validation:
+   - Parse output with `CGImageSourceCreateWithData` — verify primary image decodes with matching pixel dimensions.
+   - Compare auxiliary data presence (HDR gain map, depth, Portrait matte, semantic mattes) against source; fail and discard temp file if any source auxiliary item was unexpectedly lost.
+   - Check output bytes are non-empty and `StylePorter.eligibility` now reports `.alreadyStyled` (when `texture: true`).
+5. Save as a **new** sidecar/copy (`<id>_photos_compat.heic`) or new PhotoKit asset; never overwrite the original. Record the exact `StylePortReport` (`mode`, `texture`, `estimatedPeople`, `warnings`, `skippedReason`) in the asset's edit/provenance record.
+
+FILE_END: docs/SHALIELIE_INTEGRATION.md
+
+FILE_START: docs/TECHNICAL_RISKS.md
+========================================================================
+# FinalCam — Technical Risks & Mitigations
+
+| ID | Risk Area | Severity | Root Cause / Constraint | Mitigation Strategy | Status |
+|---|---|---|---|---|---|
+| R1 | **48 MP Bayer RAW & Depth Mutual Exclusions** | High | On iPhone Pro devices, `AVCapturePhotoOutput` often forbids simultaneous 48 MP Bayer RAW + depth delivery, or restricts Bayer RAW to physical cameras only. | `CameraCapabilityDetector` probes actual `AVCapturePhotoOutput` properties per topology and format. Exposes **Physical Camera Topology** (RAW/HDR+/Night/Process Zero) and **Virtual Depth Topology** (Portrait/Depth/Mattes) cleanly with explicit UI availability explanations. | Mitigated in design; **Verify on hardware** |
+| R2 | **ProRAW Cannot Be Bracketed** | High | Apple docs prohibit `AVCapturePhotoBracketSettings` with ProRAW pixel formats; requesting it throws `NSInvalidArgumentException`. | Strictly guard `BurstCaptureController` to accept only `isBayerRAWPixelFormat` (or processed HEIF/JPEG fallback) for brackets. ProRAW is captured single-frame only. | Mitigated in code + tests |
+| R3 | **Burst Memory Exhaustion (OOM)** | High | A single 48 MP 14-bit Bayer RAW frame uses ~96 MB uncompressed; 8 frames in RAM = ~768 MB + Metal textures (>1.5 GB total), risking iOS jetsam termination. | Default HDR+/Night multi-frame bursts to **12 MP Bayer** (~24 MB/frame) unless free memory allows; process frames in **streaming accumulator** (reference + running Wiener accumulator, releasing each frame buffer immediately after merging!); cap queue depth and react to `UIApplication.didReceiveMemoryWarningNotification`. | Mitigated in architecture |
+| R4 | **Thermal Throttling** | Medium | Sustained 48 MP preview + Vision + Metal burst merging drives sustained GPU/ANE heat. | Monitor `ProcessInfo.processInfo.thermalState`; automatically step down burst frame count (e.g., 10 → 4), pause non-essential live Vision requests, and cool down gracefully with UI status badge. | Mitigated in architecture |
+| R5 | **Ghosting / Double Faces in HDR+ & Night** | High | Moving people in multi-frame bursts produce double silhouettes if naive frame averaging is used. | Pre-shutter `MotionMeter` caps shutter & selects constant highlight-protecting exposure for moving subjects; tile-based 2D DFT Wiener shrinkage (`A_k`) rejects misaligned/moved frequencies and falls back to the sharp reference frame. | Mitigated; real-world tuning needs device photos |
+| R6 | **Plastic Skin / Blurred Eyes & Hair** | High | Naive face blur destroys pores, eyelashes, eyebrows, and hair texture. | Feature exclusion masks from `VNDetectFaceLandmarksRequest` + semantic mattes (`.hair`, `.teeth`, `.glasses`) + 3-band guided-filter frequency separation preserving pores (`H` band) while attenuating blemish mid-band (`M` band). | Mitigated + unit tested |
+| R7 | **Shalielie Experimental / License Risk** | Medium | `Shalielie` (`v0.7.5`) uses **MITNC-1.0** (not standard MIT) and reverse-engineered private metadata structures (`texture_styles`, `HardwareModel = iPhone19,2`). Apple Photos behavior can change in future iOS releases. | Vendor `StylePortCore` cleanly in isolated `Vendor/StylePortCore/` with verbatim `LICENSE` + Section 2 flow-down. Keep `ShalielieBridge` strictly **optional** and non-destructive (always preserves original; verifies output decodes & preserves aux data before saving). FinalCam's own `SkinTextureEngine` never depends on Shalielie. | Mitigated |
+| R8 | **No Physical iPhone 17 Pro Max Attached** | High | This Windows build/research session has no USB-connected iPhone 17 Pro Max or macOS Simulator. | Build pure-Swift deterministic unit tests for all algorithms (`FinalCamCoreTests`), compile Metal shaders for both `iphoneos` and `iphonesimulator`, verify Release `arm64` build in Linux ARM64 CI, and mark all device-only runtime checks as `NOT VERIFIED`. Include built-in `CameraDiagnostics` exporter for rapid first-device validation. | Honestly documented |
+| R9 | **Linux ARM64 iDroid Toolchain Caveats** | Medium | `owngoal-dev/xcodebuild-linux-action-arm64` runs `xcodebuild` inside a headless Linux ARM64 macOS guest (`tiann/iDroid`). It cannot run UI tests, iOS Simulator boots, or Apple Developer code signing. Third-party toolchain releases can also update or break. | Pin exact action tag (`v1.3.0`) and toolchain tag (`toolchain-xcode-27.3`), verify runner architecture (`aarch64`), compile Metal shaders separately with `-Wall`, run `FinalCamCore` tests with `swift test`, preserve full logs on failure, and label generated IPA strictly **UNSIGNED**. | Mitigated |
+| R10 | **iPhone 17 Pro Max Front 18 MP Center Stage** | Medium | Square sensor dynamic aspect ratio APIs (`dynamicAspectRatio`, `AVCaptureSmartFramingMonitor`) are recent (iOS 26+ SDK) and untested on hardware here; `StylePortCore` delta-map table lacks native 18 MP square dimensions. | Guard new Center Stage APIs carefully behind `#if compiler` / `@available` / runtime checks (`responds(to:)` / `supportedDynamicAspectRatios`). Disclose unsupported native Shalielie routes cleanly instead of crashing. | Mitigated; **Verify on hardware** |
+| R11 | **Color Space & HDR Gain Map Corruption** | High | Converting HDR HEICs through naive `UIImage`/`UIGraphics` strips P3 gamut, 10-bit depth, HDR gain map, depth map, and Exif orientation. | Perform all rendering in **linear Display P3 `RGBA16Float`** (`CGColorSpace.displayP3`) and save via `ImageIO` (`CGImageDestination`) explicitly re-attaching original Exif, orientation, HDR gain map (`kCGImageAuxiliaryDataTypeHDRGainMap`), depth (`kCGImageAuxiliaryDataTypeDisparity`/`Depth`), Portrait matte, and semantic mattes — plus immutable sidecar storage. | Mitigated in architecture |
+| R12 | **Unsigned IPA Sideloading Expiry** | Low | Free Apple ID sideloading (AltStore / SideStore / Sideloadly) requires 7-day re-signing and limits app IDs per week. | Keep FinalCam as a single main app target + embedded `StylePortCore.framework` (no Share Extension eating extra App IDs!). Provide clear sideloading instructions in `README.md`. | Mitigated |
+
+FILE_END: docs/TECHNICAL_RISKS.md
+
+FILE_START: project.yml
+========================================================================
+name: FinalCam
+options:
+  bundleIdPrefix: com.mindgrind
+  deploymentTarget:
+    iOS: "17.0"
+  xcodeVersion: "26.0"
+  createIntermediateGroups: true
+  developmentLanguage: en
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "1"
+    IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+    ENABLE_BITCODE: "NO"
+    CLANG_ENABLE_MODULES: "YES"
+targets:
+  StylePortCore:
+    type: framework
+    platform: iOS
+    sources:
+      - path: Vendor/StylePortCore/Sources/StylePortCore
+      - path: Vendor/StylePortCore/Resources/Profiles
+        type: folder
+        buildPhase: resources
+      - path: Vendor/StylePortCore/LICENSE
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.mindgrind.freshcam.styleportcore
+        PRODUCT_NAME: StylePortCore
+        DEFINES_MODULE: YES
+        SKIP_INSTALL: YES
+        GENERATE_INFOPLIST_FILE: YES
+        DYLIB_INSTALL_NAME_BASE: "@rpath"
+        TARGETED_DEVICE_FAMILY: "1"
+        SUPPORTS_MACCATALYST: NO
+        CODE_SIGNING_ALLOWED: NO
+  FinalCamCore:
+    type: framework
+    platform: iOS
+    sources:
+      - path: Sources/FinalCamCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.mindgrind.freshcam.core
+        PRODUCT_NAME: FinalCamCore
+        DEFINES_MODULE: YES
+        SKIP_INSTALL: YES
+        GENERATE_INFOPLIST_FILE: YES
+        DYLIB_INSTALL_NAME_BASE: "@rpath"
+        TARGETED_DEVICE_FAMILY: "1"
+        SUPPORTS_MACCATALYST: NO
+        CODE_SIGNING_ALLOWED: NO
+  FinalCam:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources/FinalCamApp
+        excludes:
+          - App/Info.plist
+    dependencies:
+      - target: FinalCamCore
+        embed: true
+      - target: StylePortCore
+        embed: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.mindgrind.freshcam
+        PRODUCT_NAME: FinalCam
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: Sources/FinalCamApp/App/Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        TARGETED_DEVICE_FAMILY: "1"
+        SUPPORTS_MACCATALYST: NO
+        METAL_COMPILER_FLAGS: "-Wall"
+        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks"
+        SWIFT_EMIT_LOC_STRINGS: NO
+        SWIFT_OBJC_BRIDGING_HEADER: Sources/FinalCamApp/App/FinalCam-Bridging-Header.h
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
+        CODE_SIGN_IDENTITY: ""
+  FinalCamAppTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: Tests/FinalCamAppTests
+    dependencies:
+      - target: FinalCam
+      - target: FinalCamCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.mindgrind.freshcam.apptests
+        GENERATE_INFOPLIST_FILE: YES
+        CODE_SIGNING_ALLOWED: NO
+schemes:
+  FinalCam:
+    build:
+      targets:
+        FinalCam: all
+        FinalCamCore: all
+        StylePortCore: all
+        FinalCamAppTests: [test]
+    test:
+      targets:
+        - FinalCamAppTests
+
+FILE_END: project.yml
+
