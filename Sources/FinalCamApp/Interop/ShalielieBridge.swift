@@ -1,16 +1,19 @@
+import CoreLocation
 import FinalCamCore
 import Foundation
 import ImageIO
+import Photos
 import StylePortCore
+import UniformTypeIdentifiers
 
 /// Safe wrapper around Shalielie's pure-Swift `StylePortCore` (`v0.7.5-swift`, MITNC-1.0).
 ///
-/// Verified from `StylePortCore/Exif.swift` & `StylePorter.swift`:
-/// - Direct `photo-graph` / `add-texture` requires an embedded thumbnail AND `"Apple iOS"` MakerNote.
-///   Untouched native `AVCapturePhotoOutput` HEICs contain both; `CGImageDestination`-encoded processed
-///   renders do NOT.
-/// - Non-native images (processed HDR+/Night renders or non-standard dimensions) are rejected unless
-///   the user explicitly enables `allowContainerConversion` (via `RasterImport.convertedForPort`, SDR).
+/// v4 fix:
+/// - `StylePortCore/Texture.swift` now forwards `options.detectPeople` into `softSkinPeople`,
+///   so **Soft Skin** works alongside Glow & Grain on native iPhone 16/17 HEICs!
+/// - Exposes `findFacesSkipped`, `estimatedPeople`, `warnings`, and `mode`.
+/// - Adds `importAndPatchPHAsset(...)` mirroring Palettify's exact `PHAssetResourceManager`
+///   untouched-original bytes import workflow (preserving date, location, favorite & albums!).
 /// NEVER modifies or overwrites FinalCam's original capture.
 public final class ShalielieBridge: Sendable {
     public struct ExportOutcome: Sendable {
@@ -18,15 +21,28 @@ public final class ShalielieBridge: Sendable {
         public let mode: String
         public let textureSummary: String
         public let estimatedPeople: Bool
+        public let findFacesSkipped: String?
         public let usedContainerConversion: Bool
         public let warnings: [String]
         public let auxiliaryPreserved: Bool
+    }
+
+    public struct LibraryImportOutcome: Sendable {
+        public let createdAssetIdentifier: String?
+        public let mode: String
+        public let textureSummary: String
+        public let estimatedPeople: Bool
+        public let findFacesSkipped: String?
+        public let usedContainerConversion: Bool
+        public let warnings: [String]
     }
 
     public enum BridgeError: LocalizedError {
         case ineligible(String)
         case decodeValidationFailed
         case auxiliaryDataLost(String)
+        case photoLibraryDenied
+        case originalResourceUnavailable
 
         public var errorDescription: String? {
             switch self {
@@ -36,6 +52,10 @@ public final class ShalielieBridge: Sendable {
                 return "Patched HEIC failed ImageIO decode validation; original was kept untouched."
             case .auxiliaryDataLost(let detail):
                 return "Patched HEIC dropped auxiliary data (\(detail)); output discarded and original kept untouched."
+            case .photoLibraryDenied:
+                return "Photo Library read/write permission denied. Allow access in iOS Settings."
+            case .originalResourceUnavailable:
+                return "Could not read original photo bytes from Apple Photos."
             }
         }
     }
@@ -47,14 +67,145 @@ public final class ShalielieBridge: Sendable {
         return StylePorter.eligibility(of: data, allowSDR: allowSDR)
     }
 
+    public func checkEligibility(of data: Data, allowSDR: Bool = true, allowAnyImage: Bool = false) -> StylePorter.Eligibility {
+        let elig = StylePorter.eligibility(of: data, allowSDR: allowSDR)
+        if elig == .unsupported, allowAnyImage, CGImageSourceCreateWithData(data as CFData, nil) != nil {
+            return .port
+        }
+        return elig
+    }
+
     public func exportCompatibleCopy(
         from originalURL: URL,
         to outputURL: URL,
         allowSDR: Bool = true,
         allowContainerConversion: Bool = false,
-        allowExperimentalPeopleEstimation: Bool = false
+        allowExperimentalPeopleEstimation: Bool = true
     ) async throws -> ExportOutcome {
         let rawSourceData = try Data(contentsOf: originalURL)
+        return try await patchAndWrite(
+            rawSourceData: rawSourceData,
+            to: outputURL,
+            captureDate: Date(),
+            allowSDR: allowSDR,
+            allowContainerConversion: allowContainerConversion,
+            allowExperimentalPeopleEstimation: allowExperimentalPeopleEstimation
+        )
+    }
+
+    /// Reads untouched original bytes from an Apple Photos `PHAsset` via `PHAssetResourceManager`
+    /// (identical to Palettify's `PhotoLibraryService`), patches with `StylePortCore` (including
+    /// **Soft Skin + Glow + Grain**), and saves a new `_PhotographicStyle.HEIC` preserving date,
+    /// GPS location, favorite flag, and album memberships!
+    public func importAndPatchPHAsset(
+        _ asset: PHAsset,
+        allowSDR: Bool = true,
+        allowAnyImage: Bool = false,
+        detectPeople: Bool = true,
+        textureOnly: Bool = false
+    ) async throws -> LibraryImportOutcome {
+        let status = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
+        guard status == .authorized || status == .limited else {
+            throw BridgeError.photoLibraryDenied
+        }
+
+        let resources = PHAssetResource.assetResources(for: asset)
+        guard let photoRes = resources.first(where: { $0.type == .photo }) else {
+            throw BridgeError.originalResourceUnavailable
+        }
+        var rawData = try await Self.readResourceData(photoRes)
+        if textureOnly, let stripped = MetadataPreservationManager.stripDepthAuxiliary(from: rawData) {
+            rawData = stripped
+        }
+
+        let baseName = (photoRes.originalFilename as NSString).deletingPathExtension
+        let outName = baseName + "_PhotographicStyle.HEIC"
+        let outURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("FinalCam_Import_\(UUID().uuidString)_\(outName)")
+        defer { try? FileManager.default.removeItem(at: outURL) }
+
+        let outcome = try await patchAndWrite(
+            rawSourceData: rawData,
+            to: outURL,
+            captureDate: asset.creationDate ?? Date(),
+            allowSDR: allowSDR,
+            allowContainerConversion: allowAnyImage || textureOnly,
+            allowExperimentalPeopleEstimation: detectPeople
+        )
+
+        // Capture metadata & albums before saving the new styled copy.
+        let creationDate = asset.creationDate
+        let location = asset.location
+        let isFavorite = asset.isFavorite
+        var albumIDs: [String] = []
+        let albums = PHAssetCollection.fetchAssetCollectionsContaining(asset, with: .album, options: nil)
+        albums.enumerateObjects { col, _, _ in
+            if col.canPerform(.addContent) { albumIDs.append(col.localIdentifier) }
+        }
+        var fetchedAlbums: [PHAssetCollection] = []
+        if !albumIDs.isEmpty {
+            let colFetch = PHAssetCollection.fetchAssetCollections(withLocalIdentifiers: albumIDs, options: nil)
+            colFetch.enumerateObjects { col, _, _ in fetchedAlbums.append(col) }
+        }
+
+        let createdBox = CreatedIDBox()
+        try await PHPhotoLibrary.shared().performChanges {
+            let req = PHAssetCreationRequest.forAsset()
+            let opts = PHAssetResourceCreationOptions()
+            opts.originalFilename = outName
+            opts.uniformTypeIdentifier = UTType.heic.identifier
+            opts.shouldMoveFile = false
+            req.addResource(with: .photo, fileURL: outURL, options: opts)
+            req.creationDate = creationDate
+            req.location = location
+            req.isFavorite = isFavorite
+            if let placeholder = req.placeholderForCreatedAsset {
+                createdBox.identifier = placeholder.localIdentifier
+                for album in fetchedAlbums {
+                    PHAssetCollectionChangeRequest(for: album)?.addAssets([placeholder] as NSArray)
+                }
+            }
+        }
+
+        return LibraryImportOutcome(
+            createdAssetIdentifier: createdBox.identifier,
+            mode: outcome.mode,
+            textureSummary: outcome.textureSummary,
+            estimatedPeople: outcome.estimatedPeople,
+            findFacesSkipped: outcome.findFacesSkipped,
+            usedContainerConversion: outcome.usedContainerConversion,
+            warnings: outcome.warnings
+        )
+    }
+
+    public static func readResourceData(_ resource: PHAssetResource, allowNetwork: Bool = true) async throws -> Data {
+        try await withCheckedThrowingContinuation { continuation in
+            let options = PHAssetResourceRequestOptions()
+            options.isNetworkAccessAllowed = allowNetwork
+            let box = DataCollectorBox()
+            PHAssetResourceManager.default().requestData(
+                for: resource,
+                options: options,
+                dataReceivedHandler: { chunk in box.data.append(chunk) },
+                completionHandler: { error in
+                    if let error {
+                        continuation.resume(throwing: error)
+                    } else {
+                        continuation.resume(returning: box.data)
+                    }
+                }
+            )
+        }
+    }
+
+    private func patchAndWrite(
+        rawSourceData: Data,
+        to outputURL: URL,
+        captureDate: Date,
+        allowSDR: Bool,
+        allowContainerConversion: Bool,
+        allowExperimentalPeopleEstimation: Bool
+    ) async throws -> ExportOutcome {
         var workingData = rawSourceData
         var usedConversion = false
 
@@ -64,9 +215,9 @@ public final class ShalielieBridge: Sendable {
             throw BridgeError.ineligible("Photo already contains iOS 27 Texture/Grain metadata.")
         case .unsupported:
             guard allowContainerConversion else {
-                throw BridgeError.ineligible("HEIC lacks an embedded thumbnail, Apple iOS MakerNote, or native StyleDeltaMap dimensions. Enable Container Conversion to wrap as an experimental SDR HEIC.")
+                throw BridgeError.ineligible("HEIC lacks an embedded thumbnail, Apple iOS MakerNote, or native StyleDeltaMap dimensions. Enable Any Image conversion to wrap as an experimental SDR HEIC.")
             }
-            if let converted = try RasterImport.convertedForPort(rawSourceData, captureDate: Date(), allowSDR: allowSDR) {
+            if let converted = try RasterImport.convertedForPort(rawSourceData, captureDate: captureDate, allowSDR: allowSDR) {
                 workingData = converted
                 usedConversion = true
             } else {
@@ -112,10 +263,11 @@ public final class ShalielieBridge: Sendable {
         await MainActor.run {
             CameraDiagnostics.shared.log(
                 category: .shalielie,
-                message: "Exported compatible HEIC via StylePortCore (\(result.report.mode.rawValue)).",
+                message: "Patched HEIC via StylePortCore (\(result.report.mode.rawValue)).",
                 details: [
                     "texture": result.report.texture,
                     "estimatedPeople": "\(result.report.estimatedPeople)",
+                    "findFacesSkipped": result.report.findFacesSkipped ?? "none",
                     "containerConversion": "\(didConvert)",
                     "warnings": "\(result.report.warnings.count)"
                 ]
@@ -127,9 +279,18 @@ public final class ShalielieBridge: Sendable {
             mode: result.report.mode.rawValue,
             textureSummary: result.report.texture,
             estimatedPeople: result.report.estimatedPeople,
+            findFacesSkipped: result.report.findFacesSkipped,
             usedContainerConversion: usedConversion,
             warnings: result.report.warnings,
             auxiliaryPreserved: lost.isEmpty
         )
     }
+}
+
+private final class DataCollectorBox: @unchecked Sendable {
+    var data = Data()
+}
+
+private final class CreatedIDBox: @unchecked Sendable {
+    var identifier: String?
 }

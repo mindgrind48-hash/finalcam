@@ -8,7 +8,9 @@ FinalCam incorporates the following third-party open-source/source-available com
 - **Release / Commit:** `v0.7.5` (HEAD `657e4ea`, MITNC-1.0)
 - **Local Path:** `Vendor/StylePortCore/`
 - **Bundled Components:** Pure-Swift `StylePortCore` HEIC ISO-BMFF item-graph interoperability code (with `MediaPipeFaces.swift` intentionally excluded so no MediaPipe dependency or external models are bundled) and donor/template profile data under `Resources/Profiles/{45-15,48-12,live-photo-video}`.
-- **Modifications:** Removed `MediaPipeFaces.swift` (optional `#if canImport(MediaPipeTasksVision)` code path). All other `StylePortCore` source files remain unmodified.
+- **Modifications:**
+  1. Removed `MediaPipeFaces.swift` (optional `#if canImport(MediaPipeTasksVision)` code path so no MediaPipe dependency or external models are bundled).
+  2. In `Texture.swift` (`addTexture`) and `StylePorter.swift`, forwarded `options.detectPeople` into `softSkinPeople(..., detect: detect, skipped:)` so native iPhone 16/17 `add-texture` photos lacking Apple MWG face/matte data can also use on-device Vision Soft Skin estimation when explicitly opted in (and surface `skippedNote`). All other `StylePortCore` files remain unmodified.
 - **License:** **MIT + NO CLAUDE License (`MITNC-1.0`, `SPDX-License-Identifier: LicenseRef-MITNC-1.0`)**
 - **Full License Text:** Included verbatim at [`Vendor/StylePortCore/LICENSE`](Vendor/StylePortCore/LICENSE) and bundled inside `StylePortCore.framework/LICENSE`.
 

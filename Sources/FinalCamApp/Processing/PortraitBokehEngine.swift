@@ -21,6 +21,7 @@ public final class PortraitBokehEngine: Sendable {
         var subjectEdgeRefinement: Float
         var profile: UInt32
         var maxRadiusPX: Float
+        var scaleFactor: Float
     }
 
     public init() {}
@@ -92,6 +93,9 @@ public final class PortraitBokehEngine: Sendable {
             case .hexSpatial: profileIdx = 3
             case .cineTriangle: profileIdx = 4
             }
+            // Scale both `maxRadiusPX` and optical CoC factor proportionally to image width
+            // (normalized against 1200 px preview) so high-res exports match preview blur identically!
+            let resScale = max(0.35, Float(input.width) / 1200.0)
             var bParams = BokehParams(
                 focusDepth: focusDepth,
                 focalLengthMM: Float(focalLengthMM),
@@ -102,7 +106,8 @@ public final class PortraitBokehEngine: Sendable {
                 depthStrength: Float(recipe.depthStrength),
                 subjectEdgeRefinement: Float(recipe.subjectEdgeRefinement),
                 profile: profileIdx,
-                maxRadiusPX: Float(max(12, min(44, input.width / 34)))
+                maxRadiusPX: min(140.0, 36.0 * resScale),
+                scaleFactor: resScale
             )
             bEnc.setComputePipelineState(bokehPipe)
             bEnc.setTexture(input, index: 0)

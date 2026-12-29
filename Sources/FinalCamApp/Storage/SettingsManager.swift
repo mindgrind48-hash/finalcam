@@ -24,6 +24,12 @@ public final class SettingsManager: ObservableObject {
     @Published public var sessionNightToggle: ComputationalToggle
     @Published public var sessionFrameCount: FrameCountPreference
     @Published public var sessionExposureStrategy: ExposureStrategyPreference
+    @Published public var sessionAutoMerge: Bool
+    @Published public var sessionManualEVMode: Bool
+    @Published public var sessionManualEVOffsets: [Float]
+    @Published public var sessionPinnedRefIndex: Int
+    @Published public var sessionMirrorFront: Bool
+    @Published public var sessionApplyPresetToGallery: Bool
     @Published public var sessionPhotosExportMode: PhotosExportMode
     @Published public var sessionLiveFX: Bool
     @Published public var sessionSkinSmoothing: AutoOrManual<Double>
@@ -56,6 +62,12 @@ public final class SettingsManager: ObservableObject {
         self.sessionNightToggle = loaded.nightToggle
         self.sessionFrameCount = loaded.frameCountPreference
         self.sessionExposureStrategy = loaded.exposureStrategy
+        self.sessionAutoMerge = loaded.autoMergeAfterCapture
+        self.sessionManualEVMode = loaded.manualEVMode
+        self.sessionManualEVOffsets = loaded.manualEVOffsets
+        self.sessionPinnedRefIndex = loaded.pinnedReferenceFrameIndex
+        self.sessionMirrorFront = loaded.mirrorFrontCamera
+        self.sessionApplyPresetToGallery = loaded.applyViewfinderPresetToGallery
         self.sessionPhotosExportMode = loaded.photosExportMode
         self.sessionLiveFX = loaded.liveViewfinderFX
         self.sessionSkinSmoothing = loaded.skinSmoothingIntensity
@@ -80,6 +92,12 @@ public final class SettingsManager: ObservableObject {
         next.nightToggle = sessionNightToggle
         next.frameCountPreference = sessionFrameCount
         next.exposureStrategy = sessionExposureStrategy
+        next.autoMergeAfterCapture = sessionAutoMerge
+        next.manualEVMode = sessionManualEVMode
+        next.manualEVOffsets = sessionManualEVOffsets
+        next.pinnedReferenceFrameIndex = sessionPinnedRefIndex
+        next.mirrorFrontCamera = sessionMirrorFront
+        next.applyViewfinderPresetToGallery = sessionApplyPresetToGallery
         next.photosExportMode = sessionPhotosExportMode
         next.liveViewfinderFX = sessionLiveFX
         next.skinSmoothingIntensity = sessionSkinSmoothing
@@ -96,6 +114,11 @@ public final class SettingsManager: ObservableObject {
     }
 
     public func resetCurrentSessionToDefaults() {
+        syncSessionFromDefaults()
+    }
+
+    /// Pushes edited global defaults live into the active camera session (no app restart needed).
+    public func syncSessionFromDefaults() {
         sessionMode = defaults.defaultMode
         sessionLens = defaults.defaultLens
         sessionResolution = defaults.resolution
@@ -108,6 +131,12 @@ public final class SettingsManager: ObservableObject {
         sessionNightToggle = defaults.nightToggle
         sessionFrameCount = defaults.frameCountPreference
         sessionExposureStrategy = defaults.exposureStrategy
+        sessionAutoMerge = defaults.autoMergeAfterCapture
+        sessionManualEVMode = defaults.manualEVMode
+        sessionManualEVOffsets = defaults.manualEVOffsets
+        sessionPinnedRefIndex = defaults.pinnedReferenceFrameIndex
+        sessionMirrorFront = defaults.mirrorFrontCamera
+        sessionApplyPresetToGallery = defaults.applyViewfinderPresetToGallery
         sessionPhotosExportMode = defaults.photosExportMode
         sessionLiveFX = defaults.liveViewfinderFX
         sessionSkinSmoothing = defaults.skinSmoothingIntensity

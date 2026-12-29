@@ -16,7 +16,8 @@ public final class MotionMeter: @unchecked Sendable {
     private var lastScene: SceneMetrics = SceneAnalyzer.analyzeLuma(luma: [], width: 0, height: 0)
     private var lastFaceBoxes: [FinalCamCore.NormalizedRect] = []
     private var frameCounter: Int = 0
-    private var latestGyroRadPerSec: Double = 0.0
+    private var gyroSamples: [Double] = []
+    private let maxGyroSamples = 8
 
     private let targetW = 128
     private let targetH = 96
@@ -30,7 +31,10 @@ public final class MotionMeter: @unchecked Sendable {
             guard let self, let r = data?.rotationRate else { return }
             let mag = sqrt(r.x * r.x + r.y * r.y + r.z * r.z)
             self.lock.lock()
-            self.latestGyroRadPerSec = mag
+            self.gyroSamples.append(mag)
+            if self.gyroSamples.count > self.maxGyroSamples {
+                self.gyroSamples.removeFirst(self.gyroSamples.count - self.maxGyroSamples)
+            }
             self.lock.unlock()
         }
     }
@@ -74,18 +78,22 @@ public final class MotionMeter: @unchecked Sendable {
         var motion = MotionEstimate.steady
         if let prev = previousLuma {
             let optical = MotionMeterMath.estimateMotion(previous: prev, current: luma, width: targetW, height: targetH)
-            // Fuse gyroscope angular velocity (approx 60° FOV => 1 rad ≈ 122 proxy px) into handshake estimate.
+            // Fuse rolling 8-sample RMS gyroscope angular velocity (rad/s) with optical flow
+            // so normal handheld breathing/wobble (~0.02–0.06 rad/s) is NEVER misclassified as TRIPOD!
             lock.lock()
-            let gyroRate = latestGyroRadPerSec
+            let samples = gyroSamples
             lock.unlock()
-            let gyroShiftPX = gyroRate * min(0.15, max(0.03, dt)) * 122.0
-            let fusedGlobal = max(optical.globalHandshakePX, gyroShiftPX * 0.5)
+            let rmsGyro: Double = samples.isEmpty
+                ? 0.03
+                : sqrt(samples.reduce(0.0) { $0 + $1 * $1 } / Double(samples.count))
+            let gyroShiftPX = rmsGyro * min(0.18, max(0.03, dt)) * 122.0
+            let fusedGlobal = max(optical.globalHandshakePX, gyroShiftPX)
             let cls: MotionClass
-            if fusedGlobal < 0.35 && optical.localSubjectMotionPX < 0.6 {
+            if rmsGyro < 0.008 && optical.globalHandshakePX < 0.20 && optical.localSubjectMotionPX < 0.50 {
                 cls = .staticTripod
-            } else if fusedGlobal <= 1.6 && optical.localSubjectMotionPX <= 1.6 {
+            } else if rmsGyro < 0.08 && optical.globalHandshakePX <= 1.6 && optical.localSubjectMotionPX <= 1.6 {
                 cls = .handheldSteady
-            } else if optical.localSubjectMotionPX > 3.2 || fusedGlobal > 3.2 {
+            } else if rmsGyro > 0.35 || optical.localSubjectMotionPX > 3.2 || optical.globalHandshakePX > 3.2 {
                 cls = .fastAction
             } else {
                 cls = .movingSubject

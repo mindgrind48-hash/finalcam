@@ -35,6 +35,11 @@ public enum BurstCaptureController {
             processedFormat: bayerFmt != nil ? nil : processedFmt,
             bracketedSettings: bracketItems
         )
+        if bayerFmt != nil {
+            bracket.photoQualityPrioritization = .speed
+            bracket.isAutoVirtualDeviceFusionEnabled = false
+            bracket.isAutoContentAwareDistortionCorrectionEnabled = false
+        }
         bracket.isLensStabilizationEnabled = output.isLensStabilizationDuringBracketedCaptureSupported
         if let dims = maxDimensions, bayerFmt == nil {
             bracket.maxPhotoDimensions = dims
@@ -54,6 +59,9 @@ public enum BurstCaptureController {
     ) -> (settings: AVCapturePhotoBracketSettings, rawKind: RawKind)? {
         let maxCount = output.maxBracketedCapturePhotoCount
         guard maxCount >= 2, frameCount >= 2 else { return nil }
+        // Virtual multi-lens cameras (`builtInTripleCamera` in Portrait mode) explicitly forbid
+        // `AVCaptureManualExposureBracketedStillImageSettings` -> caller must use AE brackets!
+        guard !device.isVirtualDevice, device.isExposureModeSupported(.custom) else { return nil }
         let safeCount = min(frameCount, maxCount)
 
         let format = device.activeFormat
@@ -89,6 +97,11 @@ public enum BurstCaptureController {
             processedFormat: bayerFmt != nil ? nil : processedFmt,
             bracketedSettings: bracketItems
         )
+        if bayerFmt != nil {
+            bracket.photoQualityPrioritization = .speed
+            bracket.isAutoVirtualDeviceFusionEnabled = false
+            bracket.isAutoContentAwareDistortionCorrectionEnabled = false
+        }
         bracket.isLensStabilizationEnabled = output.isLensStabilizationDuringBracketedCaptureSupported
         if let dims = maxDimensions, bayerFmt == nil {
             bracket.maxPhotoDimensions = dims

@@ -14,6 +14,7 @@ public enum DepthCaptureEngine {
     public static func saveCapturedDepthAndMattes(
         photo: AVCapturePhoto,
         lens: CameraLens,
+        targetPortraitAspectRatio: Double? = nil,
         bundle: AssetBundleLayout
     ) -> SavedAuxSummary {
         var depthSource: DepthSourceType = .none
@@ -35,13 +36,14 @@ public enum DepthCaptureEngine {
         }()
 
         if let rawDepth = photo.depthData {
-            // Apply photo's EXIF orientation so depth aligns pixel-for-pixel with upright saved images!
+            // Apply photo's EXIF orientation AND aspect crop so depth aligns pixel-for-pixel with upright images!
             let depth = exifOri == .up ? rawDepth : rawDepth.applyingExifOrientation(exifOri)
             let src: DepthSourceType = lens.isFront ? .capturedTrueDepth : .capturedStereoDisparity
             do {
                 try MetadataPreservationManager.saveDepthSidecar(
                     depthData: depth,
                     sourceType: src,
+                    portraitRatio: targetPortraitAspectRatio,
                     dataURL: bundle.depthMapURL,
                     headerURL: bundle.depthHeaderURL
                 )
@@ -54,7 +56,11 @@ public enum DepthCaptureEngine {
         if let rawPMatte = photo.portraitEffectsMatte {
             let pMatte = exifOri == .up ? rawPMatte : rawPMatte.applyingExifOrientation(exifOri)
             do {
-                try MetadataPreservationManager.saveMattePNG(pixelBuffer: pMatte.mattingImage, to: bundle.portraitMatteURL)
+                try MetadataPreservationManager.saveMattePNG(
+                    pixelBuffer: pMatte.mattingImage,
+                    portraitRatio: targetPortraitAspectRatio,
+                    to: bundle.portraitMatteURL
+                )
                 hasPortraitMatte = true
                 if depthSource == .none {
                     depthSource = .capturedPortraitMatte
@@ -72,7 +78,11 @@ public enum DepthCaptureEngine {
         for (matteType, name, url) in mattePairs {
             if let rawMatte = photo.semanticSegmentationMatte(for: matteType) {
                 let matte = exifOri == .up ? rawMatte : rawMatte.applyingExifOrientation(exifOri)
-                if (try? MetadataPreservationManager.saveMattePNG(pixelBuffer: matte.mattingImage, to: url)) != nil {
+                if (try? MetadataPreservationManager.saveMattePNG(
+                    pixelBuffer: matte.mattingImage,
+                    portraitRatio: targetPortraitAspectRatio,
+                    to: url
+                )) != nil {
                     savedMattes.append(name)
                 }
             }

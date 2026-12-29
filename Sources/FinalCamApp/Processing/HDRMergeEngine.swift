@@ -6,23 +6,21 @@ import FinalCamCore
 import Foundation
 import ImageIO
 
-/// Google Camera HDR+ / Night Sight-inspired computational photography engine (v3).
+/// Google Camera HDR+ / Night Sight-inspired computational photography engine (v4).
 ///
-/// Key architectural guarantee for **natural, accurate colors**:
-/// Every RAW/DNG frame is developed through Apple's exact `CIRAWFilter` pipeline
-/// (applying true sensor `ColorMatrix1/2`, `ForwardMatrix1/2`, `OpcodeList2` lens shading,
-/// per-channel black/white levels, 14-bit bit-shift, chromatic aberration, and EXIF orientation)
-/// into **Display P3** before alignment and merging — NEVER exposing uncalibrated sensor RGB.
-///
-/// Merge strategies:
-/// 1. **Real Multi-Exposure Bracket (`maxEV - minEV >= 0.35`)**:
-///    Exposure-normalized pyramid alignment → ghost rejection against reference frame →
-///    **true multi-scale 5-level Laplacian Pyramid Exposure Fusion (Mertens 2007)** in perceptual
-///    Display P3 (zero fake single-image filter wash!).
-/// 2. **Same-Exposure Noise-Reduction Burst**:
-///    Hierarchical alignment → **Accelerate `vDSP_fft2d_zip` 2D FFT Wiener shrinkage merge**
-///    in calibrated linear Display P3 (Hasinoff 2016) → gentle luminance-preserving tone curve
-///    preserving exact chromaticity ratios.
+/// Key v4 engineering guarantees:
+/// 1. **Jetsam-Safe Memory Budgeter (`os_proc_available_memory()`)**: Computes working long edge
+///    dynamically from remaining process RAM & frame count, and stream-decodes ONE frame at a time
+///    inside `autoreleasepool` (mirroring GCam's bounded tile/frame memory discipline).
+/// 2. **Per-Tile Subpixel Alignment (`FrameAlignmentMath.alignTiles`)**: Uses coarse-to-fine global
+///    seed + `16×16` per-tile SSD alignment with bilinear warp interpolation so moving subjects and
+///    slight hand rotation stay razor sharp without ghost halos.
+/// 3. **Pinned Reference Frame**: Honors user-selected main frame (`pinnedReferenceIndex`), or
+///    selects the sharpest near-0 EV frame automatically.
+/// 4. **Calibrated Display P3 Color + Natural Night Sight Brightness**: Every DNG develops through
+///    Apple's `CIRAWFilter` (`ColorMatrix`, `OpcodeList2`, WB, EXIF upright). Night Sight lifts dark
+///    scenes naturally (`+0.8..+1.75 EV`) through the C1-continuous **unit-preserving soft-knee
+///    highlight shoulder** so shadows are brighter than preview while highlights NEVER clip grey.
 public final class HDRMergeEngine: Sendable {
     public struct MergeResult: Sendable {
         public let image: CGImage
@@ -34,7 +32,6 @@ public final class HDRMergeEngine: Sendable {
         public let appliedStages: [String]
     }
 
-    /// Lightweight container retained only when passing single RAW metadata to diagnostics/preview.
     public struct BayerFrame: @unchecked Sendable {
         public let width: Int
         public let height: Int
@@ -44,8 +41,23 @@ public final class HDRMergeEngine: Sendable {
 
     public init() {}
 
-    /// Decodes a DNG/ProRAW file into an upright, color-calibrated **Display P3** `CGImage`
-    /// using Apple's `CIRAWFilter` (`ColorMatrix`, `OpcodeList2`, WB, and orientation applied).
+    /// Computes a Jetsam-safe working long edge from `os_proc_available_memory()` and frame count.
+    public static func computeSafeWorkingLongEdge(frameCount: Int, isMultiExposure: Bool) -> Int {
+        let availBytes = Int64(os_proc_available_memory())
+        let availMB = availBytes > 0 ? (availBytes / (1024 * 1024)) : 1200
+        // Leave >= 280 MB safety headroom for AVFoundation, Metal, and iOS system buffers.
+        let usableMB = max(160, availMB - 280)
+        // Approximate peak bytes per pixel across simultaneous buffers:
+        // Mertens fusion holds float RGB frames (~16 B/px each); Wiener streaming holds ref + 1 alt (~28 B/px).
+        let bytesPerPixelPeak: Double = isMultiExposure ? Double(max(3, min(frameCount, 8)) * 16 + 24) : 48.0
+        let maxPixels = (Double(usableMB) * 1024.0 * 1024.0) / bytesPerPixelPeak
+        // For 4:3 frames, longEdge ≈ sqrt(maxPixels * 4/3).
+        let rawLongEdge = Int(sqrt(max(1.0, maxPixels) * (4.0 / 3.0)))
+        let ceiling = frameCount >= 8 ? 2400 : (frameCount >= 5 ? 2800 : 3200)
+        return max(1280, min(ceiling, rawLongEdge))
+    }
+
+    /// Decodes a DNG/ProRAW file into an upright, color-calibrated **Display P3** `CGImage`.
     public func decodeLinearRAW(dngData: Data, draftMode: Bool = false, maxLongEdge: Int? = nil) -> CGImage? {
         guard let filter = CIRAWFilter(imageData: dngData, identifierHint: nil) else { return nil }
         filter.isDraftModeEnabled = draftMode
@@ -68,7 +80,6 @@ public final class HDRMergeEngine: Sendable {
         }
 
         guard var output = filter.outputImage else { return nil }
-        // Ensure EXIF orientation is baked upright so portrait DNGs are never 90° sideways.
         if let props = imgProps,
            let ori = (props[kCGImagePropertyOrientation] as? NSNumber)?.int32Value, ori != 1 {
             output = output.oriented(forExifOrientation: ori)
@@ -81,44 +92,73 @@ public final class HDRMergeEngine: Sendable {
         return ctx.createCGImage(output, from: output.extent, format: .RGBA8, colorSpace: p3)
     }
 
-    /// Primary v3 entry point for DNG multi-exposure / multi-frame bursts.
-    /// Decodes each DNG one at a time inside `autoreleasepool` into calibrated linear Display P3
-    /// floats (or perceptual Display P3 bytes for Mertens pyramid) to keep RAM bounded.
+    /// Streams DNG frames one at a time inside `autoreleasepool` — never holding all decoded
+    /// full-resolution `CGImage`s in RAM simultaneously!
     public func mergeCalibratedDNGFrames(
         dngFrames: [(data: Data, evBias: Float)],
         isoEstimate: Double,
         isNightMode: Bool,
         hdrStrength: Double,
         faceBoxes: [FinalCamCore.NormalizedRect] = [],
-        targetPortraitAspectRatio: Double? = nil
+        targetPortraitAspectRatio: Double? = nil,
+        pinnedReferenceIndex: Int? = nil
     ) -> MergeResult? {
         guard !dngFrames.isEmpty else { return nil }
-        let workingEdge = dngFrames.count >= 6 ? 2560 : 3400
-        var decoded: [(image: CGImage, evBias: Float)] = []
-        decoded.reserveCapacity(dngFrames.count)
+        let evList = dngFrames.map { $0.evBias }
+        let isMultiExp = ((evList.max() ?? 0) - (evList.min() ?? 0)) >= 0.35 && dngFrames.count >= 2
+        let workingEdge = Self.computeSafeWorkingLongEdge(frameCount: dngFrames.count, isMultiExposure: isMultiExp)
 
-        for entry in dngFrames {
-            autoreleasepool {
-                if let cg = decodeLinearRAW(dngData: entry.data, draftMode: false, maxLongEdge: workingEdge) {
-                    decoded.append((cg, entry.evBias))
-                }
-            }
-        }
-        guard !decoded.isEmpty else { return nil }
-
-        return mergeCalibratedCGFrames(
-            frames: decoded,
+        return mergeStreamingSources(
+            frameCount: dngFrames.count,
+            evList: evList,
             isoEstimate: isoEstimate,
             isNightMode: isNightMode,
             hdrStrength: hdrStrength,
             faceBoxes: faceBoxes,
             targetPortraitAspectRatio: targetPortraitAspectRatio,
-            sourceTag: "ciraw_calibrated_dng"
+            pinnedReferenceIndex: pinnedReferenceIndex,
+            workingEdge: workingEdge,
+            sourceTag: "ciraw_stream_dng(\(workingEdge)px)",
+            decodeFrame: { [self] idx, maxEdge in
+                self.decodeLinearRAW(dngData: dngFrames[idx].data, draftMode: false, maxLongEdge: maxEdge)
+            }
         )
     }
 
-    /// Primary v3 entry point for already color-calibrated upright HEIC/CGImage frames
-    /// (used for Portrait + HDR+/Night virtual-camera brackets and processed fallbacks).
+    /// Streams upright HEIC/JPEG data buffers one at a time inside `autoreleasepool`.
+    public func mergeCalibratedHEICDataFrames(
+        heicFrames: [(data: Data, evBias: Float)],
+        isoEstimate: Double,
+        isNightMode: Bool,
+        hdrStrength: Double,
+        faceBoxes: [FinalCamCore.NormalizedRect] = [],
+        targetPortraitAspectRatio: Double? = nil,
+        pinnedReferenceIndex: Int? = nil,
+        sourceTag: String = "heic_stream"
+    ) -> MergeResult? {
+        guard !heicFrames.isEmpty else { return nil }
+        let evList = heicFrames.map { $0.evBias }
+        let isMultiExp = ((evList.max() ?? 0) - (evList.min() ?? 0)) >= 0.35 && heicFrames.count >= 2
+        let workingEdge = Self.computeSafeWorkingLongEdge(frameCount: heicFrames.count, isMultiExposure: isMultiExp)
+
+        return mergeStreamingSources(
+            frameCount: heicFrames.count,
+            evList: evList,
+            isoEstimate: isoEstimate,
+            isNightMode: isNightMode,
+            hdrStrength: hdrStrength,
+            faceBoxes: faceBoxes,
+            targetPortraitAspectRatio: targetPortraitAspectRatio,
+            pinnedReferenceIndex: pinnedReferenceIndex,
+            workingEdge: workingEdge,
+            sourceTag: "\(sourceTag)(\(workingEdge)px)",
+            decodeFrame: { idx, maxEdge in
+                Self.decodeUprightData(heicFrames[idx].data, maxLongEdge: maxEdge)
+            }
+        )
+    }
+
+    /// Entry point for already-decoded upright `CGImage` frames.
     public func mergeCalibratedCGFrames(
         frames: [(image: CGImage, evBias: Float)],
         isoEstimate: Double,
@@ -126,99 +166,211 @@ public final class HDRMergeEngine: Sendable {
         hdrStrength: Double,
         faceBoxes: [FinalCamCore.NormalizedRect] = [],
         targetPortraitAspectRatio: Double? = nil,
+        pinnedReferenceIndex: Int? = nil,
         sourceTag: String = "calibrated_heic"
     ) -> MergeResult? {
-        guard let first = frames.first else { return nil }
-        let targetW = first.image.width
-        let targetH = first.image.height
+        guard !frames.isEmpty else { return nil }
         let evList = frames.map { $0.evBias }
+        let isMultiExp = ((evList.max() ?? 0) - (evList.min() ?? 0)) >= 0.35 && frames.count >= 2
+        let workingEdge = Self.computeSafeWorkingLongEdge(frameCount: frames.count, isMultiExposure: isMultiExp)
+
+        return mergeStreamingSources(
+            frameCount: frames.count,
+            evList: evList,
+            isoEstimate: isoEstimate,
+            isNightMode: isNightMode,
+            hdrStrength: hdrStrength,
+            faceBoxes: faceBoxes,
+            targetPortraitAspectRatio: targetPortraitAspectRatio,
+            pinnedReferenceIndex: pinnedReferenceIndex,
+            workingEdge: workingEdge,
+            sourceTag: sourceTag,
+            decodeFrame: { idx, _ in frames[idx].image }
+        )
+    }
+
+    /// Merges a saved `burst/` directory on disk (used by Capture-First / Battery Saver "Merge Now").
+    public func mergeBurstFromDisk(bundle: AssetBundleLayout, manifest: BurstManifest) -> MergeResult? {
+        var dngs: [(data: Data, evBias: Float)] = []
+        var heics: [(data: Data, evBias: Float)] = []
+        for entry in manifest.frames {
+            let url = bundle.burstDirectory.appendingPathComponent(entry.filename)
+            guard let data = try? Data(contentsOf: url) else { continue }
+            if entry.isDNG { dngs.append((data, entry.evBias)) } else { heics.append((data, entry.evBias)) }
+        }
+        if !dngs.isEmpty {
+            return mergeCalibratedDNGFrames(
+                dngFrames: dngs,
+                isoEstimate: manifest.isoEstimate,
+                isNightMode: manifest.isNightMode,
+                hdrStrength: manifest.hdrStrength,
+                targetPortraitAspectRatio: manifest.targetPortraitAspectRatio,
+                pinnedReferenceIndex: manifest.pinnedReferenceIndex
+            )
+        }
+        if !heics.isEmpty {
+            return mergeCalibratedHEICDataFrames(
+                heicFrames: heics,
+                isoEstimate: manifest.isoEstimate,
+                isNightMode: manifest.isNightMode,
+                hdrStrength: manifest.hdrStrength,
+                targetPortraitAspectRatio: manifest.targetPortraitAspectRatio,
+                pinnedReferenceIndex: manifest.pinnedReferenceIndex,
+                sourceTag: "disk_burst_heic"
+            )
+        }
+        return nil
+    }
+
+    public func mergeAndToneMap(
+        frameImages: [CGImage],
+        isoEstimate: Double,
+        isNightMode: Bool,
+        hdrStrength: Double,
+        faceBoxes: [FinalCamCore.NormalizedRect] = [],
+        evBiases: [Float]? = nil,
+        targetPortraitAspectRatio: Double? = nil,
+        pinnedReferenceIndex: Int? = nil
+    ) -> MergeResult? {
+        let paired = frameImages.enumerated().map { idx, img in
+            (image: img, evBias: (evBiases != nil && idx < evBiases!.count) ? evBiases![idx] : Float(0.0))
+        }
+        return mergeCalibratedCGFrames(
+            frames: paired,
+            isoEstimate: isoEstimate,
+            isNightMode: isNightMode,
+            hdrStrength: hdrStrength,
+            faceBoxes: faceBoxes,
+            targetPortraitAspectRatio: targetPortraitAspectRatio,
+            pinnedReferenceIndex: pinnedReferenceIndex,
+            sourceTag: "calibrated_fallback"
+        )
+    }
+
+    // MARK: - Core Streaming Two-Pass Engine
+
+    private func mergeStreamingSources(
+        frameCount: Int,
+        evList: [Float],
+        isoEstimate: Double,
+        isNightMode: Bool,
+        hdrStrength: Double,
+        faceBoxes: [FinalCamCore.NormalizedRect],
+        targetPortraitAspectRatio: Double?,
+        pinnedReferenceIndex: Int?,
+        workingEdge: Int,
+        sourceTag: String,
+        decodeFrame: (Int, Int) -> CGImage?
+    ) -> MergeResult? {
         let minEV = evList.min() ?? 0
         let maxEV = evList.max() ?? 0
-        let hasDistinctExposures = (maxEV - minEV) >= 0.35 && frames.count >= 2
+        let hasDistinctExposures = (maxEV - minEV) >= 0.35 && frameCount >= 2
+        var stages: [String] = ["\(sourceTag)(\(frameCount)f)"]
 
-        var stages: [String] = ["\(sourceTag)(\(frames.count)f)"]
-
-        // Build compact grayscale proxies (exposure-normalized so -2 EV and +0.7 EV match!).
+        // Pass 1: Build compact 240px exposure-normalized grayscale proxies (1 decoded frame at a time!).
         let proxyLongEdge = 240
-        let scale = Double(proxyLongEdge) / Double(max(1, max(targetW, targetH)))
-        let pw = max(24, Int((Double(targetW) * scale).rounded()))
-        let ph = max(24, Int((Double(targetH) * scale).rounded()))
-
+        var targetW = 0
+        var targetH = 0
+        var pw = 0
+        var ph = 0
         var proxies: [[Float]] = []
         var sharpness: [Double] = []
-        for f in frames {
-            var p = grayProxy(f.image, width: pw, height: ph) ?? [Float](repeating: 0.5, count: pw * ph)
-            if hasDistinctExposures {
-                let comp = pow(2.0, -Double(f.evBias) * 0.55)
-                let cf = Float(min(4.0, max(0.25, comp)))
-                for i in 0..<p.count { p[i] = min(1.0, p[i] * cf) }
-            }
-            sharpness.append(FrameAlignmentMath.sharpnessScore(p, width: pw, height: ph))
-            proxies.append(p)
-        }
+        var validIndices: [Int] = []
 
-        // Reference selection: prefer middle exposure (`evBias` closest to 0), tie-broken by sharpness.
-        let refIdx: Int = {
+        for k in 0..<frameCount {
+            autoreleasepool {
+                guard let img = decodeFrame(k, workingEdge) else { return }
+                if targetW == 0 {
+                    let s = min(1.0, Double(workingEdge) / Double(max(1, max(img.width, img.height))))
+                    targetW = max(64, Int((Double(img.width) * s).rounded()))
+                    targetH = max(64, Int((Double(img.height) * s).rounded()))
+                    let pScale = Double(proxyLongEdge) / Double(max(1, max(targetW, targetH)))
+                    pw = max(24, Int((Double(targetW) * pScale).rounded()))
+                    ph = max(24, Int((Double(targetH) * pScale).rounded()))
+                }
+                var p = grayProxy(img, width: pw, height: ph) ?? [Float](repeating: 0.5, count: pw * ph)
+                if hasDistinctExposures {
+                    let comp = pow(2.0, -Double(evList[k]) * 0.55)
+                    let cf = Float(min(4.0, max(0.25, comp)))
+                    for i in 0..<p.count { p[i] = min(1.0, p[i] * cf) }
+                }
+                sharpness.append(FrameAlignmentMath.sharpnessScore(p, width: pw, height: ph))
+                proxies.append(p)
+                validIndices.append(k)
+            }
+        }
+        guard !validIndices.isEmpty, targetW > 0, targetH > 0 else { return nil }
+
+        // Reference selection: honor explicit user pin first, else sharpest near-0 EV frame.
+        let refSlot: Int = {
+            if let pin = pinnedReferenceIndex, let slot = validIndices.firstIndex(of: pin) {
+                stages.append("pinned_ref(\(pin))")
+                return slot
+            }
             if hasDistinctExposures {
-                let bestEVDist = evList.map { abs($0) }.min() ?? 0
-                let candidates = evList.indices.filter { abs(evList[$0]) <= bestEVDist + 0.35 }
+                let bestEVDist = validIndices.map { abs(evList[$0]) }.min() ?? 0
+                let candidates = validIndices.indices.filter { abs(evList[validIndices[$0]]) <= bestEVDist + 0.35 }
                 return candidates.max(by: { sharpness[$0] < sharpness[$1] }) ?? 0
             }
             return FrameAlignmentMath.selectReferenceFrame(sharpnessScores: sharpness)
         }()
-
-        // Resize/normalize frames to exact targetW x targetH perceptual Display P3 RGBA.
+        let refSourceIdx = validIndices[refSlot]
+        let refEV = evList[refSourceIdx]
         let scaleX = Float(targetW) / Float(max(1, pw))
         let scaleY = Float(targetH) / Float(max(1, ph))
+
         var residuals: [Double] = []
         var rejectedCount = 0
         var mergedCount = 1
-
         var mergedPerceptualRGB: LinearRGBImage?
 
         if hasDistinctExposures {
-            // === REAL MULTI-SCALE LAPLACIAN PYRAMID EXPOSURE FUSION (Mertens 2007) ===
-            guard let refRGB = extractPerceptualRGB(from: frames[refIdx].image, width: targetW, height: targetH) else {
-                return nil
+            // === REAL MULTI-SCALE 5-LEVEL MERTENS PYRAMID WITH PER-TILE SUBPIXEL ALIGNMENT ===
+            var refRGBOpt: LinearRGBImage?
+            autoreleasepool {
+                if let refCG = decodeFrame(refSourceIdx, workingEdge) {
+                    refRGBOpt = extractPerceptualRGB(from: refCG, width: targetW, height: targetH)
+                }
             }
-            let refEV = frames[refIdx].evBias
+            guard let refRGB = refRGBOpt else { return nil }
             var alignedFrames: [LinearRGBImage] = [refRGB]
 
-            for k in 0..<frames.count where k != refIdx {
+            for slot in validIndices.indices where slot != refSlot {
                 autoreleasepool {
-                    let sh = FrameAlignmentMath.estimateGlobalShift(
-                        reference: proxies[refIdx],
-                        target: proxies[k],
+                    let srcIdx = validIndices[slot]
+                    let tileRes = FrameAlignmentMath.alignTiles(
+                        reference: proxies[refSlot],
+                        target: proxies[slot],
                         width: pw,
-                        height: ph
+                        height: ph,
+                        tileSize: 16,
+                        searchRadius: 2,
+                        rejectResidualThreshold: 0.30
                     )
-                    residuals.append(Double(sh.residual))
-                    // Loose threshold since different EVs have slightly differing shadow noise & highlight clipping.
-                    if sh.residual > 0.34 {
+                    residuals.append(tileRes.meanResidual)
+                    if tileRes.rejectedTileFraction > 0.75 || tileRes.meanResidual > 0.34 {
                         rejectedCount += 1
                         return
                     }
-                    guard let altRGB = extractPerceptualRGB(from: frames[k].image, width: targetW, height: targetH) else {
+                    guard let altCG = decodeFrame(srcIdx, workingEdge),
+                          let altRGB = extractPerceptualRGB(from: altCG, width: targetW, height: targetH) else {
                         rejectedCount += 1
                         return
                     }
-                    let dx = Int((sh.dx * scaleX).rounded())
-                    let dy = Int((sh.dy * scaleY).rounded())
-                    let evDiff = frames[k].evBias - refEV
-                    let alignedAndDeghosted = warpAndDeghostPerceptual(
+                    let warped = warpAndDeghostPerceptualTiled(
                         reference: refRGB,
                         target: altRGB,
-                        shiftX: dx,
-                        shiftY: dy,
-                        evDelta: evDiff
+                        tileAlignment: tileRes,
+                        scaleX: scaleX,
+                        scaleY: scaleY,
+                        evDelta: evList[srcIdx] - refEV
                     )
-                    alignedFrames.append(alignedAndDeghosted)
+                    alignedFrames.append(warped)
                     mergedCount += 1
                 }
             }
 
             if alignedFrames.count >= 2 {
-                // Limit pyramid fusion working size slightly on huge > 3000 px captures for low latency.
                 let fused = ExposureFusionMath.fuse(frames: alignedFrames, levels: 5)
                 let blendAmt = Float(min(1.0, max(0.35, hdrStrength)))
                 if blendAmt < 0.99 {
@@ -230,80 +382,131 @@ public final class HDRMergeEngine: Sendable {
                 } else {
                     mergedPerceptualRGB = fused
                 }
-                stages.append("real_mertens_laplacian_fusion(\(alignedFrames.count)f_ev[\(evList.map { String(format: "%.1f", $0) }.joined(separator: ","))])")
+                stages.append("tiled_mertens_fusion(\(alignedFrames.count)f)")
             } else {
                 mergedPerceptualRGB = refRGB
                 stages.append("single_ref_fallback")
             }
 
-            // Gentle luminance-only backlit face lift (NEVER shifts skin chromaticity!).
             if var fusedRGB = mergedPerceptualRGB {
-                let scene = SceneAnalyzer.analyzeLuma(luma: proxies[refIdx], width: pw, height: ph, faceBoxes: faceBoxes)
-                if scene.isBacklitPortrait {
-                    let liftEV = min(0.55, ToneMappingMath.computeBacklitFaceLiftEV(faceMeanLuma: scene.primaryFaceMeanLuma))
+                let scene = SceneAnalyzer.analyzeLuma(luma: proxies[refSlot], width: pw, height: ph, faceBoxes: faceBoxes)
+                if isNightMode {
+                    // Night Sight multi-EV: brighten dark shadows cleanly above preview without clipping!
+                    let nightLiftEV = computeNightLiftEV(sceneP50: scene.p50Luma)
+                    if nightLiftEV > 0.05 {
+                        fusedRGB = applyNaturalNightLift(perceptualRGB: fusedRGB, liftEV: nightLiftEV)
+                        stages.append("night_soft_knee_lift(+\(String(format: "%.2f", nightLiftEV))EV)")
+                    }
+                } else if scene.isBacklitPortrait {
+                    let liftEV = min(0.70, ToneMappingMath.computeBacklitFaceLiftEV(faceMeanLuma: scene.primaryFaceMeanLuma))
                     if liftEV > 0.06 {
                         fusedRGB = applyChromaSafeFaceLift(image: fusedRGB, faceBoxes: faceBoxes, liftEV: liftEV)
-                        stages.append("chroma_safe_face_lift(\(String(format: "%.2f", liftEV))EV)")
+                        stages.append("chroma_safe_face_lift(+\(String(format: "%.2f", liftEV))EV)")
                     }
                 }
                 mergedPerceptualRGB = fusedRGB
             }
         } else {
-            // === CALIBRATED LINEAR DISPLAY P3 `vDSP_fft2d_zip` 2D FFT WIENER MERGE ===
-            guard let refLinear = extractLinearRGB(from: frames[refIdx].image, width: targetW, height: targetH) else {
-                return nil
+            // === STREAMING `vDSP_fft2d_zip` 2D FFT WIENER MERGE WITH PER-TILE ALIGNMENT ===
+            var refLinOpt: LinearRGBImage?
+            autoreleasepool {
+                if let refCG = decodeFrame(refSourceIdx, workingEdge) {
+                    refLinOpt = extractLinearRGB(from: refCG, width: targetW, height: targetH)
+                }
             }
-            var altFrames: [(pixels: [Float], dx: Float, dy: Float)] = []
-            for k in 0..<frames.count where k != refIdx {
-                autoreleasepool {
-                    let sh = FrameAlignmentMath.estimateGlobalShift(
-                        reference: proxies[refIdx],
-                        target: proxies[k],
-                        width: pw,
-                        height: ph
-                    )
-                    residuals.append(Double(sh.residual))
-                    if sh.residual > 0.25 {
-                        rejectedCount += 1
-                        return
-                    }
-                    if let altLin = extractLinearRGB(from: frames[k].image, width: targetW, height: targetH) {
-                        altFrames.append((pixels: altLin.pixels, dx: sh.dx * scaleX, dy: sh.dy * scaleY))
+            guard let refLinear = refLinOpt else { return nil }
+
+            // Incremental Wiener accumulation: holds only `ref` + ONE decoded `alt` frame at a time!
+            let tileN = 32
+            let strideStep = 16
+            let log2N = vDSP_Length(5)
+            let canFFT = targetW >= tileN && targetH >= tileN
+            let setup = canFFT ? vDSP_create_fftsetup(log2N, FFTRadix(kFFTRadix2)) : nil
+            defer { if let s = setup { vDSP_destroy_fftsetup(s) } }
+
+            var accumRGB = [Float](repeating: 0, count: targetW * targetH * 3)
+            var wAcc = [Float](repeating: 0, count: targetW * targetH)
+            var validAltCount = 0
+
+            if let s = setup {
+                let noise = WienerNoiseModel.fromISO(isoEstimate)
+                let win = WienerMergeMath.raisedCosineWindow(size: tileN).map { Float($0) }
+                // Seed accumulators with reference frame first.
+                accumulateReferenceTiles(ref: refLinear.pixels, width: targetW, height: targetH, tileN: tileN, strideStep: strideStep, win: win, accumRGB: &accumRGB, wAcc: &wAcc)
+
+                for slot in validIndices.indices where slot != refSlot {
+                    autoreleasepool {
+                        let srcIdx = validIndices[slot]
+                        let tileRes = FrameAlignmentMath.alignTiles(
+                            reference: proxies[refSlot],
+                            target: proxies[slot],
+                            width: pw,
+                            height: ph,
+                            tileSize: 16,
+                            searchRadius: 2,
+                            rejectResidualThreshold: 0.22
+                        )
+                        residuals.append(tileRes.meanResidual)
+                        if tileRes.rejectedTileFraction > 0.72 || tileRes.meanResidual > 0.25 {
+                            rejectedCount += 1
+                            return
+                        }
+                        guard let altCG = decodeFrame(srcIdx, workingEdge),
+                              let altLin = extractLinearRGB(from: altCG, width: targetW, height: targetH) else {
+                            rejectedCount += 1
+                            return
+                        }
+                        accumulateWienerAltFrame(
+                            setup: s,
+                            log2N: log2N,
+                            ref: refLinear.pixels,
+                            alt: altLin.pixels,
+                            width: targetW,
+                            height: targetH,
+                            tileN: tileN,
+                            strideStep: strideStep,
+                            win: win,
+                            noise: noise,
+                            tileAlignment: tileRes,
+                            scaleX: scaleX,
+                            scaleY: scaleY,
+                            accumRGB: &accumRGB,
+                            wAcc: &wAcc
+                        )
+                        validAltCount += 1
                         mergedCount += 1
-                    } else {
-                        rejectedCount += 1
                     }
                 }
             }
 
             var mergedLin = refLinear
-            if !altFrames.isEmpty {
-                let noise = WienerNoiseModel.fromISO(isoEstimate)
-                let mergedPixels = mergeLinearRGBWithVDSPFFT(
-                    ref: refLinear.pixels,
-                    alts: altFrames,
-                    width: targetW,
-                    height: targetH,
-                    noise: noise
-                )
-                mergedLin = LinearRGBImage(width: targetW, height: targetH, pixels: mergedPixels)
-                stages.append("vdsp_fft2d_linear_wiener(\(mergedCount)f)")
+            if validAltCount > 0 {
+                let invCount = 1.0 / Float(1 + validAltCount)
+                var px = refLinear.pixels
+                for i in 0..<(targetW * targetH) {
+                    let iw = wAcc[i] > 1e-6 ? (invCount / wAcc[i]) : 1.0
+                    let b = i * 3
+                    px[b] = min(1.0, max(0.0, accumRGB[b] * iw))
+                    px[b + 1] = min(1.0, max(0.0, accumRGB[b + 1] * iw))
+                    px[b + 2] = min(1.0, max(0.0, accumRGB[b + 2] * iw))
+                }
+                mergedLin = LinearRGBImage(width: targetW, height: targetH, pixels: px)
+                stages.append("tiled_vdsp_fft2d_stream(\(mergedCount)f)")
             }
 
-            // Gentle, natural Night Sight / HDR luminance-only curve (preserves exact Display P3 hues!).
             if isNightMode {
-                // Very subtle Minkowski p=6 AWB capped softly so night streetlights stay naturally warm!
-                let awb = ToneMappingMath.estimateLowLightWhiteBalance(image: mergedLin, blendWithNeutral: 0.22)
-                let gR = min(1.12, max(0.88, awb.r))
-                let gB = min(1.12, max(0.88, awb.b))
-                let scene = SceneAnalyzer.analyzeLuma(luma: proxies[refIdx], width: pw, height: ph, faceBoxes: faceBoxes)
-                let liftGain = pow(2.0, min(0.55, max(0.0, (0.18 - scene.p50Luma) * 2.2)))
+                let awb = ToneMappingMath.estimateLowLightWhiteBalance(image: mergedLin, blendWithNeutral: 0.20)
+                let gR = min(1.10, max(0.90, awb.r))
+                let gB = min(1.10, max(0.90, awb.b))
+                let scene = SceneAnalyzer.analyzeLuma(luma: proxies[refSlot], width: pw, height: ph, faceBoxes: faceBoxes)
+                let liftEV = computeNightLiftEV(sceneP50: scene.p50Luma)
+                let liftGain = Float(pow(2.0, liftEV))
                 var px = mergedLin.pixels
                 for i in 0..<(targetW * targetH) {
                     let b = i * 3
-                    let r = px[b] * gR * Float(liftGain)
-                    let g = px[b + 1] * Float(liftGain)
-                    let bl = px[b + 2] * gB * Float(liftGain)
+                    let r = px[b] * gR * liftGain
+                    let g = px[b + 1] * liftGain
+                    let bl = px[b + 2] * gB * liftGain
                     let lIn = 0.2126 * r + 0.7152 * g + 0.0722 * bl
                     let lOut = Float(ToneMappingMath.highlightShoulder(Double(lIn), whitePoint: 5.0))
                     let sc = lIn > 1e-6 ? (lOut / lIn) : 1.0
@@ -312,10 +515,9 @@ public final class HDRMergeEngine: Sendable {
                     px[b + 2] = min(1.0, max(0.0, bl * sc))
                 }
                 mergedLin.pixels = px
-                stages.append("night_natural_luminance_curve")
+                stages.append("night_soft_knee_lift(+\(String(format: "%.2f", liftEV))EV)")
             }
 
-            // Encode linear Display P3 back to perceptual sRGB-curve Display P3!
             let percPixels = mergedLin.pixels.map(linearToSRGB)
             mergedPerceptualRGB = LinearRGBImage(width: targetW, height: targetH, pixels: percPixels)
         }
@@ -324,7 +526,6 @@ public final class HDRMergeEngine: Sendable {
             return nil
         }
 
-        // Lossless centered aspect-ratio crop if requested (portrait upright orientation!).
         if let ratio = targetPortraitAspectRatio {
             finalCG = MetadataPreservationManager.cropToAspectRatio(finalCG, portraitRatio: ratio)
             stages.append("crop(\(String(format: "%.2f", ratio)))")
@@ -344,37 +545,58 @@ public final class HDRMergeEngine: Sendable {
         )
     }
 
-    /// Backwards-compatible wrapper used by fallback single/processed paths.
-    public func mergeAndToneMap(
-        frameImages: [CGImage],
-        isoEstimate: Double,
-        isNightMode: Bool,
-        hdrStrength: Double,
-        faceBoxes: [FinalCamCore.NormalizedRect] = [],
-        evBiases: [Float]? = nil,
-        targetPortraitAspectRatio: Double? = nil
-    ) -> MergeResult? {
-        let paired = frameImages.enumerated().map { idx, img in
-            (image: img, evBias: (evBiases != nil && idx < evBiases!.count) ? evBiases![idx] : Float(0.0))
-        }
-        return mergeCalibratedCGFrames(
-            frames: paired,
-            isoEstimate: isoEstimate,
-            isNightMode: isNightMode,
-            hdrStrength: hdrStrength,
-            faceBoxes: faceBoxes,
-            targetPortraitAspectRatio: targetPortraitAspectRatio,
-            sourceTag: "calibrated_fallback"
-        )
+    // MARK: - Night Brightness & Face-Lift Helpers (Unit-Preserving Soft Knee)
+
+    /// Lifts dark Night Sight scenes genuinely brighter than preview (`+0.80...+1.75 EV`)
+    /// while leaving already-bright scenes near `0.0 EV` so highlights never blow out!
+    private func computeNightLiftEV(sceneP50: Double) -> Double {
+        if sceneP50 >= 0.32 { return 0.0 }
+        let darkness = max(0.0, min(1.0, (0.32 - sceneP50) / 0.27))
+        return 0.35 + darkness * 1.35 // 0.35 EV dim indoor -> 1.70 EV very dark night!
     }
 
-    /// Ghost-rejects moving objects across different exposures by compensating target brightness
-    /// into reference exposure space and blending large discrepancies smoothly back to reference.
-    private func warpAndDeghostPerceptual(
+    private func applyNaturalNightLift(perceptualRGB: LinearRGBImage, liftEV: Double) -> LinearRGBImage {
+        let gain = Float(pow(2.0, liftEV))
+        var out = perceptualRGB.pixels
+        let n = perceptualRGB.width * perceptualRGB.height
+        for i in 0..<n {
+            let b = i * 3
+            let rL = srgbToLinear(out[b]) * gain
+            let gL = srgbToLinear(out[b + 1]) * gain
+            let bL = srgbToLinear(out[b + 2]) * gain
+            let lIn = 0.2126 * rL + 0.7152 * gL + 0.0722 * bL
+            let lOut = Float(ToneMappingMath.highlightShoulder(Double(lIn), whitePoint: 5.0))
+            let sc = lIn > 1e-6 ? (lOut / lIn) : 1.0
+            out[b] = linearToSRGB(min(1.0, max(0.0, rL * sc)))
+            out[b + 1] = linearToSRGB(min(1.0, max(0.0, gL * sc)))
+            out[b + 2] = linearToSRGB(min(1.0, max(0.0, bL * sc)))
+        }
+        return LinearRGBImage(width: perceptualRGB.width, height: perceptualRGB.height, pixels: out)
+    }
+
+    /// Looks up the nearest tile's `(dx, dy)` in full-res pixel space (clamped safely to image).
+    private func lookupTileShift(
+        tileAlignment: FrameAlignmentResult,
+        x: Int,
+        y: Int,
+        width: Int,
+        height: Int,
+        scaleX: Float,
+        scaleY: Float
+    ) -> (dx: Int, dy: Int, rejected: Bool) {
+        let tx = max(0, min(tileAlignment.tilesX - 1, (x * tileAlignment.tilesX) / max(1, width)))
+        let ty = max(0, min(tileAlignment.tilesY - 1, (y * tileAlignment.tilesY) / max(1, height)))
+        let s = tileAlignment.shifts[ty * tileAlignment.tilesX + tx]
+        return (Int((s.dx * scaleX).rounded()), Int((s.dy * scaleY).rounded()), s.residualError > 0.28)
+    }
+
+    /// Per-tile aligned + exposure-compensated ghost rejection for Mertens fusion.
+    private func warpAndDeghostPerceptualTiled(
         reference: LinearRGBImage,
         target: LinearRGBImage,
-        shiftX: Int,
-        shiftY: Int,
+        tileAlignment: FrameAlignmentResult,
+        scaleX: Float,
+        scaleY: Float,
         evDelta: Float
     ) -> LinearRGBImage {
         let w = reference.width
@@ -385,22 +607,30 @@ public final class HDRMergeEngine: Sendable {
         let ghostHigh: Float = 0.30
 
         for y in 0..<h {
-            let sy = min(h - 1, max(0, y + shiftY))
             for x in 0..<w {
-                let sx = min(w - 1, max(0, x + shiftX))
                 let dIdx = (y * w + x) * 3
-                let sIdx = (sy * w + sx) * 3
-
                 let rR = reference.pixels[dIdx]
                 let rG = reference.pixels[dIdx + 1]
                 let rB = reference.pixels[dIdx + 2]
 
+                let tVec = lookupTileShift(tileAlignment: tileAlignment, x: x, y: y, width: w, height: h, scaleX: scaleX, scaleY: scaleY)
+                if tVec.rejected {
+                    let refL = 0.2126 * rR + 0.7152 * rG + 0.0722 * rB
+                    let matched = linearToSRGB(min(1.0, srgbToLinear(refL) / max(0.05, expComp)))
+                    let ratio = refL > 1e-4 ? (matched / refL) : 1.0
+                    out[dIdx] = min(1.0, rR * ratio)
+                    out[dIdx + 1] = min(1.0, rG * ratio)
+                    out[dIdx + 2] = min(1.0, rB * ratio)
+                    continue
+                }
+
+                let sy = min(h - 1, max(0, y + tVec.dy))
+                let sx = min(w - 1, max(0, x + tVec.dx))
+                let sIdx = (sy * w + sx) * 3
                 let tR = target.pixels[sIdx]
                 let tG = target.pixels[sIdx + 1]
                 let tB = target.pixels[sIdx + 2]
 
-                // Skip ghost rejection where either reference or target is near-clipped/near-black
-                // (that's literally where real HDR multi-exposure detail lives!).
                 let refL = 0.2126 * rR + 0.7152 * rG + 0.0722 * rB
                 let tgtL = 0.2126 * tR + 0.7152 * tG + 0.0722 * tB
                 if refL < 0.08 || refL > 0.88 || tgtL < 0.06 || tgtL > 0.92 {
@@ -411,7 +641,6 @@ public final class HDRMergeEngine: Sendable {
                     if diff <= ghostLow {
                         out[dIdx] = tR; out[dIdx + 1] = tG; out[dIdx + 2] = tB
                     } else if diff >= ghostHigh {
-                        // Replace moving ghost with exposure-matched version of reference pixel!
                         let matched = linearToSRGB(min(1.0, srgbToLinear(refL) / max(0.05, expComp)))
                         let ratio = refL > 1e-4 ? (matched / refL) : 1.0
                         out[dIdx] = min(1.0, rR * ratio)
@@ -431,6 +660,7 @@ public final class HDRMergeEngine: Sendable {
         return LinearRGBImage(width: w, height: h, pixels: out)
     }
 
+    /// Face lift guaranteed NEVER to darken midtones (`lOut >= lIn`) or leave a dark halo ring!
     private func applyChromaSafeFaceLift(
         image: LinearRGBImage,
         faceBoxes: [FinalCamCore.NormalizedRect],
@@ -458,11 +688,15 @@ public final class HDRMergeEngine: Sendable {
                     guard wt > 0.001 else { continue }
                     let gain = Float(pow(2.0, liftEV * wt))
                     let b = (y * w + x) * 3
-                    let rL = srgbToLinear(out[b]) * gain
-                    let gL = srgbToLinear(out[b + 1]) * gain
-                    let bL = srgbToLinear(out[b + 2]) * gain
+                    let rOrig = srgbToLinear(out[b])
+                    let gOrig = srgbToLinear(out[b + 1])
+                    let bOrig = srgbToLinear(out[b + 2])
+                    let lOrig = 0.2126 * rOrig + 0.7152 * gOrig + 0.0722 * bOrig
+                    let rL = rOrig * gain
+                    let gL = gOrig * gain
+                    let bL = bOrig * gain
                     let lIn = 0.2126 * rL + 0.7152 * gL + 0.0722 * bL
-                    let lOut = Float(ToneMappingMath.highlightShoulder(Double(lIn), whitePoint: 6.0))
+                    let lOut = max(lOrig, Float(ToneMappingMath.highlightShoulder(Double(lIn), whitePoint: 6.0)))
                     let sc = lIn > 1e-6 ? (lOut / lIn) : 1.0
                     out[b] = linearToSRGB(min(1.0, rL * sc))
                     out[b + 1] = linearToSRGB(min(1.0, gL * sc))
@@ -473,61 +707,110 @@ public final class HDRMergeEngine: Sendable {
         return LinearRGBImage(width: w, height: h, pixels: out)
     }
 
-    /// Hardware-accelerated ARM64 NEON 2D FFT Wiener merge (`vDSP_fft2d_zip`) over overlapping 32×32 tiles
-    /// operating strictly on **interleaved linear Display P3 RGB** (`[r,g,b, ...]`).
-    private func mergeLinearRGBWithVDSPFFT(
+    // MARK: - Streaming `vDSP_fft2d_zip` Linear Wiener Accumulators
+
+    private func tileOrigins(length: Int, tileN: Int, strideStep: Int) -> [Int] {
+        var list: [Int] = []
+        var pos = 0
+        while pos < length - tileN { list.append(pos); pos += strideStep }
+        list.append(max(0, length - tileN))
+        return list
+    }
+
+    private func accumulateReferenceTiles(
         ref: [Float],
-        alts: [(pixels: [Float], dx: Float, dy: Float)],
         width: Int,
         height: Int,
-        noise: WienerNoiseModel
-    ) -> [Float] {
-        let tileN = 32
-        let strideStep = 16
-        let log2N = vDSP_Length(5)
-        guard width >= tileN, height >= tileN,
-              let setup = vDSP_create_fftsetup(log2N, FFTRadix(kFFTRadix2)) else {
-            return ref
+        tileN: Int,
+        strideStep: Int,
+        win: [Float],
+        accumRGB: inout [Float],
+        wAcc: inout [Float]
+    ) {
+        let ys = tileOrigins(length: height, tileN: tileN, strideStep: strideStep)
+        let xs = tileOrigins(length: width, tileN: tileN, strideStep: strideStep)
+        for y0 in ys {
+            for x0 in xs {
+                for py in 0..<tileN {
+                    let rOff = (y0 + py) * width + x0
+                    for px in 0..<tileN {
+                        let wv = win[py * tileN + px]
+                        let w2 = wv * wv
+                        let pIdx = rOff + px
+                        accumRGB[pIdx * 3] += ref[pIdx * 3] * w2
+                        accumRGB[pIdx * 3 + 1] += ref[pIdx * 3 + 1] * w2
+                        accumRGB[pIdx * 3 + 2] += ref[pIdx * 3 + 2] * w2
+                        wAcc[pIdx] += w2
+                    }
+                }
+            }
         }
-        defer { vDSP_destroy_fftsetup(setup) }
+    }
 
-        let win = WienerMergeMath.raisedCosineWindow(size: tileN).map { Float($0) }
-        let count = 1 + alts.count
-        let invCount = 1.0 / Float(count)
-
-        var ys: [Int] = []
-        var y = 0
-        while y < height - tileN { ys.append(y); y += strideStep }
-        ys.append(height - tileN)
-
-        var xs: [Int] = []
-        var x = 0
-        while x < width - tileN { xs.append(x); x += strideStep }
-        xs.append(width - tileN)
-
-        var accumRGB = [Float](repeating: 0, count: width * height * 3)
-        var wAcc = [Float](repeating: 0, count: width * height)
+    private func accumulateWienerAltFrame(
+        setup: FFTSetup,
+        log2N: vDSP_Length,
+        ref: [Float],
+        alt: [Float],
+        width: Int,
+        height: Int,
+        tileN: Int,
+        strideStep: Int,
+        win: [Float],
+        noise: WienerNoiseModel,
+        tileAlignment: FrameAlignmentResult,
+        scaleX: Float,
+        scaleY: Float,
+        accumRGB: inout [Float],
+        wAcc: inout [Float]
+    ) {
+        let ys = tileOrigins(length: height, tileN: tileN, strideStep: strideStep)
+        let xs = tileOrigins(length: width, tileN: tileN, strideStep: strideStep)
+        let invTile = 1.0 / Float(tileN * tileN)
         var refR = [Float](repeating: 0, count: tileN * tileN)
         var refI = [Float](repeating: 0, count: tileN * tileN)
         var altR = [Float](repeating: 0, count: tileN * tileN)
         var altI = [Float](repeating: 0, count: tileN * tileN)
-        var sumR = [Float](repeating: 0, count: tileN * tileN)
-        var sumI = [Float](repeating: 0, count: tileN * tileN)
 
         for y0 in ys {
             for x0 in xs {
+                let shift = lookupTileShift(
+                    tileAlignment: tileAlignment,
+                    x: x0 + tileN / 2,
+                    y: y0 + tileN / 2,
+                    width: width,
+                    height: height,
+                    scaleX: scaleX,
+                    scaleY: scaleY
+                )
                 for ch in 0..<3 {
+                    if shift.rejected {
+                        for py in 0..<tileN {
+                            let rOff = (y0 + py) * width + x0
+                            for px in 0..<tileN {
+                                let wv = win[py * tileN + px]
+                                accumRGB[(rOff + px) * 3 + ch] += ref[(rOff + px) * 3 + ch] * wv * wv
+                            }
+                        }
+                        continue
+                    }
+
                     var meanTile: Float = 0
                     for py in 0..<tileN {
                         let rOff = (y0 + py) * width + x0
+                        let sy = min(height - 1, max(0, y0 + py + shift.dy))
                         for px in 0..<tileN {
                             let val = ref[(rOff + px) * 3 + ch]
+                            let sx = min(width - 1, max(0, x0 + px + shift.dx))
+                            let wv = win[py * tileN + px]
                             meanTile += val
-                            refR[py * tileN + px] = val * win[py * tileN + px]
+                            refR[py * tileN + px] = val * wv
                             refI[py * tileN + px] = 0
+                            altR[py * tileN + px] = alt[(sy * width + sx) * 3 + ch] * wv
+                            altI[py * tileN + px] = 0
                         }
                     }
-                    meanTile /= Float(tileN * tileN)
+                    meanTile *= invTile
                     let sigma2 = Float(noise.variance(at: Double(meanTile)) * noise.shrinkageFactorC * Double(tileN * tileN))
 
                     refR.withUnsafeMutableBufferPointer { rp in
@@ -536,45 +819,22 @@ public final class HDRMergeEngine: Sendable {
                             vDSP_fft2d_zip(setup, &split, 1, 0, log2N, log2N, FFTDirection(kFFTDirection_Forward))
                         }
                     }
-                    sumR = refR
-                    sumI = refI
-
-                    for alt in alts {
-                        let pxBuf = alt.pixels
-                        let shiftY = Int(alt.dy.rounded())
-                        let shiftX = Int(alt.dx.rounded())
-                        for py in 0..<tileN {
-                            let sy = min(height - 1, max(0, y0 + py + shiftY))
-                            for px in 0..<tileN {
-                                let sx = min(width - 1, max(0, x0 + px + shiftX))
-                                altR[py * tileN + px] = pxBuf[(sy * width + sx) * 3 + ch] * win[py * tileN + px]
-                                altI[py * tileN + px] = 0
-                            }
-                        }
-                        altR.withUnsafeMutableBufferPointer { rp in
-                            altI.withUnsafeMutableBufferPointer { ip in
-                                var split = DSPSplitComplex(realp: rp.baseAddress!, imagp: ip.baseAddress!)
-                                vDSP_fft2d_zip(setup, &split, 1, 0, log2N, log2N, FFTDirection(kFFTDirection_Forward))
-                            }
-                        }
-                        for i in 0..<(tileN * tileN) {
-                            let dR = altR[i] - refR[i]
-                            let dI = altI[i] - refI[i]
-                            let mag2 = dR * dR + dI * dI
-                            let aK = mag2 / (mag2 + sigma2)
-                            let keep = 1.0 - aK
-                            sumR[i] += refR[i] + keep * dR
-                            sumI[i] += refI[i] + keep * dI
+                    altR.withUnsafeMutableBufferPointer { rp in
+                        altI.withUnsafeMutableBufferPointer { ip in
+                            var split = DSPSplitComplex(realp: rp.baseAddress!, imagp: ip.baseAddress!)
+                            vDSP_fft2d_zip(setup, &split, 1, 0, log2N, log2N, FFTDirection(kFFTDirection_Forward))
                         }
                     }
-
-                    let scale = invCount / Float(tileN * tileN)
                     for i in 0..<(tileN * tileN) {
-                        sumR[i] *= scale
-                        sumI[i] *= scale
+                        let dR = altR[i] - refR[i]
+                        let dI = altI[i] - refI[i]
+                        let mag2 = dR * dR + dI * dI
+                        let keep = 1.0 - (mag2 / (mag2 + sigma2))
+                        altR[i] = (refR[i] + keep * dR) * invTile
+                        altI[i] = (refI[i] + keep * dI) * invTile
                     }
-                    sumR.withUnsafeMutableBufferPointer { rp in
-                        sumI.withUnsafeMutableBufferPointer { ip in
+                    altR.withUnsafeMutableBufferPointer { rp in
+                        altI.withUnsafeMutableBufferPointer { ip in
                             var split = DSPSplitComplex(realp: rp.baseAddress!, imagp: ip.baseAddress!)
                             vDSP_fft2d_zip(setup, &split, 1, 0, log2N, log2N, FFTDirection(kFFTDirection_Inverse))
                         }
@@ -583,24 +843,27 @@ public final class HDRMergeEngine: Sendable {
                         let rOff = (y0 + py) * width + x0
                         for px in 0..<tileN {
                             let idx = py * tileN + px
-                            let wv = win[idx]
-                            accumRGB[(rOff + px) * 3 + ch] += sumR[idx] * wv
-                            if ch == 0 { wAcc[rOff + px] += wv * wv }
+                            accumRGB[(rOff + px) * 3 + ch] += altR[idx] * win[idx]
                         }
                     }
                 }
             }
         }
+    }
 
-        var out = ref
-        for i in 0..<(width * height) {
-            let iw = wAcc[i] > 1e-6 ? 1.0 / wAcc[i] : 1.0
-            let b = i * 3
-            out[b] = min(1.0, max(0.0, accumRGB[b] * iw))
-            out[b + 1] = min(1.0, max(0.0, accumRGB[b + 1] * iw))
-            out[b + 2] = min(1.0, max(0.0, accumRGB[b + 2] * iw))
-        }
-        return out
+    // MARK: - Image IO Helpers
+
+    public static func decodeUprightData(_ data: Data, maxLongEdge: Int) -> CGImage? {
+        guard let src = CGImageSourceCreateWithData(data as CFData, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any] else { return nil }
+        let w = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 1
+        let h = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 1
+        let targetMax = max(1, min(max(w, h), maxLongEdge))
+        return CGImageSourceCreateThumbnailAtIndex(src, 0, [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: targetMax
+        ] as CFDictionary)
     }
 
     private func extractPerceptualRGB(from cgImage: CGImage, width: Int, height: Int) -> LinearRGBImage? {

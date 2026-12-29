@@ -46,6 +46,10 @@ struct SettingsView: View {
                     Picker("Night Behavior", selection: $settings.defaults.nightBehavior) {
                         ForEach(NightCaptureBehavior.allCases) { n in Text(n.displayName).tag(n) }
                     }
+                    Toggle("Auto-Merge After Capture (Off = Battery Saver)", isOn: $settings.defaults.autoMergeAfterCapture)
+                    Toggle("Manual Per-Frame EV Mode", isOn: $settings.defaults.manualEVMode)
+                    Toggle("Mirror Front Camera Selfies", isOn: $settings.defaults.mirrorFrontCamera)
+                    Toggle("Apply Viewfinder Preset to Gallery (Off = Original)", isOn: $settings.defaults.applyViewfinderPresetToGallery)
                     Toggle("Live Viewfinder FX Preview", isOn: $settings.defaults.liveViewfinderFX)
                 }
 
@@ -96,9 +100,13 @@ struct SettingsView: View {
             }
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
+            .onChange(of: settings.defaults) { _, _ in
+                settings.syncSessionFromDefaults()
+            }
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Done") {
+                        settings.syncSessionFromDefaults()
                         onApplyToSession()
                         dismiss()
                     }

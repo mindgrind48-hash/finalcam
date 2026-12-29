@@ -73,28 +73,43 @@ public enum ExposureStrategyPreference: String, Codable, CaseIterable, Identifia
 }
 
 public enum PhotosExportMode: String, Codable, CaseIterable, Identifiable, Sendable {
-    case styles3WithBlur
+    case styles3Native
     case styles3TextureOnly
-    case standardHEIC
+    case mergedHDR
+    case styles3ExperimentalMerged
     case heicAndRAW
 
     public var id: String { rawValue }
 
+    public init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        switch raw {
+        case "styles3WithBlur", "styles3Native": self = .styles3Native
+        case "styles3TextureOnly": self = .styles3TextureOnly
+        case "standardHEIC", "mergedHDR": self = .mergedHDR
+        case "styles3ExperimentalMerged": self = .styles3ExperimentalMerged
+        case "heicAndRAW": self = .heicAndRAW
+        default: self = .styles3Native
+        }
+    }
+
     public var displayLabel: String {
         switch self {
-        case .styles3WithBlur: return "Styles 3 + Blur"
+        case .styles3Native: return "Styles 3 + Blur"
         case .styles3TextureOnly: return "Texture Only"
-        case .standardHEIC: return "Standard HEIC"
+        case .mergedHDR: return "Merged HDR+/Night"
+        case .styles3ExperimentalMerged: return "Merged + Styles 3 (Exp)"
         case .heicAndRAW: return "HEIC + RAW DNG"
         }
     }
 
     public var subtitle: String {
         switch self {
-        case .styles3WithBlur: return "Native HEIC patched via StylePortCore preserving both Portrait blur & iOS 27 Texture/Soft Skin where supported."
-        case .styles3TextureOnly: return "Strips depth on the Apple Photos export copy only (vault original untouched) so Texture/Soft Skin edits cleanly."
-        case .standardHEIC: return "Exports HDR+/Night/edited HEIC directly without StylePortCore patching."
-        case .heicAndRAW: return "Exports HEIC paired with companion DNG when captured."
+        case .styles3Native: return "Untouched native HEIC patched via StylePortCore preserving both Portrait blur & iOS 27 Soft Skin/Glow/Grain (does not include multi-frame HDR merge)."
+        case .styles3TextureOnly: return "Strips depth on the Apple Photos export copy only (vault untouched) so iOS 27 Texture/Soft Skin edits cleanly."
+        case .mergedHDR: return "Exports FinalCam's multi-frame HDR+/Night Sight Display P3 HEIC directly (no Styles 3)."
+        case .styles3ExperimentalMerged: return "Wraps FinalCam's merged HDR+/Night render as an SDR Styles 3 HEIC via StylePortCore (experimental)."
+        case .heicAndRAW: return "Exports chosen HEIC paired with companion DNG when captured."
         }
     }
 }
@@ -136,7 +151,7 @@ public enum RawCaptureFormatPreference: String, Codable, CaseIterable, Identifia
 /// Persisted global default settings (survives app restarts).
 /// Distinct from temporary per-session overrides and per-photo edit recipes.
 public struct CameraSettingsProfile: Codable, Equatable, Sendable {
-    public static let schemaVersion = 2
+    public static let schemaVersion = 3
 
     public var version: Int
     public var defaultMode: CaptureMode
@@ -151,6 +166,12 @@ public struct CameraSettingsProfile: Codable, Equatable, Sendable {
     public var nightToggle: ComputationalToggle
     public var frameCountPreference: FrameCountPreference
     public var exposureStrategy: ExposureStrategyPreference
+    public var autoMergeAfterCapture: Bool
+    public var manualEVMode: Bool
+    public var manualEVOffsets: [Float]
+    public var pinnedReferenceFrameIndex: Int
+    public var mirrorFrontCamera: Bool
+    public var applyViewfinderPresetToGallery: Bool
     public var liveViewfinderFX: Bool
     public var photosExportMode: PhotosExportMode
 
@@ -190,8 +211,14 @@ public struct CameraSettingsProfile: Codable, Equatable, Sendable {
         nightToggle: ComputationalToggle = .auto,
         frameCountPreference: FrameCountPreference = .auto,
         exposureStrategy: ExposureStrategyPreference = .auto,
+        autoMergeAfterCapture: Bool = true,
+        manualEVMode: Bool = false,
+        manualEVOffsets: [Float] = [-2.0, -0.7, 0.0, 0.7],
+        pinnedReferenceFrameIndex: Int = -1,
+        mirrorFrontCamera: Bool = true,
+        applyViewfinderPresetToGallery: Bool = false,
         liveViewfinderFX: Bool = true,
-        photosExportMode: PhotosExportMode = .styles3WithBlur,
+        photosExportMode: PhotosExportMode = .styles3Native,
         hdrStrength: AutoOrManual<Double> = .auto(fallback: 0.72),
         nightBehavior: NightCaptureBehavior = .auto,
         textureIntensity: AutoOrManual<Double> = .auto(fallback: 0.0),
@@ -222,6 +249,12 @@ public struct CameraSettingsProfile: Codable, Equatable, Sendable {
         self.nightToggle = nightToggle
         self.frameCountPreference = frameCountPreference
         self.exposureStrategy = exposureStrategy
+        self.autoMergeAfterCapture = autoMergeAfterCapture
+        self.manualEVMode = manualEVMode
+        self.manualEVOffsets = manualEVOffsets
+        self.pinnedReferenceFrameIndex = pinnedReferenceFrameIndex
+        self.mirrorFrontCamera = mirrorFrontCamera
+        self.applyViewfinderPresetToGallery = applyViewfinderPresetToGallery
         self.liveViewfinderFX = liveViewfinderFX
         self.photosExportMode = photosExportMode
         self.hdrStrength = hdrStrength
@@ -258,6 +291,12 @@ public struct CameraSettingsProfile: Codable, Equatable, Sendable {
         nightToggle = (try? c.decodeIfPresent(ComputationalToggle.self, forKey: .nightToggle)) ?? d.nightToggle
         frameCountPreference = (try? c.decodeIfPresent(FrameCountPreference.self, forKey: .frameCountPreference)) ?? d.frameCountPreference
         exposureStrategy = (try? c.decodeIfPresent(ExposureStrategyPreference.self, forKey: .exposureStrategy)) ?? d.exposureStrategy
+        autoMergeAfterCapture = (try? c.decodeIfPresent(Bool.self, forKey: .autoMergeAfterCapture)) ?? d.autoMergeAfterCapture
+        manualEVMode = (try? c.decodeIfPresent(Bool.self, forKey: .manualEVMode)) ?? d.manualEVMode
+        manualEVOffsets = (try? c.decodeIfPresent([Float].self, forKey: .manualEVOffsets)) ?? d.manualEVOffsets
+        pinnedReferenceFrameIndex = (try? c.decodeIfPresent(Int.self, forKey: .pinnedReferenceFrameIndex)) ?? d.pinnedReferenceFrameIndex
+        mirrorFrontCamera = (try? c.decodeIfPresent(Bool.self, forKey: .mirrorFrontCamera)) ?? d.mirrorFrontCamera
+        applyViewfinderPresetToGallery = (try? c.decodeIfPresent(Bool.self, forKey: .applyViewfinderPresetToGallery)) ?? d.applyViewfinderPresetToGallery
         liveViewfinderFX = (try? c.decodeIfPresent(Bool.self, forKey: .liveViewfinderFX)) ?? d.liveViewfinderFX
         photosExportMode = (try? c.decodeIfPresent(PhotosExportMode.self, forKey: .photosExportMode)) ?? d.photosExportMode
         hdrStrength = (try? c.decodeIfPresent(AutoOrManual<Double>.self, forKey: .hdrStrength)) ?? d.hdrStrength

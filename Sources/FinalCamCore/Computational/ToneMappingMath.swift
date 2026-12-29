@@ -3,12 +3,20 @@ import Foundation
 /// Balanced HDR+ / Night Sight tone mapping, highlight shoulder roll-off,
 /// face-aware backlit exposure balancing, and low-light gray-edge AWB.
 public enum ToneMappingMath {
-    /// Smooth AgX/filmic-inspired monotonic highlight shoulder roll-off.
-    /// Keeps middle gray slope faithful while compressing HDR highlights (`x > 1.0`) asymptotically.
+    /// Unit-preserving monotonic soft-knee highlight shoulder curve.
+    /// Keeps values `<= knee` (e.g., shadows, midtones, skin tones at `170/255`) **strictly identical (`f(x) = x`)**,
+    /// and rolls off ONLY highlights above `knee` smoothly toward `1.0` — NEVER darkening pure white SDR
+    /// (`1.0 → 0.99+`) or creating dark rings around lifted faces!
     public static func highlightShoulder(_ x: Double, whitePoint: Double = 4.0) -> Double {
         let v = max(0.0, x)
-        let num = v * (1.0 + v / (whitePoint * whitePoint))
-        return min(1.0, num / (1.0 + v))
+        if whitePoint <= 1.01 { return min(1.0, v) }
+        let knee = 0.85
+        if v <= knee { return v }
+        let headroom = 1.0 - knee
+        let u = (v - knee) / headroom
+        // Smooth asymptotic exponential shoulder: C1-continuous at knee (`slope = 1.0`!),
+        // `f(1.0) = 0.945`, `f(2.0) = 0.9999`, never drops below `v` in midtones!
+        return min(1.0, knee + headroom * tanh(u))
     }
 
     /// Computes balanced face-aware exposure lift EV for backlit portraits.

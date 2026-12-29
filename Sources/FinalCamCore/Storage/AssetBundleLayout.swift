@@ -37,6 +37,10 @@ public struct AssetBundleLayout: Sendable {
     public var estimatedPersonMaskURL: URL { auxDirectory.appendingPathComponent("estimated_person_mask.png") }
     public var estimatedSkinMaskURL: URL { auxDirectory.appendingPathComponent("estimated_skin_mask.png") }
 
+    /// Directory storing captured raw/bracket frames for **capture-first, merge-later** battery saving!
+    public var burstDirectory: URL { rootDirectory.appendingPathComponent("burst", isDirectory: true) }
+    public var burstManifestURL: URL { burstDirectory.appendingPathComponent("manifest.json") }
+
     // Structured records
     public var metadataURL: URL { rootDirectory.appendingPathComponent("metadata.json") }
     public var editHistoryURL: URL { rootDirectory.appendingPathComponent("edit_history.json") }
@@ -78,6 +82,47 @@ public struct DepthSidecarHeader: Codable, Equatable, Sendable {
     }
 }
 
+/// Persisted manifest describing unmerged or mergeable burst frames saved on disk.
+public struct BurstManifest: Codable, Equatable, Sendable {
+    public struct FrameEntry: Codable, Equatable, Sendable {
+        public let filename: String
+        public let evBias: Float
+        public let isDNG: Bool
+
+        public init(filename: String, evBias: Float, isDNG: Bool) {
+            self.filename = filename
+            self.evBias = evBias
+            self.isDNG = isDNG
+        }
+    }
+
+    public let frames: [FrameEntry]
+    public let isNightMode: Bool
+    public let isoEstimate: Double
+    public let hdrStrength: Double
+    public let pinnedReferenceIndex: Int?
+    public let targetPortraitAspectRatio: Double?
+    public var isMerged: Bool
+
+    public init(
+        frames: [FrameEntry],
+        isNightMode: Bool,
+        isoEstimate: Double,
+        hdrStrength: Double,
+        pinnedReferenceIndex: Int? = nil,
+        targetPortraitAspectRatio: Double? = nil,
+        isMerged: Bool = false
+    ) {
+        self.frames = frames
+        self.isNightMode = isNightMode
+        self.isoEstimate = isoEstimate
+        self.hdrStrength = hdrStrength
+        self.pinnedReferenceIndex = pinnedReferenceIndex
+        self.targetPortraitAspectRatio = targetPortraitAspectRatio
+        self.isMerged = isMerged
+    }
+}
+
 /// Complete portable record used for Gallery display, persistence, and editable project export/import.
 public struct FinalCamAssetRecord: Codable, Identifiable, Equatable, Sendable {
     public let id: UUID
@@ -87,6 +132,7 @@ public struct FinalCamAssetRecord: Codable, Identifiable, Equatable, Sendable {
     public var hasProcessedBase: Bool
     public var hasDepthSidecar: Bool
     public var hasShalielieCompatCopy: Bool
+    public var hasPendingBurstMerge: Bool
     public var isFavorite: Bool
 
     public init(
@@ -97,6 +143,7 @@ public struct FinalCamAssetRecord: Codable, Identifiable, Equatable, Sendable {
         hasProcessedBase: Bool = false,
         hasDepthSidecar: Bool = false,
         hasShalielieCompatCopy: Bool = false,
+        hasPendingBurstMerge: Bool = false,
         isFavorite: Bool = false
     ) {
         self.id = id
@@ -106,6 +153,7 @@ public struct FinalCamAssetRecord: Codable, Identifiable, Equatable, Sendable {
         self.hasProcessedBase = hasProcessedBase
         self.hasDepthSidecar = hasDepthSidecar
         self.hasShalielieCompatCopy = hasShalielieCompatCopy
+        self.hasPendingBurstMerge = hasPendingBurstMerge
         self.isFavorite = isFavorite
     }
 

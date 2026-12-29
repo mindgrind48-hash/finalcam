@@ -150,10 +150,10 @@ public struct StylePorter: Sendable {
         let targetBytes = targetData.stylePortBytes
         let target = try HEIF.discover(targetBytes)
 
-        // A native iPhone 16/17 style photo keeps everything and only gets Texture/Grain.
+        // A native iPhone 16/17 style photo keeps everything and only gets Texture/Grain (and Soft Skin people data when enabled).
         if target.stylesItem != nil {
             guard options.texture else { throw StylePortError.alreadyHasTexture }
-            let added = try Texture.addTexture(to: targetBytes)
+            let added = try Texture.addTexture(to: targetBytes, detect: options.detectPeople)
             var report = StylePortReport(version: Self.version, mode: .addTexture)
             report.texture = added.1
             return StylePortResult(data: added.0.stylePortData, report: report)

@@ -15,8 +15,15 @@ struct ToneMapParams {
 
 static inline float highlightShoulder(float x, float wp) {
     float v = max(0.0f, x);
-    float num = v * (1.0f + v / (wp * wp));
-    return clamp(num / (1.0f + v), 0.0f, 1.0f);
+    if (wp <= 1.01f) {
+        return min(1.0f, v);
+    }
+    const float knee = 0.85f;
+    if (v <= knee) {
+        return v;
+    }
+    float headroom = 1.0f - knee;
+    return clamp(knee + headroom * tanh((v - knee) / headroom), 0.0f, 1.0f);
 }
 
 static inline float luma709(float3 c) {
@@ -115,8 +122,10 @@ kernel void applyBalancedToneMap(
     float hlCompress = mix(1.0f, 0.72f, clamp(params.highlightRecovery, 0.0f, 1.0f) * hlMask);
     rgb *= hlCompress;
 
+    // Only compress highlights when explicitly requested (`highlightRecovery > 0`) or when gain pushed values > 1.0!
     float lumaMid = luma709(rgb);
-    float lumaOut = highlightShoulder(lumaMid, max(1.5f, params.highlightWhitePoint));
+    float needsShoulder = (params.highlightRecovery > 0.001f || lumaMid > 1.0f) ? max(1.5f, params.highlightWhitePoint) : 1.0f;
+    float lumaOut = highlightShoulder(lumaMid, needsShoulder);
     float scale = lumaMid > 1e-6f ? (lumaOut / lumaMid) : 1.0f;
     rgb *= scale;
 

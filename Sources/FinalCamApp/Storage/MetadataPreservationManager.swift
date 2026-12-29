@@ -71,13 +71,15 @@ public enum MetadataPreservationManager {
 
     /// Encodes a Display P3 HEIC preserving properties and optional auxiliary items from a reference capture.
     /// Always clears nested TIFF Orientation when writing an upright CGImage so Apple Photos never displays 90° sideways.
-    /// Skips mismatched auxiliary items when `preserveAuxIfAspectMatches` is true and dimensions changed ratio.
+    /// Set `stripSpatialAux = true` whenever the output pixels were edited, resized, or cropped so Apple Photos
+    /// never applies misaligned full-res depth/disparity data onto faces or noses.
     public static func encodeHEIC(
         cgImage: CGImage,
         quality: CGFloat = 0.94,
         baseProperties: [CFString: Any]? = nil,
         auxiliaryItems: [(CFString, [CFString: Any])] = [],
-        preserveAuxIfAspectMatches: Bool = true
+        preserveAuxIfAspectMatches: Bool = true,
+        stripSpatialAux: Bool = false
     ) -> Data? {
         let out = NSMutableData()
         guard let dest = CGImageDestinationCreateWithData(
@@ -98,7 +100,15 @@ public enum MetadataPreservationManager {
             mergedProps[kCGImagePropertyTIFFDictionary] = tiff
         }
 
-        var allowAux = !auxiliaryItems.isEmpty
+        let filteredAux: [(CFString, [CFString: Any])] = stripSpatialAux
+            ? auxiliaryItems.filter { type, _ in
+                type != kCGImageAuxiliaryDataTypeDepth
+                    && type != kCGImageAuxiliaryDataTypeDisparity
+                    && type != kCGImageAuxiliaryDataTypePortraitEffectsMatte
+            }
+            : auxiliaryItems
+
+        var allowAux = !filteredAux.isEmpty
         if allowAux && preserveAuxIfAspectMatches, let base = baseProperties,
            let bw = base[kCGImagePropertyPixelWidth] as? Int,
            let bh = base[kCGImagePropertyPixelHeight] as? Int, bw > 0, bh > 0 {
@@ -115,7 +125,7 @@ public enum MetadataPreservationManager {
 
         CGImageDestinationAddImage(dest, cgImage, mergedProps as CFDictionary)
         if allowAux {
-            for (auxType, auxDict) in auxiliaryItems {
+            for (auxType, auxDict) in filteredAux {
                 CGImageDestinationAddAuxiliaryDataInfo(dest, auxType, auxDict as CFDictionary)
             }
         }
@@ -164,14 +174,53 @@ public enum MetadataPreservationManager {
         return encodeHEIC(cgImage: cg, quality: 0.95, baseProperties: snap.properties, auxiliaryItems: filtered)
     }
 
-    /// Persists a `CVPixelBuffer` single-channel matte (0...255) as lossless PNG sidecar.
-    public static func saveMattePNG(pixelBuffer: CVPixelBuffer, to url: URL) throws {
+    /// Centered crop of a float32 depth/disparity plane matching `cropToAspectRatio` pixel-for-pixel.
+    public static func cropFloatPlane(
+        _ src: [Float],
+        srcW: Int,
+        srcH: Int,
+        portraitRatio: Double?
+    ) -> (values: [Float], width: Int, height: Int) {
+        guard let targetRatio = portraitRatio, targetRatio > 0.1, srcW > 0, srcH > 0, src.count >= srcW * srcH else {
+            return (src, srcW, srcH)
+        }
+        let current = Double(srcW) / Double(srcH)
+        if abs(current - targetRatio) < 0.02 { return (src, srcW, srcH) }
+        let x0: Int
+        let y0: Int
+        let outW: Int
+        let outH: Int
+        if current > targetRatio {
+            outW = max(1, min(srcW, Int((Double(srcH) * targetRatio).rounded())))
+            outH = srcH
+            x0 = (srcW - outW) / 2
+            y0 = 0
+        } else {
+            outW = srcW
+            outH = max(1, min(srcH, Int((Double(srcW) / targetRatio).rounded())))
+            x0 = 0
+            y0 = (srcH - outH) / 2
+        }
+        var out = [Float](repeating: 0, count: outW * outH)
+        for y in 0..<outH {
+            let sOff = (y0 + y) * srcW + x0
+            let dOff = y * outW
+            for x in 0..<outW {
+                out[dOff + x] = src[sOff + x]
+            }
+        }
+        return (out, outW, outH)
+    }
+
+    /// Persists a `CVPixelBuffer` single-channel matte (0...255) as lossless PNG sidecar, optionally cropped.
+    public static func saveMattePNG(pixelBuffer: CVPixelBuffer, portraitRatio: Double? = nil, to url: URL) throws {
         let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
         let context = MetalContext.shared?.ciContext ?? CIContext(options: [.useSoftwareRenderer: false])
         guard let cg = context.createCGImage(ciImage, from: ciImage.extent) else {
             throw NSError(domain: "FinalCam.Metadata", code: -1, userInfo: [NSLocalizedDescriptionKey: "Failed to render matte CGImage"])
         }
-        try saveCGImagePNG(cg, to: url)
+        let finalCG = cropToAspectRatio(cg, portraitRatio: portraitRatio)
+        try saveCGImagePNG(finalCG, to: url)
     }
 
     public static func saveCGImagePNG(_ cgImage: CGImage, to url: URL) throws {
@@ -188,6 +237,7 @@ public enum MetadataPreservationManager {
     public static func saveDepthSidecar(
         depthData: AVDepthData,
         sourceType: DepthSourceType,
+        portraitRatio: Double? = nil,
         dataURL: URL,
         headerURL: URL
     ) throws {
@@ -237,11 +287,18 @@ public enum MetadataPreservationManager {
         guard let finalScan = scanned else {
             throw NSError(domain: "FinalCam.Depth", code: -1, userInfo: [NSLocalizedDescriptionKey: "Depth pixel buffer base address nil"])
         }
-        let width = CVPixelBufferGetWidth(pb)
-        let height = CVPixelBufferGetHeight(pb)
-        let floats = finalScan.vals
-        var minVal = finalScan.minV
-        var maxVal = finalScan.maxV
+        let rawW = CVPixelBufferGetWidth(pb)
+        let rawH = CVPixelBufferGetHeight(pb)
+        let cropped = cropFloatPlane(finalScan.vals, srcW: rawW, srcH: rawH, portraitRatio: portraitRatio)
+        let width = cropped.width
+        let height = cropped.height
+        let floats = cropped.values
+        var minVal: Float = .greatestFiniteMagnitude
+        var maxVal: Float = -.greatestFiniteMagnitude
+        for v in floats where v > 0 && v.isFinite {
+            if v < minVal { minVal = v }
+            if v > maxVal { maxVal = v }
+        }
         if minVal > maxVal { minVal = 0.5; maxVal = 5.0 }
 
         let rawData = floats.withUnsafeBytes { Data($0) }

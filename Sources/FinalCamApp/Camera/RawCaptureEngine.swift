@@ -54,7 +54,7 @@ public enum RawCaptureEngine {
             settings = AVCapturePhotoSettings(format: hevcFormat ?? [AVVideoCodecKey: AVVideoCodecType.jpeg])
         }
 
-        if let dims = maxDimensions {
+        if let dims = maxDimensions, rawKind != .bayer {
             settings.maxPhotoDimensions = dims
         }
 
@@ -62,13 +62,18 @@ public enum RawCaptureEngine {
             settings.flashMode = flashMode
         }
 
-        if mode == .processZero {
+        // Apple requires `.speed` prioritization for Bayer RAW formats (`isBayerRAWPixelFormat`);
+        // requesting `.quality` or `.balanced` throws NSInvalidArgumentException on shutter!
+        if rawKind == .bayer || mode == .processZero {
             settings.photoQualityPrioritization = .speed
+            settings.isAutoVirtualDeviceFusionEnabled = false
+            settings.isAutoContentAwareDistortionCorrectionEnabled = false
         } else {
             settings.photoQualityPrioritization = output.maxPhotoQualityPrioritization
         }
 
-        if includeDepthAndMattes && output.isDepthDataDeliveryEnabled {
+        // Never request depth delivery alongside Bayer RAW or Apple ProRAW (unsupported combinations).
+        if includeDepthAndMattes && rawKind == .none && output.isDepthDataDeliveryEnabled {
             settings.isDepthDataDeliveryEnabled = true
             settings.embedsDepthDataInPhoto = true
             if output.isPortraitEffectsMatteDeliveryEnabled {

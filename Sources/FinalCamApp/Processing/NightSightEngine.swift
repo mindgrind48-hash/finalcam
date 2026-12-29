@@ -17,7 +17,10 @@ public final class NightSightEngine: Sendable {
         capability: LensCapability,
         thermal: ThermalLevel,
         desiredFrameCount: Int = 0,
-        strategyPref: ExposureStrategyPreference = .auto
+        strategyPref: ExposureStrategyPreference = .auto,
+        measuredExposureSeconds: Double? = nil,
+        measuredISO: Float? = nil,
+        manualEVOffsets: [Float]? = nil
     ) -> NightBurstPlan {
         MotionMeterMath.planNightBurst(
             scene: scene,
@@ -30,7 +33,10 @@ public final class NightSightEngine: Sendable {
             maxSingleBracketCount: max(1, capability.maxBracketedPhotoCount),
             thermal: thermal,
             desiredFrameCount: desiredFrameCount,
-            strategyPref: strategyPref
+            strategyPref: strategyPref,
+            measuredExposureSeconds: measuredExposureSeconds,
+            measuredISO: measuredISO,
+            manualEVOffsets: manualEVOffsets
         )
     }
 
@@ -38,15 +44,17 @@ public final class NightSightEngine: Sendable {
         dngFrames: [(data: Data, evBias: Float)],
         isoEstimate: Double,
         faceBoxes: [FinalCamCore.NormalizedRect],
-        targetPortraitAspectRatio: Double? = nil
+        targetPortraitAspectRatio: Double? = nil,
+        pinnedReferenceIndex: Int? = nil
     ) -> HDRMergeEngine.MergeResult? {
         hdrMerger.mergeCalibratedDNGFrames(
             dngFrames: dngFrames,
             isoEstimate: isoEstimate,
             isNightMode: true,
-            hdrStrength: 0.70,
+            hdrStrength: 0.78,
             faceBoxes: faceBoxes,
-            targetPortraitAspectRatio: targetPortraitAspectRatio
+            targetPortraitAspectRatio: targetPortraitAspectRatio,
+            pinnedReferenceIndex: pinnedReferenceIndex
         )
     }
 
@@ -55,16 +63,18 @@ public final class NightSightEngine: Sendable {
         evBiases: [Float]? = nil,
         isoEstimate: Double,
         faceBoxes: [FinalCamCore.NormalizedRect],
-        targetPortraitAspectRatio: Double? = nil
+        targetPortraitAspectRatio: Double? = nil,
+        pinnedReferenceIndex: Int? = nil
     ) -> HDRMergeEngine.MergeResult? {
         hdrMerger.mergeAndToneMap(
             frameImages: frameImages,
             isoEstimate: isoEstimate,
             isNightMode: true,
-            hdrStrength: 0.70,
+            hdrStrength: 0.78,
             faceBoxes: faceBoxes,
             evBiases: evBiases,
-            targetPortraitAspectRatio: targetPortraitAspectRatio
+            targetPortraitAspectRatio: targetPortraitAspectRatio,
+            pinnedReferenceIndex: pinnedReferenceIndex
         )
     }
 }

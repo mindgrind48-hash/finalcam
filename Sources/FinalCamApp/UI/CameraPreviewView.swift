@@ -17,8 +17,9 @@ struct CameraPreviewView: UIViewRepresentable {
         let view = PreviewUIView()
         view.backgroundColor = .black
         view.previewLayer.session = session
-        view.previewLayer.videoGravity = .resizeAspectFill
-        view.fxImageView.contentMode = .scaleAspectFill
+        // Use .resizeAspect so the user sees 100% of the captured 4:3 sensor frame (matches saved photo & crop guides!).
+        view.previewLayer.videoGravity = .resizeAspect
+        view.fxImageView.contentMode = .scaleAspectFit
         view.fxImageView.clipsToBounds = true
         view.fxImageView.isUserInteractionEnabled = false
         view.addSubview(view.fxImageView)

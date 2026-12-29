@@ -17,6 +17,7 @@ struct OpticalBokehParams {
     float subjectEdgeRefinement;
     uint profile; // 0=neutralRound, 1=creamyClassic, 2=swirlyVintage, 3=hexSpatial, 4=cineTriangle
     float maxRadiusPX;
+    float scaleFactor;
 };
 
 static inline float rgbLuma(float3 c) {
@@ -44,7 +45,7 @@ static inline float computeCoC(float z, constant OpticalBokehParams &p) {
     float N = max(1.0f, p.simulatedApertureFStop);
     float denom = max(0.02f, N * max(0.05f, focus - f));
     float optical = (f * f / denom) * fabs(depth - focus) / depth;
-    float radius = optical * 145000.0f * p.depthStrength * p.bokehIntensity;
+    float radius = optical * 145000.0f * max(0.35f, p.scaleFactor) * p.depthStrength * p.bokehIntensity;
     radius = pow(max(0.0f, radius), clamp(p.blurFalloff, 0.2f, 2.0f));
     if (depth < focus) {
         radius *= p.foregroundBlur;

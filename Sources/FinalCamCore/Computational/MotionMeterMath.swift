@@ -181,7 +181,10 @@ public enum MotionMeterMath {
         maxSingleBracketCount: Int,
         thermal: ThermalLevel,
         desiredFrameCount: Int = 0,
-        strategyPref: ExposureStrategyPreference = .auto
+        strategyPref: ExposureStrategyPreference = .auto,
+        measuredExposureSeconds: Double? = nil,
+        measuredISO: Float? = nil,
+        manualEVOffsets: [Float]? = nil
     ) -> NightBurstPlan {
         let clampedBracket = max(1, maxSingleBracketCount)
         let hasFace = scene.faceCount > 0
@@ -251,9 +254,22 @@ public enum MotionMeterMath {
             rationale += " [Thermal critical: minimal burst]"
         }
 
-        // Scale exposure duration gently based on scene darkness.
-        let darknessScale = scene.p50Luma < 0.05 ? 1.0 : (scene.p50Luma < 0.12 ? 0.65 : 0.35)
-        let shutter = min(max(maxShutter * darknessScale, minExposureSeconds), maxExposureSeconds)
+        // Anchor Night Sight exposure directly to measured AE so bright scenes NEVER blow out!
+        let shutter: Double
+        if let mDur = measuredExposureSeconds, let mISO = measuredISO, mDur > 0, mISO > 0 {
+            let safeTargetISO = min(maxISO, max(minISO, mISO))
+            // Keep total exposure energy (shutter * ISO) matched to AE in bright light,
+            // allowing gentle extra photon integration only when truly dark.
+            let brightnessBoostEV: Double = scene.p50Luma < 0.08 ? 0.65 : (scene.p50Luma < 0.18 ? 0.35 : 0.0)
+            let targetProduct = mDur * Double(mISO) * pow(2.0, brightnessBoostEV)
+            let aeAnchored = targetProduct / Double(max(1.0, safeTargetISO))
+            let motionCap = min(aeAnchored, maxShutter)
+            shutter = min(max(motionCap, minExposureSeconds), maxExposureSeconds)
+            targetISO = min(maxISO, max(minISO, Float(targetProduct / max(minExposureSeconds, shutter))))
+        } else {
+            let darknessScale = scene.p50Luma < 0.05 ? 1.0 : (scene.p50Luma < 0.12 ? 0.65 : 0.35)
+            shutter = min(max(maxShutter * darknessScale, minExposureSeconds), maxExposureSeconds)
+        }
 
         // Chunk total frame count into hardware-legal `AVCapturePhotoBracketSettings` batches.
         var chunks: [Int] = []
@@ -266,15 +282,28 @@ public enum MotionMeterMath {
 
         // Build per-frame EV offsets so bright streetlights/neon don't clip while dark shadows gather photons.
         var evs: [Float] = []
-        if strategyPref == .burstSameEV || desiredFrames <= 1 {
+        if let manual = manualEVOffsets, manual.count >= 2 {
+            let clamped = Array(manual.prefix(12)).map { max(-3.0, min(3.0, $0)) }
+            evs = clamped
+            desiredFrames = clamped.count
+            chunks = []
+            var rem = desiredFrames
+            while rem > 0 {
+                let take = min(rem, clampedBracket)
+                chunks.append(take)
+                rem -= take
+            }
+        } else if strategyPref == .burstSameEV || desiredFrames <= 1 {
             evs = Array(repeating: 0.0, count: desiredFrames)
         } else {
-            // Mix nominal shadow frames with highlight-protecting (-1.0 EV) frames!
+            // Mix nominal + highlight-protecting (-1.5 EV) + gentle shadow (+0.7 EV) frames!
             for idx in 0..<desiredFrames {
-                if idx == 1 && desiredFrames >= 3 {
-                    evs.append(-1.2)
-                } else if idx == desiredFrames - 1 && desiredFrames >= 4 {
-                    evs.append(0.5)
+                if idx == 1 && desiredFrames >= 2 {
+                    evs.append(-1.5)
+                } else if idx == 2 && desiredFrames >= 3 {
+                    evs.append(0.7)
+                } else if idx % 3 == 1 && desiredFrames >= 6 {
+                    evs.append(-1.0)
                 } else {
                     evs.append(0.0)
                 }

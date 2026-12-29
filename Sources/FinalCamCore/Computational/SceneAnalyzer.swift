@@ -158,7 +158,7 @@ public enum SceneAnalyzer {
         } else {
             backlit = false
         }
-        let lowLight = p50 < 0.16 && mean < 0.20
+        let lowLight = p50 < 0.25 || mean < 0.28
 
         return SceneMetrics(
             meanLuma: mean,
@@ -186,7 +186,8 @@ public enum SceneAnalyzer {
         maxBracketCount: Int,
         thermalConstrained: Bool,
         desiredFrameCount: Int = 0,
-        strategyPref: ExposureStrategyPreference = .auto
+        strategyPref: ExposureStrategyPreference = .auto,
+        manualEVOffsets: [Float]? = nil
     ) -> HDRCapturePlan {
         let clampedMax = max(0, maxBracketCount)
         if clampedMax < 2 {
@@ -198,22 +199,23 @@ public enum SceneAnalyzer {
             )
         }
 
-        let defaultCount = scene.isBacklitPortrait || scene.dynamicRangeStops > 5.0 ? 4 : 3
-        let requested = desiredFrameCount >= 2 ? desiredFrameCount : defaultCount
-        let targetCap = thermalConstrained ? min(clampedMax, 3) : min(requested, max(clampedMax, min(requested, 12)))
-        let batchCap = min(targetCap, max(2, clampedMax))
-
-        if !supportsBayerRAW {
-            let count = min(batchCap, max(2, desiredFrameCount >= 2 ? desiredFrameCount : 3))
-            let biases = buildBracketBiases(count: count, backlit: scene.isBacklitPortrait)
+        // Honor explicit user-configured per-frame EV offsets immediately!
+        if let manual = manualEVOffsets, manual.count >= 2 {
+            let clamped = Array(manual.prefix(12)).map { max(-3.0, min(3.0, $0)) }
+            let span = (clamped.max() ?? 0) - (clamped.min() ?? 0)
             return HDRCapturePlan(
-                strategy: .processedExposureBracket,
-                evBiases: biases,
-                frameCount: biases.count,
-                rationale: "Bayer RAW unavailable on active topology; fusing real multi-EV bracket \(biases)."
+                strategy: span >= 0.35 ? .hybridExposureBracket : .constantUnderexposedBurst,
+                evBiases: clamped,
+                frameCount: clamped.count,
+                rationale: "Manual EV offsets \(clamped)."
             )
         }
 
+        let defaultCount = scene.isBacklitPortrait || scene.dynamicRangeStops > 5.0 ? 4 : 3
+        let requested = desiredFrameCount >= 2 ? desiredFrameCount : defaultCount
+        let targetCap = thermalConstrained ? min(clampedMax, 3) : min(requested, max(clampedMax, min(requested, 12)))
+
+        // Honor explicit `.burstSameEV` for BOTH RAW and non-RAW frames!
         if strategyPref == .burstSameEV || (strategyPref == .auto && motionMagnitudePX > 3.5) {
             let underBias: Float
             if scene.clippedHighlightFraction > 0.08 {
@@ -221,21 +223,28 @@ public enum SceneAnalyzer {
             } else if scene.clippedHighlightFraction > 0.025 || scene.dynamicRangeStops > 6.5 {
                 underBias = -1.0
             } else if scene.isLowLight {
-                underBias = -0.35
+                underBias = 0.0
             } else {
                 underBias = -0.5
             }
-            let count = min(targetCap, max(2, batchCap))
+            let count = min(targetCap, max(2, min(requested, 12)))
             return HDRCapturePlan(
                 strategy: .constantUnderexposedBurst,
                 evBiases: Array(repeating: underBias, count: count),
                 frameCount: count,
-                rationale: "Same-EV highlight-protecting burst (\(count)f @ \(underBias) EV) minimizes motion ghosting."
+                rationale: "Same-EV burst (\(count)f @ \(underBias) EV) minimizes motion ghosting."
             )
         }
 
-        // Default: REAL multi-exposure EV bracket for true HDR dynamic range + natural colors!
         let biases = buildBracketBiases(count: targetCap, backlit: scene.isBacklitPortrait || scene.dynamicRangeStops > 4.5)
+        if !supportsBayerRAW {
+            return HDRCapturePlan(
+                strategy: .processedExposureBracket,
+                evBiases: biases,
+                frameCount: biases.count,
+                rationale: "Calibrated multi-EV bracket \(biases)."
+            )
+        }
         return HDRCapturePlan(
             strategy: .hybridExposureBracket,
             evBiases: biases,

@@ -76,6 +76,9 @@ struct CameraView: View {
                             if engine.isThermalConstrained {
                                 badge("THERMAL CAP", color: .red)
                             }
+                            if engine.isZoomLockedToOneX {
+                                badge("1× RAW LOCK", color: .yellow)
+                            }
                             if settings.sessionMode == .proRAW && (settings.sessionHDRToggle == .on || settings.sessionNightToggle == .on) {
                                 badge("ProRAW 1f (No Bracket)", color: .yellow)
                             }
@@ -166,6 +169,7 @@ struct CameraView: View {
         }
         .sheet(isPresented: $showSettings) {
             SettingsView(onApplyToSession: {
+                settings.syncSessionFromDefaults()
                 engine.syncLiveFXParams()
                 engine.setWhiteBalance(settings.sessionWhiteBalance)
                 engine.reconfigure(mode: settings.sessionMode, lens: settings.sessionLens, resolution: settings.sessionResolution)
@@ -217,6 +221,7 @@ struct CameraView: View {
                     .frame(height: 28)
                     .background(Color.white.opacity(0.14), in: Capsule())
             }
+            .disabled(isBusy)
 
             // Quick Aspect Ratio Menu (WORKS ON BOTH BACK AND FRONT CAMERAS!)
             Menu {
@@ -342,6 +347,73 @@ struct CameraView: View {
                 autoSliderRow("Blur", binding: $settings.sessionBokehIntensity, range: 0...1) {}
 
                 HStack {
+                    Toggle("Auto-Merge (Off = Save Battery)", isOn: $settings.sessionAutoMerge)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundColor(.white)
+                }
+
+                HStack {
+                    Toggle("Mirror Front Selfie", isOn: $settings.sessionMirrorFront)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundColor(.white)
+                }
+
+                // Manual Per-Frame EV + Pinned Main Reference Frame Editor
+                VStack(spacing: 6) {
+                    Toggle("Manual Per-Frame EV + Main Frame Pin", isOn: $settings.sessionManualEVMode)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundColor(.cyan)
+                    if settings.sessionManualEVMode {
+                        HStack {
+                            Text("Burst Frames: \(settings.sessionManualEVOffsets.count)")
+                                .font(.caption2).foregroundColor(.white.opacity(0.85))
+                            Spacer()
+                            Button("-") {
+                                guard settings.sessionManualEVOffsets.count > 2 else { return }
+                                settings.sessionManualEVOffsets.removeLast()
+                                if settings.sessionPinnedRefIndex >= settings.sessionManualEVOffsets.count {
+                                    settings.sessionPinnedRefIndex = settings.sessionManualEVOffsets.count - 1
+                                }
+                            }
+                            .buttonStyle(.bordered).font(.caption2)
+                            Button("+") {
+                                guard settings.sessionManualEVOffsets.count < 8 else { return }
+                                settings.sessionManualEVOffsets.append(0.0)
+                            }
+                            .buttonStyle(.bordered).font(.caption2)
+                        }
+                        ForEach(settings.sessionManualEVOffsets.indices, id: \.self) { idx in
+                            let isPinned = settings.sessionPinnedRefIndex == idx
+                            HStack(spacing: 6) {
+                                Button {
+                                    settings.sessionPinnedRefIndex = isPinned ? -1 : idx
+                                } label: {
+                                    Image(systemName: isPinned ? "star.fill" : "star")
+                                        .font(.caption2)
+                                        .foregroundColor(isPinned ? .yellow : .gray)
+                                }
+                                Text("F\(idx + 1)").font(.caption2.monospacedDigit()).foregroundColor(isPinned ? .yellow : .white).frame(width: 24, alignment: .leading)
+                                Slider(
+                                    value: Binding(
+                                        get: { Double(settings.sessionManualEVOffsets[idx]) },
+                                        set: { settings.sessionManualEVOffsets[idx] = Float($0) }
+                                    ),
+                                    in: -3.0...3.0,
+                                    step: 0.1
+                                )
+                                .tint(isPinned ? .yellow : .cyan)
+                                Text(String(format: "%+.1f", settings.sessionManualEVOffsets[idx]))
+                                    .font(.caption2.monospacedDigit()).foregroundColor(isPinned ? .yellow : .cyan).frame(width: 36, alignment: .trailing)
+                            }
+                        }
+                        Text(settings.sessionPinnedRefIndex < 0 ? "Main frame: Auto sharpest near 0 EV" : "Main frame pinned: F\(settings.sessionPinnedRefIndex + 1)")
+                            .font(.system(size: 9)).foregroundColor(.white.opacity(0.7)).frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+                .padding(8)
+                .background(Color.black.opacity(0.28), in: RoundedRectangle(cornerRadius: 10))
+
+                HStack {
                     Text("Photos Export").font(.caption2).foregroundColor(.white.opacity(0.8))
                     Spacer()
                     Picker("Export", selection: $settings.sessionPhotosExportMode) {
@@ -423,6 +495,7 @@ struct CameraView: View {
         }
         .padding(4)
         .background(.ultraThinMaterial.opacity(0.75), in: Capsule())
+        .disabled(isBusy)
     }
 
     private var modeStrip: some View {
@@ -455,6 +528,7 @@ struct CameraView: View {
             }
             .padding(.horizontal, 20)
         }
+        .disabled(isBusy)
     }
 
     private var shutterRow: some View {
@@ -555,7 +629,8 @@ struct CameraView: View {
     }
 }
 
-/// Visualizes the exact capture aspect-ratio crop on top of the live viewfinder.
+/// Visualizes the exact capture aspect-ratio crop relative to the active **3:4 portrait sensor frame**
+/// (matching `AVCaptureVideoPreviewLayer.videoGravity = .resizeAspect` pixel-for-pixel).
 private struct AspectCropOverlay: View {
     let containerSize: CGSize
     let widthOverHeight: Double
@@ -564,18 +639,24 @@ private struct AspectCropOverlay: View {
         let cw = containerSize.width
         let ch = containerSize.height
         if cw > 0 && ch > 0 {
-            let current = Double(cw / ch)
-            let cropW: CGFloat = current > widthOverHeight ? ch * CGFloat(widthOverHeight) : cw
-            let cropH: CGFloat = current > widthOverHeight ? ch : cw / CGFloat(widthOverHeight)
+            let sensorRatio = 3.0 / 4.0
+            let containerRatio = Double(cw / ch)
+            let sensorW: CGFloat = containerRatio > sensorRatio ? ch * CGFloat(sensorRatio) : cw
+            let sensorH: CGFloat = containerRatio > sensorRatio ? ch : cw / CGFloat(sensorRatio)
+            let sensorX = (cw - sensorW) * 0.5
+            let sensorY = (ch - sensorH) * 0.5
+
+            let cropW: CGFloat = sensorRatio > widthOverHeight ? sensorH * CGFloat(widthOverHeight) : sensorW
+            let cropH: CGFloat = sensorRatio > widthOverHeight ? sensorH : sensorW / CGFloat(widthOverHeight)
             ZStack {
                 Path { path in
-                    path.addRect(CGRect(origin: .zero, size: containerSize))
+                    path.addRect(CGRect(x: sensorX, y: sensorY, width: sensorW, height: sensorH))
                     let inner = CGRect(x: (cw - cropW) * 0.5, y: (ch - cropH) * 0.5, width: cropW, height: cropH)
                     path.addRect(inner)
                 }
-                .fill(Color.black.opacity(0.55), style: FillStyle(eoFill: true))
+                .fill(Color.black.opacity(0.58), style: FillStyle(eoFill: true))
                 Rectangle()
-                    .stroke(Color.white.opacity(0.55), lineWidth: 1)
+                    .stroke(Color.white.opacity(0.65), lineWidth: 1)
                     .frame(width: cropW, height: cropH)
             }
         }

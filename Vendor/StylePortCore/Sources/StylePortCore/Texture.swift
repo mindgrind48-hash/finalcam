@@ -536,7 +536,7 @@ enum Texture {
     /// Native iPhone 16/17 style photo -> the same photo plus Texture/Grain. Nothing is
     /// ported: existing payloads stay byte-identical, meta grows and every extent offset
     /// moves with it, and the new payloads go into one mdat appended at the end.
-    static func addTexture(to data: Bytes) throws -> (Bytes, String) {
+    static func addTexture(to data: Bytes, detect: Bool = false) throws -> (Bytes, String) {
         let discovery = try HEIF.discover(data)
         guard discovery.stylesItem != nil else {
             throw StylePortError.invalidData("The photo has no native Photographic Style.")
@@ -562,10 +562,11 @@ enum Texture {
             }
         }
 
+        var skippedReason: String?
         let added = try addItems(
             to: byteSlice(data, metaOffset, metaSize),
             primary: discovery.primary,
-            people: softSkinPeople(data, discovery),
+            people: softSkinPeople(data, discovery, detect: detect, skipped: { skippedReason = $0 }),
             grainSeed: filmGrainSeed(data, discovery)
         )
         let newMeta = added.0
@@ -625,6 +626,6 @@ enum Texture {
                 throw StylePortError.invalidData("Self-check failed: item \(itemID) unreadable.")
             }
         }
-        return (result, added.2)
+        return (result, added.2 + skippedNote(skippedReason))
     }
 }

@@ -244,12 +244,50 @@ runTest("v3 Real multi-EV HDR brackets, Night EV offsets & v1->v2 settings migra
     check(burstOnly.strategy == .constantUnderexposedBurst, "explicit burstSameEV failed")
     let dark = SceneAnalyzer.analyzeLuma(luma: [Float](repeating: 0.04, count: w * h), width: w, height: h)
     let nightPlan = MotionMeterMath.planNightBurst(scene: dark, motion: .steady, behavior: .auto, minExposureSeconds: 0.0001, maxExposureSeconds: 1.0, minISO: 32, maxISO: 6400, maxSingleBracketCount: 4, thermal: .nominal, desiredFrameCount: 6, strategyPref: .auto)
-    check(nightPlan.frameCount == 6 && nightPlan.chunkSizes == [4, 2] && nightPlan.evOffsets.contains(-1.2), "night plan ev offsets invalid: \(nightPlan)")
-    // Legacy v1 JSON (missing v2 fields) must decode cleanly with safe defaults!
+    check(nightPlan.frameCount == 6 && nightPlan.chunkSizes == [4, 2] && nightPlan.evOffsets.contains(-1.5), "night plan ev offsets invalid: \(nightPlan)")
+    // Legacy v1 JSON (missing v2/v3 fields) must decode cleanly with safe defaults!
     let v1JSON = "{\"version\":1,\"defaultMode\":\"photo\",\"defaultLens\":\"main\"}".data(using: .utf8)!
     let migrated = try JSONDecoder().decode(CameraSettingsProfile.self, from: v1JSON)
-    check(migrated.photosExportMode == .styles3WithBlur && migrated.enableShalielieCompatibilityExport && migrated.hdrToggle == .auto, "v1->v2 settings migration failed")
+    check(migrated.photosExportMode == .styles3Native && migrated.enableShalielieCompatibilityExport && migrated.hdrToggle == .auto, "v1->v3 settings migration failed")
     check(FrontAspectRatioChoice.ratio16x9.portraitWidthOverHeight != nil && FrontAspectRatioChoice.ratio1x1.portraitWidthOverHeight == 1.0, "aspect ratios invalid")
+}
+
+runTest("v4 Unit-preserving shoulder, Night AE anchor, non-RAW burstSameEV, manual EV & BurstManifest") {
+    // 1. Unit-preserving soft-knee shoulder must NEVER grey out SDR white or darken midtones!
+    check(abs(ToneMappingMath.highlightShoulder(0.40, whitePoint: 5.0) - 0.40) < 1e-6, "midtone 0.40 altered!")
+    check(abs(ToneMappingMath.highlightShoulder(0.85, whitePoint: 5.0) - 0.85) < 1e-6, "knee 0.85 altered!")
+    check(ToneMappingMath.highlightShoulder(1.0, whitePoint: 5.0) >= 0.94, "SDR white greyed out: \(ToneMappingMath.highlightShoulder(1.0, whitePoint: 5.0))")
+    check(abs(ToneMappingMath.highlightShoulder(1.0, whitePoint: 1.0) - 1.0) < 1e-6, "wp=1.0 must preserve 1.0 exactly")
+
+    // 2. HDR .burstSameEV must be honored even for non-RAW (`supportsBayerRAW: false`)!
+    let w = 16, h = 16
+    let norm = SceneAnalyzer.analyzeLuma(luma: [Float](repeating: 0.45, count: w * h), width: w, height: h)
+    let nonRawBurst = SceneAnalyzer.planHDRCapture(scene: norm, motionMagnitudePX: 0.5, supportsBayerRAW: false, maxBracketCount: 4, thermalConstrained: false, desiredFrameCount: 4, strategyPref: .burstSameEV)
+    check(nonRawBurst.strategy == .constantUnderexposedBurst && nonRawBurst.frameCount == 4, "non-RAW burstSameEV ignored")
+
+    // 3. Manual per-frame EV offsets respected in both HDR & Night planners.
+    let manualEVs: [Float] = [-2.2, -0.5, 0.0, 1.0]
+    let hdrManual = SceneAnalyzer.planHDRCapture(scene: norm, motionMagnitudePX: 0.5, supportsBayerRAW: true, maxBracketCount: 4, thermalConstrained: false, manualEVOffsets: manualEVs)
+    check(hdrManual.evBiases == manualEVs, "HDR manual EV offsets mismatch")
+    let bright = SceneAnalyzer.analyzeLuma(luma: [Float](repeating: 0.55, count: w * h), width: w, height: h)
+    let nightBright = MotionMeterMath.planNightBurst(scene: bright, motion: .steady, behavior: .alwaysOn, minExposureSeconds: 0.0001, maxExposureSeconds: 1.0, minISO: 32, maxISO: 6400, maxSingleBracketCount: 4, thermal: .nominal, measuredExposureSeconds: 0.004, measuredISO: 64)
+    let brightEnergy = nightBright.exposureDurationSeconds * Double(nightBright.targetISO)
+    check(brightEnergy < 0.004 * 64.0 * 1.25, "Night On in bright light blew out exposure: \(brightEnergy)")
+    let nightManual = MotionMeterMath.planNightBurst(scene: bright, motion: .steady, behavior: .alwaysOn, minExposureSeconds: 0.0001, maxExposureSeconds: 1.0, minISO: 32, maxISO: 6400, maxSingleBracketCount: 4, thermal: .nominal, manualEVOffsets: manualEVs)
+    check(nightManual.evOffsets == manualEVs, "Night manual EV offsets mismatch")
+
+    // 4. v2 PhotosExportMode rawValue migration (`styles3WithBlur` -> `.styles3Native`, `standardHEIC` -> `.mergedHDR`).
+    let v2JSON = "{\"version\":2,\"photosExportMode\":\"styles3WithBlur\"}".data(using: .utf8)!
+    let v2Decoded = try JSONDecoder().decode(CameraSettingsProfile.self, from: v2JSON)
+    check(v2Decoded.photosExportMode == .styles3Native && !v2Decoded.applyViewfinderPresetToGallery && v2Decoded.mirrorFrontCamera && v2Decoded.autoMergeAfterCapture, "v2->v3 migration failed")
+
+    // 5. BurstManifest round-trip Codable check.
+    let bm = BurstManifest(
+        frames: [BurstManifest.FrameEntry(filename: "frame_00.dng", evBias: -1.5, isDNG: true), BurstManifest.FrameEntry(filename: "frame_01.dng", evBias: 0.0, isDNG: true)],
+        isNightMode: true, isoEstimate: 800, hdrStrength: 0.8, pinnedReferenceIndex: 1, targetPortraitAspectRatio: 0.75, isMerged: false
+    )
+    let bmRound = try JSONDecoder().decode(BurstManifest.self, from: JSONEncoder().encode(bm))
+    check(bmRound == bm, "BurstManifest round-trip failed")
 }
 
 print("SUMMARY: \(passed) passed, \(failed) failed")

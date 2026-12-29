@@ -12,8 +12,10 @@ public final class PhotoAssetManager: ObservableObject {
     public static let shared = PhotoAssetManager()
 
     @Published public private(set) var assets: [FinalCamAssetRecord] = []
+    @Published public private(set) var mergingAssetIDs: Set<UUID> = []
 
     nonisolated public let containerURL: URL
+    nonisolated private let mergeQueue = DispatchQueue(label: "com.mindgrind.freshcam.merge", qos: .utility)
     private let fm = FileManager.default
     private let encoder: JSONEncoder = {
         let e = JSONEncoder()
@@ -59,6 +61,14 @@ public final class PhotoAssetManager: ObservableObject {
             } else {
                 history = EditHistoryStack(originalRecipe: .original(seed: MetadataPreservationManager.hashSeed(from: id)))
             }
+            let pendingMerge: Bool = {
+                guard fm.fileExists(atPath: bundle.burstManifestURL.path),
+                      let bData = try? Data(contentsOf: bundle.burstManifestURL),
+                      let manifest = try? decoder.decode(BurstManifest.self, from: bData) else {
+                    return false
+                }
+                return !manifest.isMerged
+            }()
             let record = FinalCamAssetRecord(
                 id: id,
                 metadata: meta,
@@ -66,7 +76,8 @@ public final class PhotoAssetManager: ObservableObject {
                 hasOriginalRAW: fm.fileExists(atPath: bundle.originalRAWURL.path),
                 hasProcessedBase: fm.fileExists(atPath: bundle.processedBaseURL.path),
                 hasDepthSidecar: fm.fileExists(atPath: bundle.depthMapURL.path) && fm.fileExists(atPath: bundle.depthHeaderURL.path),
-                hasShalielieCompatCopy: fm.fileExists(atPath: bundle.photosCompatExportURL.path)
+                hasShalielieCompatCopy: fm.fileExists(atPath: bundle.photosCompatExportURL.path),
+                hasPendingBurstMerge: pendingMerge
             )
             loaded.append(record)
         }
@@ -81,7 +92,8 @@ public final class PhotoAssetManager: ObservableObject {
         processedBaseData: Data?,
         thumbnailCGImage: CGImage?,
         metadata: CaptureMetadataRecord,
-        initialRecipe: EditRecipe
+        initialRecipe: EditRecipe,
+        hasPendingBurstMerge: Bool = false
     ) throws -> FinalCamAssetRecord {
         let bundle = layout(for: assetID)
         try fm.createDirectory(at: bundle.auxDirectory, withIntermediateDirectories: true)
@@ -116,7 +128,8 @@ public final class PhotoAssetManager: ObservableObject {
             hasOriginalRAW: originalRAWData != nil,
             hasProcessedBase: processedBaseData != nil,
             hasDepthSidecar: fm.fileExists(atPath: bundle.depthMapURL.path) && fm.fileExists(atPath: bundle.depthHeaderURL.path),
-            hasShalielieCompatCopy: false
+            hasShalielieCompatCopy: false,
+            hasPendingBurstMerge: hasPendingBurstMerge
         )
         assets.insert(record, at: 0)
         CameraDiagnostics.shared.log(
@@ -148,6 +161,185 @@ public final class PhotoAssetManager: ObservableObject {
         let bundle = layout(for: id)
         try? fm.removeItem(at: bundle.rootDirectory)
         assets.removeAll { $0.id == id }
+    }
+
+    /// Saves captured burst frames to disk so the shutter unlocks immediately and
+    /// merging can run asynchronously OR later on demand (Battery Saver mode).
+    nonisolated public static func saveBurstFrames(
+        bundle: AssetBundleLayout,
+        dngFrames: [(data: Data, evBias: Float)],
+        heicFrames: [(data: Data, evBias: Float)],
+        isNightMode: Bool,
+        isoEstimate: Double,
+        hdrStrength: Double,
+        pinnedReferenceIndex: Int?,
+        targetPortraitAspectRatio: Double?,
+        isMerged: Bool = false
+    ) throws -> BurstManifest {
+        let fileMgr = FileManager.default
+        try fileMgr.createDirectory(at: bundle.burstDirectory, withIntermediateDirectories: true)
+        var entries: [BurstManifest.FrameEntry] = []
+        for (idx, f) in dngFrames.enumerated() {
+            let name = String(format: "frame_%02d.dng", idx)
+            try f.data.write(to: bundle.burstDirectory.appendingPathComponent(name), options: [.atomic])
+            entries.append(BurstManifest.FrameEntry(filename: name, evBias: f.evBias, isDNG: true))
+        }
+        for (idx, f) in heicFrames.enumerated() {
+            let name = String(format: "frame_%02d.heic", dngFrames.count + idx)
+            try f.data.write(to: bundle.burstDirectory.appendingPathComponent(name), options: [.atomic])
+            entries.append(BurstManifest.FrameEntry(filename: name, evBias: f.evBias, isDNG: false))
+        }
+        let manifest = BurstManifest(
+            frames: entries,
+            isNightMode: isNightMode,
+            isoEstimate: isoEstimate,
+            hdrStrength: hdrStrength,
+            pinnedReferenceIndex: pinnedReferenceIndex,
+            targetPortraitAspectRatio: targetPortraitAspectRatio,
+            isMerged: isMerged
+        )
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try enc.encode(manifest).write(to: bundle.burstManifestURL, options: [.atomic])
+        return manifest
+    }
+
+    nonisolated public static func loadBurstManifest(bundle: AssetBundleLayout) -> BurstManifest? {
+        guard let data = try? Data(contentsOf: bundle.burstManifestURL) else { return nil }
+        return try? JSONDecoder().decode(BurstManifest.self, from: data)
+    }
+
+    nonisolated public static func markBurstMerged(bundle: AssetBundleLayout) {
+        guard var manifest = loadBurstManifest(bundle: bundle) else { return }
+        manifest.isMerged = true
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try? enc.encode(manifest).write(to: bundle.burstManifestURL, options: [.atomic])
+    }
+
+    public func updateMergedBase(
+        assetID: UUID,
+        processedData: Data,
+        thumbnailCGImage: CGImage?,
+        metadata: CaptureMetadataRecord
+    ) throws {
+        let bundle = layout(for: assetID)
+        try processedData.write(to: bundle.processedBaseURL, options: [.atomic])
+        try processedData.write(to: bundle.renderedPreviewURL, options: [.atomic])
+        if let thumb = thumbnailCGImage {
+            writeThumbnailJPEG(thumb, to: bundle.thumbnailURL)
+        }
+        Self.markBurstMerged(bundle: bundle)
+        try encoder.encode(metadata).write(to: bundle.metadataURL, options: [.atomic])
+        if let idx = assets.firstIndex(where: { $0.id == assetID }) {
+            assets[idx].metadata = metadata
+            assets[idx].hasProcessedBase = true
+            assets[idx].hasPendingBurstMerge = false
+        }
+    }
+
+    /// Runs `HDRMergeEngine.mergeBurstFromDisk` on a background serial utility queue
+    /// (safe for both immediate auto-merge and battery-saving "Merge Later" from Gallery/Editor).
+    public func mergePendingBurst(assetID: UUID, onComplete: ((Result<CaptureMetadataRecord, Error>) -> Void)? = nil) {
+        guard !mergingAssetIDs.contains(assetID) else { return }
+        guard let existing = assets.first(where: { $0.id == assetID }) else { return }
+        let bundle = layout(for: assetID)
+        guard let manifest = Self.loadBurstManifest(bundle: bundle) else { return }
+
+        mergingAssetIDs.insert(assetID)
+        let originalHEICURL = bundle.originalImageURL
+        let baseMeta = existing.metadata
+
+        mergeQueue.async { [weak self] in
+            let procStart = CFAbsoluteTimeGetCurrent()
+            let merger = HDRMergeEngine()
+            guard let merged = merger.mergeBurstFromDisk(bundle: bundle, manifest: manifest) else {
+                Task { @MainActor [weak self] in
+                    self?.mergingAssetIDs.remove(assetID)
+                    let err = NSError(domain: "FinalCam.Merge", code: -1, userInfo: [NSLocalizedDescriptionKey: "Failed to merge saved burst frames."])
+                    CameraDiagnostics.shared.log(category: .hdrMerge, severity: .error, message: err.localizedDescription)
+                    onComplete?(.failure(err))
+                }
+                return
+            }
+
+            let auxInspect = (try? Data(contentsOf: originalHEICURL))
+                .flatMap { MetadataPreservationManager.inspectAuxiliaryData(in: $0) }
+            // Strip spatial aux on merged HEIC if aspect ratio changed or frame dimensions differ.
+            let aspectChanged = manifest.targetPortraitAspectRatio != nil
+            guard let encoded = MetadataPreservationManager.encodeHEIC(
+                cgImage: merged.image,
+                quality: 0.95,
+                baseProperties: auxInspect?.properties,
+                auxiliaryItems: auxInspect?.auxiliaryItems ?? [],
+                preserveAuxIfAspectMatches: true,
+                stripSpatialAux: aspectChanged
+            ) else {
+                Task { @MainActor [weak self] in
+                    self?.mergingAssetIDs.remove(assetID)
+                    let err = NSError(domain: "FinalCam.Merge", code: -2, userInfo: [NSLocalizedDescriptionKey: "Failed to encode merged Display P3 HEIC."])
+                    onComplete?(.failure(err))
+                }
+                return
+            }
+
+            let procMS = (CFAbsoluteTimeGetCurrent() - procStart) * 1000.0
+            let updatedStages = baseMeta.appliedStages + merged.appliedStages
+            let updatedMeta = CaptureMetadataRecord(
+                assetID: baseMeta.assetID,
+                capturedAt: baseMeta.capturedAt,
+                mode: manifest.isNightMode ? .nightSight : .hdrPlus,
+                lens: baseMeta.lens,
+                deviceModel: baseMeta.deviceModel,
+                focalLengthMM: baseMeta.focalLengthMM,
+                equivalentFocalLength35mm: baseMeta.equivalentFocalLength35mm,
+                physicalApertureFNumber: baseMeta.physicalApertureFNumber,
+                exposureTimeSeconds: baseMeta.exposureTimeSeconds,
+                iso: baseMeta.iso,
+                exposureBiasEV: baseMeta.exposureBiasEV,
+                focusPosition: baseMeta.focusPosition,
+                orientation: 1,
+                colorSpaceName: "Display P3",
+                pixelDimensions: PhotoDimension(width: merged.image.width, height: merged.image.height),
+                rawKind: baseMeta.rawKind,
+                hasHDRGainMap: baseMeta.hasHDRGainMap,
+                depthSource: baseMeta.depthSource,
+                hasPortraitEffectsMatte: baseMeta.hasPortraitEffectsMatte,
+                capturedSemanticMattes: baseMeta.capturedSemanticMattes,
+                estimatedMasksGenerated: baseMeta.estimatedMasksGenerated,
+                burstFramesCaptured: manifest.frames.count,
+                burstFramesMerged: merged.framesMerged,
+                burstFramesRejected: merged.framesRejected,
+                appliedStages: updatedStages,
+                alignmentMeanResidual: merged.meanAlignmentResidual,
+                estimatedSNRBoostDB: merged.estimatedSNRBoostDB,
+                captureDurationMS: baseMeta.captureDurationMS,
+                processingDurationMS: procMS,
+                shalielieExportSummary: baseMeta.shalielieExportSummary
+            )
+
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                do {
+                    try self.updateMergedBase(
+                        assetID: assetID,
+                        processedData: encoded,
+                        thumbnailCGImage: merged.image,
+                        metadata: updatedMeta
+                    )
+                    self.mergingAssetIDs.remove(assetID)
+                    CameraDiagnostics.shared.log(
+                        category: manifest.isNightMode ? .nightProcessing : .hdrMerge,
+                        message: "Merged \(merged.framesMerged)/\(manifest.frames.count) frames in \(String(format: "%.0f", procMS)) ms.",
+                        details: ["stages": merged.appliedStages.joined(separator: ", ")]
+                    )
+                    onComplete?(.success(updatedMeta))
+                } catch {
+                    self.mergingAssetIDs.remove(assetID)
+                    onComplete?(.failure(error))
+                }
+            }
+        }
     }
 
     /// Saves a copy of an image (and optional paired RAW DNG) into Apple Photos without modifying FinalCam's vault.

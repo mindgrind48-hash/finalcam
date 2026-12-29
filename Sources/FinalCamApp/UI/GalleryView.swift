@@ -9,6 +9,7 @@ struct GalleryView: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var selectedRecord: FinalCamAssetRecord?
+    @State private var showStylesImporter = false
 
     private let columns = [
         GridItem(.flexible(), spacing: 4),
@@ -32,7 +33,11 @@ struct GalleryView: View {
                                 Button {
                                     selectedRecord = record
                                 } label: {
-                                    GalleryCell(record: record, layout: assetManager.layout(for: record.id))
+                                    GalleryCell(
+                                        record: record,
+                                        layout: assetManager.layout(for: record.id),
+                                        isMerging: assetManager.mergingAssetIDs.contains(record.id)
+                                    )
                                 }
                                 .buttonStyle(.plain)
                             }
@@ -45,9 +50,20 @@ struct GalleryView: View {
             .navigationTitle("FinalCam Vault")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        showStylesImporter = true
+                    } label: {
+                        Label("Import Styles 3", systemImage: "sparkles.rectangle.stack")
+                            .font(.caption.weight(.semibold))
+                    }
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Done") { dismiss() }
                 }
+            }
+            .sheet(isPresented: $showStylesImporter) {
+                PhotoStylesImporterView()
             }
             .sheet(item: $selectedRecord) { record in
                 PhotoEditorView(record: record)
@@ -62,6 +78,7 @@ struct GalleryView: View {
 private struct GalleryCell: View {
     let record: FinalCamAssetRecord
     let layout: AssetBundleLayout
+    let isMerging: Bool
 
     var body: some View {
         GeometryReader { geo in
@@ -88,6 +105,11 @@ private struct GalleryCell: View {
                     }
                     if record.metadata.depthSource.isPhysicallyCaptured {
                         tag("D", color: .cyan)
+                    }
+                    if isMerging {
+                        tag("MERGING", color: .green)
+                    } else if record.hasPendingBurstMerge {
+                        tag("UNMERGED", color: .orange)
                     }
                     if record.editHistory.currentRecipe.hasVisualEdits {
                         Image(systemName: "slider.horizontal.3")

@@ -24,10 +24,11 @@ struct PhotoEditorView: View {
     @State private var statusMessage: String?
     @State private var lastUsedEstimatedMasks = false
     @State private var lastDepthUsed: DepthSourceType = .none
-    @State private var allowExperimentalShalieliePeople = false
+    @State private var allowExperimentalShalieliePeople = true
     @State private var allowExperimentalShalielieConversion = false
     @State private var showDeleteConfirm = false
     @State private var renderTask: Task<Void, Never>?
+    @State private var currentLoadedMaxDim: Int = 1200
     @State private var zoomScale: CGFloat = 1.0
     @State private var lastZoomScale: CGFloat = 1.0
     @State private var panOffset: CGSize = .zero
@@ -87,6 +88,9 @@ struct PhotoEditorView: View {
                                         }
                                         .onEnded { _ in
                                             lastZoomScale = zoomScale
+                                            if zoomScale > 1.5 && currentLoadedMaxDim < 2400 {
+                                                renderPreview(maxDim: editor.draftRecipe.hasVisualEdits ? 2400 : 3072)
+                                            }
                                         },
                                     DragGesture(minimumDistance: 8)
                                         .onChanged { value in
@@ -110,6 +114,9 @@ struct PhotoEditorView: View {
                                         panOffset = .zero; lastPanOffset = .zero
                                     } else {
                                         zoomScale = 3.0; lastZoomScale = 3.0
+                                        if currentLoadedMaxDim < 2400 {
+                                            renderPreview(maxDim: editor.draftRecipe.hasVisualEdits ? 2400 : 3072)
+                                        }
                                     }
                                 }
                             }
@@ -150,6 +157,27 @@ struct PhotoEditorView: View {
                                         .padding(.horizontal, 8)
                                         .padding(.vertical, 4)
                                         .background(Color.orange, in: Capsule())
+                                }
+                                if editor.record.hasPendingBurstMerge {
+                                    Button {
+                                        triggerMergeNow()
+                                    } label: {
+                                        HStack(spacing: 4) {
+                                            if assetManager.mergingAssetIDs.contains(editor.record.id) {
+                                                ProgressView().tint(.black).scaleEffect(0.7)
+                                                Text("MERGING…")
+                                            } else {
+                                                Image(systemName: "square.stack.3d.up.fill")
+                                                Text("MERGE BURST NOW")
+                                            }
+                                        }
+                                        .font(.caption2.weight(.bold))
+                                        .foregroundColor(.black)
+                                        .padding(.horizontal, 9)
+                                        .padding(.vertical, 4)
+                                        .background(Color.green, in: Capsule())
+                                    }
+                                    .disabled(assetManager.mergingAssetIDs.contains(editor.record.id))
                                 }
                                 Spacer()
                                 if zoomScale > 1.05 {
@@ -434,6 +462,14 @@ struct PhotoEditorView: View {
                 .buttonStyle(.bordered)
                 .tint(.orange)
                 .font(.caption2.weight(.semibold))
+                if editor.record.hasProcessedBase {
+                    Button("Export Merged + Styles 3 (Exp SDR)") {
+                        exportShalielieCopy(textureOnly: false, fromMergedBase: true)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(.cyan)
+                    .font(.caption2.weight(.semibold))
+                }
             }
             if let compat = m.shalielieExportSummary {
                 Text("Styles 3 export: \(compat)").font(.caption2).foregroundColor(.green)
@@ -490,18 +526,19 @@ struct PhotoEditorView: View {
         return CGRect(x: (containerSize.width - w) * 0.5, y: (containerSize.height - h) * 0.5, width: w, height: h)
     }
 
-    private func renderPreview() {
+    private func renderPreview(maxDim: Int = 1200) {
         renderTask?.cancel()
         let recipe = editor.draftRecipe
         let url = baseURL
         let lay = layout
         let focal = editor.record.metadata.focalLengthMM ?? 24.0
         let depthSrc = editor.record.metadata.depthSource
+        currentLoadedMaxDim = maxDim
         isRendering = true
 
         renderTask = Task.detached(priority: .userInitiated) {
             guard !Task.isCancelled else { return }
-            guard let cg = ProcessingPipeline.loadDisplayCGImage(from: url, maxDimension: 1200),
+            guard let cg = ProcessingPipeline.loadDisplayCGImage(from: url, maxDimension: maxDim),
                   !Task.isCancelled else {
                 await MainActor.run {
                     if !Task.isCancelled { self.isRendering = false }
@@ -525,6 +562,22 @@ struct PhotoEditorView: View {
         }
     }
 
+    private func triggerMergeNow() {
+        statusMessage = "Merging saved burst frames…"
+        assetManager.mergePendingBurst(assetID: editor.record.id) { result in
+            switch result {
+            case .success(let updatedMeta):
+                editor.record.metadata = updatedMeta
+                editor.record.hasProcessedBase = true
+                editor.record.hasPendingBurstMerge = false
+                statusMessage = "Merged \(updatedMeta.burstFramesMerged)/\(updatedMeta.burstFramesCaptured) frames ✓"
+                loadInitialImages()
+            case .failure(let err):
+                statusMessage = "Merge failed: \(err.localizedDescription)"
+            }
+        }
+    }
+
     private func saveEditedRecipe() {
         let recipe = editor.draftRecipe
         let url = baseURL
@@ -543,7 +596,8 @@ struct PhotoEditorView: View {
                     cgImage: res.image,
                     quality: 0.94,
                     baseProperties: baseAux?.properties,
-                    auxiliaryItems: baseAux?.auxiliaryItems ?? []
+                    auxiliaryItems: baseAux?.auxiliaryItems ?? [],
+                    stripSpatialAux: recipe.hasVisualEdits
                 )
             }
             let finalPreviewData = previewData
@@ -583,7 +637,8 @@ struct PhotoEditorView: View {
                             cgImage: res.image,
                             quality: 0.95,
                             baseProperties: baseAux?.properties,
-                            auxiliaryItems: baseAux?.auxiliaryItems ?? []
+                            auxiliaryItems: baseAux?.auxiliaryItems ?? [],
+                            stripSpatialAux: true
                         ) else { return false }
                         return (try? data.write(to: exportURL, options: [.atomic])) != nil
                     }.value
@@ -603,12 +658,14 @@ struct PhotoEditorView: View {
         }
     }
 
-    private func exportShalielieCopy(textureOnly: Bool = false) {
-        statusMessage = textureOnly ? "Preparing Texture-Only Styles 3 copy…" : "Preparing Styles 3 (Blur + Texture) copy…"
-        let src = layout.originalImageURL
+    private func exportShalielieCopy(textureOnly: Bool = false, fromMergedBase: Bool = false) {
+        statusMessage = fromMergedBase
+            ? "Preparing Merged + Styles 3 (Exp SDR) copy…"
+            : (textureOnly ? "Preparing Texture-Only Styles 3 copy…" : "Preparing Styles 3 (Blur + Texture) copy…")
+        let src = fromMergedBase ? layout.processedBaseURL : layout.originalImageURL
         let dst = layout.photosCompatExportURL
         let allowEst = allowExperimentalShalieliePeople
-        let allowConv = allowExperimentalShalielieConversion || textureOnly
+        let allowConv = allowExperimentalShalielieConversion || textureOnly || fromMergedBase
         let assetID = editor.record.id
         Task {
             do {
