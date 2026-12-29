@@ -33,7 +33,7 @@ targets:
         embed: false
       - framework: Vendor/MediaPipe/MediaPipeTasksCommon.xcframework
         embed: false
-      - framework: Vendor/MediaPipe/MediaPipeTaskGraphs.xcframework
+      - framework: Vendor/MediaPipe/MediaPipeTaskGraphs_library.xcframework
         embed: false
     settings:
       base:
