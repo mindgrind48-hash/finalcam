@@ -100,10 +100,14 @@ public final class ProcessingPipeline: Sendable {
             }
             if let ld = loadedDepth {
                 depthUsed = ld.header.source
+                // Convert relative disparity (1/z) into metric-order depth if sidecar stored disparity.
+                let metricDepth: [Float] = ld.header.isDisparity
+                    ? ld.values.map { $0 > 0.01 ? min(20.0, 1.0 / $0) : 20.0 }
+                    : ld.values
                 let matte = cachedSeg?.personMask ?? []
                 if let boked = bokehEngine.apply(
                     to: currentTex,
-                    depthValues: ld.values,
+                    depthValues: metricDepth,
                     depthWidth: ld.header.width,
                     depthHeight: ld.header.height,
                     subjectMatte: matte,

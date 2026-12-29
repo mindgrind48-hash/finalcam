@@ -4,6 +4,7 @@ import UIKit
 
 struct DiagnosticsView: View {
     @EnvironmentObject private var diagnostics: CameraDiagnostics
+    @EnvironmentObject private var settings: SettingsManager
     @Environment(\.dismiss) private var dismiss
     @State private var shareURL: URL?
     @State private var exportError: String?
@@ -22,7 +23,7 @@ struct DiagnosticsView: View {
                     Section("Runtime Capability Matrix") {
                         row("LiDAR ARKit Depth", matrix.hasLiDARSupport ? "Supported" : "Unavailable")
                         if let v = matrix.virtualBackDepthCapability {
-                            row("Virtual Back Depth", "Depth:\(v.supportsDepth) Matte:\(v.supportsPortraitEffectsMatte)")
+                            row("Virtual Back Depth", "Depth:\(v.supportsDepth ? "Yes" : "No") Matte:\(v.supportsPortraitEffectsMatte ? "Yes" : "No")")
                         }
                         ForEach(CameraLens.allCases) { lens in
                             if let cap = matrix.physicalCapabilities[lens] {
@@ -106,7 +107,7 @@ struct DiagnosticsView: View {
 
     private func exportReport() {
         do {
-            let data = try diagnostics.exportReportData(stripLocation: true)
+            let data = try diagnostics.exportReportData(stripLocation: settings.defaults.stripLocationFromDiagnosticReports)
             let url = FileManager.default.temporaryDirectory.appendingPathComponent("FinalCam_Diagnostics.json")
             try data.write(to: url, options: [.atomic])
             shareURL = url

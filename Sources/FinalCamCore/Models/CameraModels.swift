@@ -120,6 +120,8 @@ public enum ResolutionPreset: String, Codable, CaseIterable, Identifiable, Senda
     }
 }
 
+public typealias AspectRatioChoice = FrontAspectRatioChoice
+
 public enum FrontAspectRatioChoice: String, Codable, CaseIterable, Identifiable, Sendable {
     case auto
     case ratio1x1
@@ -138,6 +140,18 @@ public enum FrontAspectRatioChoice: String, Codable, CaseIterable, Identifiable,
         case .ratio4x3: return "4:3"
         case .ratio9x16: return "9:16"
         case .ratio16x9: return "16:9"
+        }
+    }
+
+    /// Width / Height ratio in portrait display orientation (nil = full sensor uncropped).
+    public var portraitWidthOverHeight: Double? {
+        switch self {
+        case .auto: return nil
+        case .ratio1x1: return 1.0
+        case .ratio3x4: return 3.0 / 4.0
+        case .ratio4x3: return 4.0 / 3.0
+        case .ratio9x16: return 9.0 / 16.0
+        case .ratio16x9: return 16.0 / 9.0
         }
     }
 }

@@ -28,6 +28,10 @@ struct PhotoEditorView: View {
     @State private var allowExperimentalShalielieConversion = false
     @State private var showDeleteConfirm = false
     @State private var renderTask: Task<Void, Never>?
+    @State private var zoomScale: CGFloat = 1.0
+    @State private var lastZoomScale: CGFloat = 1.0
+    @State private var panOffset: CGSize = .zero
+    @State private var lastPanOffset: CGSize = .zero
 
     private let pipeline = ProcessingPipeline()
     private let shalielieBridge = ShalielieBridge()
@@ -53,31 +57,79 @@ struct PhotoEditorView: View {
                         Color.black
                         if let display = (comparingOriginal ? originalImage : (renderedImage ?? originalImage)) {
                             let fit = aspectFitRect(imageSize: display.size, in: geo.size)
-                            Image(uiImage: display)
-                                .resizable()
-                                .scaledToFit()
-                                .frame(width: geo.size.width, height: geo.size.height)
-                                .contentShape(Rectangle())
-                                .onTapGesture { location in
-                                    guard selectedTab == .bokeh, fit.width > 0, fit.height > 0 else { return }
-                                    let nx = (location.x - fit.minX) / fit.width
-                                    let ny = (location.y - fit.minY) / fit.height
-                                    guard nx >= 0, nx <= 1, ny >= 0, ny <= 1 else { return }
-                                    editor.draftRecipe.focusPoint = NormalizedPoint(x: nx, y: ny)
-                                    editor.draftRecipe.bokehEnabled = true
-                                    renderPreview()
-                                }
+                            let zoomCanvas = ZStack {
+                                Image(uiImage: display)
+                                    .resizable()
+                                    .scaledToFit()
+                                    .frame(width: geo.size.width, height: geo.size.height)
 
-                            if selectedTab == .bokeh && editor.draftRecipe.bokehEnabled && !comparingOriginal {
-                                Circle()
-                                    .stroke(Color.yellow, lineWidth: 2)
-                                    .frame(width: 44, height: 44)
-                                    .position(
-                                        x: fit.minX + fit.width * editor.draftRecipe.focusPoint.x,
-                                        y: fit.minY + fit.height * editor.draftRecipe.focusPoint.y
-                                    )
-                                    .allowsHitTesting(false)
+                                if selectedTab == .bokeh && editor.draftRecipe.bokehEnabled && !comparingOriginal {
+                                    Circle()
+                                        .stroke(Color.yellow, lineWidth: 2)
+                                        .frame(width: 44 / max(1.0, zoomScale), height: 44 / max(1.0, zoomScale))
+                                        .position(
+                                            x: fit.minX + fit.width * editor.draftRecipe.focusPoint.x,
+                                            y: fit.minY + fit.height * editor.draftRecipe.focusPoint.y
+                                        )
+                                        .allowsHitTesting(false)
+                                }
                             }
+                            .scaleEffect(zoomScale)
+                            .offset(panOffset)
+                            .contentShape(Rectangle())
+                            .gesture(
+                                SimultaneousGesture(
+                                    MagnificationGesture()
+                                        .onChanged { value in
+                                            let next = min(8.0, max(1.0, lastZoomScale * value))
+                                            zoomScale = next
+                                            if next <= 1.01 { panOffset = .zero; lastPanOffset = .zero }
+                                        }
+                                        .onEnded { _ in
+                                            lastZoomScale = zoomScale
+                                        },
+                                    DragGesture(minimumDistance: 8)
+                                        .onChanged { value in
+                                            guard zoomScale > 1.02 else { return }
+                                            let maxX = geo.size.width * (zoomScale - 1.0) * 0.5
+                                            let maxY = geo.size.height * (zoomScale - 1.0) * 0.5
+                                            panOffset = CGSize(
+                                                width: min(maxX, max(-maxX, lastPanOffset.width + value.translation.width)),
+                                                height: min(maxY, max(-maxY, lastPanOffset.height + value.translation.height))
+                                            )
+                                        }
+                                        .onEnded { _ in
+                                            lastPanOffset = panOffset
+                                        }
+                                )
+                            )
+                            .onTapGesture(count: 2) {
+                                withAnimation(.easeInOut(duration: 0.22)) {
+                                    if zoomScale > 1.5 {
+                                        zoomScale = 1.0; lastZoomScale = 1.0
+                                        panOffset = .zero; lastPanOffset = .zero
+                                    } else {
+                                        zoomScale = 3.0; lastZoomScale = 3.0
+                                    }
+                                }
+                            }
+                            .onTapGesture(count: 1) { location in
+                                guard selectedTab == .bokeh, fit.width > 0, fit.height > 0 else { return }
+                                // Map tap through inverse zoom & pan transform into exact photo coordinates!
+                                let cx = geo.size.width * 0.5
+                                let cy = geo.size.height * 0.5
+                                let unpannedX = (location.x - panOffset.width - cx) / max(1.0, zoomScale) + cx
+                                let unpannedY = (location.y - panOffset.height - cy) / max(1.0, zoomScale) + cy
+                                let nx = (unpannedX - fit.minX) / fit.width
+                                let ny = (unpannedY - fit.minY) / fit.height
+                                guard nx >= 0, nx <= 1, ny >= 0, ny <= 1 else { return }
+                                editor.draftRecipe.focusPoint = NormalizedPoint(x: nx, y: ny)
+                                editor.draftRecipe.bokehEnabled = true
+                                renderPreview()
+                            }
+                            .clipped()
+
+                            zoomCanvas
                         } else {
                             ProgressView().tint(.white)
                         }
@@ -100,6 +152,21 @@ struct PhotoEditorView: View {
                                         .background(Color.orange, in: Capsule())
                                 }
                                 Spacer()
+                                if zoomScale > 1.05 {
+                                    Button {
+                                        withAnimation(.easeInOut(duration: 0.2)) {
+                                            zoomScale = 1.0; lastZoomScale = 1.0
+                                            panOffset = .zero; lastPanOffset = .zero
+                                        }
+                                    } label: {
+                                        Text(String(format: "%.1f×", zoomScale))
+                                            .font(.caption2.monospacedDigit().weight(.bold))
+                                            .foregroundColor(.black)
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 4)
+                                            .background(Color.yellow, in: Capsule())
+                                    }
+                                }
                                 if isRendering {
                                     ProgressView().tint(.white).scaleEffect(0.85)
                                 }
@@ -216,6 +283,7 @@ struct PhotoEditorView: View {
                 }
             }
             .onAppear {
+                allowExperimentalShalieliePeople = settings.defaults.allowExperimentalEstimatedPeopleForShalielie
                 loadInitialImages()
             }
             .onDisappear {
@@ -346,18 +414,26 @@ struct PhotoEditorView: View {
             Toggle("Experimental Vision People Data (Shalielie)", isOn: $allowExperimentalShalieliePeople)
                 .font(.caption)
 
-            HStack(spacing: 10) {
-                Button("Save Copy to Photos") {
-                    exportToPhotos()
-                }
-                .buttonStyle(.borderedProminent)
-                .font(.caption.weight(.semibold))
+            VStack(spacing: 8) {
+                HStack(spacing: 8) {
+                    Button("Save to Photos") {
+                        exportToPhotos()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .font(.caption.weight(.semibold))
 
-                Button("iOS 27 Styles 3 Copy") {
-                    exportShalielieCopy()
+                    Button("Styles 3 + Blur") {
+                        exportShalielieCopy(textureOnly: false)
+                    }
+                    .buttonStyle(.bordered)
+                    .font(.caption.weight(.semibold))
+                }
+                Button("Export Texture Only (No Depth/Blur)") {
+                    exportShalielieCopy(textureOnly: true)
                 }
                 .buttonStyle(.bordered)
-                .font(.caption.weight(.semibold))
+                .tint(.orange)
+                .font(.caption2.weight(.semibold))
             }
             if let compat = m.shalielieExportSummary {
                 Text("Styles 3 export: \(compat)").font(.caption2).foregroundColor(.green)
@@ -527,21 +603,32 @@ struct PhotoEditorView: View {
         }
     }
 
-    private func exportShalielieCopy() {
-        statusMessage = "Preparing iOS 27 Styles 3 copy…"
+    private func exportShalielieCopy(textureOnly: Bool = false) {
+        statusMessage = textureOnly ? "Preparing Texture-Only Styles 3 copy…" : "Preparing Styles 3 (Blur + Texture) copy…"
         let src = layout.originalImageURL
         let dst = layout.photosCompatExportURL
         let allowEst = allowExperimentalShalieliePeople
-        let allowConv = allowExperimentalShalielieConversion
+        let allowConv = allowExperimentalShalielieConversion || textureOnly
+        let assetID = editor.record.id
         Task {
             do {
+                var patchURL = src
+                var tempURL: URL? = nil
+                if textureOnly, let rawData = try? Data(contentsOf: src),
+                   let stripped = MetadataPreservationManager.stripDepthAuxiliary(from: rawData) {
+                    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("FinalCam_TexOnly_\(assetID.uuidString).heic")
+                    try stripped.write(to: tmp, options: [.atomic])
+                    patchURL = tmp
+                    tempURL = tmp
+                }
                 let outcome = try await shalielieBridge.exportCompatibleCopy(
-                    from: src,
+                    from: patchURL,
                     to: dst,
                     allowSDR: true,
                     allowContainerConversion: allowConv,
                     allowExperimentalPeopleEstimation: allowEst
                 )
+                if let tmp = tempURL { try? FileManager.default.removeItem(at: tmp) }
                 editor.record.hasShalielieCompatCopy = true
                 let m = editor.record.metadata
                 editor.record.metadata = CaptureMetadataRecord(

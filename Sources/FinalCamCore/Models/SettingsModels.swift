@@ -24,6 +24,81 @@ public struct AutoOrManual<Value: Codable & Equatable & Sendable>: Codable, Equa
     }
 }
 
+public enum ComputationalToggle: String, Codable, CaseIterable, Identifiable, Sendable {
+    case off
+    case auto
+    case on
+
+    public var id: String { rawValue }
+
+    public var displayLabel: String {
+        switch self {
+        case .off: return "Off"
+        case .auto: return "Auto"
+        case .on: return "On"
+        }
+    }
+}
+
+public enum FrameCountPreference: Int, Codable, CaseIterable, Identifiable, Sendable {
+    case auto = 0
+    case f2 = 2
+    case f3 = 3
+    case f4 = 4
+    case f6 = 6
+    case f8 = 8
+    case f12 = 12
+
+    public var id: Int { rawValue }
+
+    public var displayLabel: String {
+        rawValue == 0 ? "Auto" : "\(rawValue)f"
+    }
+}
+
+public enum ExposureStrategyPreference: String, Codable, CaseIterable, Identifiable, Sendable {
+    case auto
+    case bracketEV
+    case burstSameEV
+
+    public var id: String { rawValue }
+
+    public var displayLabel: String {
+        switch self {
+        case .auto: return "Auto"
+        case .bracketEV: return "Bracket EV"
+        case .burstSameEV: return "Fast Burst"
+        }
+    }
+}
+
+public enum PhotosExportMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case styles3WithBlur
+    case styles3TextureOnly
+    case standardHEIC
+    case heicAndRAW
+
+    public var id: String { rawValue }
+
+    public var displayLabel: String {
+        switch self {
+        case .styles3WithBlur: return "Styles 3 + Blur"
+        case .styles3TextureOnly: return "Texture Only"
+        case .standardHEIC: return "Standard HEIC"
+        case .heicAndRAW: return "HEIC + RAW DNG"
+        }
+    }
+
+    public var subtitle: String {
+        switch self {
+        case .styles3WithBlur: return "Native HEIC patched via StylePortCore preserving both Portrait blur & iOS 27 Texture/Soft Skin where supported."
+        case .styles3TextureOnly: return "Strips depth on the Apple Photos export copy only (vault original untouched) so Texture/Soft Skin edits cleanly."
+        case .standardHEIC: return "Exports HDR+/Night/edited HEIC directly without StylePortCore patching."
+        case .heicAndRAW: return "Exports HEIC paired with companion DNG when captured."
+        }
+    }
+}
+
 public enum NightCaptureBehavior: String, Codable, CaseIterable, Identifiable, Sendable {
     case auto
     case off
@@ -61,7 +136,7 @@ public enum RawCaptureFormatPreference: String, Codable, CaseIterable, Identifia
 /// Persisted global default settings (survives app restarts).
 /// Distinct from temporary per-session overrides and per-photo edit recipes.
 public struct CameraSettingsProfile: Codable, Equatable, Sendable {
-    public static let schemaVersion = 1
+    public static let schemaVersion = 2
 
     public var version: Int
     public var defaultMode: CaptureMode
@@ -70,6 +145,14 @@ public struct CameraSettingsProfile: Codable, Equatable, Sendable {
     public var rawFormat: RawCaptureFormatPreference
     public var flash: FlashPreference
     public var frontAspectRatio: FrontAspectRatioChoice
+
+    // Independent computational toggles (usable in Photo, Portrait, RAW, ProRAW)
+    public var hdrToggle: ComputationalToggle
+    public var nightToggle: ComputationalToggle
+    public var frameCountPreference: FrameCountPreference
+    public var exposureStrategy: ExposureStrategyPreference
+    public var liveViewfinderFX: Bool
+    public var photosExportMode: PhotosExportMode
 
     // Computational defaults (Auto = real scene-dependent computation)
     public var hdrStrength: AutoOrManual<Double>             // 0.0 ... 1.0
@@ -97,12 +180,18 @@ public struct CameraSettingsProfile: Codable, Equatable, Sendable {
 
     public init(
         version: Int = CameraSettingsProfile.schemaVersion,
-        defaultMode: CaptureMode = .hdrPlus,
+        defaultMode: CaptureMode = .photo,
         defaultLens: CameraLens = .main,
-        resolution: ResolutionPreset = .auto,
+        resolution: ResolutionPreset = .mp24,
         rawFormat: RawCaptureFormatPreference = .off,
         flash: FlashPreference = .off,
-        frontAspectRatio: FrontAspectRatioChoice = .auto,
+        frontAspectRatio: FrontAspectRatioChoice = .ratio4x3,
+        hdrToggle: ComputationalToggle = .auto,
+        nightToggle: ComputationalToggle = .auto,
+        frameCountPreference: FrameCountPreference = .auto,
+        exposureStrategy: ExposureStrategyPreference = .auto,
+        liveViewfinderFX: Bool = true,
+        photosExportMode: PhotosExportMode = .styles3WithBlur,
         hdrStrength: AutoOrManual<Double> = .auto(fallback: 0.72),
         nightBehavior: NightCaptureBehavior = .auto,
         textureIntensity: AutoOrManual<Double> = .auto(fallback: 0.0),
@@ -117,8 +206,8 @@ public struct CameraSettingsProfile: Codable, Equatable, Sendable {
         alwaysKeepOriginalCopy: Bool = true,
         saveCopyToPhotosLibrary: Bool = false,
         preferThermalSafeBursts: Bool = true,
-        enableShalielieCompatibilityExport: Bool = false,
-        allowExperimentalEstimatedPeopleForShalielie: Bool = false,
+        enableShalielieCompatibilityExport: Bool = true,
+        allowExperimentalEstimatedPeopleForShalielie: Bool = true,
         enableDiagnosticsLogging: Bool = true,
         stripLocationFromDiagnosticReports: Bool = true
     ) {
@@ -129,6 +218,12 @@ public struct CameraSettingsProfile: Codable, Equatable, Sendable {
         self.rawFormat = rawFormat
         self.flash = flash
         self.frontAspectRatio = frontAspectRatio
+        self.hdrToggle = hdrToggle
+        self.nightToggle = nightToggle
+        self.frameCountPreference = frameCountPreference
+        self.exposureStrategy = exposureStrategy
+        self.liveViewfinderFX = liveViewfinderFX
+        self.photosExportMode = photosExportMode
         self.hdrStrength = hdrStrength
         self.nightBehavior = nightBehavior
         self.textureIntensity = textureIntensity
@@ -147,6 +242,42 @@ public struct CameraSettingsProfile: Codable, Equatable, Sendable {
         self.allowExperimentalEstimatedPeopleForShalielie = allowExperimentalEstimatedPeopleForShalielie
         self.enableDiagnosticsLogging = enableDiagnosticsLogging
         self.stripLocationFromDiagnosticReports = stripLocationFromDiagnosticReports
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = CameraSettingsProfile.factoryDefault
+        version = (try? c.decodeIfPresent(Int.self, forKey: .version)) ?? d.version
+        defaultMode = (try? c.decodeIfPresent(CaptureMode.self, forKey: .defaultMode)) ?? d.defaultMode
+        defaultLens = (try? c.decodeIfPresent(CameraLens.self, forKey: .defaultLens)) ?? d.defaultLens
+        resolution = (try? c.decodeIfPresent(ResolutionPreset.self, forKey: .resolution)) ?? d.resolution
+        rawFormat = (try? c.decodeIfPresent(RawCaptureFormatPreference.self, forKey: .rawFormat)) ?? d.rawFormat
+        flash = (try? c.decodeIfPresent(FlashPreference.self, forKey: .flash)) ?? d.flash
+        frontAspectRatio = (try? c.decodeIfPresent(FrontAspectRatioChoice.self, forKey: .frontAspectRatio)) ?? d.frontAspectRatio
+        hdrToggle = (try? c.decodeIfPresent(ComputationalToggle.self, forKey: .hdrToggle)) ?? d.hdrToggle
+        nightToggle = (try? c.decodeIfPresent(ComputationalToggle.self, forKey: .nightToggle)) ?? d.nightToggle
+        frameCountPreference = (try? c.decodeIfPresent(FrameCountPreference.self, forKey: .frameCountPreference)) ?? d.frameCountPreference
+        exposureStrategy = (try? c.decodeIfPresent(ExposureStrategyPreference.self, forKey: .exposureStrategy)) ?? d.exposureStrategy
+        liveViewfinderFX = (try? c.decodeIfPresent(Bool.self, forKey: .liveViewfinderFX)) ?? d.liveViewfinderFX
+        photosExportMode = (try? c.decodeIfPresent(PhotosExportMode.self, forKey: .photosExportMode)) ?? d.photosExportMode
+        hdrStrength = (try? c.decodeIfPresent(AutoOrManual<Double>.self, forKey: .hdrStrength)) ?? d.hdrStrength
+        nightBehavior = (try? c.decodeIfPresent(NightCaptureBehavior.self, forKey: .nightBehavior)) ?? d.nightBehavior
+        textureIntensity = (try? c.decodeIfPresent(AutoOrManual<Double>.self, forKey: .textureIntensity)) ?? d.textureIntensity
+        skinSmoothingIntensity = (try? c.decodeIfPresent(AutoOrManual<Double>.self, forKey: .skinSmoothingIntensity)) ?? d.skinSmoothingIntensity
+        grainIntensity = (try? c.decodeIfPresent(AutoOrManual<Double>.self, forKey: .grainIntensity)) ?? d.grainIntensity
+        depthStrength = (try? c.decodeIfPresent(AutoOrManual<Double>.self, forKey: .depthStrength)) ?? d.depthStrength
+        bokehIntensity = (try? c.decodeIfPresent(AutoOrManual<Double>.self, forKey: .bokehIntensity)) ?? d.bokehIntensity
+        simulatedAperture = (try? c.decodeIfPresent(AutoOrManual<Double>.self, forKey: .simulatedAperture)) ?? d.simulatedAperture
+        bokehProfile = (try? c.decodeIfPresent(OpticalBokehProfile.self, forKey: .bokehProfile)) ?? d.bokehProfile
+        whiteBalanceKelvin = (try? c.decodeIfPresent(AutoOrManual<Double>.self, forKey: .whiteBalanceKelvin)) ?? d.whiteBalanceKelvin
+        exposureCompensationEV = (try? c.decodeIfPresent(Double.self, forKey: .exposureCompensationEV)) ?? d.exposureCompensationEV
+        alwaysKeepOriginalCopy = (try? c.decodeIfPresent(Bool.self, forKey: .alwaysKeepOriginalCopy)) ?? d.alwaysKeepOriginalCopy
+        saveCopyToPhotosLibrary = (try? c.decodeIfPresent(Bool.self, forKey: .saveCopyToPhotosLibrary)) ?? d.saveCopyToPhotosLibrary
+        preferThermalSafeBursts = (try? c.decodeIfPresent(Bool.self, forKey: .preferThermalSafeBursts)) ?? d.preferThermalSafeBursts
+        enableShalielieCompatibilityExport = (try? c.decodeIfPresent(Bool.self, forKey: .enableShalielieCompatibilityExport)) ?? d.enableShalielieCompatibilityExport
+        allowExperimentalEstimatedPeopleForShalielie = (try? c.decodeIfPresent(Bool.self, forKey: .allowExperimentalEstimatedPeopleForShalielie)) ?? d.allowExperimentalEstimatedPeopleForShalielie
+        enableDiagnosticsLogging = (try? c.decodeIfPresent(Bool.self, forKey: .enableDiagnosticsLogging)) ?? d.enableDiagnosticsLogging
+        stripLocationFromDiagnosticReports = (try? c.decodeIfPresent(Bool.self, forKey: .stripLocationFromDiagnosticReports)) ?? d.stripLocationFromDiagnosticReports
     }
 
     public static let factoryDefault = CameraSettingsProfile()

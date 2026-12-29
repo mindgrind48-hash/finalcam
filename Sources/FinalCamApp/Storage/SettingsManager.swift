@@ -20,6 +20,18 @@ public final class SettingsManager: ObservableObject {
     @Published public var sessionExposureEV: Double
     @Published public var sessionWhiteBalance: AutoOrManual<Double>
     @Published public var sessionFrontAspectRatio: FrontAspectRatioChoice
+    @Published public var sessionHDRToggle: ComputationalToggle
+    @Published public var sessionNightToggle: ComputationalToggle
+    @Published public var sessionFrameCount: FrameCountPreference
+    @Published public var sessionExposureStrategy: ExposureStrategyPreference
+    @Published public var sessionPhotosExportMode: PhotosExportMode
+    @Published public var sessionLiveFX: Bool
+    @Published public var sessionSkinSmoothing: AutoOrManual<Double>
+    @Published public var sessionTexture: AutoOrManual<Double>
+    @Published public var sessionGrain: AutoOrManual<Double>
+    @Published public var sessionBokehIntensity: AutoOrManual<Double>
+    @Published public var sessionSimulatedAperture: AutoOrManual<Double>
+    @Published public var sessionBokehProfile: OpticalBokehProfile
 
     private let fileURL: URL
 
@@ -40,6 +52,18 @@ public final class SettingsManager: ObservableObject {
         self.sessionExposureEV = loaded.exposureCompensationEV
         self.sessionWhiteBalance = loaded.whiteBalanceKelvin
         self.sessionFrontAspectRatio = loaded.frontAspectRatio
+        self.sessionHDRToggle = loaded.hdrToggle
+        self.sessionNightToggle = loaded.nightToggle
+        self.sessionFrameCount = loaded.frameCountPreference
+        self.sessionExposureStrategy = loaded.exposureStrategy
+        self.sessionPhotosExportMode = loaded.photosExportMode
+        self.sessionLiveFX = loaded.liveViewfinderFX
+        self.sessionSkinSmoothing = loaded.skinSmoothingIntensity
+        self.sessionTexture = loaded.textureIntensity
+        self.sessionGrain = loaded.grainIntensity
+        self.sessionBokehIntensity = loaded.bokehIntensity
+        self.sessionSimulatedAperture = loaded.simulatedAperture
+        self.sessionBokehProfile = loaded.bokehProfile
     }
 
     public func saveSessionAsDefault() {
@@ -52,6 +76,18 @@ public final class SettingsManager: ObservableObject {
         next.exposureCompensationEV = sessionExposureEV
         next.whiteBalanceKelvin = sessionWhiteBalance
         next.frontAspectRatio = sessionFrontAspectRatio
+        next.hdrToggle = sessionHDRToggle
+        next.nightToggle = sessionNightToggle
+        next.frameCountPreference = sessionFrameCount
+        next.exposureStrategy = sessionExposureStrategy
+        next.photosExportMode = sessionPhotosExportMode
+        next.liveViewfinderFX = sessionLiveFX
+        next.skinSmoothingIntensity = sessionSkinSmoothing
+        next.textureIntensity = sessionTexture
+        next.grainIntensity = sessionGrain
+        next.bokehIntensity = sessionBokehIntensity
+        next.simulatedAperture = sessionSimulatedAperture
+        next.bokehProfile = sessionBokehProfile
         defaults = next
         CameraDiagnostics.shared.log(
             category: .cameraConfig,
@@ -68,6 +104,18 @@ public final class SettingsManager: ObservableObject {
         sessionExposureEV = defaults.exposureCompensationEV
         sessionWhiteBalance = defaults.whiteBalanceKelvin
         sessionFrontAspectRatio = defaults.frontAspectRatio
+        sessionHDRToggle = defaults.hdrToggle
+        sessionNightToggle = defaults.nightToggle
+        sessionFrameCount = defaults.frameCountPreference
+        sessionExposureStrategy = defaults.exposureStrategy
+        sessionPhotosExportMode = defaults.photosExportMode
+        sessionLiveFX = defaults.liveViewfinderFX
+        sessionSkinSmoothing = defaults.skinSmoothingIntensity
+        sessionTexture = defaults.textureIntensity
+        sessionGrain = defaults.grainIntensity
+        sessionBokehIntensity = defaults.bokehIntensity
+        sessionSimulatedAperture = defaults.simulatedAperture
+        sessionBokehProfile = defaults.bokehProfile
     }
 
     public func resetAllToFactoryDefaults() {

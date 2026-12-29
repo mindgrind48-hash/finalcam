@@ -2,10 +2,14 @@ import AVFoundation
 import SwiftUI
 import UIKit
 
-/// Hardware-backed live camera preview layer supporting tap-to-focus/exposure and pinch-to-zoom.
+/// Hardware-backed live camera preview using `AVCaptureDevice.RotationCoordinator` (iOS 17+)
+/// so preview orientation always matches physical capture orientation (never 90° sideways),
+/// with optional real-time Core Image FX preview overlay, tap-to-focus, and pinch-to-zoom.
 struct CameraPreviewView: UIViewRepresentable {
     let session: AVCaptureSession
+    let device: AVCaptureDevice?
     let currentZoom: CGFloat
+    let liveFXOverlay: UIImage?
     let onFocus: (CGPoint, CGPoint) -> Void
     let onZoom: (CGFloat) -> Void
 
@@ -14,6 +18,10 @@ struct CameraPreviewView: UIViewRepresentable {
         view.backgroundColor = .black
         view.previewLayer.session = session
         view.previewLayer.videoGravity = .resizeAspectFill
+        view.fxImageView.contentMode = .scaleAspectFill
+        view.fxImageView.clipsToBounds = true
+        view.fxImageView.isUserInteractionEnabled = false
+        view.addSubview(view.fxImageView)
         view.onFocus = onFocus
         view.onZoom = onZoom
         view.installGestures()
@@ -24,16 +32,67 @@ struct CameraPreviewView: UIViewRepresentable {
         uiView.baseZoom = currentZoom
         uiView.onFocus = onFocus
         uiView.onZoom = onZoom
+        uiView.updateRotationCoordinator(for: device)
+        uiView.fxImageView.image = liveFXOverlay
+        uiView.fxImageView.isHidden = (liveFXOverlay == nil)
     }
 
     final class PreviewUIView: UIView {
         override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
         var previewLayer: AVCaptureVideoPreviewLayer { layer as! AVCaptureVideoPreviewLayer }
+        let fxImageView = UIImageView()
 
         var baseZoom: CGFloat = 1.0
         private var pinchStartZoom: CGFloat = 1.0
+        private var observedDeviceID: String?
+        private var rotationCoordinator: AVCaptureDevice.RotationCoordinator?
+        private var rotationObservation: NSKeyValueObservation?
         var onFocus: ((CGPoint, CGPoint) -> Void)?
         var onZoom: ((CGFloat) -> Void)?
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            fxImageView.frame = bounds
+            applyCurrentPreviewAngle()
+        }
+
+        func updateRotationCoordinator(for device: AVCaptureDevice?) {
+            guard let device else {
+                observedDeviceID = nil
+                rotationObservation = nil
+                rotationCoordinator = nil
+                applyPortraitFallbackAngle()
+                return
+            }
+            guard observedDeviceID != device.uniqueID else {
+                applyCurrentPreviewAngle()
+                return
+            }
+            observedDeviceID = device.uniqueID
+            rotationCoordinator = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: previewLayer)
+            applyCurrentPreviewAngle()
+            rotationObservation = rotationCoordinator?.observe(\.videoRotationAngleForHorizonLevelPreview, options: [.new]) { [weak self] _, _ in
+                Task { @MainActor in
+                    self?.applyCurrentPreviewAngle()
+                }
+            }
+        }
+
+        private func applyCurrentPreviewAngle() {
+            guard let conn = previewLayer.connection else { return }
+            if let angle = rotationCoordinator?.videoRotationAngleForHorizonLevelPreview,
+               conn.isVideoRotationAngleSupported(angle) {
+                conn.videoRotationAngle = angle
+            } else {
+                applyPortraitFallbackAngle()
+            }
+        }
+
+        private func applyPortraitFallbackAngle() {
+            if let conn = previewLayer.connection, conn.isVideoRotationAngleSupported(90) {
+                conn.videoRotationAngle = 90
+            }
+        }
 
         func installGestures() {
             let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap(_:)))

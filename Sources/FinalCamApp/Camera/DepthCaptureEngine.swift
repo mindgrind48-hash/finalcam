@@ -22,7 +22,21 @@ public enum DepthCaptureEngine {
 
         try? FileManager.default.createDirectory(at: bundle.auxDirectory, withIntermediateDirectories: true)
 
-        if let depth = photo.depthData {
+        let exifOri: CGImagePropertyOrientation = {
+            if let num = photo.metadata[String(kCGImagePropertyOrientation)] as? UInt32,
+               let ori = CGImagePropertyOrientation(rawValue: num) {
+                return ori
+            }
+            if let num = photo.metadata[String(kCGImagePropertyOrientation)] as? Int,
+               let ori = CGImagePropertyOrientation(rawValue: UInt32(num)) {
+                return ori
+            }
+            return .up
+        }()
+
+        if let rawDepth = photo.depthData {
+            // Apply photo's EXIF orientation so depth aligns pixel-for-pixel with upright saved images!
+            let depth = exifOri == .up ? rawDepth : rawDepth.applyingExifOrientation(exifOri)
             let src: DepthSourceType = lens.isFront ? .capturedTrueDepth : .capturedStereoDisparity
             do {
                 try MetadataPreservationManager.saveDepthSidecar(
@@ -37,7 +51,8 @@ public enum DepthCaptureEngine {
             }
         }
 
-        if let pMatte = photo.portraitEffectsMatte {
+        if let rawPMatte = photo.portraitEffectsMatte {
+            let pMatte = exifOri == .up ? rawPMatte : rawPMatte.applyingExifOrientation(exifOri)
             do {
                 try MetadataPreservationManager.saveMattePNG(pixelBuffer: pMatte.mattingImage, to: bundle.portraitMatteURL)
                 hasPortraitMatte = true
@@ -55,7 +70,8 @@ public enum DepthCaptureEngine {
         ]
 
         for (matteType, name, url) in mattePairs {
-            if let matte = photo.semanticSegmentationMatte(for: matteType) {
+            if let rawMatte = photo.semanticSegmentationMatte(for: matteType) {
+                let matte = exifOri == .up ? rawMatte : rawMatte.applyingExifOrientation(exifOri)
                 if (try? MetadataPreservationManager.saveMattePNG(pixelBuffer: matte.mattingImage, to: url)) != nil {
                     savedMattes.append(name)
                 }

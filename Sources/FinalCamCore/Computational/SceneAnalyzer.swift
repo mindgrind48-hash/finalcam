@@ -176,14 +176,17 @@ public enum SceneAnalyzer {
         )
     }
 
-    /// Selects between constant highlight-protecting RAW burst (best against ghosting)
-    /// and hybrid exposure bracketing (static extreme backlit sun/sky portrait).
+    /// Selects real multi-exposure EV bracketing by default (`[-2.0, -0.7, 0.0, +0.7]` etc.)
+    /// so bright skies/suns AND dark backlit faces capture genuine sensor dynamic range.
+    /// Falls back to constant underexposed burst only for fast action or explicit `.burstSameEV`.
     public static func planHDRCapture(
         scene: SceneMetrics,
         motionMagnitudePX: Double,
         supportsBayerRAW: Bool,
         maxBracketCount: Int,
-        thermalConstrained: Bool
+        thermalConstrained: Bool,
+        desiredFrameCount: Int = 0,
+        strategyPref: ExposureStrategyPreference = .auto
     ) -> HDRCapturePlan {
         let clampedMax = max(0, maxBracketCount)
         if clampedMax < 2 {
@@ -195,50 +198,64 @@ public enum SceneAnalyzer {
             )
         }
 
-        let targetCap = thermalConstrained ? min(clampedMax, 3) : min(clampedMax, 6)
+        let defaultCount = scene.isBacklitPortrait || scene.dynamicRangeStops > 5.0 ? 4 : 3
+        let requested = desiredFrameCount >= 2 ? desiredFrameCount : defaultCount
+        let targetCap = thermalConstrained ? min(clampedMax, 3) : min(requested, max(clampedMax, min(requested, 12)))
+        let batchCap = min(targetCap, max(2, clampedMax))
 
         if !supportsBayerRAW {
-            let count = min(targetCap, 3)
-            let biases: [Float] = count >= 3 ? [-1.5, 0.0, 0.8] : [-1.0, 0.0]
+            let count = min(batchCap, max(2, desiredFrameCount >= 2 ? desiredFrameCount : 3))
+            let biases = buildBracketBiases(count: count, backlit: scene.isBacklitPortrait)
             return HDRCapturePlan(
                 strategy: .processedExposureBracket,
                 evBiases: biases,
                 frameCount: biases.count,
-                rationale: "Bayer RAW unavailable on active camera; fusing processed EV bracket."
+                rationale: "Bayer RAW unavailable on active topology; fusing real multi-EV bracket \(biases)."
             )
         }
 
-        // Static extreme backlit scene: hybrid bracket preserves sun detail + boosts dark-face SNR.
-        if scene.isBacklitPortrait && motionMagnitudePX < 1.5 && targetCap >= 3 {
-            let biases: [Float] = targetCap >= 4 ? [-2.0, -0.7, 0.0, 0.7] : [-2.0, -0.5, 0.3]
+        if strategyPref == .burstSameEV || (strategyPref == .auto && motionMagnitudePX > 3.5) {
+            let underBias: Float
+            if scene.clippedHighlightFraction > 0.08 {
+                underBias = -1.75
+            } else if scene.clippedHighlightFraction > 0.025 || scene.dynamicRangeStops > 6.5 {
+                underBias = -1.0
+            } else if scene.isLowLight {
+                underBias = -0.35
+            } else {
+                underBias = -0.5
+            }
+            let count = min(targetCap, max(2, batchCap))
             return HDRCapturePlan(
-                strategy: .hybridExposureBracket,
-                evBiases: biases,
-                frameCount: biases.count,
-                rationale: "Static backlit portrait detected; hybrid EV bracket protects highlights while raising face SNR."
+                strategy: .constantUnderexposedBurst,
+                evBiases: Array(repeating: underBias, count: count),
+                frameCount: count,
+                rationale: "Same-EV highlight-protecting burst (\(count)f @ \(underBias) EV) minimizes motion ghosting."
             )
         }
 
-        // Moving subject or general high-contrast scene: constant underexposed burst avoids double-face ghosting.
-        let underBias: Float
-        if scene.clippedHighlightFraction > 0.08 {
-            underBias = -1.75
-        } else if scene.clippedHighlightFraction > 0.025 || scene.dynamicRangeStops > 6.5 {
-            underBias = -1.0
-        } else if scene.isLowLight {
-            underBias = -0.35
-        } else {
-            underBias = -0.5
-        }
-
-        let desiredCount = min(targetCap, motionMagnitudePX > 3.0 ? 3 : 4)
+        // Default: REAL multi-exposure EV bracket for true HDR dynamic range + natural colors!
+        let biases = buildBracketBiases(count: targetCap, backlit: scene.isBacklitPortrait || scene.dynamicRangeStops > 4.5)
         return HDRCapturePlan(
-            strategy: .constantUnderexposedBurst,
-            evBiases: Array(repeating: underBias, count: desiredCount),
-            frameCount: desiredCount,
-            rationale: motionMagnitudePX >= 1.5
-                ? "Motion detected (\(String(format: "%.1f", motionMagnitudePX)) px); constant highlight-protecting burst prevents ghosting."
-                : "Standard HDR+ constant highlight-protecting Bayer burst."
+            strategy: .hybridExposureBracket,
+            evBiases: biases,
+            frameCount: biases.count,
+            rationale: "True multi-exposure EV bracket \(biases) protects highlights and lifts shadow SNR naturally."
         )
+    }
+
+    public static func buildBracketBiases(count: Int, backlit: Bool) -> [Float] {
+        switch count {
+        case ...1: return [0.0]
+        case 2: return backlit ? [-1.5, 0.3] : [-1.2, 0.0]
+        case 3: return backlit ? [-2.0, -0.4, 0.7] : [-1.5, 0.0, 0.7]
+        case 4: return backlit ? [-2.0, -0.7, 0.0, 0.7] : [-1.8, -0.6, 0.0, 0.7]
+        case 5, 6: return [-2.2, -1.2, -0.5, 0.0, 0.5, 1.0].prefix(count).map { $0 }
+        case 7, 8: return [-2.5, -1.7, -1.0, -0.5, 0.0, 0.4, 0.8, 1.2].prefix(count).map { $0 }
+        default:
+            var list: [Float] = [-2.5, -1.8, -1.2, -0.6, 0.0, 0.0, 0.5, 1.0]
+            while list.count < count { list.append(list.count % 2 == 0 ? -0.7 : 0.0) }
+            return Array(list.prefix(count))
+        }
     }
 }

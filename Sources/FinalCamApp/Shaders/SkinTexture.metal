@@ -30,7 +30,16 @@ static inline float luminance(float3 c) {
     return dot(c, float3(0.2126f, 0.7152f, 0.0722f));
 }
 
-/// Extracts luminance and luma^2 (for O(N) separable Fast Guided Filter statistics).
+static inline float linearToPerceptual(float l) {
+    return pow(clamp(l, 0.0f, 1.0f), 1.0f / 2.2f);
+}
+
+static inline float perceptualToLinear(float p) {
+    return pow(clamp(p, 0.0f, 1.0f), 2.2f);
+}
+
+/// Extracts perceptual-gamma luminance and luma^2 so Fast Guided Filter thresholds
+/// treat dark and fair skin tones (Fitzpatrick I-VI) evenly without flattening shading.
 kernel void extractLumaAndSquare(
     texture2d<float, access::read> inputRGB [[texture(0)]],
     texture2d<float, access::write> outLuma [[texture(1)]],
@@ -42,7 +51,7 @@ kernel void extractLumaAndSquare(
     if (gid.x >= w || gid.y >= h) {
         return;
     }
-    float l = luminance(inputRGB.read(gid).rgb);
+    float l = linearToPerceptual(luminance(inputRGB.read(gid).rgb));
     outLuma.write(float4(l, 0.0f, 0.0f, 1.0f), gid);
     outLumaSq.write(float4(l * l, 0.0f, 0.0f, 1.0f), gid);
 }
@@ -155,7 +164,8 @@ kernel void applyThreeBandSkinAndGrain(
 
     float4 orig = inputRGB.read(gid);
     float3 origRGB = orig.rgb;
-    float origL = luminance(origRGB);
+    float origLinearL = luminance(origRGB);
+    float origL = linearToPerceptual(origLinearL);
     float poreBase = poreBaseTex.read(gid).r;
     float baseL = blemishBaseTex.read(gid).r;
     float maskW = clamp(skinMask.read(gid).r, 0.0f, 1.0f);
@@ -170,26 +180,30 @@ kernel void applyThreeBandSkinAndGrain(
 
     // Attenuate blotches strongly while keeping authentic pores intact.
     float midAtten = 1.0f - maskW * s * 0.84f;
-    float highAtten = 1.0f - maskW * s * 0.32f * (1.0f - keepFine);
+    float highAtten = 1.0f - maskW * s * 0.30f * (1.0f - keepFine);
 
     // Shadow guard prevents boosting noise in dark night-time shadows.
-    float shadowGuard = clamp(origL * 3.5f, 0.25f, 1.0f);
-    float texScale = 1.0f + t * 0.45f * shadowGuard;
+    float shadowGuard = clamp(origL * 2.4f, 0.25f, 1.0f);
+    float texScale = 1.0f + t * 0.42f * shadowGuard;
 
-    float newL = baseL + midBand * midAtten * texScale + highBand * highAtten * texScale;
+    float newPerceptualL = baseL + midBand * midAtten * texScale + highBand * highAtten * texScale;
+    float newLinearL = perceptualToLinear(newPerceptualL);
+    float baseLinearL = perceptualToLinear(baseL);
 
     // Gentle blotchy chroma evening inside skin regions only (preserves natural warmth).
-    float3 chromaSmooth = mix(origRGB, float3(baseL), maskW * clamp(params.naturalSkinTone, 0.0f, 1.0f) * s * 0.14f);
-    float3 outRGB = chromaSmooth + float3(newL - luminance(chromaSmooth));
+    float3 chromaSmooth = mix(origRGB, float3(baseLinearL), maskW * clamp(params.naturalSkinTone, 0.0f, 1.0f) * s * 0.12f);
+    float3 outRGB = chromaSmooth + float3(newLinearL - luminance(chromaSmooth));
 
-    // Deterministic luminance-weighted film grain.
+    // Deterministic luminance-weighted film grain in perceptual space (converted cleanly back).
     if (params.filmGrainIntensity > 0.001f) {
         uint seed = params.grainSeed ^ (gid.x * 374761393u) ^ (gid.y * 668265263u);
         float u1 = max(1e-6f, pcgHashFloat(seed));
         float u2 = pcgHashFloat(seed ^ 0xA511E9B3u);
         float gauss = sqrt(-2.0f * log(u1)) * cos(6.2831853f * u2);
         float midWeight = max(0.15f, 4.0f * clamp(origL, 0.0f, 1.0f) * (1.0f - clamp(origL, 0.0f, 1.0f)));
-        outRGB += float3(gauss * params.filmGrainIntensity * 0.030f * midWeight);
+        float grainDelta = gauss * params.filmGrainIntensity * 0.032f * midWeight;
+        float gOut = perceptualToLinear(clamp(linearToPerceptual(luminance(outRGB)) + grainDelta, 0.0f, 1.0f));
+        outRGB += float3(gOut - luminance(outRGB));
     }
 
     outputRGB.write(float4(clamp(outRGB, 0.0f, 1.0f), orig.a), gid);

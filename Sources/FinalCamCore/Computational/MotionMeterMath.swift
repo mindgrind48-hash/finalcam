@@ -37,6 +37,7 @@ public struct NightBurstPlan: Codable, Equatable, Sendable {
     public let exposureDurationSeconds: Double
     public let targetISO: Float
     public let chunkSizes: [Int]
+    public let evOffsets: [Float]
     public let preserveDarkSky: Bool
     public let rationale: String
 
@@ -45,6 +46,7 @@ public struct NightBurstPlan: Codable, Equatable, Sendable {
         exposureDurationSeconds: Double,
         targetISO: Float,
         chunkSizes: [Int],
+        evOffsets: [Float] = [],
         preserveDarkSky: Bool,
         rationale: String
     ) {
@@ -52,6 +54,7 @@ public struct NightBurstPlan: Codable, Equatable, Sendable {
         self.exposureDurationSeconds = exposureDurationSeconds
         self.targetISO = targetISO
         self.chunkSizes = chunkSizes
+        self.evOffsets = evOffsets
         self.preserveDarkSky = preserveDarkSky
         self.rationale = rationale
     }
@@ -176,7 +179,9 @@ public enum MotionMeterMath {
         minISO: Float,
         maxISO: Float,
         maxSingleBracketCount: Int,
-        thermal: ThermalLevel
+        thermal: ThermalLevel,
+        desiredFrameCount: Int = 0,
+        strategyPref: ExposureStrategyPreference = .auto
     ) -> NightBurstPlan {
         let clampedBracket = max(1, maxSingleBracketCount)
         let hasFace = scene.faceCount > 0
@@ -228,6 +233,11 @@ public enum MotionMeterMath {
             rationale = "Night processing turned off by user."
         }
 
+        if desiredFrameCount >= 2 {
+            desiredFrames = min(12, desiredFrameCount)
+            rationale += " (User \(desiredFrames)f)"
+        }
+
         // Adapt to thermal throttling.
         switch thermal {
         case .nominal, .fair:
@@ -254,11 +264,29 @@ public enum MotionMeterMath {
             remaining -= take
         }
 
+        // Build per-frame EV offsets so bright streetlights/neon don't clip while dark shadows gather photons.
+        var evs: [Float] = []
+        if strategyPref == .burstSameEV || desiredFrames <= 1 {
+            evs = Array(repeating: 0.0, count: desiredFrames)
+        } else {
+            // Mix nominal shadow frames with highlight-protecting (-1.0 EV) frames!
+            for idx in 0..<desiredFrames {
+                if idx == 1 && desiredFrames >= 3 {
+                    evs.append(-1.2)
+                } else if idx == desiredFrames - 1 && desiredFrames >= 4 {
+                    evs.append(0.5)
+                } else {
+                    evs.append(0.0)
+                }
+            }
+        }
+
         return NightBurstPlan(
             frameCount: desiredFrames,
             exposureDurationSeconds: shutter,
             targetISO: targetISO,
             chunkSizes: chunks,
+            evOffsets: evs,
             preserveDarkSky: true,
             rationale: rationale
         )

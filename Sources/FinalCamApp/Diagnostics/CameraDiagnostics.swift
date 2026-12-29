@@ -45,12 +45,15 @@ public final class CameraDiagnostics: ObservableObject {
         }
     }
 
+    public var isLoggingEnabled: Bool = true
+
     public func log(
         category: DiagnosticCategory,
         severity: DiagnosticSeverity = .info,
         message: String,
         details: [String: String] = [:]
     ) {
+        guard isLoggingEnabled || severity == .error else { return }
         let event = DiagnosticEvent(
             category: category,
             severity: severity,

@@ -48,6 +48,7 @@ public enum BurstCaptureController {
         frameCount: Int,
         exposureDurationSeconds: Double,
         targetISO: Float,
+        evOffsets: [Float] = [],
         useBayerRAW: Bool,
         maxDimensions: CMVideoDimensions?
     ) -> (settings: AVCapturePhotoBracketSettings, rawKind: RawKind)? {
@@ -58,12 +59,16 @@ public enum BurstCaptureController {
         let format = device.activeFormat
         let minDur = CMTimeGetSeconds(format.minExposureDuration)
         let maxDur = CMTimeGetSeconds(format.maxExposureDuration)
-        let clampedDur = min(max(exposureDurationSeconds, minDur), maxDur)
-        let cmDur = CMTimeMakeWithSeconds(clampedDur, preferredTimescale: 1_000_000)
         let clampedISO = min(max(targetISO, format.minISO), format.maxISO)
 
-        let bracketItems: [AVCaptureBracketedStillImageSettings] = (0..<safeCount).map { _ in
-            AVCaptureManualExposureBracketedStillImageSettings.manualExposureSettings(
+        // Apply per-frame EV multipliers so Night Sight captures highlight-protecting (-1.2 EV)
+        // frames alongside dark-shadow frames instead of identical clipped streetlights!
+        let bracketItems: [AVCaptureBracketedStillImageSettings] = (0..<safeCount).map { idx in
+            let ev = idx < evOffsets.count ? Double(evOffsets[idx]) : 0.0
+            let scaledDur = exposureDurationSeconds * pow(2.0, ev)
+            let clampedDur = min(max(scaledDur, minDur), maxDur)
+            let cmDur = CMTimeMakeWithSeconds(clampedDur, preferredTimescale: 1_000_000)
+            return AVCaptureManualExposureBracketedStillImageSettings.manualExposureSettings(
                 exposureDuration: cmDur,
                 iso: clampedISO
             )

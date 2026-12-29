@@ -10,7 +10,7 @@ struct CameraView: View {
     @State private var showGallery = false
     @State private var showSettings = false
     @State private var showDiagnostics = false
-    @State private var showExposureSlider = false
+    @State private var showFXDrawer = false
     @State private var unavailableReason: String?
 
     var body: some View {
@@ -19,21 +19,37 @@ struct CameraView: View {
 
             VStack(spacing: 0) {
                 topStatusBar
-                    .padding(.horizontal, 14)
+                    .padding(.horizontal, 12)
                     .padding(.top, 6)
-                    .padding(.bottom, 10)
+                    .padding(.bottom, 6)
+
+                quickToggleBar
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 8)
 
                 ZStack {
-                    CameraPreviewView(
-                        session: engine.session,
-                        currentZoom: engine.zoomFactor,
-                        onFocus: { devPt, uiPt in
-                            engine.focus(at: devPt, uiPoint: uiPt)
-                        },
-                        onZoom: { factor in
-                            engine.setZoom(factor)
+                    GeometryReader { geo in
+                        ZStack {
+                            CameraPreviewView(
+                                session: engine.session,
+                                device: engine.activeCaptureDevice,
+                                currentZoom: engine.zoomFactor,
+                                liveFXOverlay: settings.sessionLiveFX ? engine.liveFXOverlayImage : nil,
+                                onFocus: { devPt, uiPt in
+                                    engine.focus(at: devPt, uiPoint: uiPt)
+                                },
+                                onZoom: { factor in
+                                    engine.setZoom(factor)
+                                }
+                            )
+
+                            // Live aspect-ratio framing guide overlay (Back & Front cameras!)
+                            if let ratio = settings.sessionFrontAspectRatio.portraitWidthOverHeight {
+                                AspectCropOverlay(containerSize: geo.size, widthOverHeight: ratio)
+                                    .allowsHitTesting(false)
+                            }
                         }
-                    )
+                    }
                     .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: 22, style: .continuous)
@@ -48,35 +64,41 @@ struct CameraView: View {
                             .transition(.scale.combined(with: .opacity))
                     }
 
-                    // Live scene indicators (backlit / motion / thermal / capture status)
+                    // Live scene indicators + bottom overlays
                     VStack {
-                        HStack(spacing: 8) {
-                            if engine.isBacklitDetected && settings.sessionMode == .hdrPlus {
+                        HStack(spacing: 6) {
+                            if engine.isBacklitDetected && settings.sessionHDRToggle != .off {
                                 badge("BACKLIT HDR", color: .orange)
                             }
-                            if settings.sessionMode == .nightSight {
+                            if engine.isLowLightDetected && settings.sessionNightToggle != .off {
                                 badge("NIGHT: \(motionLabel)", color: .indigo)
                             }
                             if engine.isThermalConstrained {
                                 badge("THERMAL CAP", color: .red)
                             }
+                            if settings.sessionMode == .proRAW && (settings.sessionHDRToggle == .on || settings.sessionNightToggle == .on) {
+                                badge("ProRAW 1f (No Bracket)", color: .yellow)
+                            }
                             Spacer()
                             if engine.activeDeviceIsVirtual {
                                 badge("DEPTH VIRTUAL", color: .cyan)
                             }
+                            if settings.sessionLiveFX && engine.liveFXOverlayImage != nil {
+                                badge("LIVE FX", color: .green)
+                            }
                         }
-                        .padding(12)
+                        .padding(10)
 
                         Spacer()
 
                         if let banner = engine.lastCaptureBanner {
                             Text(banner)
-                                .font(.caption.weight(.semibold))
+                                .font(.caption2.weight(.semibold))
                                 .foregroundColor(.white)
                                 .padding(.horizontal, 12)
                                 .padding(.vertical, 6)
                                 .background(.ultraThinMaterial, in: Capsule())
-                                .padding(.bottom, 12)
+                                .padding(.bottom, 8)
                         }
 
                         if case .processing(let text) = engine.state {
@@ -86,8 +108,8 @@ struct CameraView: View {
                             }
                             .padding(.horizontal, 14)
                             .padding(.vertical, 8)
-                            .background(Color.black.opacity(0.75), in: Capsule())
-                            .padding(.bottom, 16)
+                            .background(Color.black.opacity(0.78), in: Capsule())
+                            .padding(.bottom, 10)
                         }
 
                         if case .unauthorized = engine.state {
@@ -113,39 +135,25 @@ struct CameraView: View {
                                 .padding()
                         }
 
-                        if settings.sessionLens.isFront {
-                            frontAspectStrip
-                                .padding(.bottom, 10)
+                        if showFXDrawer {
+                            viewfinderFXDrawer
+                                .padding(.horizontal, 10)
+                                .padding(.bottom, 8)
+                                .transition(.move(edge: .bottom).combined(with: .opacity))
                         }
 
                         lensSelectorBar
-                            .padding(.bottom, 12)
+                            .padding(.bottom, 10)
                     }
                 }
                 .padding(.horizontal, 8)
 
-                if showExposureSlider {
-                    HStack(spacing: 10) {
-                        Image(systemName: "sun.max.fill").foregroundColor(.yellow).font(.caption)
-                        Slider(value: $settings.sessionExposureEV, in: -2.0...2.0, step: 0.1) { _ in
-                            engine.setExposureBias(Float(settings.sessionExposureEV))
-                        }
-                        .tint(.yellow)
-                        Text(String(format: "%+.1f EV", settings.sessionExposureEV))
-                            .font(.caption.monospacedDigit())
-                            .foregroundColor(.yellow)
-                            .frame(width: 56, alignment: .trailing)
-                    }
-                    .padding(.horizontal, 20)
-                    .padding(.top, 10)
-                }
-
                 modeStrip
-                    .padding(.top, 12)
+                    .padding(.top, 10)
 
                 shutterRow
                     .padding(.horizontal, 28)
-                    .padding(.vertical, 16)
+                    .padding(.vertical, 14)
             }
         }
         .onAppear { engine.start() }
@@ -158,6 +166,8 @@ struct CameraView: View {
         }
         .sheet(isPresented: $showSettings) {
             SettingsView(onApplyToSession: {
+                engine.syncLiveFXParams()
+                engine.setWhiteBalance(settings.sessionWhiteBalance)
                 engine.reconfigure(mode: settings.sessionMode, lens: settings.sessionLens, resolution: settings.sessionResolution)
             })
             .environmentObject(settings)
@@ -165,6 +175,7 @@ struct CameraView: View {
         .sheet(isPresented: $showDiagnostics) {
             DiagnosticsView()
                 .environmentObject(diagnostics)
+                .environmentObject(settings)
         }
         .alert("Mode Unavailable", isPresented: Binding(get: { unavailableReason != nil }, set: { if !$0 { unavailableReason = nil } })) {
             Button("OK", role: .cancel) {}
@@ -174,7 +185,7 @@ struct CameraView: View {
     }
 
     private var topStatusBar: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             Button {
                 let all = FlashPreference.allCases
                 if let idx = all.firstIndex(of: settings.sessionFlash) {
@@ -182,45 +193,61 @@ struct CameraView: View {
                 }
             } label: {
                 Image(systemName: flashIcon)
-                    .font(.body.weight(.semibold))
+                    .font(.subheadline.weight(.semibold))
                     .foregroundColor(settings.sessionFlash == .on ? .yellow : .white)
-                    .frame(width: 34, height: 34)
+                    .frame(width: 32, height: 32)
                     .background(Color.white.opacity(0.12), in: Circle())
             }
 
-            Button {
-                withAnimation(.easeInOut(duration: 0.2)) { showExposureSlider.toggle() }
+            // Quick 12MP / 24MP / 48MP Resolution Menu right on the viewfinder!
+            Menu {
+                ForEach(engine.activeSupportedMPs) { preset in
+                    Button {
+                        settings.sessionResolution = preset
+                        engine.reconfigure(mode: settings.sessionMode, lens: settings.sessionLens, resolution: preset)
+                    } label: {
+                        Label(preset.displayLabel, systemImage: settings.sessionResolution == preset ? "checkmark" : "")
+                    }
+                }
             } label: {
-                Text(String(format: "%+.1f", settings.sessionExposureEV))
-                    .font(.caption.monospacedDigit().weight(.semibold))
-                    .foregroundColor(abs(settings.sessionExposureEV) > 0.05 ? .yellow : .white)
-                    .padding(.horizontal, 10)
-                    .frame(height: 30)
-                    .background(Color.white.opacity(0.12), in: Capsule())
+                Text(resolutionShortLabel)
+                    .font(.caption2.monospacedDigit().weight(.bold))
+                    .foregroundColor(settings.sessionResolution == .mp48 ? .yellow : .white)
+                    .padding(.horizontal, 9)
+                    .frame(height: 28)
+                    .background(Color.white.opacity(0.14), in: Capsule())
+            }
+
+            // Quick Aspect Ratio Menu (WORKS ON BOTH BACK AND FRONT CAMERAS!)
+            Menu {
+                ForEach(FrontAspectRatioChoice.allCases) { ratio in
+                    Button {
+                        settings.sessionFrontAspectRatio = ratio
+                        engine.applyAspectRatio(ratio)
+                    } label: {
+                        Label(ratio.displayLabel, systemImage: settings.sessionFrontAspectRatio == ratio ? "checkmark" : "")
+                    }
+                }
+            } label: {
+                Text(settings.sessionFrontAspectRatio.displayLabel)
+                    .font(.caption2.weight(.bold))
+                    .foregroundColor(settings.sessionFrontAspectRatio == .ratio4x3 || settings.sessionFrontAspectRatio == .auto ? .white : .cyan)
+                    .padding(.horizontal, 9)
+                    .frame(height: 28)
+                    .background(Color.white.opacity(0.14), in: Capsule())
             }
 
             Spacer()
 
             Text(engine.activeDimensionLabel)
-                .font(.caption2.monospacedDigit().weight(.semibold))
-                .foregroundColor(.white.opacity(0.9))
-                .padding(.horizontal, 8)
-                .frame(height: 26)
-                .background(Color.white.opacity(0.12), in: Capsule())
-
-            if settings.sessionMode == .proRAW || settings.sessionRawFormat == .appleProRAW {
-                badge("ProRAW", color: .yellow)
-            } else if settings.sessionMode == .bayerRAW || settings.sessionMode == .processZero || settings.sessionRawFormat == .bayerDNG {
-                badge(settings.sessionMode == .processZero ? "ZERO" : "RAW", color: .green)
-            } else if settings.sessionMode == .hdrPlus {
-                badge("HDR+", color: .orange)
-            }
+                .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                .foregroundColor(.white.opacity(0.7))
 
             Button { showDiagnostics = true } label: {
                 Image(systemName: "waveform.path.ecg")
                     .font(.subheadline.weight(.semibold))
                     .foregroundColor(.white.opacity(0.9))
-                    .frame(width: 34, height: 34)
+                    .frame(width: 32, height: 32)
                     .background(Color.white.opacity(0.12), in: Circle())
             }
 
@@ -228,9 +255,152 @@ struct CameraView: View {
                 Image(systemName: "gearshape.fill")
                     .font(.subheadline.weight(.semibold))
                     .foregroundColor(.white.opacity(0.9))
-                    .frame(width: 34, height: 34)
+                    .frame(width: 32, height: 32)
                     .background(Color.white.opacity(0.12), in: Circle())
             }
+        }
+    }
+
+    /// Independent HDR+, Night, Frame Count, and Viewfinder Auto/FX Drawer toggles usable in ALL modes!
+    private var quickToggleBar: some View {
+        HStack(spacing: 6) {
+            cyclePill(title: "HDR+", value: settings.sessionHDRToggle.displayLabel, activeColor: .orange, isOn: settings.sessionHDRToggle != .off) {
+                let all = ComputationalToggle.allCases
+                if let i = all.firstIndex(of: settings.sessionHDRToggle) {
+                    settings.sessionHDRToggle = all[(i + 1) % all.count]
+                }
+            }
+            cyclePill(title: "Night", value: settings.sessionNightToggle.displayLabel, activeColor: .indigo, isOn: settings.sessionNightToggle != .off) {
+                let all = ComputationalToggle.allCases
+                if let i = all.firstIndex(of: settings.sessionNightToggle) {
+                    settings.sessionNightToggle = all[(i + 1) % all.count]
+                }
+            }
+            cyclePill(title: "Frames", value: settings.sessionFrameCount.displayLabel, activeColor: .cyan, isOn: settings.sessionFrameCount != .auto) {
+                let all = FrameCountPreference.allCases
+                if let i = all.firstIndex(of: settings.sessionFrameCount) {
+                    settings.sessionFrameCount = all[(i + 1) % all.count]
+                }
+            }
+            Spacer()
+            Button {
+                withAnimation(.easeInOut(duration: 0.2)) { showFXDrawer.toggle() }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "slider.horizontal.3")
+                    Text("Auto/FX")
+                }
+                .font(.caption2.weight(.bold))
+                .foregroundColor(showFXDrawer ? .black : .yellow)
+                .padding(.horizontal, 10)
+                .frame(height: 26)
+                .background(showFXDrawer ? Color.yellow : Color.white.opacity(0.14), in: Capsule())
+            }
+        }
+    }
+
+    private var viewfinderFXDrawer: some View {
+        ScrollView {
+            VStack(spacing: 8) {
+                HStack {
+                    Toggle("Live FX Preview", isOn: $settings.sessionLiveFX)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundColor(.white)
+                        .onChange(of: settings.sessionLiveFX) { _, _ in engine.syncLiveFXParams() }
+                    Spacer()
+                    Picker("EV Mode", selection: $settings.sessionExposureStrategy) {
+                        ForEach(ExposureStrategyPreference.allCases) { s in Text(s.displayLabel).tag(s) }
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(width: 170)
+                }
+
+                // Exposure EV live slider
+                HStack(spacing: 8) {
+                    Text("EV").font(.caption2.weight(.bold)).foregroundColor(.yellow).frame(width: 34, alignment: .leading)
+                    Slider(value: $settings.sessionExposureEV, in: -2.0...2.0, step: 0.1)
+                        .tint(.yellow)
+                        .onChange(of: settings.sessionExposureEV) { _, val in
+                            engine.setExposureBias(Float(val))
+                        }
+                    Text(String(format: "%+.1f", settings.sessionExposureEV))
+                        .font(.caption2.monospacedDigit()).foregroundColor(.yellow).frame(width: 36, alignment: .trailing)
+                }
+
+                autoSliderRow("WB", binding: $settings.sessionWhiteBalance, range: 2800...7800, format: "%.0fK") {
+                    engine.setWhiteBalance(settings.sessionWhiteBalance)
+                }
+                autoSliderRow("Skin", binding: $settings.sessionSkinSmoothing, range: 0...1) {
+                    engine.syncLiveFXParams()
+                }
+                autoSliderRow("Tex", binding: $settings.sessionTexture, range: -1...1) {
+                    engine.syncLiveFXParams()
+                }
+                autoSliderRow("Grain", binding: $settings.sessionGrain, range: 0...1) {
+                    engine.syncLiveFXParams()
+                }
+                autoSliderRow("Blur", binding: $settings.sessionBokehIntensity, range: 0...1) {}
+
+                HStack {
+                    Text("Photos Export").font(.caption2).foregroundColor(.white.opacity(0.8))
+                    Spacer()
+                    Picker("Export", selection: $settings.sessionPhotosExportMode) {
+                        ForEach(PhotosExportMode.allCases) { m in Text(m.displayLabel).tag(m) }
+                    }
+                    .pickerStyle(.menu)
+                    .tint(.yellow)
+                }
+            }
+            .padding(10)
+        }
+        .frame(maxHeight: 235)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(Color.white.opacity(0.18), lineWidth: 1))
+    }
+
+    private func autoSliderRow(
+        _ label: String,
+        binding: Binding<AutoOrManual<Double>>,
+        range: ClosedRange<Double>,
+        format: String = "%.2f",
+        onChanged: @escaping () -> Void
+    ) -> some View {
+        HStack(spacing: 6) {
+            Text(label).font(.caption2.weight(.bold)).foregroundColor(.white).frame(width: 34, alignment: .leading)
+            Button {
+                binding.wrappedValue.isAuto.toggle()
+                onChanged()
+            } label: {
+                Text(binding.wrappedValue.isAuto ? "AUTO" : "MAN")
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundColor(.black)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 3)
+                    .background(binding.wrappedValue.isAuto ? Color.green : Color.yellow, in: Capsule())
+            }
+            if binding.wrappedValue.isAuto {
+                Spacer()
+                Text("Scene-auto").font(.caption2).foregroundColor(.green)
+            } else {
+                Slider(value: binding.manualValue, in: range)
+                    .tint(.yellow)
+                    .onChange(of: binding.wrappedValue.manualValue) { _, _ in onChanged() }
+                Text(String(format: format, binding.wrappedValue.manualValue))
+                    .font(.caption2.monospacedDigit()).foregroundColor(.yellow).frame(width: 44, alignment: .trailing)
+            }
+        }
+    }
+
+    private func cyclePill(title: String, value: String, activeColor: Color, isOn: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 3) {
+                Text(title).font(.system(size: 10, weight: .semibold))
+                Text(value).font(.system(size: 10, weight: .bold))
+            }
+            .foregroundColor(isOn ? .black : .white.opacity(0.8))
+            .padding(.horizontal, 8)
+            .frame(height: 26)
+            .background(isOn ? activeColor : Color.white.opacity(0.14), in: Capsule())
         }
     }
 
@@ -246,32 +416,13 @@ struct CameraView: View {
                         .font(.caption.weight(isSelected ? .bold : .medium))
                         .foregroundColor(isSelected ? .yellow : .white)
                         .frame(width: 40, height: 32)
-                        .background(isSelected ? Color.black.opacity(0.8) : Color.black.opacity(0.45), in: Circle())
+                        .background(isSelected ? Color.black.opacity(0.82) : Color.black.opacity(0.45), in: Circle())
                         .overlay(Circle().stroke(isSelected ? Color.yellow.opacity(0.8) : Color.clear, lineWidth: 1))
                 }
             }
         }
         .padding(4)
         .background(.ultraThinMaterial.opacity(0.75), in: Capsule())
-    }
-
-    private var frontAspectStrip: some View {
-        HStack(spacing: 6) {
-            ForEach(FrontAspectRatioChoice.allCases) { ratio in
-                let active = settings.sessionFrontAspectRatio == ratio
-                Button {
-                    settings.sessionFrontAspectRatio = ratio
-                    engine.applyFrontAspectRatio(ratio)
-                } label: {
-                    Text(ratio.displayLabel)
-                        .font(.caption2.weight(active ? .bold : .regular))
-                        .foregroundColor(active ? .black : .white)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(active ? Color.yellow : Color.black.opacity(0.55), in: Capsule())
-                }
-            }
-        }
     }
 
     private var modeStrip: some View {
@@ -308,7 +459,6 @@ struct CameraView: View {
 
     private var shutterRow: some View {
         HStack {
-            // Gallery preview button
             Button { showGallery = true } label: {
                 Group {
                     if let first = assetManager.assets.first,
@@ -331,7 +481,6 @@ struct CameraView: View {
 
             Spacer()
 
-            // Main shutter button
             Button {
                 engine.capturePhoto()
             } label: {
@@ -350,7 +499,6 @@ struct CameraView: View {
 
             Spacer()
 
-            // Flip Front/Back camera
             Button {
                 let next: CameraLens = settings.sessionLens.isFront ? .main : .front
                 settings.sessionLens = next
@@ -362,6 +510,15 @@ struct CameraView: View {
                     .frame(width: 54, height: 54)
                     .background(Color.white.opacity(0.14), in: Circle())
             }
+        }
+    }
+
+    private var resolutionShortLabel: String {
+        switch settings.sessionResolution {
+        case .auto: return "AUTO MP"
+        case .mp12: return "12MP"
+        case .mp24: return "24MP"
+        case .mp48: return "48MP"
         }
     }
 
@@ -395,5 +552,32 @@ struct CameraView: View {
             .padding(.horizontal, 7)
             .padding(.vertical, 3)
             .background(color, in: Capsule())
+    }
+}
+
+/// Visualizes the exact capture aspect-ratio crop on top of the live viewfinder.
+private struct AspectCropOverlay: View {
+    let containerSize: CGSize
+    let widthOverHeight: Double
+
+    var body: some View {
+        let cw = containerSize.width
+        let ch = containerSize.height
+        if cw > 0 && ch > 0 {
+            let current = Double(cw / ch)
+            let cropW: CGFloat = current > widthOverHeight ? ch * CGFloat(widthOverHeight) : cw
+            let cropH: CGFloat = current > widthOverHeight ? ch : cw / CGFloat(widthOverHeight)
+            ZStack {
+                Path { path in
+                    path.addRect(CGRect(origin: .zero, size: containerSize))
+                    let inner = CGRect(x: (cw - cropW) * 0.5, y: (ch - cropH) * 0.5, width: cropW, height: cropH)
+                    path.addRect(inner)
+                }
+                .fill(Color.black.opacity(0.55), style: FillStyle(eoFill: true))
+                Rectangle()
+                    .stroke(Color.white.opacity(0.55), lineWidth: 1)
+                    .frame(width: cropW, height: cropH)
+            }
+        }
     }
 }

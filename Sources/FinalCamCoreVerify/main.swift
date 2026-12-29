@@ -45,7 +45,9 @@ runTest("SceneAnalyzer backlit portrait & HDR strategy") {
     let staticPlan = SceneAnalyzer.planHDRCapture(scene: scene, motionMagnitudePX: 0.5, supportsBayerRAW: true, maxBracketCount: 4, thermalConstrained: false)
     check(staticPlan.strategy == .hybridExposureBracket && staticPlan.frameCount == 4, "static backlit should pick 4-frame hybrid bracket")
     let movingPlan = SceneAnalyzer.planHDRCapture(scene: scene, motionMagnitudePX: 2.8, supportsBayerRAW: true, maxBracketCount: 4, thermalConstrained: false)
-    check(movingPlan.strategy == .constantUnderexposedBurst, "moving subject should pick constant underexposed burst")
+    check(movingPlan.strategy == .hybridExposureBracket && ((movingPlan.evBiases.max() ?? 0) - (movingPlan.evBiases.min() ?? 0)) > 1.0, "moving HDR should keep multi-EV bracket")
+    let fastPlan = SceneAnalyzer.planHDRCapture(scene: scene, motionMagnitudePX: 4.5, supportsBayerRAW: true, maxBracketCount: 4, thermalConstrained: false)
+    check(fastPlan.strategy == .constantUnderexposedBurst, "fast action should pick constant underexposed burst")
 }
 
 runTest("MotionMeter & NightSight thermal caps") {
@@ -230,6 +232,24 @@ runTest("Capability rules, EditHistory, Settings & Privacy report") {
     let rep = DiagnosticReport(deviceModel: "iPhone18,2", osVersion: "27.0", thermalStateLabel: "nominal", capabilityMatrix: nil, events: [ev], stripLocationAndMedia: true)
     let ks = Set(rep.events[0].details.keys)
     check(ks.contains("dimensions") && !ks.contains("latitude") && !ks.contains("gps"), "privacy strip failed")
+}
+
+runTest("v3 Real multi-EV HDR brackets, Night EV offsets & v1->v2 settings migration") {
+    let w = 32, h = 32
+    let normal = SceneAnalyzer.analyzeLuma(luma: [Float](repeating: 0.45, count: w * h), width: w, height: h)
+    let hdrAuto = SceneAnalyzer.planHDRCapture(scene: normal, motionMagnitudePX: 0.5, supportsBayerRAW: true, maxBracketCount: 4, thermalConstrained: false, desiredFrameCount: 4, strategyPref: .auto)
+    let evSpan = (hdrAuto.evBiases.max() ?? 0) - (hdrAuto.evBiases.min() ?? 0)
+    check(hdrAuto.strategy == .hybridExposureBracket && evSpan >= 1.5, "auto HDR must bracket distinct EVs, got \(hdrAuto.evBiases)")
+    let burstOnly = SceneAnalyzer.planHDRCapture(scene: normal, motionMagnitudePX: 0.5, supportsBayerRAW: true, maxBracketCount: 4, thermalConstrained: false, desiredFrameCount: 4, strategyPref: .burstSameEV)
+    check(burstOnly.strategy == .constantUnderexposedBurst, "explicit burstSameEV failed")
+    let dark = SceneAnalyzer.analyzeLuma(luma: [Float](repeating: 0.04, count: w * h), width: w, height: h)
+    let nightPlan = MotionMeterMath.planNightBurst(scene: dark, motion: .steady, behavior: .auto, minExposureSeconds: 0.0001, maxExposureSeconds: 1.0, minISO: 32, maxISO: 6400, maxSingleBracketCount: 4, thermal: .nominal, desiredFrameCount: 6, strategyPref: .auto)
+    check(nightPlan.frameCount == 6 && nightPlan.chunkSizes == [4, 2] && nightPlan.evOffsets.contains(-1.2), "night plan ev offsets invalid: \(nightPlan)")
+    // Legacy v1 JSON (missing v2 fields) must decode cleanly with safe defaults!
+    let v1JSON = "{\"version\":1,\"defaultMode\":\"photo\",\"defaultLens\":\"main\"}".data(using: .utf8)!
+    let migrated = try JSONDecoder().decode(CameraSettingsProfile.self, from: v1JSON)
+    check(migrated.photosExportMode == .styles3WithBlur && migrated.enableShalielieCompatibilityExport && migrated.hdrToggle == .auto, "v1->v2 settings migration failed")
+    check(FrontAspectRatioChoice.ratio16x9.portraitWidthOverHeight != nil && FrontAspectRatioChoice.ratio1x1.portraitWidthOverHeight == 1.0, "aspect ratios invalid")
 }
 
 print("SUMMARY: \(passed) passed, \(failed) failed")

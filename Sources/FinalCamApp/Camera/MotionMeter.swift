@@ -60,7 +60,8 @@ public final class MotionMeter: @unchecked Sendable {
         var faceBoxes = lastFaceBoxes
         if frameCounter % 3 == 0 {
             let req = VNDetectFaceRectanglesRequest()
-            let handler = VNImageRequestHandler(cvPixelBuffer: pb, orientation: .right, options: [:])
+            // videoDataOutput connection now applies videoRotationAngle, so buffers arrive upright (.up).
+            let handler = VNImageRequestHandler(cvPixelBuffer: pb, orientation: .up, options: [:])
             if (try? handler.perform([req])) != nil {
                 faceBoxes = (req.results ?? []).map { obs in
                     let bb = obs.boundingBox

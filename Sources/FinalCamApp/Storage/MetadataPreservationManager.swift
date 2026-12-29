@@ -70,11 +70,14 @@ public enum MetadataPreservationManager {
     }
 
     /// Encodes a Display P3 HEIC preserving properties and optional auxiliary items from a reference capture.
+    /// Always clears nested TIFF Orientation when writing an upright CGImage so Apple Photos never displays 90° sideways.
+    /// Skips mismatched auxiliary items when `preserveAuxIfAspectMatches` is true and dimensions changed ratio.
     public static func encodeHEIC(
         cgImage: CGImage,
         quality: CGFloat = 0.94,
         baseProperties: [CFString: Any]? = nil,
-        auxiliaryItems: [(CFString, [CFString: Any])] = []
+        auxiliaryItems: [(CFString, [CFString: Any])] = [],
+        preserveAuxIfAspectMatches: Bool = true
     ) -> Data? {
         let out = NSMutableData()
         guard let dest = CGImageDestinationCreateWithData(
@@ -89,13 +92,76 @@ public enum MetadataPreservationManager {
         var mergedProps: [CFString: Any] = baseProperties ?? [:]
         mergedProps[kCGImageDestinationLossyCompressionQuality] = quality
         mergedProps[kCGImagePropertyOrientation] = 1
+        // Strip stale TIFF Orientation so viewers don't apply a double 90° rotation!
+        if var tiff = mergedProps[kCGImagePropertyTIFFDictionary] as? [CFString: Any] {
+            tiff[kCGImagePropertyTIFFOrientation] = 1
+            mergedProps[kCGImagePropertyTIFFDictionary] = tiff
+        }
+
+        var allowAux = !auxiliaryItems.isEmpty
+        if allowAux && preserveAuxIfAspectMatches, let base = baseProperties,
+           let bw = base[kCGImagePropertyPixelWidth] as? Int,
+           let bh = base[kCGImagePropertyPixelHeight] as? Int, bw > 0, bh > 0 {
+            let baseOri = (base[kCGImagePropertyOrientation] as? Int) ?? 1
+            let swapped = (baseOri >= 5 && baseOri <= 8)
+            let effW = Double(swapped ? bh : bw)
+            let effH = Double(swapped ? bw : bh)
+            let srcRatio = effW / max(1.0, effH)
+            let dstRatio = Double(cgImage.width) / max(1.0, Double(cgImage.height))
+            if abs(srcRatio - dstRatio) > 0.04 {
+                allowAux = false
+            }
+        }
 
         CGImageDestinationAddImage(dest, cgImage, mergedProps as CFDictionary)
-        for (auxType, auxDict) in auxiliaryItems {
-            CGImageDestinationAddAuxiliaryDataInfo(dest, auxType, auxDict as CFDictionary)
+        if allowAux {
+            for (auxType, auxDict) in auxiliaryItems {
+                CGImageDestinationAddAuxiliaryDataInfo(dest, auxType, auxDict as CFDictionary)
+            }
         }
         guard CGImageDestinationFinalize(dest) else { return nil }
         return out as Data
+    }
+
+    /// Centered lossless aspect-ratio crop on an upright CGImage.
+    public static func cropToAspectRatio(_ cgImage: CGImage, portraitRatio: Double?) -> CGImage {
+        guard let targetRatio = portraitRatio, targetRatio > 0.1 else { return cgImage }
+        let w = Double(cgImage.width)
+        let h = Double(cgImage.height)
+        guard w > 0, h > 0 else { return cgImage }
+        // Interpret aspect ratio relative to upright display orientation.
+        let current = w / h
+        if abs(current - targetRatio) < 0.02 { return cgImage }
+        let cropRect: CGRect
+        if current > targetRatio {
+            let newW = (h * targetRatio).rounded()
+            cropRect = CGRect(x: ((w - newW) * 0.5).rounded(), y: 0, width: newW, height: h)
+        } else {
+            let newH = (w / targetRatio).rounded()
+            cropRect = CGRect(x: 0, y: ((h - newH) * 0.5).rounded(), width: w, height: newH)
+        }
+        return cgImage.cropping(to: cropRect) ?? cgImage
+    }
+
+    /// Returns a copy of a HEIC with depth/disparity auxiliary data removed (used ONLY on
+    /// Apple Photos export copies when the user explicitly selects `Texture Only`).
+    public static func stripDepthAuxiliary(from heicData: Data) -> Data? {
+        guard let source = CGImageSourceCreateWithData(heicData as CFData, nil),
+              let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                  kCGImageSourceCreateThumbnailFromImageAlways: true,
+                  kCGImageSourceCreateThumbnailWithTransform: true,
+                  kCGImageSourceThumbnailMaxPixelSize: max(
+                      ((CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any])?[kCGImagePropertyPixelWidth] as? Int) ?? 1,
+                      ((CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any])?[kCGImagePropertyPixelHeight] as? Int) ?? 1
+                  )
+              ] as CFDictionary),
+              let snap = inspectAuxiliaryData(in: heicData) else {
+            return nil
+        }
+        let filtered = snap.auxiliaryItems.filter { type, _ in
+            type != kCGImageAuxiliaryDataTypeDepth && type != kCGImageAuxiliaryDataTypeDisparity
+        }
+        return encodeHEIC(cgImage: cg, quality: 0.95, baseProperties: snap.properties, auxiliaryItems: filtered)
     }
 
     /// Persists a `CVPixelBuffer` single-channel matte (0...255) as lossless PNG sidecar.
@@ -125,34 +191,57 @@ public enum MetadataPreservationManager {
         dataURL: URL,
         headerURL: URL
     ) throws {
-        let converted = depthData.converting(toDepthDataType: kCVPixelFormatType_DepthFloat32)
-        let pb = converted.depthDataMap
+        var converted = depthData.converting(toDepthDataType: kCVPixelFormatType_DepthFloat32)
+        var isDisparity = false
+        var pb = converted.depthDataMap
         CVPixelBufferLockBaseAddress(pb, .readOnly)
-        defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
 
-        let width = CVPixelBufferGetWidth(pb)
-        let height = CVPixelBufferGetHeight(pb)
-        let bytesPerRow = CVPixelBufferGetBytesPerRow(pb)
-        guard let base = CVPixelBufferGetBaseAddress(pb) else {
-            throw NSError(domain: "FinalCam.Depth", code: -1, userInfo: [NSLocalizedDescriptionKey: "Depth pixel buffer base address nil"])
-        }
-
-        var floats = [Float](repeating: 0, count: width * height)
-        var minVal: Float = .greatestFiniteMagnitude
-        var maxVal: Float = -.greatestFiniteMagnitude
-
-        for y in 0..<height {
-            let rowPtr = base.advanced(by: y * bytesPerRow).assumingMemoryBound(to: Float.self)
-            for x in 0..<width {
-                let v = rowPtr[x]
-                let safe = v.isFinite ? v : 0.0
-                floats[y * width + x] = safe
-                if safe > 0 {
-                    if safe < minVal { minVal = safe }
-                    if safe > maxVal { maxVal = safe }
+        func scanBuffer(_ buf: CVPixelBuffer) -> (vals: [Float], minV: Float, maxV: Float, validCount: Int)? {
+            let w = CVPixelBufferGetWidth(buf)
+            let h = CVPixelBufferGetHeight(buf)
+            let bpr = CVPixelBufferGetBytesPerRow(buf)
+            guard let base = CVPixelBufferGetBaseAddress(buf) else { return nil }
+            var out = [Float](repeating: 0, count: w * h)
+            var mn: Float = .greatestFiniteMagnitude
+            var mx: Float = -.greatestFiniteMagnitude
+            var valid = 0
+            for y in 0..<h {
+                let rowPtr = base.advanced(by: y * bpr).assumingMemoryBound(to: Float.self)
+                for x in 0..<w {
+                    let v = rowPtr[x]
+                    let safe = v.isFinite ? v : 0.0
+                    out[y * w + x] = safe
+                    if safe > 0 {
+                        valid += 1
+                        if safe < mn { mn = safe }
+                        if safe > mx { mx = safe }
+                    }
                 }
             }
+            return (out, mn, mx, valid)
         }
+
+        var scanned = scanBuffer(pb)
+        CVPixelBufferUnlockBaseAddress(pb, .readOnly)
+
+        // Stereo Portrait disparity buffers without metric calibration may convert to all-zeros in DepthFloat32.
+        if (scanned?.validCount ?? 0) < 16 {
+            converted = depthData.converting(toDepthDataType: kCVPixelFormatType_DisparityFloat32)
+            pb = converted.depthDataMap
+            isDisparity = true
+            CVPixelBufferLockBaseAddress(pb, .readOnly)
+            scanned = scanBuffer(pb)
+            CVPixelBufferUnlockBaseAddress(pb, .readOnly)
+        }
+
+        guard let finalScan = scanned else {
+            throw NSError(domain: "FinalCam.Depth", code: -1, userInfo: [NSLocalizedDescriptionKey: "Depth pixel buffer base address nil"])
+        }
+        let width = CVPixelBufferGetWidth(pb)
+        let height = CVPixelBufferGetHeight(pb)
+        let floats = finalScan.vals
+        var minVal = finalScan.minV
+        var maxVal = finalScan.maxV
         if minVal > maxVal { minVal = 0.5; maxVal = 5.0 }
 
         let rawData = floats.withUnsafeBytes { Data($0) }
@@ -175,7 +264,7 @@ public enum MetadataPreservationManager {
         let header = DepthSidecarHeader(
             width: width,
             height: height,
-            isDisparity: false,
+            isDisparity: isDisparity,
             source: sourceType,
             minValue: minVal,
             maxValue: maxVal,

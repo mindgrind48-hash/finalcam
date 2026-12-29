@@ -27,7 +27,13 @@ final class ComputationalTests: XCTestCase {
         let movingPlan = SceneAnalyzer.planHDRCapture(
             scene: scene, motionMagnitudePX: 2.8, supportsBayerRAW: true, maxBracketCount: 4, thermalConstrained: false
         )
-        XCTAssertEqual(movingPlan.strategy, .constantUnderexposedBurst)
+        XCTAssertEqual(movingPlan.strategy, .hybridExposureBracket)
+        XCTAssertGreaterThan((movingPlan.evBiases.max() ?? 0) - (movingPlan.evBiases.min() ?? 0), 1.0)
+
+        let fastBurstPlan = SceneAnalyzer.planHDRCapture(
+            scene: scene, motionMagnitudePX: 4.5, supportsBayerRAW: true, maxBracketCount: 4, thermalConstrained: false
+        )
+        XCTAssertEqual(fastBurstPlan.strategy, .constantUnderexposedBurst)
     }
 
     func testMotionMeterAndNightSightThermalCap() {

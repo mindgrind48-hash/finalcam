@@ -122,12 +122,14 @@ kernel void applyOpticalBokeh(
     float ca = cos(-swirlAngle);
     float sa = sin(-swirlAngle);
 
-    const int kTapCount = 64;
+    const int kTapCount = 96;
     const float kGoldenAngle = 2.39996323f;
     float baseAngle = interleavedGradientNoise(gid) * 6.2831853f;
 
-    float3 sumCol = orig.rgb * 0.15f;
-    float sumWeight = 0.15f;
+    float3 sumCol = orig.rgb * 0.12f;
+    float sumWeight = 0.12f;
+    // Slight peripheral optical vignetting on Swirly Vintage only (mimics mechanical lens barrel).
+    float barrelVig = (params.profile == 2u) ? (1.0f - radialDist * radialDist * 0.14f) : 1.0f;
 
     for (int i = 0; i < kTapCount; ++i) {
         float t = (float(i) + 0.5f) / float(kTapCount);
@@ -135,25 +137,35 @@ kernel void applyOpticalBokeh(
         float theta = float(i) * kGoldenAngle + baseAngle;
         float2 u = float2(cos(theta), sin(theta)) * rNorm;
 
-        // Evaluate original optical PSF aperture shape & smooth perimeter apodization.
+        // Evaluate original optical PSF aperture shape, smooth apodization & specular outer-ring bias.
         float psf = 0.0f;
-        if (params.profile == 0u) { // Neutral Round
-            float d = length(u);
-            psf = d <= 1.0f ? (1.0f - smoothstep(0.82f, 1.0f, d)) : 0.0f;
-        } else if (params.profile == 1u) { // Creamy Classic
-            float d = length(u);
-            psf = d <= 1.0f ? exp(-2.1f * d * d) * (1.0f - smoothstep(0.85f, 1.0f, d)) : 0.0f;
-        } else if (params.profile == 2u) { // Swirly Vintage (tangential cat-eye elongation)
+        float dShape = 1.0f;
+        if (params.profile == 0u) { // Neutral Round (symmetrical flat-field clean discs)
+            dShape = length(u);
+            psf = dShape <= 1.0f ? (1.0f - smoothstep(0.84f, 1.0f, dShape)) : 0.0f;
+        } else if (params.profile == 1u) { // Creamy Classic (smooth Gaussian apodized transition)
+            dShape = length(u);
+            psf = dShape <= 1.0f ? exp(-1.95f * dShape * dShape) * (1.0f - smoothstep(0.82f, 1.0f, dShape)) : 0.0f;
+        } else if (params.profile == 2u) { // Swirly Vintage (strong tangential cat-eye + barrel swirl)
             float2 ru = float2(u.x * ca - u.y * sa, u.x * sa + u.y * ca);
-            float squeeze = 1.0f + radialDist * 0.90f;
-            float d = length(float2(ru.x * squeeze, ru.y));
-            psf = d <= 1.0f ? (1.0f - smoothstep(0.76f, 1.0f, d)) : 0.0f;
-        } else if (params.profile == 3u) { // Hex Spatial (6-blade)
-            float d = polygonRadius(u, 6.0f, 0.04f);
-            psf = d <= 1.0f ? (1.0f - smoothstep(0.80f, 1.0f, d)) : 0.0f;
-        } else { // Cine Triangle (3-blade rounded cinema iris)
-            float d = polygonRadius(u, 3.0f, 0.24f);
-            psf = d <= 1.0f ? (1.0f - smoothstep(0.76f, 1.0f, d)) : 0.0f;
+            float squeeze = 1.0f + radialDist * 1.35f;
+            dShape = length(float2(ru.x * squeeze, ru.y));
+            if (dShape <= 1.0f) {
+                float edgeRim = 1.0f + 0.35f * smoothstep(0.58f, 0.88f, dShape) * (1.0f - smoothstep(0.88f, 1.0f, dShape));
+                psf = (1.0f - smoothstep(0.80f, 1.0f, dShape)) * edgeRim;
+            }
+        } else if (params.profile == 3u) { // Hex Spatial (6-blade structured iris with crisp rim)
+            dShape = polygonRadius(u, 6.0f, 0.06f);
+            if (dShape <= 1.0f) {
+                float edgeRim = 1.0f + 0.28f * smoothstep(0.62f, 0.88f, dShape) * (1.0f - smoothstep(0.88f, 1.0f, dShape));
+                psf = (1.0f - smoothstep(0.82f, 1.0f, dShape)) * edgeRim;
+            }
+        } else { // Cine Triangle (3-blade rounded cinema iris with pronounced bubble edge)
+            dShape = polygonRadius(u, 3.0f, 0.22f);
+            if (dShape <= 1.0f) {
+                float edgeRim = 1.0f + 0.42f * smoothstep(0.60f, 0.86f, dShape) * (1.0f - smoothstep(0.86f, 1.0f, dShape));
+                psf = (1.0f - smoothstep(0.78f, 1.0f, dShape)) * edgeRim;
+            }
         }
 
         if (psf <= 0.001f) {
@@ -166,7 +178,7 @@ kernel void applyOpticalBokeh(
         float sDepth = depthTex.read(sc).r;
         float sCoC = computeCoC(sDepth, params);
 
-        // CoC-based depth guard preventing sharp foreground subject color from leaking onto blurry background.
+        // CoC-based depth guard preventing sharp foreground subject color from bleeding onto blurry background.
         float depthGate = 1.0f;
         if (centerDepth > params.focusDepth && sDepth + 0.12f < centerDepth) {
             depthGate = clamp(sCoC / max(1.0f, coc), 0.0f, 1.0f);
@@ -174,13 +186,20 @@ kernel void applyOpticalBokeh(
 
         float3 sCol = inputRGB.read(sc).rgb;
         float sLuma = rgbLuma(sCol);
-        float highlightBoost = 1.0f + pow(clamp(sLuma, 0.0f, 1.0f), 2.8f) * 2.6f;
+        float highlightBoost = 1.0f + pow(clamp(sLuma, 0.0f, 1.0f), 2.5f) * 3.4f;
+
+        // Subtle longitudinal chromatic bokeh edge fringe on bright highlights (vintage & cinema glass).
+        if ((params.profile == 2u || params.profile == 4u) && sLuma > 0.65f && dShape > 0.72f) {
+            float fringe = (params.profile == 4u ? 0.06f : 0.04f) * smoothstep(0.72f, 0.96f, dShape);
+            sCol.g *= (1.0f + fringe);
+            sCol.r *= (1.0f - fringe * 0.4f);
+        }
 
         float wt = psf * depthGate * highlightBoost;
         sumCol += sCol * wt;
         sumWeight += wt;
     }
 
-    float3 result = sumWeight > 1e-5f ? (sumCol / sumWeight) : orig.rgb;
+    float3 result = (sumWeight > 1e-5f ? (sumCol / sumWeight) : orig.rgb) * barrelVig;
     outputRGB.write(float4(clamp(result, 0.0f, 1.0f), orig.a), gid);
 }
