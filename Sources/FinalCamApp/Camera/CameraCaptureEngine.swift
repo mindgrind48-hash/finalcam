@@ -273,10 +273,15 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
             self.rotationCoordinator = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: nil)
 
             let preferHighISO12 = (effectiveMode == .pro || effectiveMode == .nightSight) && (resolution == .mp12 || resolution == .auto)
-            let bestFmt = CameraCapabilityDetector.bestPhotoFormat(for: device, preferHighISO12MP: preferHighISO12)
+            let needsDepth = effectiveMode == .portrait
+            let bestFmt = (needsDepth ? CameraCapabilityDetector.bestDepthFormat(for: device) : nil)
+                ?? CameraCapabilityDetector.bestPhotoFormat(for: device, preferHighISO12MP: preferHighISO12)
             do {
                 try device.lockForConfiguration()
                 device.activeFormat = bestFmt
+                if needsDepth, let d = CameraCapabilityDetector.bestDepthDataFormat(for: bestFmt) {
+                    device.activeDepthDataFormat = d
+                }
                 device.isSubjectAreaChangeMonitoringEnabled = true
                 if device.isFocusModeSupported(.continuousAutoFocus) { device.focusMode = .continuousAutoFocus }
                 if device.isExposureModeSupported(.continuousAutoExposure) { device.exposureMode = .continuousAutoExposure }
@@ -416,6 +421,19 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                     device.videoZoomFactor = clampedZoom
                     device.unlockForConfiguration()
                 } catch {}
+            }
+
+            if needsDepth, #available(iOS 17.2, *) {
+                let rangesDesc = "\(bestFmt.supportedVideoZoomRangesForDepthDataDelivery)"
+                let zoomVal = device.videoZoomFactor
+                print("Depth zoom ranges: \(rangesDesc), zoom: \(zoomVal)")
+                Task { @MainActor [weak self] in
+                    self?.diagnostics.log(
+                        category: .cameraConfig,
+                        message: "Depth zoom ranges (\(lens.displayLabel))",
+                        details: ["ranges": rangesDesc, "zoom": String(format: "%.2f", zoomVal)]
+                    )
+                }
             }
 
             self.applyDynamicAspectRatioInternal(device: device, choice: aspectPref)

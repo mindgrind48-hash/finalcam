@@ -181,6 +181,7 @@ public enum DepthSourceType: String, Codable, Sendable {
     case capturedTrueDepth = "CAPTURED_TRUEDEPTH"
     case capturedLiDAR = "CAPTURED_LIDAR"
     case capturedPortraitMatte = "CAPTURED_MATTE"
+    case estimatedNeural = "ESTIMATED_NEURAL"
     case estimatedVision = "ESTIMATED_VISION"
     case none = "NONE"
 
@@ -188,7 +189,7 @@ public enum DepthSourceType: String, Codable, Sendable {
         switch self {
         case .capturedStereoDisparity, .capturedTrueDepth, .capturedLiDAR, .capturedPortraitMatte:
             return true
-        case .estimatedVision, .none:
+        case .estimatedNeural, .estimatedVision, .none:
             return false
         }
     }
@@ -199,6 +200,7 @@ public enum DepthSourceType: String, Codable, Sendable {
         case .capturedTrueDepth: return "Captured TrueDepth"
         case .capturedLiDAR: return "Captured LiDAR"
         case .capturedPortraitMatte: return "Captured Portrait Matte"
+        case .estimatedNeural: return "Estimated (Depth Anything V2)"
         case .estimatedVision: return "Estimated (Vision)"
         case .none: return "No Depth"
         }

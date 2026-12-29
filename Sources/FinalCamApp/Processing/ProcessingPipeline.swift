@@ -122,6 +122,16 @@ public final class ProcessingPipeline: Sendable {
                 ) {
                     currentTex = boked
                 }
+            } else if let layout = assetLayout,
+                      let ai = AIDepthEstimator.shared.depth(for: baseCGImage, key: layout.rootDirectory.path) {
+                depthUsed = .estimatedNeural
+                usedEstimatedSeg = true
+                if let boked = bokehEngine.apply(
+                    to: currentTex, depthValues: ai.values, depthWidth: ai.width, depthHeight: ai.height,
+                    subjectMatte: cachedSeg?.personMask ?? [], matteWidth: cachedSeg?.width ?? 0,
+                    matteHeight: cachedSeg?.height ?? 0, focalLengthMM: focalLengthMM, recipe: recipe) {
+                    currentTex = boked
+                }
             } else if let seg = cachedSeg, seg.personMask.contains(where: { $0 > 0.25 }) {
                 // Honest fallback: invert Vision person silhouette into synthetic 2-plane depth (clearly marked ESTIMATED!).
                 let pseudoDepth = seg.personMask.map { Float(1.5 + (1.0 - $0) * 3.5) }

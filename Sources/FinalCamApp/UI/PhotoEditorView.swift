@@ -391,7 +391,7 @@ struct PhotoEditorView: View {
                         ForEach(OpticalBokehProfile.allCases) { profile in
                             let selected = editor.draftRecipe.bokehProfile == profile
                             Button {
-                                editor.draftRecipe.bokehProfile = profile
+                                editor.draftRecipe.applyBokehStyle(profile)
                                 renderPreview()
                             } label: {
                                 VStack(spacing: 2) {
@@ -431,6 +431,18 @@ struct PhotoEditorView: View {
                 sliderRow("Blur Falloff", value: $editor.draftRecipe.blurFalloff, range: 0.2...2.0)
                 sliderRow("Depth Strength", value: $editor.draftRecipe.depthStrength, range: 0.0...2.0)
                 sliderRow("Edge Refinement", value: $editor.draftRecipe.subjectEdgeRefinement, range: 0.0...1.0)
+                sliderRow("Virtual Lens (mm)", value: $editor.draftRecipe.virtualFocalLengthMM, range: 24...85, format: "%.0f")
+                sliderRow("Focus Range", value: $editor.draftRecipe.focusRange, range: 0...1)
+                sliderRow("Highlight Boost", value: $editor.draftRecipe.highlightBoost, range: 0...8)
+                sliderRow("Bokeh Rim", value: $editor.draftRecipe.bokehRim, range: 0...1)
+                sliderRow("Swirl", value: $editor.draftRecipe.bokehSwirl, range: 0...1)
+                sliderRow("Cat-eye", value: $editor.draftRecipe.catEye, range: 0...1)
+                sliderRow("Colour Fringe", value: $editor.draftRecipe.colorFringe, range: 0...1)
+                sliderRow("Flare (Flare style)", value: $editor.draftRecipe.flareStrength, range: 0...1)
+                Text("Active depth: \(lastDepthUsed.displayLabel)")
+                    .font(.caption2)
+                    .foregroundColor(lastDepthUsed.isPhysicallyCaptured ? .green : .orange)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
     }

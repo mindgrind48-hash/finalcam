@@ -205,6 +205,14 @@ runTest("OpticalBokeh CoC, 5 PSF kernels & joint bilateral edge") {
         let sum = OpticalBokehMath.generatePSFKernel(profile: prof, radius: 6, normalizedScreenX: 0.9, normalizedScreenY: 0.15).reduce(0, +)
         check(abs(sum - 1.0) < 1e-4, "PSF \(prof.rawValue) sum=\(sum)")
     }
+    var styleRec = EditRecipe.original()
+    styleRec.applyBokehStyle(.anamorphicFlare)
+    check(styleRec.flareStrength == 0.6 && styleRec.highlightBoost == 4.5, "applyBokehStyle flare failed")
+    styleRec.applyBokehStyle(.mirrorRing)
+    check(styleRec.bokehRim == 0.85, "applyBokehStyle mirrorRing failed")
+    let legacyRecipe = try JSONDecoder().decode(EditRecipe.self, from: "{\"bokehProfile\":\"swirlyVintage\",\"bokehEnabled\":true}".data(using: .utf8)!)
+    check(legacyRecipe.bokehSwirl == 0.8 && legacyRecipe.virtualFocalLengthMM == 35.0, "legacy EditRecipe bokeh migration failed")
+    check(OpticalBokehProfile.allCases.count == 8, "expected 8 optical bokeh profiles")
     let w = 16, h = 16
     var depth = [Float](repeating: 1.2, count: w * h)
     var guide = [Float](repeating: 0.2, count: w * h)

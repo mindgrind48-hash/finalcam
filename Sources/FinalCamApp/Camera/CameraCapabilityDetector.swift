@@ -196,4 +196,22 @@ public enum CameraCapabilityDetector {
             return aDur < bDur
         } ?? device.activeFormat
     }
+
+    public static func bestDepthFormat(for device: AVCaptureDevice) -> AVCaptureDevice.Format? {
+        func pixels(_ f: AVCaptureDevice.Format) -> Int {
+            f.supportedMaxPhotoDimensions.map { Int($0.width) * Int($0.height) }.max() ?? 0
+        }
+        return device.formats.filter { !$0.supportedDepthDataFormats.isEmpty }
+            .max { pixels($0) < pixels($1) }
+    }
+
+    public static func bestDepthDataFormat(for format: AVCaptureDevice.Format) -> AVCaptureDevice.Format? {
+        format.supportedDepthDataFormats.filter {
+            let t = CMFormatDescriptionGetMediaSubType($0.formatDescription)
+            return t == kCVPixelFormatType_DepthFloat16 || t == kCVPixelFormatType_DisparityFloat16
+        }.max {
+            CMVideoFormatDescriptionGetDimensions($0.formatDescription).width
+                < CMVideoFormatDescriptionGetDimensions($1.formatDescription).width
+        }
+    }
 }

@@ -82,6 +82,23 @@ jobs:
           test "$(wc -c < Vendor/StylePortCore/Resources/Models/face_landmarker.task)" -eq 3758596
           test "$(wc -c < Vendor/StylePortCore/Resources/Models/selfie_multiclass_256x256.tflite)" -eq 16371837
 
+      - name: Fetch and SHA-256 verify Apple Depth Anything V2 Small Core ML model (Apache-2.0)
+        run: |
+          set -euo pipefail
+          DST="Vendor/DepthModels/DepthAnythingV2SmallF16.mlpackage"
+          mkdir -p "$DST/Data/com.apple.CoreML/weights"
+          BASE="https://huggingface.co/apple/coreml-depth-anything-v2-small/resolve/main/DepthAnythingV2SmallF16.mlpackage"
+          curl -fL --retry 3 --retry-delay 2 -o "$DST/Manifest.json" "$BASE/Manifest.json"
+          echo "2883ae290c48fe916dc5ececac03a7d847fa277165a49ef5652fa1d2b9cb55f7  $DST/Manifest.json" | sha256sum -c -
+          curl -fL --retry 3 --retry-delay 2 -o "$DST/Data/com.apple.CoreML/model.mlmodel" "$BASE/Data/com.apple.CoreML/model.mlmodel"
+          echo "44ac97a3efcfd52113183fb2862ff59cd0368e9ec2e30a90a54980dd11407042  $DST/Data/com.apple.CoreML/model.mlmodel" | sha256sum -c -
+          curl -fL --retry 3 --retry-delay 2 -o "$DST/Data/com.apple.CoreML/weights/weight.bin" "$BASE/Data/com.apple.CoreML/weights/weight.bin"
+          echo "fa60d9b6a155734f59029ebb882fd54e549bfaee3539c1a9cbd2cbbab64a0fed  $DST/Data/com.apple.CoreML/weights/weight.bin" | sha256sum -c -
+          test "$(wc -c < "$DST/Manifest.json")" -eq 617
+          test "$(wc -c < "$DST/Data/com.apple.CoreML/model.mlmodel")" -eq 399433
+          test "$(wc -c < "$DST/Data/com.apple.CoreML/weights/weight.bin")" -eq 49419072
+          ls -la "$DST" "$DST/Data/com.apple.CoreML" "$DST/Data/com.apple.CoreML/weights"
+
       - name: Download and verify XcodeGen 2.48.0
         run: |
           set -euo pipefail
@@ -208,6 +225,12 @@ jobs:
           ls -la "$APP_PATH/Frameworks/StylePortCore.framework/Models"
           ls -lh "$APP_PATH/Frameworks/StylePortCore.framework/StylePortCore"
           strings "$APP_PATH/Frameworks/StylePortCore.framework/StylePortCore" | grep -E "MPPImageSegmenter|MPPFaceLandmarker|MediaPipeTasksVision" | head -n 10 || echo "WARN: MediaPipe strings not matched in StylePortCore binary"
+
+          echo "=== Verify Apple Depth Anything V2 Small model bundled ==="
+          test -f "$APP_PATH/DepthAnythingV2SmallF16.mlpackage/Manifest.json"
+          test -f "$APP_PATH/DepthAnythingV2SmallF16.mlpackage/Data/com.apple.CoreML/model.mlmodel"
+          test -f "$APP_PATH/DepthAnythingV2SmallF16.mlpackage/Data/com.apple.CoreML/weights/weight.bin"
+          echo "fa60d9b6a155734f59029ebb882fd54e549bfaee3539c1a9cbd2cbbab64a0fed  $APP_PATH/DepthAnythingV2SmallF16.mlpackage/Data/com.apple.CoreML/weights/weight.bin" | sha256sum -c -
 
           rm -rf dist
           mkdir -p dist/Payload

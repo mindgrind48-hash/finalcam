@@ -83,6 +83,17 @@ public enum OpticalBokehMath {
                     // Slightly rounded 3-blade cinema iris triangle.
                     let d = polygonSDF(x: ux, y: uy, sides: 3, rounding: 0.22)
                     weight = d <= 1.0 ? smoothstep(1.0, 0.78, d) : 0.0
+
+                case .cineOval, .anamorphicFlare:
+                    let d = hypot(ux * 1.6, uy)
+                    weight = d <= 1.0 ? smoothstep(1.0, 0.82, d) : 0.0
+
+                case .mirrorRing:
+                    // Hollow annular catadioptric mirror-lens bokeh ring.
+                    let d = hypot(ux, uy)
+                    let outer = d <= 1.0 ? smoothstep(1.0, 0.84, d) : 0.0
+                    let inner = smoothstep(0.42, 0.62, d)
+                    weight = outer * (0.08 + 0.92 * inner)
                 }
 
                 kernel[(ky + r) * size + (kx + r)] = Float(weight)

@@ -70,6 +70,9 @@ targets:
       - path: Sources/FinalCamApp
         excludes:
           - App/Info.plist
+      - path: Vendor/DepthModels/DepthAnythingV2SmallF16.mlpackage
+        type: folder
+        buildPhase: resources
     dependencies:
       - target: FinalCamCore
         embed: true

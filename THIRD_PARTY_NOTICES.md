@@ -37,7 +37,18 @@ Note: FinalCam was engineered using Google Antigravity / Google Gemini models, n
 
 ---
 
-## 3. Published Research References (No Code Copied)
+## 3. Apple Core ML Depth Anything V2 Small (Fetched at CI Build Time)
+
+- **Upstream Repository:** `https://huggingface.co/apple/coreml-depth-anything-v2-small`
+- **Model Package:** `DepthAnythingV2SmallF16.mlpackage` (24.8M params, Float16 weights, SHA-256 verified during CI):
+  - `Manifest.json` (`617` bytes, `2883ae290c48fe916dc5ececac03a7d847fa277165a49ef5652fa1d2b9cb55f7`)
+  - `Data/com.apple.CoreML/model.mlmodel` (`399,433` bytes, `44ac97a3efcfd52113183fb2862ff59cd0368e9ec2e30a90a54980dd11407042`)
+  - `Data/com.apple.CoreML/weights/weight.bin` (`49,419,072` bytes, `fa60d9b6a155734f59029ebb882fd54e549bfaee3539c1a9cbd2cbbab64a0fed`)
+- **License:** Apache License 2.0 (`https://www.apache.org/licenses/LICENSE-2.0`). Compiled once on-device via `MLModel.compileModel(at:)` and cached locally when native Apple depth is absent.
+
+---
+
+## 4. Published Research References (No Code Copied)
 
 FinalCam's independent computational photography algorithms are informed by published peer-reviewed research and standard optics principles:
 
@@ -47,7 +58,7 @@ FinalCam's independent computational photography algorithms are informed by publ
 - Tom Mertens, Jan Kautz, Frank Van Reeth, *"Exposure Fusion"*, Pacific Graphics 2007.
 - Classic thin-lens Circle-of-Confusion optics and aperture PSF geometry (no proprietary Vivo or ZEISS source code, trademarks, logos, or assets used).
 
-## 4. Build-Time Tooling (Not Bundled in App)
+## 5. Build-Time Tooling (Not Bundled in App)
 
 - **XcodeGen** (`2.48.0`, MIT License) — project generation during CI.
 - **owngoal-dev/xcodebuild-linux-action-arm64** (`v1.3.0`, `tiann/iDroid` + Apple `xcodebuild`) — CI build orchestration on `ubuntu-24.04-arm`.

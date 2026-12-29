@@ -15,9 +15,16 @@ struct OpticalBokehParams {
     float blurFalloff;
     float depthStrength;
     float subjectEdgeRefinement;
-    uint profile; // 0=neutralRound, 1=creamyClassic, 2=swirlyVintage, 3=hexSpatial, 4=cineTriangle
+    uint profile; // 0=Classic, 1=Creamy, 2=Swirl, 3=Wide(Hex), 4=Triangle, 5=Oval, 6=Flare, 7=Mirror Ring
     float maxRadiusPX;
     float scaleFactor;
+    float focusRange;
+    float highlightBoost;
+    float rim;
+    float swirl;
+    float catEye;
+    float fringe;
+    float flare;
 };
 
 static inline float rgbLuma(float3 c) {
@@ -42,17 +49,30 @@ static inline float computeCoC(float z, constant OpticalBokehParams &p) {
     float depth = max(0.15f, z);
     float focus = max(0.20f, p.focusDepth);
     float f = max(0.004f, p.focalLengthMM * 0.001f);
-    float N = max(1.0f, p.simulatedApertureFStop);
-    float denom = max(0.02f, N * max(0.05f, focus - f));
-    float optical = (f * f / denom) * fabs(depth - focus) / depth;
-    // Scale AFTER pow(falloff) so preview (1200 px) and full-res export scale linearly by `scaleFactor`!
-    float baseRadius = optical * 145000.0f * p.depthStrength * p.bokehIntensity;
-    float shaped = pow(max(0.0f, baseRadius), clamp(p.blurFalloff, 0.2f, 2.0f));
-    float radius = shaped * max(0.35f, p.scaleFactor);
-    if (depth < focus) {
-        radius *= p.foregroundBlur;
-    }
+    float denom = max(0.02f, max(1.0f, p.simulatedApertureFStop) * max(0.05f, focus - f));
+    float delta = max(0.0f, fabs(depth - focus) - p.focusRange);
+    float radius = (f * f / denom) * delta / depth * 145000.0f * p.depthStrength * p.bokehIntensity;
+    // Apply blurFalloff BEFORE scaleFactor so 48 MP exports match 1200 px preview identically.
+    radius = pow(max(0.0f, radius), clamp(p.blurFalloff, 0.2f, 2.0f)) * max(0.35f, p.scaleFactor);
+    if (depth < focus) radius *= p.foregroundBlur;
     return clamp(radius, 0.0f, p.maxRadiusPX);
+}
+
+static inline float apertureWeight(float2 v, uint profile, float rim) {
+    float d = length(v);
+    if (profile == 3u) d = polygonRadius(v, 6.0f, 0.06f);
+    else if (profile == 4u) d = polygonRadius(v, 3.0f, 0.22f);
+    else if (profile == 5u || profile == 6u) d = length(float2(v.x * 1.6f, v.y));
+    if (d > 1.0f) return 0.0f;
+    float wt = 1.0f - smoothstep(0.82f, 1.0f, d);
+    if (profile == 1u) {
+        wt *= exp(-1.95f * d * d);
+    } else if (profile == 7u) {
+        // Hollow annular catadioptric mirror-lens bokeh ring.
+        float inner = smoothstep(0.42f, 0.62f, d);
+        wt *= (0.08f + 0.92f * inner);
+    }
+    return wt * (1.0f + rim * smoothstep(0.60f, 0.86f, d) * (1.0f - smoothstep(0.86f, 1.0f, d)));
 }
 
 kernel void jointBilateralDepthRefine(
@@ -101,114 +121,67 @@ kernel void applyOpticalBokeh(
     constant OpticalBokehParams &params [[buffer(0)]],
     uint2 gid [[thread_position_in_grid]]
 ) {
-    uint w = outputRGB.get_width();
-    uint h = outputRGB.get_height();
-    if (gid.x >= w || gid.y >= h) {
-        return;
-    }
+    int w = int(outputRGB.get_width());
+    int h = int(outputRGB.get_height());
+    if (int(gid.x) >= w || int(gid.y) >= h) return;
 
     float4 orig = inputRGB.read(gid);
     float centerDepth = depthTex.read(gid).r;
-    float centerCoC = computeCoC(centerDepth, params);
-    // Gate subject protection on whether the subject is actually near `focusDepth`
-    // so tapping the background blurs the foreground person properly!
-    float relFocusDiff = fabs(centerDepth - params.focusDepth) / max(0.5f, params.focusDepth);
-    float subjectInFocusGate = 1.0f - smoothstep(0.08f, 0.35f, relFocusDiff);
-    float subjProtect = clamp(subjectMatte.read(gid).r, 0.0f, 1.0f)
-        * clamp(params.subjectEdgeRefinement, 0.0f, 1.0f)
-        * subjectInFocusGate;
-    float coc = centerCoC * (1.0f - subjProtect * 0.90f);
+    float noise = interleavedGradientNoise(gid);
 
+    float3 streak = float3(0.0f);
+    if (params.profile == 6u && params.flare > 0.0f) {
+        float spacing = float(w) * 0.006f;
+        for (int i = -24; i <= 24; ++i) {
+            int sx = clamp(int(gid.x) + int(rint((float(i) + noise - 0.5f) * spacing)), 0, w - 1);
+            float hot = max(0.0f, rgbLuma(inputRGB.read(uint2(uint(sx), gid.y)).rgb) - 0.75f) * 4.0f;
+            streak += hot * (1.0f - float(abs(i)) / 25.0f) * float3(0.25f, 0.5f, 1.0f);
+        }
+        streak *= params.flare * 0.08f;
+    }
+
+    float nearFocus = 1.0f - smoothstep(0.35f, 0.8f, fabs(centerDepth - params.focusDepth));
+    float protect = clamp(subjectMatte.read(gid).r, 0.0f, 1.0f) * clamp(params.subjectEdgeRefinement, 0.0f, 1.0f) * nearFocus;
+    float coc = computeCoC(centerDepth, params) * (1.0f - protect);
     if (coc < 0.75f) {
-        outputRGB.write(orig, gid);
+        outputRGB.write(float4(clamp(orig.rgb + streak, 0.0f, 1.0f), orig.a), gid);
         return;
     }
 
-    float2 uv = float2(float(gid.x) / float(max(1u, w - 1u)), float(gid.y) / float(max(1u, h - 1u)));
-    float2 edgeVec = uv - float2(0.5f);
-    float radialDist = clamp(length(edgeVec) * 2.0f, 0.0f, 1.0f);
-    float swirlAngle = atan2(edgeVec.y, edgeVec.x) + 1.5707963f;
-    float ca = cos(-swirlAngle);
-    float sa = sin(-swirlAngle);
+    float2 edge = float2(gid) / float2(float(max(1, w - 1)), float(max(1, h - 1))) - 0.5f;
+    float radial = clamp(length(edge) * 2.0f, 0.0f, 1.0f);
+    float2 axis = length(edge) > 0.001f ? normalize(edge) : float2(1.0f, 0.0f);
+    float squeeze = 1.0f + radial * (params.catEye + params.swirl * 1.35f);
 
-    const int kTapCount = coc > 42.0f ? 144 : 96;
-    const float kGoldenAngle = 2.39996323f;
-    float baseAngle = interleavedGradientNoise(gid) * 6.2831853f;
+    int taps = clamp(int(coc * 6.0f), 48, 200);
+    float3 sum = orig.rgb * 0.12f;
+    float total = 0.12f;
+    for (int i = 0; i < taps; ++i) {
+        float r = sqrt((float(i) + 0.5f) / float(taps));
+        float theta = float(i) * 2.39996323f + noise * 6.2831853f;
+        float2 u = float2(cos(theta), sin(theta)) * r;
+        // Squeeze along the radial direction: discs stretch tangentially around the centre (swirl/cat-eye).
+        float2 v = u + axis * dot(u, axis) * (squeeze - 1.0f);
+        float psf = apertureWeight(v, params.profile, params.rim);
+        if (psf <= 0.001f) continue;
 
-    float3 sumCol = orig.rgb * 0.12f;
-    float sumWeight = 0.12f;
-    // Slight peripheral optical vignetting on Swirly Vintage only (mimics mechanical lens barrel).
-    float barrelVig = (params.profile == 2u) ? (1.0f - radialDist * radialDist * 0.14f) : 1.0f;
-
-    for (int i = 0; i < kTapCount; ++i) {
-        float t = (float(i) + 0.5f) / float(kTapCount);
-        float rNorm = sqrt(t);
-        float theta = float(i) * kGoldenAngle + baseAngle;
-        float2 u = float2(cos(theta), sin(theta)) * rNorm;
-
-        // Evaluate original optical PSF aperture shape, smooth apodization & specular outer-ring bias.
-        float psf = 0.0f;
-        float dShape = 1.0f;
-        if (params.profile == 0u) { // Neutral Round (symmetrical flat-field clean discs)
-            dShape = length(u);
-            psf = dShape <= 1.0f ? (1.0f - smoothstep(0.84f, 1.0f, dShape)) : 0.0f;
-        } else if (params.profile == 1u) { // Creamy Classic (smooth Gaussian apodized transition)
-            dShape = length(u);
-            psf = dShape <= 1.0f ? exp(-1.95f * dShape * dShape) * (1.0f - smoothstep(0.82f, 1.0f, dShape)) : 0.0f;
-        } else if (params.profile == 2u) { // Swirly Vintage (strong tangential cat-eye + barrel swirl)
-            float2 ru = float2(u.x * ca - u.y * sa, u.x * sa + u.y * ca);
-            float squeeze = 1.0f + radialDist * 1.35f;
-            dShape = length(float2(ru.x * squeeze, ru.y));
-            if (dShape <= 1.0f) {
-                float edgeRim = 1.0f + 0.35f * smoothstep(0.58f, 0.88f, dShape) * (1.0f - smoothstep(0.88f, 1.0f, dShape));
-                psf = (1.0f - smoothstep(0.80f, 1.0f, dShape)) * edgeRim;
-            }
-        } else if (params.profile == 3u) { // Hex Spatial (6-blade structured iris with crisp rim)
-            dShape = polygonRadius(u, 6.0f, 0.06f);
-            if (dShape <= 1.0f) {
-                float edgeRim = 1.0f + 0.28f * smoothstep(0.62f, 0.88f, dShape) * (1.0f - smoothstep(0.88f, 1.0f, dShape));
-                psf = (1.0f - smoothstep(0.82f, 1.0f, dShape)) * edgeRim;
-            }
-        } else { // Cine Triangle (3-blade rounded cinema iris with pronounced bubble edge)
-            dShape = polygonRadius(u, 3.0f, 0.22f);
-            if (dShape <= 1.0f) {
-                float edgeRim = 1.0f + 0.42f * smoothstep(0.60f, 0.86f, dShape) * (1.0f - smoothstep(0.86f, 1.0f, dShape));
-                psf = (1.0f - smoothstep(0.78f, 1.0f, dShape)) * edgeRim;
-            }
-        }
-
-        if (psf <= 0.001f) {
-            continue;
-        }
-
-        int sx = clamp(int(rint(float(gid.x) + u.x * coc)), 0, int(w) - 1);
-        int sy = clamp(int(rint(float(gid.y) + u.y * coc)), 0, int(h) - 1);
-        uint2 sc = uint2(uint(sx), uint(sy));
+        uint2 sc = uint2(uint(clamp(int(rint(float(gid.x) + u.x * coc)), 0, w - 1)),
+                         uint(clamp(int(rint(float(gid.y) + u.y * coc)), 0, h - 1)));
         float sDepth = depthTex.read(sc).r;
-        float sCoC = computeCoC(sDepth, params);
-
-        // CoC-based depth guard preventing sharp foreground subject color from bleeding onto blurry background.
-        float depthGate = 1.0f;
+        float gate = 1.0f;
         if (centerDepth > params.focusDepth && sDepth + 0.12f < centerDepth) {
-            depthGate = clamp(sCoC / max(1.0f, coc), 0.0f, 1.0f);
+            gate = clamp(computeCoC(sDepth, params) / max(1.0f, coc), 0.0f, 1.0f);
         }
-
-        float3 sCol = inputRGB.read(sc).rgb;
-        float sLuma = rgbLuma(sCol);
-        float highlightBoost = 1.0f + pow(clamp(sLuma, 0.0f, 1.0f), 2.5f) * 3.4f;
-
-        // Subtle longitudinal chromatic bokeh edge fringe on bright highlights (vintage & cinema glass).
-        if ((params.profile == 2u || params.profile == 4u) && sLuma > 0.65f && dShape > 0.72f) {
-            float fringe = (params.profile == 4u ? 0.06f : 0.04f) * smoothstep(0.72f, 0.96f, dShape);
-            sCol.g *= (1.0f + fringe);
-            sCol.r *= (1.0f - fringe * 0.4f);
+        float3 col = inputRGB.read(sc).rgb;
+        float luma = rgbLuma(col);
+        float boost = 1.0f + pow(clamp(luma, 0.0f, 1.0f), 2.5f) * params.highlightBoost;
+        if (params.fringe > 0.0f && luma > 0.65f && r > 0.72f) {
+            float k = 0.12f * params.fringe * smoothstep(0.72f, 0.96f, r);
+            col.g *= 1.0f + k;
+            col.r *= 1.0f - k * 0.4f;
         }
-
-        float wt = psf * depthGate * highlightBoost;
-        sumCol += sCol * wt;
-        sumWeight += wt;
+        sum += col * psf * gate * boost;
+        total += psf * gate * boost;
     }
-
-    float3 result = (sumWeight > 1e-5f ? (sumCol / sumWeight) : orig.rgb) * barrelVig;
-    outputRGB.write(float4(clamp(result, 0.0f, 1.0f), orig.a), gid);
+    outputRGB.write(float4(clamp(sum / total + streak, 0.0f, 1.0f), orig.a), gid);
 }

@@ -8,16 +8,22 @@ public enum OpticalBokehProfile: String, Codable, CaseIterable, Identifiable, Se
     case swirlyVintage
     case hexSpatial
     case cineTriangle
+    case cineOval
+    case anamorphicFlare
+    case mirrorRing
 
     public var id: String { rawValue }
 
     public var displayName: String {
         switch self {
-        case .neutralRound: return "Neutral Round"
-        case .creamyClassic: return "Creamy Classic"
-        case .swirlyVintage: return "Swirly Vintage"
-        case .hexSpatial: return "Hex Spatial"
-        case .cineTriangle: return "Cine Triangle"
+        case .neutralRound: return "Classic"
+        case .creamyClassic: return "Creamy"
+        case .swirlyVintage: return "Swirl"
+        case .hexSpatial: return "Wide"
+        case .cineTriangle: return "Triangle"
+        case .cineOval: return "Oval"
+        case .anamorphicFlare: return "Flare"
+        case .mirrorRing: return "Mirror"
         }
     }
 
@@ -28,12 +34,15 @@ public enum OpticalBokehProfile: String, Codable, CaseIterable, Identifiable, Se
         case .swirlyVintage: return "Peripheral cat-eye swirl"
         case .hexSpatial: return "6-blade structured geometry"
         case .cineTriangle: return "3-blade arc-triangle highlights"
+        case .cineOval: return "Anamorphic oval highlights"
+        case .anamorphicFlare: return "Oval discs + horizontal flare"
+        case .mirrorRing: return "Hollow donut mirror ring"
         }
     }
 
     public var bladeCount: Int {
         switch self {
-        case .neutralRound, .creamyClassic, .swirlyVintage: return 0
+        case .neutralRound, .creamyClassic, .swirlyVintage, .cineOval, .anamorphicFlare, .mirrorRing: return 0
         case .hexSpatial: return 6
         case .cineTriangle: return 3
         }
@@ -106,6 +115,14 @@ public struct EditRecipe: Codable, Equatable, Sendable {
     public var depthStrength: Double           // 0.0 ... 2.0
     public var subjectEdgeRefinement: Double   // 0.0 ... 1.0
     public var bokehProfile: OpticalBokehProfile
+    public var virtualFocalLengthMM: Double    // 24 ... 85
+    public var focusRange: Double              // 0 ... 1
+    public var highlightBoost: Double          // 0 ... 8
+    public var bokehRim: Double                // 0 ... 1
+    public var bokehSwirl: Double              // 0 ... 1
+    public var catEye: Double                  // 0 ... 1
+    public var colorFringe: Double             // 0 ... 1
+    public var flareStrength: Double           // 0 ... 1
 
     public init(
         schemaVersion: Int = EditRecipe.currentSchemaVersion,
@@ -135,7 +152,15 @@ public struct EditRecipe: Codable, Equatable, Sendable {
         blurFalloff: Double = 1.0,
         depthStrength: Double = 1.0,
         subjectEdgeRefinement: Double = 0.75,
-        bokehProfile: OpticalBokehProfile = .neutralRound
+        bokehProfile: OpticalBokehProfile = .neutralRound,
+        virtualFocalLengthMM: Double = 35,
+        focusRange: Double = 0,
+        highlightBoost: Double = 3.4,
+        bokehRim: Double = 0.3,
+        bokehSwirl: Double = 0,
+        catEye: Double = 0,
+        colorFringe: Double = 0,
+        flareStrength: Double = 0
     ) {
         self.schemaVersion = schemaVersion
         self.updatedAt = updatedAt
@@ -165,6 +190,14 @@ public struct EditRecipe: Codable, Equatable, Sendable {
         self.depthStrength = depthStrength
         self.subjectEdgeRefinement = subjectEdgeRefinement
         self.bokehProfile = bokehProfile
+        self.virtualFocalLengthMM = virtualFocalLengthMM
+        self.focusRange = focusRange
+        self.highlightBoost = highlightBoost
+        self.bokehRim = bokehRim
+        self.bokehSwirl = bokehSwirl
+        self.catEye = catEye
+        self.colorFringe = colorFringe
+        self.flareStrength = flareStrength
     }
 
     public init(from decoder: Decoder) throws {
@@ -198,6 +231,14 @@ public struct EditRecipe: Codable, Equatable, Sendable {
         bokehProfile = (try? c.decodeIfPresent(OpticalBokehProfile.self, forKey: .bokehProfile)) ?? d.bokehProfile
         toneEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .toneEnabled)) ?? (abs(exposureEV) > 0.001 || hdrBalance > 0.001 || highlightRecovery > 0.001 || shadowLift > 0.001 || abs(contrast) > 0.001 || abs(vibrance) > 0.001)
         skinTextureEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .skinTextureEnabled)) ?? (skinSmoothing > 0.001 || abs(textureAdjust) > 0.001 || filmGrainIntensity > 0.001)
+        virtualFocalLengthMM = (try? c.decodeIfPresent(Double.self, forKey: .virtualFocalLengthMM)) ?? 35
+        focusRange = (try? c.decodeIfPresent(Double.self, forKey: .focusRange)) ?? 0
+        highlightBoost = (try? c.decodeIfPresent(Double.self, forKey: .highlightBoost)) ?? 3.4
+        bokehRim = (try? c.decodeIfPresent(Double.self, forKey: .bokehRim)) ?? 0.3
+        bokehSwirl = (try? c.decodeIfPresent(Double.self, forKey: .bokehSwirl)) ?? (bokehProfile == .swirlyVintage ? 0.8 : 0)
+        catEye = (try? c.decodeIfPresent(Double.self, forKey: .catEye)) ?? 0
+        colorFringe = (try? c.decodeIfPresent(Double.self, forKey: .colorFringe)) ?? 0
+        flareStrength = (try? c.decodeIfPresent(Double.self, forKey: .flareStrength)) ?? 0
     }
 
     /// True neutral baseline matching the untouched original image.
@@ -271,7 +312,33 @@ public struct EditRecipe: Codable, Equatable, Sendable {
         blurFalloff = min(max(blurFalloff, 0.2), 2.0)
         depthStrength = min(max(depthStrength, 0.0), 2.0)
         subjectEdgeRefinement = min(max(subjectEdgeRefinement, 0.0), 1.0)
+        virtualFocalLengthMM = min(max(virtualFocalLengthMM, 24.0), 85.0)
+        focusRange = min(max(focusRange, 0.0), 1.0)
+        highlightBoost = min(max(highlightBoost, 0.0), 8.0)
+        bokehRim = min(max(bokehRim, 0.0), 1.0)
+        bokehSwirl = min(max(bokehSwirl, 0.0), 1.0)
+        catEye = min(max(catEye, 0.0), 1.0)
+        colorFringe = min(max(colorFringe, 0.0), 1.0)
+        flareStrength = min(max(flareStrength, 0.0), 1.0)
         updatedAt = Date()
+    }
+}
+
+public extension EditRecipe {
+    mutating func applyBokehStyle(_ style: OpticalBokehProfile) {
+        bokehProfile = style
+        bokehRim = 0.3; bokehSwirl = 0; catEye = 0; colorFringe = 0
+        flareStrength = 0; highlightBoost = 3.4
+        switch style {
+        case .neutralRound: bokehRim = 0.15
+        case .creamyClassic: bokehRim = 0; highlightBoost = 2
+        case .swirlyVintage: bokehSwirl = 0.8; catEye = 0.3
+        case .hexSpatial: bokehRim = 0.25
+        case .cineTriangle: bokehRim = 0.45; colorFringe = 0.5
+        case .cineOval: catEye = 0.2
+        case .anamorphicFlare: flareStrength = 0.6; highlightBoost = 4.5
+        case .mirrorRing: bokehRim = 0.85; highlightBoost = 4.2
+        }
     }
 }
 

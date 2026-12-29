@@ -22,6 +22,13 @@ public final class PortraitBokehEngine: Sendable {
         var profile: UInt32
         var maxRadiusPX: Float
         var scaleFactor: Float
+        var focusRange: Float
+        var highlightBoost: Float
+        var rim: Float
+        var swirl: Float
+        var catEye: Float
+        var fringe: Float
+        var flare: Float
     }
 
     public init() {}
@@ -93,13 +100,16 @@ public final class PortraitBokehEngine: Sendable {
             case .swirlyVintage: profileIdx = 2
             case .hexSpatial: profileIdx = 3
             case .cineTriangle: profileIdx = 4
+            case .cineOval: profileIdx = 5
+            case .anamorphicFlare: profileIdx = 6
+            case .mirrorRing: profileIdx = 7
             }
             // Scale both `maxRadiusPX` and optical CoC factor proportionally to image width
             // (normalized against 1200 px preview) so high-res exports match preview blur identically!
             let resScale = max(0.35, Float(input.width) / 1200.0)
             var bParams = BokehParams(
                 focusDepth: focusDepth,
-                focalLengthMM: Float(focalLengthMM),
+                focalLengthMM: Float(recipe.virtualFocalLengthMM),
                 simulatedApertureFStop: Float(recipe.simulatedApertureFStop),
                 bokehIntensity: Float(recipe.bokehIntensity),
                 foregroundBlur: Float(recipe.foregroundBlur),
@@ -108,7 +118,14 @@ public final class PortraitBokehEngine: Sendable {
                 subjectEdgeRefinement: Float(recipe.subjectEdgeRefinement),
                 profile: profileIdx,
                 maxRadiusPX: min(140.0, 36.0 * resScale),
-                scaleFactor: resScale
+                scaleFactor: resScale,
+                focusRange: Float(recipe.focusRange),
+                highlightBoost: Float(recipe.highlightBoost),
+                rim: Float(recipe.bokehRim),
+                swirl: Float(recipe.bokehSwirl),
+                catEye: Float(recipe.catEye),
+                fringe: Float(recipe.colorFringe),
+                flare: Float(recipe.flareStrength)
             )
             bEnc.setComputePipelineState(bokehPipe)
             bEnc.setTexture(input, index: 0)
