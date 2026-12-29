@@ -401,12 +401,23 @@ public struct HardwareCapabilityMatrix: Codable, Equatable, Sendable {
             }
             return (true, nil)
 
-        case .bayerRAW, .processZero:
+        case .bayerRAW:
             guard let cap = physical else {
                 return (false, "\(lens.displayLabel) physical camera unavailable.")
             }
             if !cap.supportsBayerRAW {
-                return (false, "Bayer RAW is not exposed by Apple on \(lens.displayLabel).")
+                return (false, "Bayer RAW is not exposed by Apple on \(lens.displayLabel). Use Zero mode for lowest-processing HEIC.")
+            }
+            return (true, nil)
+
+        case .processZero:
+            // Available on ALL 4 lenses: true Bayer RAW DNG where exposed,
+            // else lowest-processing HEIC (.speed, fusion/HDR/distortion/depth disabled)!
+            guard let cap = physical else {
+                return (false, "\(lens.displayLabel) camera unavailable.")
+            }
+            if !cap.supportsBayerRAW {
+                return (true, "No Bayer RAW on \(lens.displayLabel); captures lowest-processing HEIC (.speed, fusion off).")
             }
             return (true, nil)
 

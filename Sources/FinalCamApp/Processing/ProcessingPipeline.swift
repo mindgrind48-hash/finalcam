@@ -49,13 +49,15 @@ public final class ProcessingPipeline: Sendable {
             )
         }
 
-        // Stage 1: HDR & Tone Balance
-        let needsTone = abs(recipe.exposureEV) > 0.001
-            || recipe.hdrBalance > 0.001
-            || recipe.highlightRecovery > 0.001
-            || recipe.shadowLift > 0.001
-            || abs(recipe.contrast) > 0.001
-            || abs(recipe.vibrance) > 0.001
+        // Stage 1: HDR & Tone Balance (explicitly gated by master `toneEnabled` toggle!)
+        let needsTone = recipe.toneEnabled && (
+            abs(recipe.exposureEV) > 0.001
+                || recipe.hdrBalance > 0.001
+                || recipe.highlightRecovery > 0.001
+                || recipe.shadowLift > 0.001
+                || abs(recipe.contrast) > 0.001
+                || abs(recipe.vibrance) > 0.001
+        )
 
         if needsTone,
            let toned = toneEngine.applyToneMap(
@@ -71,11 +73,13 @@ public final class ProcessingPipeline: Sendable {
             currentTex = toned
         }
 
-        // Stage 2: Skin Smoothing, Texture, Detail Preservation & Film Grain
+        // Stage 2: Skin Smoothing, Texture, Detail Preservation & Film Grain (gated by `skinTextureEnabled`!)
         var usedEstimatedSeg = false
-        let needsSkinOrTexture = recipe.skinSmoothing > 0.001
-            || abs(recipe.textureAdjust) > 0.001
-            || recipe.filmGrainIntensity > 0.001
+        let needsSkinOrTexture = recipe.skinTextureEnabled && (
+            recipe.skinSmoothing > 0.001
+                || abs(recipe.textureAdjust) > 0.001
+                || recipe.filmGrainIntensity > 0.001
+        )
 
         var cachedSeg: SubjectSegmentationEngine.SegmentationResult?
         let maskW = min(512, max(64, baseCGImage.width / 3))

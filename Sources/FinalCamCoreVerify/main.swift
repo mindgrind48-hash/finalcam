@@ -293,6 +293,27 @@ runTest("v4 Unit-preserving shoulder, Night AE anchor, non-RAW burstSameEV, manu
     check(CaptureMode.pro.requiresPhysicalDeviceTopology && !CaptureMode.pro.prefersVirtualDepthTopology, "Pro mode topology mismatch")
     let nightHiISO = MotionMeterMath.planNightBurst(scene: SceneAnalyzer.analyzeLuma(luma: [Float](repeating: 0.03, count: w * h), width: w, height: h), motion: .steady, behavior: .auto, minExposureSeconds: 0.0001, maxExposureSeconds: 1.0, minISO: 32, maxISO: 20000, maxSingleBracketCount: 4, thermal: .nominal)
     check(nightHiISO.targetISO >= 3200, "Night Sight should leverage hardware ISO headroom, got \(nightHiISO.targetISO)")
+
+    // 7. Master Tone & Skin/Texture toggles default OFF (zero effects on newly captured gallery photos!).
+    var blank = EditRecipe.original(seed: 9)
+    check(!blank.toneEnabled && !blank.skinTextureEnabled && !blank.bokehEnabled && !blank.hasVisualEdits, "original recipe must have all 3 effect toggles OFF")
+    blank.skinSmoothing = 0.8
+    check(!blank.hasVisualEdits, "disabled skinTextureEnabled must keep hasVisualEdits == false")
+    blank.skinTextureEnabled = true
+    check(blank.hasVisualEdits, "enabled skinTextureEnabled with smoothing must flip hasVisualEdits == true")
+
+    // 8. Process Zero stays available on front camera (falls back cleanly to min-processing HEIC when Bayer RAW absent).
+    let frontCap = LensCapability(
+        lens: .front, deviceName: "TrueDepth", deviceUniqueID: "f", isVirtualDevice: false,
+        maxPhotoDimension: PhotoDimension(width: 4032, height: 3024), supportedDimensions: [PhotoDimension(width: 4032, height: 3024)],
+        supportsBayerRAW: false, bayerPixelFormats: [], supportsAppleProRAW: false, proRAWPixelFormats: [],
+        supportsDepth: true, supportsPortraitEffectsMatte: true, supportedSemanticMattes: [],
+        maxBracketedPhotoCount: 4, supportsManualExposure: true, minISO: 32, maxISO: 6400,
+        minExposureSeconds: 0.0001, maxExposureSeconds: 1.0
+    )
+    let mat = HardwareCapabilityMatrix(deviceModelIdentifier: "iPhone18,2", osVersion: "27.0", physicalCapabilities: [.front: frontCap], virtualBackDepthCapability: nil, hasLiDARSupport: false)
+    check(mat.modeAvailability(mode: .processZero, lens: .front).available, "Zero mode must be available on front camera as min-processing HEIC")
+    check(!mat.modeAvailability(mode: .bayerRAW, lens: .front).available, "RAW mode must remain honestly unavailable on front camera")
 }
 
 print("SUMMARY: \(passed) passed, \(failed) failed")

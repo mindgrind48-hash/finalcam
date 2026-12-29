@@ -143,8 +143,8 @@ struct PhotoEditorView: View {
 
                         VStack {
                             HStack {
-                                if comparingOriginal {
-                                    Text("ORIGINAL")
+                                if comparingOriginal || !editor.draftRecipe.hasVisualEdits {
+                                    Text(editor.record.hasProcessedBase && !comparingOriginal ? "MERGED ORIGINAL" : "ORIGINAL")
                                         .font(.caption2.weight(.bold))
                                         .foregroundColor(.black)
                                         .padding(.horizontal, 10)
@@ -322,36 +322,55 @@ struct PhotoEditorView: View {
 
     private var toneControls: some View {
         VStack(spacing: 10) {
-            sliderRow("Exposure", value: $editor.draftRecipe.exposureEV, range: -2.0...2.0, format: "%+.2f EV")
-            sliderRow("HDR Balance", value: $editor.draftRecipe.hdrBalance, range: 0.0...1.0)
-            sliderRow("Highlight Recovery", value: $editor.draftRecipe.highlightRecovery, range: 0.0...1.0)
-            sliderRow("Shadow Lift", value: $editor.draftRecipe.shadowLift, range: 0.0...1.0)
-            sliderRow("Contrast", value: $editor.draftRecipe.contrast, range: -1.0...1.0)
-            sliderRow("Vibrance", value: $editor.draftRecipe.vibrance, range: -1.0...1.0)
+            Toggle(isOn: $editor.draftRecipe.toneEnabled) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Enable Tone Adjustments").font(.subheadline.weight(.semibold))
+                    Text(editor.draftRecipe.toneEnabled ? "Active — adjusts exposure, shadows, highlights & contrast." : "OFF — showing untouched original / merged tones.")
+                        .font(.caption2).foregroundColor(editor.draftRecipe.toneEnabled ? .yellow : .gray)
+                }
+            }
+            .onChange(of: editor.draftRecipe.toneEnabled) { _, _ in renderPreview() }
+
+            if editor.draftRecipe.toneEnabled {
+                sliderRow("Exposure", value: $editor.draftRecipe.exposureEV, range: -2.0...2.0, format: "%+.2f EV")
+                sliderRow("HDR Balance", value: $editor.draftRecipe.hdrBalance, range: 0.0...1.0)
+                sliderRow("Highlight Recovery", value: $editor.draftRecipe.highlightRecovery, range: 0.0...1.0)
+                sliderRow("Shadow Lift", value: $editor.draftRecipe.shadowLift, range: 0.0...1.0)
+                sliderRow("Contrast", value: $editor.draftRecipe.contrast, range: -1.0...1.0)
+                sliderRow("Vibrance", value: $editor.draftRecipe.vibrance, range: -1.0...1.0)
+            }
         }
     }
 
     private var skinControls: some View {
         VStack(spacing: 10) {
-            HStack {
-                Text("Independent 3-band frequency separation (eyes, brows, lashes & hair protected).")
-                    .font(.caption2)
-                    .foregroundColor(.gray)
-                Spacer()
-                Button("Natural") {
-                    let seed = editor.draftRecipe.filmGrainSeed
-                    editor.draftRecipe = .naturalPortrait(seed: seed, enableBokeh: editor.draftRecipe.bokehEnabled)
-                    renderPreview()
+            Toggle(isOn: $editor.draftRecipe.skinTextureEnabled) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Enable Skin & Texture").font(.subheadline.weight(.semibold))
+                    Text(editor.draftRecipe.skinTextureEnabled ? "3-band frequency separation (eyes, brows, lashes & hair protected)." : "OFF — showing untouched original / merged skin & texture.")
+                        .font(.caption2).foregroundColor(editor.draftRecipe.skinTextureEnabled ? .yellow : .gray)
                 }
-                .font(.caption2.weight(.bold))
-                .foregroundColor(.yellow)
             }
-            sliderRow("Skin Smoothing", value: $editor.draftRecipe.skinSmoothing, range: 0.0...1.0)
-            sliderRow("Texture (-Soft / +Crisp)", value: $editor.draftRecipe.textureAdjust, range: -1.0...1.0)
-            sliderRow("Fine Detail Preserve", value: $editor.draftRecipe.fineDetailPreservation, range: 0.0...1.0)
-            sliderRow("Skin Detail Recovery", value: $editor.draftRecipe.skinDetailRecovery, range: 0.0...1.0)
-            sliderRow("Natural Skin Tone", value: $editor.draftRecipe.naturalSkinTone, range: 0.0...1.0)
-            sliderRow("Film Grain", value: $editor.draftRecipe.filmGrainIntensity, range: 0.0...1.0)
+            .onChange(of: editor.draftRecipe.skinTextureEnabled) { _, _ in renderPreview() }
+
+            if editor.draftRecipe.skinTextureEnabled {
+                HStack {
+                    Spacer()
+                    Button("Apply Natural Portrait Preset") {
+                        let seed = editor.draftRecipe.filmGrainSeed
+                        editor.draftRecipe = .naturalPortrait(seed: seed, enableBokeh: editor.draftRecipe.bokehEnabled)
+                        renderPreview()
+                    }
+                    .font(.caption2.weight(.bold))
+                    .foregroundColor(.yellow)
+                }
+                sliderRow("Skin Smoothing", value: $editor.draftRecipe.skinSmoothing, range: 0.0...1.0)
+                sliderRow("Texture (-Soft / +Crisp)", value: $editor.draftRecipe.textureAdjust, range: -1.0...1.0)
+                sliderRow("Fine Detail Preserve", value: $editor.draftRecipe.fineDetailPreservation, range: 0.0...1.0)
+                sliderRow("Skin Detail Recovery", value: $editor.draftRecipe.skinDetailRecovery, range: 0.0...1.0)
+                sliderRow("Natural Skin Tone", value: $editor.draftRecipe.naturalSkinTone, range: 0.0...1.0)
+                sliderRow("Film Grain", value: $editor.draftRecipe.filmGrainIntensity, range: 0.0...1.0)
+            }
         }
     }
 

@@ -37,15 +37,26 @@ public enum RawCaptureEngine {
         switch mode {
         case .proRAW:
             if let proFmt = preferredProRAWFormat(in: output) {
-                settings = AVCapturePhotoSettings(rawPixelFormatType: proFmt, processedFormat: hevcFormat)
+                // Pure DNG (`processedFormat: nil`) avoids codec/dimension conflicts across 0.5× / 1× / 4× lenses.
+                settings = AVCapturePhotoSettings(rawPixelFormatType: proFmt)
                 rawKind = .appleProRAW
             } else {
                 settings = AVCapturePhotoSettings(format: hevcFormat ?? [AVVideoCodecKey: AVVideoCodecType.jpeg])
             }
 
-        case .bayerRAW, .processZero:
+        case .bayerRAW:
             if let bayerFmt = preferredBayerFormat(in: output) {
-                settings = AVCapturePhotoSettings(rawPixelFormatType: bayerFmt, processedFormat: hevcFormat)
+                settings = AVCapturePhotoSettings(rawPixelFormatType: bayerFmt)
+                rawKind = .bayer
+            } else {
+                settings = AVCapturePhotoSettings(format: hevcFormat ?? [AVVideoCodecKey: AVVideoCodecType.jpeg])
+            }
+
+        case .processZero:
+            // On lenses with Bayer RAW (rear 0.5×/1×/4×): pure un-fused sensor DNG (`processedFormat: nil`).
+            // On lenses without Bayer RAW (Front TrueDepth): lowest-processing HEIC Apple permits!
+            if let bayerFmt = preferredBayerFormat(in: output) {
+                settings = AVCapturePhotoSettings(rawPixelFormatType: bayerFmt)
                 rawKind = .bayer
             } else {
                 settings = AVCapturePhotoSettings(format: hevcFormat ?? [AVVideoCodecKey: AVVideoCodecType.jpeg])
@@ -63,12 +74,14 @@ public enum RawCaptureEngine {
             settings.flashMode = flashMode
         }
 
-        // Apple requires `.speed` prioritization for Bayer RAW formats (`isBayerRAWPixelFormat`);
-        // AND for manual Shutter/ISO (`setExposureModeCustom`) so multi-frame stabilization doesn't override them!
+        // Apple requires `.speed` prioritization for Bayer RAW formats (`isBayerRAWPixelFormat`),
+        // minimal-processing Zero mode on ALL lenses (including Front TrueDepth!),
+        // AND manual Shutter/ISO (`setExposureModeCustom`) so multi-frame fusion doesn't override them!
         if rawKind == .bayer || mode == .processZero || isManualExposure {
             settings.photoQualityPrioritization = .speed
             settings.isAutoVirtualDeviceFusionEnabled = false
             settings.isAutoContentAwareDistortionCorrectionEnabled = false
+            settings.isAutoRedEyeReductionEnabled = false
         } else {
             settings.photoQualityPrioritization = output.maxPhotoQualityPrioritization
         }

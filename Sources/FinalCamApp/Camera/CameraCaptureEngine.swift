@@ -333,11 +333,8 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                 self.photoOutput.isFastCapturePrioritizationEnabled = (!wantProRAW && effectiveMode == .photo)
             }
 
-            if wantProRAW && self.photoOutput.isAppleProRAWSupported {
-                self.photoOutput.isAppleProRAWEnabled = true
-            }
-
-            let supportedCM = bestFmt.supportedMaxPhotoDimensions
+        // Set maxPhotoDimensions FIRST, then enable ProRAW (Apple updates availableRawPhotoPixelFormatTypes accordingly).
+        let supportedCM = bestFmt.supportedMaxPhotoDimensions
             let supportedPD = supportedCM.map { PhotoDimension(width: Int($0.width), height: Int($0.height)) }
             let mpOptions: [ResolutionPreset] = {
                 if wantProRAW {
@@ -354,7 +351,6 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                 return list
             }()
 
-            // Bayer RAW / Process Zero cap to 12MP; ProRAW snaps 24MP -> 48MP (or 12MP) since 24MP is HEIF-only.
             let requireBayerCap = lockZoom1x || ((effectiveMode == .hdrPlus || effectiveMode == .nightSight) && (resolution == .auto || resolution == .mp12))
             let effectiveResPreset: ResolutionPreset = (wantProRAW && resolution == .mp24)
                 ? (supportedPD.contains(where: { $0.megapixels >= 40.0 }) ? .mp48 : .mp12)
@@ -371,6 +367,10 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
             if let cm = chosenCM {
                 self.photoOutput.maxPhotoDimensions = cm
                 self.activeMaxDimensions = cm
+            }
+
+            if wantProRAW && self.photoOutput.isAppleProRAWSupported {
+                self.photoOutput.isAppleProRAWEnabled = true
             }
 
             if wantDepth && self.photoOutput.isDepthDataDeliverySupported {
@@ -447,7 +447,9 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                         "isoRange": "\(Int(fmtMinISO))-\(Int(fmtMaxISO))",
                         "shutterMaxS": String(format: "%.3f", fmtMaxDur),
                         "customExposure": "\(customOK)",
-                        "proRAWEnabled": "\(wantProRAW)",
+                        "proRAWEnabled": "\(self.photoOutput.isAppleProRAWEnabled)",
+                        "proRAWSupported": "\(self.photoOutput.isAppleProRAWSupported)",
+                        "rawFmtCount": "\(self.photoOutput.availableRawPhotoPixelFormatTypes.count)",
                         "zoomLocked1x": "\(lockZoom1x)",
                         "depthEnabled": "\(self.photoOutput.isDepthDataDeliveryEnabled)",
                         "maxBracket": "\(self.photoOutput.maxBracketedCapturePhotoCount)"
@@ -721,14 +723,14 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                 return
             }
 
-            // Force zoom 1.0 right before Bayer RAW / Process Zero capture to guarantee zero crash.
-            if effectiveMode == .bayerRAW || effectiveMode == .processZero {
-                do {
-                    try device.lockForConfiguration()
-                    device.videoZoomFactor = max(device.minAvailableVideoZoomFactor, 1.0)
-                    device.unlockForConfiguration()
-                } catch {}
-            }
+                // Force zoom 1.0 only on physical lenses when Bayer RAW / Process Zero captures raw sensor data.
+                if (effectiveMode == .bayerRAW || effectiveMode == .processZero) && !device.isVirtualDevice {
+                    do {
+                        try device.lockForConfiguration()
+                        device.videoZoomFactor = max(device.minAvailableVideoZoomFactor, 1.0)
+                        device.unlockForConfiguration()
+                    } catch {}
+                }
 
             if let pConn = self.photoOutput.connection(with: .video) {
                 let angle = self.rotationCoordinator?.videoRotationAngleForHorizonLevelCapture ?? 90
@@ -1130,13 +1132,15 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                 return PhotoDimension(width: 0, height: 0)
             }()
 
-            // NO auto-applied preset! Gallery opens untouched ORIGINAL unless user explicitly enables it.
+            // NO auto-applied preset! Gallery opens untouched ORIGINAL / MERGED ORIGINAL unless user explicitly enables it.
             let seed = MetadataPreservationManager.hashSeed(from: assetID)
             var initialRecipe = EditRecipe.original(seed: seed)
             if st.applyPresetToGallery {
-                if !st.initialSkin.isAuto { initialRecipe.skinSmoothing = st.initialSkin.manualValue }
-                if !st.initialTexture.isAuto { initialRecipe.textureAdjust = st.initialTexture.manualValue }
-                if !st.initialGrain.isAuto { initialRecipe.filmGrainIntensity = st.initialGrain.manualValue }
+                var enabledSkin = false
+                if !st.initialSkin.isAuto { initialRecipe.skinSmoothing = st.initialSkin.manualValue; enabledSkin = enabledSkin || st.initialSkin.manualValue > 0.001 }
+                if !st.initialTexture.isAuto { initialRecipe.textureAdjust = st.initialTexture.manualValue; enabledSkin = enabledSkin || abs(st.initialTexture.manualValue) > 0.001 }
+                if !st.initialGrain.isAuto { initialRecipe.filmGrainIntensity = st.initialGrain.manualValue; enabledSkin = enabledSkin || st.initialGrain.manualValue > 0.001 }
+                initialRecipe.skinTextureEnabled = enabledSkin
                 if st.effectiveMode == .portrait {
                     initialRecipe.bokehEnabled = true
                     initialRecipe.bokehProfile = st.initialBokehProfile
@@ -1210,7 +1214,19 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                         }
                         return
                     } else {
-                        self.lastCaptureBanner = "Saved \(meta.mode.displayName)\(depthText)"
+                        let fmtLabel: String = {
+                            if st.effectiveMode == .processZero {
+                                return st.rawKind == .bayer ? "Zero (Bayer DNG)" : "Zero (Min-Proc HEIC)"
+                            }
+                            if st.effectiveMode == .proRAW {
+                                return st.rawKind == .appleProRAW ? "ProRAW DNG" : "ProRAW unavailable → HEIC"
+                            }
+                            if st.effectiveMode == .bayerRAW {
+                                return st.rawKind == .bayer ? "Bayer RAW DNG" : "Bayer unavailable → HEIC"
+                            }
+                            return meta.mode.displayName
+                        }()
+                        self.lastCaptureBanner = "Saved \(fmtLabel)\(depthText)"
                     }
 
                     // For single-frame or deferred-merge captures, handle Styles 3 / Photos export now.

@@ -70,12 +70,13 @@ public struct NormalizedPoint: Codable, Equatable, Sendable {
 /// Complete non-destructive editing recipe for a single photograph.
 /// Applied dynamically on top of the immutable original asset.
 public struct EditRecipe: Codable, Equatable, Sendable {
-    public static let currentSchemaVersion = 1
+    public static let currentSchemaVersion = 2
 
     public var schemaVersion: Int
     public var updatedAt: Date
 
     // HDR & Tone Balance
+    public var toneEnabled: Bool
     public var exposureEV: Double              // -2.0 ... +2.0
     public var hdrBalance: Double              // 0.0 ... 1.0 (0 = neutral, 1 = full balanced dynamic range)
     public var highlightRecovery: Double       // 0.0 ... 1.0
@@ -86,6 +87,7 @@ public struct EditRecipe: Codable, Equatable, Sendable {
     public var vibrance: Double                // -1.0 ... +1.0
 
     // Skin Smoothing & Texture (Photographic Styles 3-inspired independent engine)
+    public var skinTextureEnabled: Bool
     public var skinSmoothing: Double           // 0.0 ... 1.0 (attenuates mid-band blemishes, preserves pores)
     public var textureAdjust: Double           // -1.0 ... +1.0 (negative = soft/glow, positive = crisp)
     public var fineDetailPreservation: Double  // 0.0 ... 1.0 (protects pores, eyes, eyebrows, lashes)
@@ -108,6 +110,7 @@ public struct EditRecipe: Codable, Equatable, Sendable {
     public init(
         schemaVersion: Int = EditRecipe.currentSchemaVersion,
         updatedAt: Date = Date(),
+        toneEnabled: Bool = false,
         exposureEV: Double = 0.0,
         hdrBalance: Double = 0.0,
         highlightRecovery: Double = 0.0,
@@ -116,6 +119,7 @@ public struct EditRecipe: Codable, Equatable, Sendable {
         whiteBalanceShiftK: Double = 0.0,
         tintShift: Double = 0.0,
         vibrance: Double = 0.0,
+        skinTextureEnabled: Bool = false,
         skinSmoothing: Double = 0.0,
         textureAdjust: Double = 0.0,
         fineDetailPreservation: Double = 0.85,
@@ -135,6 +139,7 @@ public struct EditRecipe: Codable, Equatable, Sendable {
     ) {
         self.schemaVersion = schemaVersion
         self.updatedAt = updatedAt
+        self.toneEnabled = toneEnabled
         self.exposureEV = exposureEV
         self.hdrBalance = hdrBalance
         self.highlightRecovery = highlightRecovery
@@ -143,6 +148,7 @@ public struct EditRecipe: Codable, Equatable, Sendable {
         self.whiteBalanceShiftK = whiteBalanceShiftK
         self.tintShift = tintShift
         self.vibrance = vibrance
+        self.skinTextureEnabled = skinTextureEnabled
         self.skinSmoothing = skinSmoothing
         self.textureAdjust = textureAdjust
         self.fineDetailPreservation = fineDetailPreservation
@@ -161,16 +167,51 @@ public struct EditRecipe: Codable, Equatable, Sendable {
         self.bokehProfile = bokehProfile
     }
 
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = EditRecipe.original()
+        schemaVersion = (try? c.decodeIfPresent(Int.self, forKey: .schemaVersion)) ?? 1
+        updatedAt = (try? c.decodeIfPresent(Date.self, forKey: .updatedAt)) ?? d.updatedAt
+        exposureEV = (try? c.decodeIfPresent(Double.self, forKey: .exposureEV)) ?? d.exposureEV
+        hdrBalance = (try? c.decodeIfPresent(Double.self, forKey: .hdrBalance)) ?? d.hdrBalance
+        highlightRecovery = (try? c.decodeIfPresent(Double.self, forKey: .highlightRecovery)) ?? d.highlightRecovery
+        shadowLift = (try? c.decodeIfPresent(Double.self, forKey: .shadowLift)) ?? d.shadowLift
+        contrast = (try? c.decodeIfPresent(Double.self, forKey: .contrast)) ?? d.contrast
+        whiteBalanceShiftK = (try? c.decodeIfPresent(Double.self, forKey: .whiteBalanceShiftK)) ?? d.whiteBalanceShiftK
+        tintShift = (try? c.decodeIfPresent(Double.self, forKey: .tintShift)) ?? d.tintShift
+        vibrance = (try? c.decodeIfPresent(Double.self, forKey: .vibrance)) ?? d.vibrance
+        skinSmoothing = (try? c.decodeIfPresent(Double.self, forKey: .skinSmoothing)) ?? d.skinSmoothing
+        textureAdjust = (try? c.decodeIfPresent(Double.self, forKey: .textureAdjust)) ?? d.textureAdjust
+        fineDetailPreservation = (try? c.decodeIfPresent(Double.self, forKey: .fineDetailPreservation)) ?? d.fineDetailPreservation
+        skinDetailRecovery = (try? c.decodeIfPresent(Double.self, forKey: .skinDetailRecovery)) ?? d.skinDetailRecovery
+        naturalSkinTone = (try? c.decodeIfPresent(Double.self, forKey: .naturalSkinTone)) ?? d.naturalSkinTone
+        filmGrainIntensity = (try? c.decodeIfPresent(Double.self, forKey: .filmGrainIntensity)) ?? d.filmGrainIntensity
+        filmGrainSeed = (try? c.decodeIfPresent(UInt64.self, forKey: .filmGrainSeed)) ?? d.filmGrainSeed
+        bokehEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .bokehEnabled)) ?? d.bokehEnabled
+        focusPoint = (try? c.decodeIfPresent(NormalizedPoint.self, forKey: .focusPoint)) ?? d.focusPoint
+        simulatedApertureFStop = (try? c.decodeIfPresent(Double.self, forKey: .simulatedApertureFStop)) ?? d.simulatedApertureFStop
+        bokehIntensity = (try? c.decodeIfPresent(Double.self, forKey: .bokehIntensity)) ?? d.bokehIntensity
+        foregroundBlur = (try? c.decodeIfPresent(Double.self, forKey: .foregroundBlur)) ?? d.foregroundBlur
+        blurFalloff = (try? c.decodeIfPresent(Double.self, forKey: .blurFalloff)) ?? d.blurFalloff
+        depthStrength = (try? c.decodeIfPresent(Double.self, forKey: .depthStrength)) ?? d.depthStrength
+        subjectEdgeRefinement = (try? c.decodeIfPresent(Double.self, forKey: .subjectEdgeRefinement)) ?? d.subjectEdgeRefinement
+        bokehProfile = (try? c.decodeIfPresent(OpticalBokehProfile.self, forKey: .bokehProfile)) ?? d.bokehProfile
+        toneEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .toneEnabled)) ?? (abs(exposureEV) > 0.001 || hdrBalance > 0.001 || highlightRecovery > 0.001 || shadowLift > 0.001 || abs(contrast) > 0.001 || abs(vibrance) > 0.001)
+        skinTextureEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .skinTextureEnabled)) ?? (skinSmoothing > 0.001 || abs(textureAdjust) > 0.001 || filmGrainIntensity > 0.001)
+    }
+
     /// True neutral baseline matching the untouched original image.
     public static func original(seed: UInt64 = 1) -> EditRecipe {
-        EditRecipe(filmGrainSeed: seed)
+        EditRecipe(toneEnabled: false, skinTextureEnabled: false, filmGrainSeed: seed, bokehEnabled: false)
     }
 
     /// Natural default portrait preset keeping pores, eyes, brows, and hair crisp.
     public static func naturalPortrait(seed: UInt64 = 1, enableBokeh: Bool = true) -> EditRecipe {
         EditRecipe(
+            toneEnabled: true,
             highlightRecovery: 0.25,
             shadowLift: 0.15,
+            skinTextureEnabled: true,
             skinSmoothing: 0.30,
             textureAdjust: -0.10,
             fineDetailPreservation: 0.88,
@@ -189,20 +230,24 @@ public struct EditRecipe: Codable, Equatable, Sendable {
         )
     }
 
-    /// Returns whether any destructive-equivalent visual adjustment differs from neutral baseline.
+    /// Returns whether any enabled visual adjustment differs from the untouched original/merged baseline.
     public var hasVisualEdits: Bool {
-        abs(exposureEV) > 0.001
-            || hdrBalance > 0.001
-            || highlightRecovery > 0.001
-            || shadowLift > 0.001
-            || abs(contrast) > 0.001
-            || abs(whiteBalanceShiftK) > 1.0
-            || abs(tintShift) > 0.1
-            || abs(vibrance) > 0.001
-            || skinSmoothing > 0.001
-            || abs(textureAdjust) > 0.001
-            || filmGrainIntensity > 0.001
-            || bokehEnabled
+        let hasTone = toneEnabled && (
+            abs(exposureEV) > 0.001
+                || hdrBalance > 0.001
+                || highlightRecovery > 0.001
+                || shadowLift > 0.001
+                || abs(contrast) > 0.001
+                || abs(whiteBalanceShiftK) > 1.0
+                || abs(tintShift) > 0.1
+                || abs(vibrance) > 0.001
+        )
+        let hasSkin = skinTextureEnabled && (
+            skinSmoothing > 0.001
+                || abs(textureAdjust) > 0.001
+                || filmGrainIntensity > 0.001
+        )
+        return hasTone || hasSkin || bokehEnabled
     }
 
     public mutating func clamp() {
