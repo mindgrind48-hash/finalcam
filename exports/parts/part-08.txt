@@ -1,0 +1,1559 @@
+FILE_START: Sources/FinalCamCore/Models/EditRecipe.swift
+========================================================================
+import Foundation
+
+/// Original FinalCam optical bokeh PSF profiles inspired by classical lens optics.
+/// Uses zero proprietary Vivo or ZEISS trademarks, code, or lens names.
+public enum OpticalBokehProfile: String, Codable, CaseIterable, Identifiable, Sendable {
+    case neutralRound
+    case creamyClassic
+    case swirlyVintage
+    case hexSpatial
+    case cineTriangle
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .neutralRound: return "Neutral Round"
+        case .creamyClassic: return "Creamy Classic"
+        case .swirlyVintage: return "Swirly Vintage"
+        case .hexSpatial: return "Hex Spatial"
+        case .cineTriangle: return "Cine Triangle"
+        }
+    }
+
+    public var subtitle: String {
+        switch self {
+        case .neutralRound: return "Clean circular discs"
+        case .creamyClassic: return "Gaussian-soft transitions"
+        case .swirlyVintage: return "Peripheral cat-eye swirl"
+        case .hexSpatial: return "6-blade structured geometry"
+        case .cineTriangle: return "3-blade arc-triangle highlights"
+        }
+    }
+
+    public var bladeCount: Int {
+        switch self {
+        case .neutralRound, .creamyClassic, .swirlyVintage: return 0
+        case .hexSpatial: return 6
+        case .cineTriangle: return 3
+        }
+    }
+}
+
+/// Available computational (simulated) depth-of-field f-stops.
+/// IMPORTANT: iPhone 17 Pro Max has FIXED physical apertures; these never actuate a physical iris.
+public enum SimulatedAperture {
+    public static let stops: [Double] = [1.4, 1.8, 2.0, 2.8, 4.0, 5.6, 8.0, 16.0]
+
+    public static func nearestStop(to value: Double) -> Double {
+        stops.min(by: { abs($0 - value) < abs($1 - value) }) ?? 2.8
+    }
+
+    public static func label(for value: Double) -> String {
+        String(format: "f/%.1f", value)
+    }
+}
+
+/// Normalized 2D point (0...1 in upright displayed orientation, top-left origin).
+public struct NormalizedPoint: Codable, Equatable, Sendable {
+    public var x: Double
+    public var y: Double
+
+    public init(x: Double, y: Double) {
+        self.x = min(max(x, 0.0), 1.0)
+        self.y = min(max(y, 0.0), 1.0)
+    }
+
+    public static let center = NormalizedPoint(x: 0.5, y: 0.5)
+}
+
+/// Complete non-destructive editing recipe for a single photograph.
+/// Applied dynamically on top of the immutable original asset.
+public struct EditRecipe: Codable, Equatable, Sendable {
+    public static let currentSchemaVersion = 2
+
+    public var schemaVersion: Int
+    public var updatedAt: Date
+
+    // HDR & Tone Balance
+    public var toneEnabled: Bool
+    public var exposureEV: Double              // -2.0 ... +2.0
+    public var hdrBalance: Double              // 0.0 ... 1.0 (0 = neutral, 1 = full balanced dynamic range)
+    public var highlightRecovery: Double       // 0.0 ... 1.0
+    public var shadowLift: Double              // 0.0 ... 1.0
+    public var contrast: Double                // -1.0 ... +1.0
+    public var whiteBalanceShiftK: Double      // -2000 ... +2000
+    public var tintShift: Double               // -50 ... +50
+    public var vibrance: Double                // -1.0 ... +1.0
+
+    // Skin Smoothing & Texture (Photographic Styles 3-inspired independent engine)
+    public var skinTextureEnabled: Bool
+    public var skinSmoothing: Double           // 0.0 ... 1.0 (attenuates mid-band blemishes, preserves pores)
+    public var textureAdjust: Double           // -1.0 ... +1.0 (negative = soft/glow, positive = crisp)
+    public var fineDetailPreservation: Double  // 0.0 ... 1.0 (protects pores, eyes, eyebrows, lashes)
+    public var skinDetailRecovery: Double      // 0.0 ... 1.0 (re-injects subtle natural micro-texture)
+    public var naturalSkinTone: Double         // 0.0 ... 1.0 (reduces blotchy redness spikes)
+    public var filmGrainIntensity: Double      // 0.0 ... 1.0 (luminance-weighted deterministic grain)
+    public var filmGrainSeed: UInt64
+
+    // Computational Depth & Optical Bokeh
+    public var bokehEnabled: Bool
+    public var focusPoint: NormalizedPoint
+    public var simulatedApertureFStop: Double  // Computational DoF: 1.4 ... 16.0
+    public var bokehIntensity: Double          // 0.0 ... 1.0
+    public var foregroundBlur: Double          // 0.0 ... 1.0
+    public var blurFalloff: Double             // 0.2 ... 2.0 (1.0 = physical thin-lens baseline)
+    public var depthStrength: Double           // 0.0 ... 2.0
+    public var subjectEdgeRefinement: Double   // 0.0 ... 1.0
+    public var bokehProfile: OpticalBokehProfile
+
+    public init(
+        schemaVersion: Int = EditRecipe.currentSchemaVersion,
+        updatedAt: Date = Date(),
+        toneEnabled: Bool = false,
+        exposureEV: Double = 0.0,
+        hdrBalance: Double = 0.0,
+        highlightRecovery: Double = 0.0,
+        shadowLift: Double = 0.0,
+        contrast: Double = 0.0,
+        whiteBalanceShiftK: Double = 0.0,
+        tintShift: Double = 0.0,
+        vibrance: Double = 0.0,
+        skinTextureEnabled: Bool = false,
+        skinSmoothing: Double = 0.0,
+        textureAdjust: Double = 0.0,
+        fineDetailPreservation: Double = 0.85,
+        skinDetailRecovery: Double = 0.65,
+        naturalSkinTone: Double = 0.4,
+        filmGrainIntensity: Double = 0.0,
+        filmGrainSeed: UInt64 = 1,
+        bokehEnabled: Bool = false,
+        focusPoint: NormalizedPoint = .center,
+        simulatedApertureFStop: Double = 2.8,
+        bokehIntensity: Double = 0.65,
+        foregroundBlur: Double = 0.45,
+        blurFalloff: Double = 1.0,
+        depthStrength: Double = 1.0,
+        subjectEdgeRefinement: Double = 0.75,
+        bokehProfile: OpticalBokehProfile = .neutralRound
+    ) {
+        self.schemaVersion = schemaVersion
+        self.updatedAt = updatedAt
+        self.toneEnabled = toneEnabled
+        self.exposureEV = exposureEV
+        self.hdrBalance = hdrBalance
+        self.highlightRecovery = highlightRecovery
+        self.shadowLift = shadowLift
+        self.contrast = contrast
+        self.whiteBalanceShiftK = whiteBalanceShiftK
+        self.tintShift = tintShift
+        self.vibrance = vibrance
+        self.skinTextureEnabled = skinTextureEnabled
+        self.skinSmoothing = skinSmoothing
+        self.textureAdjust = textureAdjust
+        self.fineDetailPreservation = fineDetailPreservation
+        self.skinDetailRecovery = skinDetailRecovery
+        self.naturalSkinTone = naturalSkinTone
+        self.filmGrainIntensity = filmGrainIntensity
+        self.filmGrainSeed = filmGrainSeed
+        self.bokehEnabled = bokehEnabled
+        self.focusPoint = focusPoint
+        self.simulatedApertureFStop = simulatedApertureFStop
+        self.bokehIntensity = bokehIntensity
+        self.foregroundBlur = foregroundBlur
+        self.blurFalloff = blurFalloff
+        self.depthStrength = depthStrength
+        self.subjectEdgeRefinement = subjectEdgeRefinement
+        self.bokehProfile = bokehProfile
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = EditRecipe.original()
+        schemaVersion = (try? c.decodeIfPresent(Int.self, forKey: .schemaVersion)) ?? 1
+        updatedAt = (try? c.decodeIfPresent(Date.self, forKey: .updatedAt)) ?? d.updatedAt
+        exposureEV = (try? c.decodeIfPresent(Double.self, forKey: .exposureEV)) ?? d.exposureEV
+        hdrBalance = (try? c.decodeIfPresent(Double.self, forKey: .hdrBalance)) ?? d.hdrBalance
+        highlightRecovery = (try? c.decodeIfPresent(Double.self, forKey: .highlightRecovery)) ?? d.highlightRecovery
+        shadowLift = (try? c.decodeIfPresent(Double.self, forKey: .shadowLift)) ?? d.shadowLift
+        contrast = (try? c.decodeIfPresent(Double.self, forKey: .contrast)) ?? d.contrast
+        whiteBalanceShiftK = (try? c.decodeIfPresent(Double.self, forKey: .whiteBalanceShiftK)) ?? d.whiteBalanceShiftK
+        tintShift = (try? c.decodeIfPresent(Double.self, forKey: .tintShift)) ?? d.tintShift
+        vibrance = (try? c.decodeIfPresent(Double.self, forKey: .vibrance)) ?? d.vibrance
+        skinSmoothing = (try? c.decodeIfPresent(Double.self, forKey: .skinSmoothing)) ?? d.skinSmoothing
+        textureAdjust = (try? c.decodeIfPresent(Double.self, forKey: .textureAdjust)) ?? d.textureAdjust
+        fineDetailPreservation = (try? c.decodeIfPresent(Double.self, forKey: .fineDetailPreservation)) ?? d.fineDetailPreservation
+        skinDetailRecovery = (try? c.decodeIfPresent(Double.self, forKey: .skinDetailRecovery)) ?? d.skinDetailRecovery
+        naturalSkinTone = (try? c.decodeIfPresent(Double.self, forKey: .naturalSkinTone)) ?? d.naturalSkinTone
+        filmGrainIntensity = (try? c.decodeIfPresent(Double.self, forKey: .filmGrainIntensity)) ?? d.filmGrainIntensity
+        filmGrainSeed = (try? c.decodeIfPresent(UInt64.self, forKey: .filmGrainSeed)) ?? d.filmGrainSeed
+        bokehEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .bokehEnabled)) ?? d.bokehEnabled
+        focusPoint = (try? c.decodeIfPresent(NormalizedPoint.self, forKey: .focusPoint)) ?? d.focusPoint
+        simulatedApertureFStop = (try? c.decodeIfPresent(Double.self, forKey: .simulatedApertureFStop)) ?? d.simulatedApertureFStop
+        bokehIntensity = (try? c.decodeIfPresent(Double.self, forKey: .bokehIntensity)) ?? d.bokehIntensity
+        foregroundBlur = (try? c.decodeIfPresent(Double.self, forKey: .foregroundBlur)) ?? d.foregroundBlur
+        blurFalloff = (try? c.decodeIfPresent(Double.self, forKey: .blurFalloff)) ?? d.blurFalloff
+        depthStrength = (try? c.decodeIfPresent(Double.self, forKey: .depthStrength)) ?? d.depthStrength
+        subjectEdgeRefinement = (try? c.decodeIfPresent(Double.self, forKey: .subjectEdgeRefinement)) ?? d.subjectEdgeRefinement
+        bokehProfile = (try? c.decodeIfPresent(OpticalBokehProfile.self, forKey: .bokehProfile)) ?? d.bokehProfile
+        toneEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .toneEnabled)) ?? (abs(exposureEV) > 0.001 || hdrBalance > 0.001 || highlightRecovery > 0.001 || shadowLift > 0.001 || abs(contrast) > 0.001 || abs(vibrance) > 0.001)
+        skinTextureEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .skinTextureEnabled)) ?? (skinSmoothing > 0.001 || abs(textureAdjust) > 0.001 || filmGrainIntensity > 0.001)
+    }
+
+    /// True neutral baseline matching the untouched original image.
+    public static func original(seed: UInt64 = 1) -> EditRecipe {
+        EditRecipe(toneEnabled: false, skinTextureEnabled: false, filmGrainSeed: seed, bokehEnabled: false)
+    }
+
+    /// Natural default portrait preset keeping pores, eyes, brows, and hair crisp.
+    public static func naturalPortrait(seed: UInt64 = 1, enableBokeh: Bool = true) -> EditRecipe {
+        EditRecipe(
+            toneEnabled: true,
+            highlightRecovery: 0.25,
+            shadowLift: 0.15,
+            skinTextureEnabled: true,
+            skinSmoothing: 0.30,
+            textureAdjust: -0.10,
+            fineDetailPreservation: 0.88,
+            skinDetailRecovery: 0.72,
+            naturalSkinTone: 0.45,
+            filmGrainIntensity: 0.0,
+            filmGrainSeed: seed,
+            bokehEnabled: enableBokeh,
+            simulatedApertureFStop: 2.8,
+            bokehIntensity: 0.60,
+            foregroundBlur: 0.35,
+            blurFalloff: 1.0,
+            depthStrength: 1.0,
+            subjectEdgeRefinement: 0.80,
+            bokehProfile: .creamyClassic
+        )
+    }
+
+    /// Returns whether any enabled visual adjustment differs from the untouched original/merged baseline.
+    public var hasVisualEdits: Bool {
+        let hasTone = toneEnabled && (
+            abs(exposureEV) > 0.001
+                || hdrBalance > 0.001
+                || highlightRecovery > 0.001
+                || shadowLift > 0.001
+                || abs(contrast) > 0.001
+                || abs(whiteBalanceShiftK) > 1.0
+                || abs(tintShift) > 0.1
+                || abs(vibrance) > 0.001
+        )
+        let hasSkin = skinTextureEnabled && (
+            skinSmoothing > 0.001
+                || abs(textureAdjust) > 0.001
+                || filmGrainIntensity > 0.001
+        )
+        return hasTone || hasSkin || bokehEnabled
+    }
+
+    public mutating func clamp() {
+        exposureEV = min(max(exposureEV, -2.0), 2.0)
+        hdrBalance = min(max(hdrBalance, 0.0), 1.0)
+        highlightRecovery = min(max(highlightRecovery, 0.0), 1.0)
+        shadowLift = min(max(shadowLift, 0.0), 1.0)
+        contrast = min(max(contrast, -1.0), 1.0)
+        whiteBalanceShiftK = min(max(whiteBalanceShiftK, -2000.0), 2000.0)
+        tintShift = min(max(tintShift, -50.0), 50.0)
+        vibrance = min(max(vibrance, -1.0), 1.0)
+        skinSmoothing = min(max(skinSmoothing, 0.0), 1.0)
+        textureAdjust = min(max(textureAdjust, -1.0), 1.0)
+        fineDetailPreservation = min(max(fineDetailPreservation, 0.0), 1.0)
+        skinDetailRecovery = min(max(skinDetailRecovery, 0.0), 1.0)
+        naturalSkinTone = min(max(naturalSkinTone, 0.0), 1.0)
+        filmGrainIntensity = min(max(filmGrainIntensity, 0.0), 1.0)
+        simulatedApertureFStop = min(max(simulatedApertureFStop, 1.4), 16.0)
+        bokehIntensity = min(max(bokehIntensity, 0.0), 1.0)
+        foregroundBlur = min(max(foregroundBlur, 0.0), 1.0)
+        blurFalloff = min(max(blurFalloff, 0.2), 2.0)
+        depthStrength = min(max(depthStrength, 0.0), 2.0)
+        subjectEdgeRefinement = min(max(subjectEdgeRefinement, 0.0), 1.0)
+        updatedAt = Date()
+    }
+}
+
+public struct EditHistoryEntry: Codable, Identifiable, Equatable, Sendable {
+    public let id: UUID
+    public let timestamp: Date
+    public let label: String
+    public let recipe: EditRecipe
+
+    public init(id: UUID = UUID(), timestamp: Date = Date(), label: String, recipe: EditRecipe) {
+        self.id = id
+        self.timestamp = timestamp
+        self.label = label
+        self.recipe = recipe
+    }
+}
+
+/// Manages undo/redo non-destructive edit history while always keeping the original recipe reachable.
+public struct EditHistoryStack: Codable, Equatable, Sendable {
+    public let originalRecipe: EditRecipe
+    public private(set) var entries: [EditHistoryEntry]
+    public private(set) var currentIndex: Int
+
+    public init(originalRecipe: EditRecipe) {
+        self.originalRecipe = originalRecipe
+        self.entries = [EditHistoryEntry(label: "Original", recipe: originalRecipe)]
+        self.currentIndex = 0
+    }
+
+    public var currentRecipe: EditRecipe {
+        entries[currentIndex].recipe
+    }
+
+    public var canUndo: Bool { currentIndex > 0 }
+    public var canRedo: Bool { currentIndex < entries.count - 1 }
+
+    public mutating func commit(label: String, recipe: EditRecipe, maxEntries: Int = 40) {
+        var clamped = recipe
+        clamped.clamp()
+        if currentIndex < entries.count - 1 {
+            entries.removeSubrange((currentIndex + 1)..<entries.count)
+        }
+        entries.append(EditHistoryEntry(label: label, recipe: clamped))
+        if entries.count > maxEntries {
+            let overflow = entries.count - maxEntries
+            // Always retain index 0 (Original) by removing oldest non-original entries.
+            entries.removeSubrange(1...(overflow))
+        }
+        currentIndex = entries.count - 1
+    }
+
+    @discardableResult
+    public mutating func undo() -> EditRecipe {
+        guard canUndo else { return currentRecipe }
+        currentIndex -= 1
+        return currentRecipe
+    }
+
+    @discardableResult
+    public mutating func redo() -> EditRecipe {
+        guard canRedo else { return currentRecipe }
+        currentIndex += 1
+        return currentRecipe
+    }
+
+    @discardableResult
+    public mutating func resetToOriginal() -> EditRecipe {
+        commit(label: "Reset to Original", recipe: originalRecipe)
+        return currentRecipe
+    }
+}
+
+FILE_END: Sources/FinalCamCore/Models/EditRecipe.swift
+
+FILE_START: Sources/FinalCamCore/Models/SettingsModels.swift
+========================================================================
+import Foundation
+
+/// Wraps any adjustable setting so FinalCam distinguishes genuine Auto behavior
+/// from a user-selected manual value (never treating Auto as a hardcoded midpoint).
+public struct AutoOrManual<Value: Codable & Equatable & Sendable>: Codable, Equatable, Sendable {
+    public var isAuto: Bool
+    public var manualValue: Value
+
+    public init(isAuto: Bool, manualValue: Value) {
+        self.isAuto = isAuto
+        self.manualValue = manualValue
+    }
+
+    public static func auto(fallback: Value) -> AutoOrManual<Value> {
+        AutoOrManual(isAuto: true, manualValue: fallback)
+    }
+
+    public static func manual(_ value: Value) -> AutoOrManual<Value> {
+        AutoOrManual(isAuto: false, manualValue: value)
+    }
+
+    public func resolved(using autoCompute: () -> Value) -> Value {
+        isAuto ? autoCompute() : manualValue
+    }
+}
+
+public enum ComputationalToggle: String, Codable, CaseIterable, Identifiable, Sendable {
+    case off
+    case auto
+    case on
+
+    public var id: String { rawValue }
+
+    public var displayLabel: String {
+        switch self {
+        case .off: return "Off"
+        case .auto: return "Auto"
+        case .on: return "On"
+        }
+    }
+}
+
+public enum FrameCountPreference: Int, Codable, CaseIterable, Identifiable, Sendable {
+    case auto = 0
+    case f2 = 2
+    case f3 = 3
+    case f4 = 4
+    case f6 = 6
+    case f8 = 8
+    case f12 = 12
+
+    public var id: Int { rawValue }
+
+    public var displayLabel: String {
+        rawValue == 0 ? "Auto" : "\(rawValue)f"
+    }
+}
+
+public enum ExposureStrategyPreference: String, Codable, CaseIterable, Identifiable, Sendable {
+    case auto
+    case bracketEV
+    case burstSameEV
+
+    public var id: String { rawValue }
+
+    public var displayLabel: String {
+        switch self {
+        case .auto: return "Auto"
+        case .bracketEV: return "Bracket EV"
+        case .burstSameEV: return "Fast Burst"
+        }
+    }
+}
+
+public enum PhotosExportMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case styles3Native
+    case styles3TextureOnly
+    case mergedHDR
+    case styles3ExperimentalMerged
+    case heicAndRAW
+
+    public var id: String { rawValue }
+
+    public init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        switch raw {
+        case "styles3WithBlur", "styles3Native": self = .styles3Native
+        case "styles3TextureOnly": self = .styles3TextureOnly
+        case "standardHEIC", "mergedHDR": self = .mergedHDR
+        case "styles3ExperimentalMerged": self = .styles3ExperimentalMerged
+        case "heicAndRAW": self = .heicAndRAW
+        default: self = .styles3Native
+        }
+    }
+
+    public var displayLabel: String {
+        switch self {
+        case .styles3Native: return "Styles 3 + Blur"
+        case .styles3TextureOnly: return "Texture Only"
+        case .mergedHDR: return "Merged HDR+/Night"
+        case .styles3ExperimentalMerged: return "Merged + Styles 3 (Exp)"
+        case .heicAndRAW: return "HEIC + RAW DNG"
+        }
+    }
+
+    public var subtitle: String {
+        switch self {
+        case .styles3Native: return "Untouched native HEIC patched via StylePortCore preserving both Portrait blur & iOS 27 Soft Skin/Glow/Grain (does not include multi-frame HDR merge)."
+        case .styles3TextureOnly: return "Strips depth on the Apple Photos export copy only (vault untouched) so iOS 27 Texture/Soft Skin edits cleanly."
+        case .mergedHDR: return "Exports FinalCam's multi-frame HDR+/Night Sight Display P3 HEIC directly (no Styles 3)."
+        case .styles3ExperimentalMerged: return "Wraps FinalCam's merged HDR+/Night render as an SDR Styles 3 HEIC via StylePortCore (experimental)."
+        case .heicAndRAW: return "Exports chosen HEIC paired with companion DNG when captured."
+        }
+    }
+}
+
+public enum NightCaptureBehavior: String, Codable, CaseIterable, Identifiable, Sendable {
+    case auto
+    case off
+    case alwaysOn
+    case handheldMaxSNR
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .auto: return "Auto (Motion Metered)"
+        case .off: return "Off"
+        case .alwaysOn: return "Always On"
+        case .handheldMaxSNR: return "Max Noise Reduction"
+        }
+    }
+}
+
+public enum RawCaptureFormatPreference: String, Codable, CaseIterable, Identifiable, Sendable {
+    case off
+    case bayerDNG
+    case appleProRAW
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .off: return "HEIF Only"
+        case .bayerDNG: return "Bayer RAW (DNG)"
+        case .appleProRAW: return "Apple ProRAW (DNG)"
+        }
+    }
+}
+
+/// Persisted global default settings (survives app restarts).
+/// Distinct from temporary per-session overrides and per-photo edit recipes.
+public struct CameraSettingsProfile: Codable, Equatable, Sendable {
+    public static let schemaVersion = 3
+
+    public var version: Int
+    public var defaultMode: CaptureMode
+    public var defaultLens: CameraLens
+    public var resolution: ResolutionPreset
+    public var rawFormat: RawCaptureFormatPreference
+    public var flash: FlashPreference
+    public var frontAspectRatio: FrontAspectRatioChoice
+
+    // Independent computational toggles (usable in Photo, Portrait, RAW, ProRAW)
+    public var hdrToggle: ComputationalToggle
+    public var nightToggle: ComputationalToggle
+    public var frameCountPreference: FrameCountPreference
+    public var exposureStrategy: ExposureStrategyPreference
+    public var autoMergeAfterCapture: Bool
+    public var manualEVMode: Bool
+    public var manualEVOffsets: [Float]
+    public var pinnedReferenceFrameIndex: Int
+    public var mirrorFrontCamera: Bool
+    public var applyViewfinderPresetToGallery: Bool
+    public var liveViewfinderFX: Bool
+    public var photosExportMode: PhotosExportMode
+
+    // Computational defaults (Auto = real scene-dependent computation)
+    public var hdrStrength: AutoOrManual<Double>             // 0.0 ... 1.0
+    public var nightBehavior: NightCaptureBehavior
+    public var textureIntensity: AutoOrManual<Double>        // -1.0 ... +1.0
+    public var skinSmoothingIntensity: AutoOrManual<Double>  // 0.0 ... 1.0
+    public var grainIntensity: AutoOrManual<Double>          // 0.0 ... 1.0
+    public var depthStrength: AutoOrManual<Double>           // 0.0 ... 2.0
+    public var bokehIntensity: AutoOrManual<Double>          // 0.0 ... 1.0
+    public var simulatedAperture: AutoOrManual<Double>       // 1.4 ... 16.0
+    public var bokehProfile: OpticalBokehProfile
+
+    // Manual camera controls
+    public var whiteBalanceKelvin: AutoOrManual<Double>      // 2500 ... 9000
+    public var exposureCompensationEV: Double               // -3.0 ... +3.0
+
+    // Workflow & Preservation preferences
+    public var alwaysKeepOriginalCopy: Bool
+    public var saveCopyToPhotosLibrary: Bool
+    public var preferThermalSafeBursts: Bool
+    public var enableShalielieCompatibilityExport: Bool
+    public var allowExperimentalEstimatedPeopleForShalielie: Bool
+    public var enableDiagnosticsLogging: Bool
+    public var stripLocationFromDiagnosticReports: Bool
+
+    public init(
+        version: Int = CameraSettingsProfile.schemaVersion,
+        defaultMode: CaptureMode = .photo,
+        defaultLens: CameraLens = .main,
+        resolution: ResolutionPreset = .mp24,
+        rawFormat: RawCaptureFormatPreference = .off,
+        flash: FlashPreference = .off,
+        frontAspectRatio: FrontAspectRatioChoice = .ratio4x3,
+        hdrToggle: ComputationalToggle = .auto,
+        nightToggle: ComputationalToggle = .auto,
+        frameCountPreference: FrameCountPreference = .auto,
+        exposureStrategy: ExposureStrategyPreference = .auto,
+        autoMergeAfterCapture: Bool = true,
+        manualEVMode: Bool = false,
+        manualEVOffsets: [Float] = [-2.0, -0.7, 0.0, 0.7],
+        pinnedReferenceFrameIndex: Int = -1,
+        mirrorFrontCamera: Bool = true,
+        applyViewfinderPresetToGallery: Bool = false,
+        liveViewfinderFX: Bool = true,
+        photosExportMode: PhotosExportMode = .styles3Native,
+        hdrStrength: AutoOrManual<Double> = .auto(fallback: 0.72),
+        nightBehavior: NightCaptureBehavior = .auto,
+        textureIntensity: AutoOrManual<Double> = .auto(fallback: 0.0),
+        skinSmoothingIntensity: AutoOrManual<Double> = .auto(fallback: 0.25),
+        grainIntensity: AutoOrManual<Double> = .manual(0.0),
+        depthStrength: AutoOrManual<Double> = .auto(fallback: 1.0),
+        bokehIntensity: AutoOrManual<Double> = .auto(fallback: 0.60),
+        simulatedAperture: AutoOrManual<Double> = .auto(fallback: 2.8),
+        bokehProfile: OpticalBokehProfile = .creamyClassic,
+        whiteBalanceKelvin: AutoOrManual<Double> = .auto(fallback: 5500.0),
+        exposureCompensationEV: Double = 0.0,
+        alwaysKeepOriginalCopy: Bool = true,
+        saveCopyToPhotosLibrary: Bool = false,
+        preferThermalSafeBursts: Bool = true,
+        enableShalielieCompatibilityExport: Bool = true,
+        allowExperimentalEstimatedPeopleForShalielie: Bool = true,
+        enableDiagnosticsLogging: Bool = true,
+        stripLocationFromDiagnosticReports: Bool = true
+    ) {
+        self.version = version
+        self.defaultMode = defaultMode
+        self.defaultLens = defaultLens
+        self.resolution = resolution
+        self.rawFormat = rawFormat
+        self.flash = flash
+        self.frontAspectRatio = frontAspectRatio
+        self.hdrToggle = hdrToggle
+        self.nightToggle = nightToggle
+        self.frameCountPreference = frameCountPreference
+        self.exposureStrategy = exposureStrategy
+        self.autoMergeAfterCapture = autoMergeAfterCapture
+        self.manualEVMode = manualEVMode
+        self.manualEVOffsets = manualEVOffsets
+        self.pinnedReferenceFrameIndex = pinnedReferenceFrameIndex
+        self.mirrorFrontCamera = mirrorFrontCamera
+        self.applyViewfinderPresetToGallery = applyViewfinderPresetToGallery
+        self.liveViewfinderFX = liveViewfinderFX
+        self.photosExportMode = photosExportMode
+        self.hdrStrength = hdrStrength
+        self.nightBehavior = nightBehavior
+        self.textureIntensity = textureIntensity
+        self.skinSmoothingIntensity = skinSmoothingIntensity
+        self.grainIntensity = grainIntensity
+        self.depthStrength = depthStrength
+        self.bokehIntensity = bokehIntensity
+        self.simulatedAperture = simulatedAperture
+        self.bokehProfile = bokehProfile
+        self.whiteBalanceKelvin = whiteBalanceKelvin
+        self.exposureCompensationEV = exposureCompensationEV
+        self.alwaysKeepOriginalCopy = alwaysKeepOriginalCopy
+        self.saveCopyToPhotosLibrary = saveCopyToPhotosLibrary
+        self.preferThermalSafeBursts = preferThermalSafeBursts
+        self.enableShalielieCompatibilityExport = enableShalielieCompatibilityExport
+        self.allowExperimentalEstimatedPeopleForShalielie = allowExperimentalEstimatedPeopleForShalielie
+        self.enableDiagnosticsLogging = enableDiagnosticsLogging
+        self.stripLocationFromDiagnosticReports = stripLocationFromDiagnosticReports
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = CameraSettingsProfile.factoryDefault
+        version = (try? c.decodeIfPresent(Int.self, forKey: .version)) ?? d.version
+        defaultMode = (try? c.decodeIfPresent(CaptureMode.self, forKey: .defaultMode)) ?? d.defaultMode
+        defaultLens = (try? c.decodeIfPresent(CameraLens.self, forKey: .defaultLens)) ?? d.defaultLens
+        resolution = (try? c.decodeIfPresent(ResolutionPreset.self, forKey: .resolution)) ?? d.resolution
+        rawFormat = (try? c.decodeIfPresent(RawCaptureFormatPreference.self, forKey: .rawFormat)) ?? d.rawFormat
+        flash = (try? c.decodeIfPresent(FlashPreference.self, forKey: .flash)) ?? d.flash
+        frontAspectRatio = (try? c.decodeIfPresent(FrontAspectRatioChoice.self, forKey: .frontAspectRatio)) ?? d.frontAspectRatio
+        hdrToggle = (try? c.decodeIfPresent(ComputationalToggle.self, forKey: .hdrToggle)) ?? d.hdrToggle
+        nightToggle = (try? c.decodeIfPresent(ComputationalToggle.self, forKey: .nightToggle)) ?? d.nightToggle
+        frameCountPreference = (try? c.decodeIfPresent(FrameCountPreference.self, forKey: .frameCountPreference)) ?? d.frameCountPreference
+        exposureStrategy = (try? c.decodeIfPresent(ExposureStrategyPreference.self, forKey: .exposureStrategy)) ?? d.exposureStrategy
+        autoMergeAfterCapture = (try? c.decodeIfPresent(Bool.self, forKey: .autoMergeAfterCapture)) ?? d.autoMergeAfterCapture
+        manualEVMode = (try? c.decodeIfPresent(Bool.self, forKey: .manualEVMode)) ?? d.manualEVMode
+        manualEVOffsets = (try? c.decodeIfPresent([Float].self, forKey: .manualEVOffsets)) ?? d.manualEVOffsets
+        pinnedReferenceFrameIndex = (try? c.decodeIfPresent(Int.self, forKey: .pinnedReferenceFrameIndex)) ?? d.pinnedReferenceFrameIndex
+        mirrorFrontCamera = (try? c.decodeIfPresent(Bool.self, forKey: .mirrorFrontCamera)) ?? d.mirrorFrontCamera
+        applyViewfinderPresetToGallery = (try? c.decodeIfPresent(Bool.self, forKey: .applyViewfinderPresetToGallery)) ?? d.applyViewfinderPresetToGallery
+        liveViewfinderFX = (try? c.decodeIfPresent(Bool.self, forKey: .liveViewfinderFX)) ?? d.liveViewfinderFX
+        photosExportMode = (try? c.decodeIfPresent(PhotosExportMode.self, forKey: .photosExportMode)) ?? d.photosExportMode
+        hdrStrength = (try? c.decodeIfPresent(AutoOrManual<Double>.self, forKey: .hdrStrength)) ?? d.hdrStrength
+        nightBehavior = (try? c.decodeIfPresent(NightCaptureBehavior.self, forKey: .nightBehavior)) ?? d.nightBehavior
+        textureIntensity = (try? c.decodeIfPresent(AutoOrManual<Double>.self, forKey: .textureIntensity)) ?? d.textureIntensity
+        skinSmoothingIntensity = (try? c.decodeIfPresent(AutoOrManual<Double>.self, forKey: .skinSmoothingIntensity)) ?? d.skinSmoothingIntensity
+        grainIntensity = (try? c.decodeIfPresent(AutoOrManual<Double>.self, forKey: .grainIntensity)) ?? d.grainIntensity
+        depthStrength = (try? c.decodeIfPresent(AutoOrManual<Double>.self, forKey: .depthStrength)) ?? d.depthStrength
+        bokehIntensity = (try? c.decodeIfPresent(AutoOrManual<Double>.self, forKey: .bokehIntensity)) ?? d.bokehIntensity
+        simulatedAperture = (try? c.decodeIfPresent(AutoOrManual<Double>.self, forKey: .simulatedAperture)) ?? d.simulatedAperture
+        bokehProfile = (try? c.decodeIfPresent(OpticalBokehProfile.self, forKey: .bokehProfile)) ?? d.bokehProfile
+        whiteBalanceKelvin = (try? c.decodeIfPresent(AutoOrManual<Double>.self, forKey: .whiteBalanceKelvin)) ?? d.whiteBalanceKelvin
+        exposureCompensationEV = (try? c.decodeIfPresent(Double.self, forKey: .exposureCompensationEV)) ?? d.exposureCompensationEV
+        alwaysKeepOriginalCopy = (try? c.decodeIfPresent(Bool.self, forKey: .alwaysKeepOriginalCopy)) ?? d.alwaysKeepOriginalCopy
+        saveCopyToPhotosLibrary = (try? c.decodeIfPresent(Bool.self, forKey: .saveCopyToPhotosLibrary)) ?? d.saveCopyToPhotosLibrary
+        preferThermalSafeBursts = (try? c.decodeIfPresent(Bool.self, forKey: .preferThermalSafeBursts)) ?? d.preferThermalSafeBursts
+        enableShalielieCompatibilityExport = (try? c.decodeIfPresent(Bool.self, forKey: .enableShalielieCompatibilityExport)) ?? d.enableShalielieCompatibilityExport
+        allowExperimentalEstimatedPeopleForShalielie = (try? c.decodeIfPresent(Bool.self, forKey: .allowExperimentalEstimatedPeopleForShalielie)) ?? d.allowExperimentalEstimatedPeopleForShalielie
+        enableDiagnosticsLogging = (try? c.decodeIfPresent(Bool.self, forKey: .enableDiagnosticsLogging)) ?? d.enableDiagnosticsLogging
+        stripLocationFromDiagnosticReports = (try? c.decodeIfPresent(Bool.self, forKey: .stripLocationFromDiagnosticReports)) ?? d.stripLocationFromDiagnosticReports
+    }
+
+    public static let factoryDefault = CameraSettingsProfile()
+}
+
+FILE_END: Sources/FinalCamCore/Models/SettingsModels.swift
+
+FILE_START: Sources/FinalCamCore/Storage/AssetBundleLayout.swift
+========================================================================
+import Foundation
+
+/// Defines the immutable per-photo package layout stored inside FinalCam's local Application Support vault.
+/// Originals are NEVER overwritten; edits are stored as JSON recipes + rendered preview caches.
+public struct AssetBundleLayout: Sendable {
+    public let assetID: UUID
+    public let rootDirectory: URL
+
+    public init(assetID: UUID, assetsContainerURL: URL) {
+        self.assetID = assetID
+        self.rootDirectory = assetsContainerURL.appendingPathComponent(assetID.uuidString, isDirectory: true)
+    }
+
+    /// Original camera HEIC/JPEG (untouched bytes).
+    public var originalImageURL: URL { rootDirectory.appendingPathComponent("original.heic") }
+    /// Original Bayer RAW or Apple ProRAW DNG (when captured).
+    public var originalRAWURL: URL { rootDirectory.appendingPathComponent("original.dng") }
+    /// Rendered HDR+/Night Sight/processed linear master base (16-bit TIFF or HEIC).
+    public var processedBaseURL: URL { rootDirectory.appendingPathComponent("processed_base.heic") }
+    /// Latest rendered preview reflecting current EditRecipe (regenerable anytime).
+    public var renderedPreviewURL: URL { rootDirectory.appendingPathComponent("rendered_preview.heic") }
+    /// Fast thumbnail for Gallery grid.
+    public var thumbnailURL: URL { rootDirectory.appendingPathComponent("thumbnail.jpg") }
+    /// Optional Shalielie-patched Apple Photos compatibility export copy (never replaces original).
+    public var photosCompatExportURL: URL { rootDirectory.appendingPathComponent("photos_compat.heic") }
+
+    // Preserved auxiliary pixel buffers & calibration sidecars
+    public var auxDirectory: URL { rootDirectory.appendingPathComponent("aux", isDirectory: true) }
+    public var depthMapURL: URL { auxDirectory.appendingPathComponent("depth_f32.bin") }
+    public var depthHeaderURL: URL { auxDirectory.appendingPathComponent("depth_header.json") }
+    public var portraitMatteURL: URL { auxDirectory.appendingPathComponent("portrait_matte.png") }
+    public var skinMatteURL: URL { auxDirectory.appendingPathComponent("skin_matte.png") }
+    public var hairMatteURL: URL { auxDirectory.appendingPathComponent("hair_matte.png") }
+    public var teethMatteURL: URL { auxDirectory.appendingPathComponent("teeth_matte.png") }
+    public var glassesMatteURL: URL { auxDirectory.appendingPathComponent("glasses_matte.png") }
+    public var skyMatteURL: URL { auxDirectory.appendingPathComponent("sky_matte.png") }
+    public var estimatedPersonMaskURL: URL { auxDirectory.appendingPathComponent("estimated_person_mask.png") }
+    public var estimatedSkinMaskURL: URL { auxDirectory.appendingPathComponent("estimated_skin_mask.png") }
+
+    /// Directory storing captured raw/bracket frames for **capture-first, merge-later** battery saving!
+    public var burstDirectory: URL { rootDirectory.appendingPathComponent("burst", isDirectory: true) }
+    public var burstManifestURL: URL { burstDirectory.appendingPathComponent("manifest.json") }
+
+    // Structured records
+    public var metadataURL: URL { rootDirectory.appendingPathComponent("metadata.json") }
+    public var editHistoryURL: URL { rootDirectory.appendingPathComponent("edit_history.json") }
+    public var exportManifestURL: URL { rootDirectory.appendingPathComponent("manifest.json") }
+}
+
+/// Header describing binary float32 depth map dimensions, units, provenance, and calibration intrinsics.
+public struct DepthSidecarHeader: Codable, Equatable, Sendable {
+    public let width: Int
+    public let height: Int
+    public let isDisparity: Bool
+    public let source: DepthSourceType
+    public let minValue: Float
+    public let maxValue: Float
+    public let intrinsicMatrix: [Float]? // Row-major 3x3 if available
+    public let referenceWidth: Int?
+    public let referenceHeight: Int?
+
+    public init(
+        width: Int,
+        height: Int,
+        isDisparity: Bool,
+        source: DepthSourceType,
+        minValue: Float,
+        maxValue: Float,
+        intrinsicMatrix: [Float]? = nil,
+        referenceWidth: Int? = nil,
+        referenceHeight: Int? = nil
+    ) {
+        self.width = width
+        self.height = height
+        self.isDisparity = isDisparity
+        self.source = source
+        self.minValue = minValue
+        self.maxValue = maxValue
+        self.intrinsicMatrix = intrinsicMatrix
+        self.referenceWidth = referenceWidth
+        self.referenceHeight = referenceHeight
+    }
+}
+
+/// Persisted manifest describing unmerged or mergeable burst frames saved on disk.
+public struct BurstManifest: Codable, Equatable, Sendable {
+    public struct FrameEntry: Codable, Equatable, Sendable {
+        public let filename: String
+        public let evBias: Float
+        public let isDNG: Bool
+
+        public init(filename: String, evBias: Float, isDNG: Bool) {
+            self.filename = filename
+            self.evBias = evBias
+            self.isDNG = isDNG
+        }
+    }
+
+    public let frames: [FrameEntry]
+    public let isNightMode: Bool
+    public let isoEstimate: Double
+    public let hdrStrength: Double
+    public let pinnedReferenceIndex: Int?
+    public let targetPortraitAspectRatio: Double?
+    public var isMerged: Bool
+
+    public init(
+        frames: [FrameEntry],
+        isNightMode: Bool,
+        isoEstimate: Double,
+        hdrStrength: Double,
+        pinnedReferenceIndex: Int? = nil,
+        targetPortraitAspectRatio: Double? = nil,
+        isMerged: Bool = false
+    ) {
+        self.frames = frames
+        self.isNightMode = isNightMode
+        self.isoEstimate = isoEstimate
+        self.hdrStrength = hdrStrength
+        self.pinnedReferenceIndex = pinnedReferenceIndex
+        self.targetPortraitAspectRatio = targetPortraitAspectRatio
+        self.isMerged = isMerged
+    }
+}
+
+/// Complete portable record used for Gallery display, persistence, and editable project export/import.
+public struct FinalCamAssetRecord: Codable, Identifiable, Equatable, Sendable {
+    public let id: UUID
+    public var metadata: CaptureMetadataRecord
+    public var editHistory: EditHistoryStack
+    public var hasOriginalRAW: Bool
+    public var hasProcessedBase: Bool
+    public var hasDepthSidecar: Bool
+    public var hasShalielieCompatCopy: Bool
+    public var hasPendingBurstMerge: Bool
+    public var isFavorite: Bool
+
+    public init(
+        id: UUID,
+        metadata: CaptureMetadataRecord,
+        editHistory: EditHistoryStack,
+        hasOriginalRAW: Bool = false,
+        hasProcessedBase: Bool = false,
+        hasDepthSidecar: Bool = false,
+        hasShalielieCompatCopy: Bool = false,
+        hasPendingBurstMerge: Bool = false,
+        isFavorite: Bool = false
+    ) {
+        self.id = id
+        self.metadata = metadata
+        self.editHistory = editHistory
+        self.hasOriginalRAW = hasOriginalRAW
+        self.hasProcessedBase = hasProcessedBase
+        self.hasDepthSidecar = hasDepthSidecar
+        self.hasShalielieCompatCopy = hasShalielieCompatCopy
+        self.hasPendingBurstMerge = hasPendingBurstMerge
+        self.isFavorite = isFavorite
+    }
+
+    public var currentRecipe: EditRecipe { editHistory.currentRecipe }
+}
+
+FILE_END: Sources/FinalCamCore/Storage/AssetBundleLayout.swift
+
+FILE_START: Sources/FinalCamCoreVerify/main.swift
+========================================================================
+import Foundation
+import FinalCamCore
+
+private var passed = 0
+private var failed = 0
+
+private func check(_ condition: @autoclosure () -> Bool, _ message: String) {
+    if !condition() {
+        fputs("  FAIL: \(message)\n", stderr)
+        fflush(stderr)
+        failed += 1
+    }
+}
+
+private func runTest(_ name: String, _ block: () throws -> Void) {
+    let start = Date()
+    let prevFailed = failed
+    print("[RUN ] \(name)")
+    fflush(stdout)
+    do {
+        try block()
+    } catch {
+        fputs("  FAIL: threw \(error)\n", stderr)
+        fflush(stderr)
+        failed += 1
+    }
+    let ms = Date().timeIntervalSince(start) * 1000.0
+    if failed == prevFailed {
+        passed += 1
+        print(String(format: "[PASS] %@ (%.2f ms)", name, ms))
+    } else {
+        print(String(format: "[FAIL] %@ (%.2f ms)", name, ms))
+    }
+    fflush(stdout)
+}
+
+runTest("SceneAnalyzer backlit portrait & HDR strategy") {
+    let w = 64, h = 64
+    var luma = [Float](repeating: 0.99, count: w * h)
+    for y in 20..<44 { for x in 20..<44 { luma[y * w + x] = 0.16 } }
+    let face = NormalizedRect(x: 20.0 / 64.0, y: 20.0 / 64.0, width: 24.0 / 64.0, height: 24.0 / 64.0)
+    let scene = SceneAnalyzer.analyzeLuma(luma: luma, width: w, height: h, faceBoxes: [face])
+    check(scene.isBacklitPortrait, "expected backlit portrait")
+    check(scene.clippedHighlightFraction > 0.5, "expected high clip fraction")
+    let staticPlan = SceneAnalyzer.planHDRCapture(scene: scene, motionMagnitudePX: 0.5, supportsBayerRAW: true, maxBracketCount: 4, thermalConstrained: false)
+    check(staticPlan.strategy == .hybridExposureBracket && staticPlan.frameCount == 4, "static backlit should pick 4-frame hybrid bracket")
+    let movingPlan = SceneAnalyzer.planHDRCapture(scene: scene, motionMagnitudePX: 2.8, supportsBayerRAW: true, maxBracketCount: 4, thermalConstrained: false)
+    check(movingPlan.strategy == .hybridExposureBracket && ((movingPlan.evBiases.max() ?? 0) - (movingPlan.evBiases.min() ?? 0)) > 1.0, "moving HDR should keep multi-EV bracket")
+    let fastPlan = SceneAnalyzer.planHDRCapture(scene: scene, motionMagnitudePX: 4.5, supportsBayerRAW: true, maxBracketCount: 4, thermalConstrained: false)
+    check(fastPlan.strategy == .constantUnderexposedBurst, "fast action should pick constant underexposed burst")
+}
+
+runTest("MotionMeter & NightSight thermal caps") {
+    let w = 64, h = 48
+    var prev = [Float](repeating: 0, count: w * h)
+    for y in 0..<h { for x in 0..<w { prev[y * w + x] = Float((x * 7 + y * 13) % 29) / 28.0 } }
+    let staticEst = MotionMeterMath.estimateMotion(previous: prev, current: prev, width: w, height: h)
+    check(staticEst.classification == .staticTripod, "expected staticTripod")
+    var shifted = [Float](repeating: 0, count: w * h)
+    for y in 0..<h { for x in 0..<w { shifted[y * w + x] = prev[y * w + min(w - 1, max(0, x + 2))] } }
+    let movedEst = MotionMeterMath.estimateMotion(previous: prev, current: shifted, width: w, height: h)
+    check(movedEst.globalHandshakePX > 1.5, "expected shift > 1.5 px")
+    let darkScene = SceneAnalyzer.analyzeLuma(luma: [Float](repeating: 0.04, count: w * h), width: w, height: h)
+    let nominal = MotionMeterMath.planNightBurst(scene: darkScene, motion: staticEst, behavior: .auto, minExposureSeconds: 0.0001, maxExposureSeconds: 1.0, minISO: 32, maxISO: 6400, maxSingleBracketCount: 4, thermal: .nominal)
+    check(nominal.frameCount == 12 && nominal.chunkSizes == [4, 4, 4], "expected 12f [4,4,4] nominal")
+    let critical = MotionMeterMath.planNightBurst(scene: darkScene, motion: staticEst, behavior: .auto, minExposureSeconds: 0.0001, maxExposureSeconds: 1.0, minISO: 32, maxISO: 6400, maxSingleBracketCount: 4, thermal: .critical)
+    check(critical.frameCount <= 2, "expected <= 2f critical")
+}
+
+runTest("FrameAlignment shift recovery & sharpest reference") {
+    let w = 64, h = 64
+    var ref = [Float](repeating: 0, count: w * h)
+    for y in 0..<h {
+        for x in 0..<w {
+            let fx = Double(x) / 6.0, fy = Double(y) / 6.0
+            ref[y * w + x] = Float(0.5 + 0.35 * sin(fx) * cos(fy) + 0.1 * sin(fx * 2.1 + fy * 1.4))
+        }
+    }
+    var tgt = [Float](repeating: 0, count: w * h)
+    for y in 0..<h {
+        for x in 0..<w {
+            tgt[y * w + x] = FrameAlignmentMath.sampleBilinear(ref, width: w, height: h, x: Float(x) - 2.0, y: Float(y) + 1.0)
+        }
+    }
+    let sh = FrameAlignmentMath.estimateGlobalShift(reference: ref, target: tgt, width: w, height: h)
+    check(abs(sh.dx - 2.0) < 0.4 && abs(sh.dy + 1.0) < 0.4, "shift mismatch: (\(sh.dx), \(sh.dy))")
+    let blurred = SkinTextureMath.boxFilter(ref, width: w, height: h, radius: 2)
+    let best = FrameAlignmentMath.selectReferenceFrame(sharpnessScores: [
+        FrameAlignmentMath.sharpnessScore(blurred, width: w, height: h),
+        FrameAlignmentMath.sharpnessScore(ref, width: w, height: h)
+    ])
+    check(best == 1, "expected sharpest frame index 1")
+}
+
+runTest("WienerMerge 2D FFT SNR boost & ghost rejection") {
+    let w = 32, h = 32
+    var clean = [Float](repeating: 0.45, count: w * h)
+    for y in 8..<24 { for x in 8..<24 { clean[y * w + x] = (x % 4 < 2) ? 0.55 : 0.35 } }
+    func addNoise(_ base: [Float], seed: UInt64, amp: Float) -> [Float] {
+        var s = seed
+        return base.map { v in
+            s = s &* 6364136223846793005 &+ 1442695040888963407
+            return min(1.0, max(0.0, v + (Float(Double(s >> 33) / Double(1 << 31)) - 0.5) * amp))
+        }
+    }
+    let frames = (0..<4).map { addNoise(clean, seed: UInt64(100 + $0 * 77), amp: 0.08) }
+    let model = WienerNoiseModel(shotNoiseAlpha: 0.002, readNoiseBeta: 0.0005, blackLevel: 0, shrinkageFactorC: 10.0)
+    let merged = WienerMergeMath.mergeBurst(frames: frames, width: w, height: h, referenceIndex: 0, noiseModel: model, tileSize: 16)
+    func mse(_ a: [Float], _ b: [Float]) -> Double { zip(a, b).reduce(0.0) { $0 + Double(($1.0 - $1.1) * ($1.0 - $1.1)) } / Double(a.count) }
+    let snrDB = 10.0 * log10(mse(frames[0], clean) / max(1e-9, mse(merged.merged, clean)))
+    check(snrDB > 2.5, "expected SNR gain > 2.5 dB, got \(snrDB)")
+    var ghosted = Array(repeating: clean, count: 4)
+    for k in 1..<4 { for y in 4..<12 { for x in 4..<12 { ghosted[k][y * w + x] = 0.98 } } }
+    let gOut = WienerMergeMath.mergeBurst(frames: ghosted, width: w, height: h, referenceIndex: 0, noiseModel: model, tileSize: 16)
+    check(abs(gOut.merged[6 * w + 6] - clean[6 * w + 6]) < 0.12, "ghost leaked into reference frame")
+}
+
+runTest("Demosaic all 4 Bayer patterns & ToneMapping") {
+    let w = 16, h = 16
+    let flat = [Float](repeating: 0.5, count: w * h)
+    for pat in BayerPattern.allCases {
+        let rgb = DemosaicMath.demosaic(bayer: flat, width: w, height: h, pattern: pat)
+        let mid = (8 * w + 8) * 3
+        check(abs(rgb.pixels[mid] - 0.5) < 0.02 && abs(rgb.pixels[mid + 1] - 0.5) < 0.02 && abs(rgb.pixels[mid + 2] - 0.5) < 0.02, "demosaic mismatch on \(pat)")
+    }
+    var prevY = -1.0
+    for step in 0...50 {
+        let y = ToneMappingMath.highlightShoulder(Double(step) * 0.2, whitePoint: 4.0)
+        check(y >= prevY && y <= 1.0, "highlightShoulder monotonicity failed")
+        prevY = y
+    }
+    check(ToneMappingMath.targetMedianLuma(isNightMode: true, sceneP50: 0.12) < ToneMappingMath.targetMedianLuma(isNightMode: false, sceneP50: 0.12), "night target must be darker than HDR")
+}
+
+runTest("ExposureFusion 4-level Laplacian pyramid") {
+    let w = 32, h = 32
+    var hdr = [Float](repeating: 0, count: w * h * 3)
+    for y in 0..<h { for x in 0..<w { let v: Float = x < 16 ? 0.08 : 2.8; let b = (y * w + x) * 3; hdr[b] = v; hdr[b + 1] = v; hdr[b + 2] = v } }
+    let bracket = ExposureFusionMath.makeSyntheticBracket(from: LinearRGBImage(width: w, height: h, pixels: hdr), evSpread: 1.6)
+    let fused = ExposureFusionMath.fuse(frames: bracket, levels: 4)
+    let shadowVal = fused.pixels[(16 * w + 8) * 3]
+    let brightVal = fused.pixels[(16 * w + 24) * 3]
+    check(shadowVal > 0.12 && brightVal < 0.99 && brightVal > shadowVal, "fusion range invalid: shadow=\(shadowVal) bright=\(brightVal)")
+}
+
+runTest("DNGCalibration & Night low-light AWB") {
+    let cal = DNGCalibrationMetadata.fromISO(800, cfa: .bggr)
+    check(cal.cfaPattern == .bggr && cal.whiteLevel > cal.blackLevel && cal.noiseShotAlpha > 0, "invalid DNG calibration")
+    let w = 16, h = 16
+    var px = [Float](repeating: 0, count: w * h * 3)
+    for i in 0..<(w * h) { px[i * 3] = 0.50; px[i * 3 + 1] = 0.30; px[i * 3 + 2] = 0.15 }
+    let wb = ToneMappingMath.estimateLowLightWhiteBalance(image: LinearRGBImage(width: w, height: h, pixels: px), blendWithNeutral: 0.7)
+    check(wb.b > wb.r, "expected blue lift for warm sodium tint")
+}
+
+runTest("SkinTexture frequency separation & exclusions") {
+    let w = 48, h = 48
+    var pixels = [Float](repeating: 0.55, count: w * h * 3)
+    for y in 0..<h {
+        for x in 0..<w {
+            let idx = (y * w + x) * 3
+            let blotch: Float = x < 24 ? Float(sin(Double(x) * 0.7) * cos(Double(y) * 0.7) * 0.10) : 0
+            let eye: Float = (x >= 30 && x < 42 && y >= 18 && y < 30) ? ((x + y) % 2 == 0 ? 0.28 : -0.28) : 0
+            pixels[idx] = min(1, max(0, 0.62 + blotch + eye))
+            pixels[idx + 1] = min(1, max(0, 0.48 + blotch * 0.8 + eye))
+            pixels[idx + 2] = min(1, max(0, 0.39 + blotch * 0.6 + eye))
+        }
+    }
+    var mask = [Float](repeating: 0, count: w * h)
+    for y in 4..<(h - 4) { for x in 4..<22 { mask[y * w + x] = 1.0 } }
+    let img = LinearRGBImage(width: w, height: h, pixels: pixels)
+    let out = SkinTextureMath.applySkinAndTexture(image: img, skinMask: mask, smoothing: 0.85, textureAdjust: 0.0, fineDetailPreservation: 0.9, detailRecovery: 0.8, grainIntensity: 0.0, grainSeed: 42)
+    func variance(_ buf: [Float]) -> Double {
+        var vals: [Double] = []
+        for y in 6..<42 { for x in 6..<20 { vals.append(Double(buf[(y * w + x) * 3])) } }
+        let m = vals.reduce(0, +) / Double(vals.count)
+        return vals.reduce(0) { $0 + ($1 - m) * ($1 - m) } / Double(vals.count)
+    }
+    check(variance(out.pixels) < variance(img.pixels), "smoothing did not lower skin variance")
+    for y in 18..<30 { for x in 30..<42 { check(abs(out.pixels[(y * w + x) * 3] - img.pixels[(y * w + x) * 3]) < 1e-4, "eye pixel altered!") } }
+}
+
+runTest("Deterministic film grain & adaptive skin mask") {
+    let w = 24, h = 24
+    let flat = LinearRGBImage(width: w, height: h, pixels: [Float](repeating: 0.5, count: w * h * 3))
+    let z = [Float](repeating: 0, count: w * h)
+    let g1 = SkinTextureMath.applySkinAndTexture(image: flat, skinMask: z, smoothing: 0, textureAdjust: 0, fineDetailPreservation: 1, detailRecovery: 1, grainIntensity: 0.6, grainSeed: 1234)
+    let g2 = SkinTextureMath.applySkinAndTexture(image: flat, skinMask: z, smoothing: 0, textureAdjust: 0, fineDetailPreservation: 1, detailRecovery: 1, grainIntensity: 0.6, grainSeed: 1234)
+    let g3 = SkinTextureMath.applySkinAndTexture(image: flat, skinMask: z, smoothing: 0, textureAdjust: 0, fineDetailPreservation: 1, detailRecovery: 1, grainIntensity: 0.6, grainSeed: 9999)
+    check(g1.pixels == g2.pixels && g1.pixels != g3.pixels, "grain seed determinism failed")
+    for tone: (Float, Float, Float) in [(0.78, 0.58, 0.45), (0.34, 0.22, 0.16)] {
+        var px = [Float](repeating: 0.1, count: w * h * 3)
+        for y in 4..<20 { for x in 4..<20 { let b = (y * w + x) * 3; px[b] = tone.0; px[b + 1] = tone.1; px[b + 2] = tone.2 } }
+        let m = SkinTextureMath.estimateSkinMask(image: LinearRGBImage(width: w, height: h, pixels: px), faceBoxes: [NormalizedRect(x: 4.0/24.0, y: 4.0/24.0, width: 16.0/24.0, height: 16.0/24.0)])
+        check(m[12 * w + 12] > 0.7 && m[0] < 0.2, "adaptive skin mask failed for \(tone)")
+    }
+}
+
+runTest("OpticalBokeh CoC, 5 PSF kernels & joint bilateral edge") {
+    let near = OpticalBokehMath.circleOfConfusionPixels(depthMeters: 1.52, focusMeters: 1.5, focalLengthMM: 24, simulatedApertureFStop: 1.4)
+    let far = OpticalBokehMath.circleOfConfusionPixels(depthMeters: 8.0, focusMeters: 1.5, focalLengthMM: 24, simulatedApertureFStop: 1.4)
+    let stopped = OpticalBokehMath.circleOfConfusionPixels(depthMeters: 8.0, focusMeters: 1.5, focalLengthMM: 24, simulatedApertureFStop: 16.0)
+    check(far > near && far > stopped, "CoC ordering failed")
+    for prof in OpticalBokehProfile.allCases {
+        let sum = OpticalBokehMath.generatePSFKernel(profile: prof, radius: 6, normalizedScreenX: 0.9, normalizedScreenY: 0.15).reduce(0, +)
+        check(abs(sum - 1.0) < 1e-4, "PSF \(prof.rawValue) sum=\(sum)")
+    }
+    let w = 16, h = 16
+    var depth = [Float](repeating: 1.2, count: w * h)
+    var guide = [Float](repeating: 0.2, count: w * h)
+    for y in 0..<h { for x in 8..<w { depth[y * w + x] = 6.0; guide[y * w + x] = 0.95 } }
+    let ref = OpticalBokehMath.refineDepthJointBilateral(depth: depth, guideLuma: guide, width: w, height: h, spatialRadius: 2, rangeSigma: 0.05)
+    check(ref[8 * w + 7] < 1.6 && ref[8 * w + 8] > 5.6, "joint bilateral smeared across strong RGB edge")
+}
+
+runTest("Capability rules, EditHistory, Settings & Privacy report") {
+    check(!HardwareCapabilityMatrix.canBracketCapture(rawKind: .appleProRAW, maxBracketedCount: 4), "ProRAW bracket must be blocked")
+    check(HardwareCapabilityMatrix.canBracketCapture(rawKind: .bayer, maxBracketedCount: 4), "Bayer bracket should be allowed")
+    let dims = [PhotoDimension(width: 4032, height: 3024), PhotoDimension(width: 5712, height: 4284), PhotoDimension(width: 8064, height: 6048)]
+    check(HardwareCapabilityMatrix.resolveDimension(preset: .mp48, supported: dims, requireBayerSafeCap: false)?.width == 8064, "mp48 resolve mismatch")
+    check(HardwareCapabilityMatrix.resolveDimension(preset: .mp48, supported: dims, requireBayerSafeCap: true)?.width == 4032, "bayer safe cap mismatch")
+    var stack = EditHistoryStack(originalRecipe: .original(seed: 77))
+    var s1 = stack.currentRecipe; s1.skinSmoothing = 0.45; stack.commit(label: "Skin", recipe: s1)
+    var s2 = s1; s2.bokehEnabled = true; stack.commit(label: "Bokeh", recipe: s2)
+    _ = stack.undo(); check(!stack.currentRecipe.bokehEnabled && stack.canRedo, "undo failed")
+    _ = stack.redo(); check(stack.currentRecipe.bokehEnabled, "redo failed")
+    let r = stack.resetToOriginal(); check(!r.hasVisualEdits && r.filmGrainSeed == 77, "reset failed")
+    let encoded = try JSONEncoder().encode(stack)
+    let decoded = try JSONDecoder().decode(EditHistoryStack.self, from: encoded)
+    check(decoded == stack, "history round-trip failed")
+    let ev = DiagnosticEvent(category: .imageSave, severity: .info, message: "Saved", details: ["dimensions": "4032x3024", "latitude": "28.6", "gps": "x"])
+    let rep = DiagnosticReport(deviceModel: "iPhone18,2", osVersion: "27.0", thermalStateLabel: "nominal", capabilityMatrix: nil, events: [ev], stripLocationAndMedia: true)
+    let ks = Set(rep.events[0].details.keys)
+    check(ks.contains("dimensions") && !ks.contains("latitude") && !ks.contains("gps"), "privacy strip failed")
+}
+
+runTest("v3 Real multi-EV HDR brackets, Night EV offsets & v1->v2 settings migration") {
+    let w = 32, h = 32
+    let normal = SceneAnalyzer.analyzeLuma(luma: [Float](repeating: 0.45, count: w * h), width: w, height: h)
+    let hdrAuto = SceneAnalyzer.planHDRCapture(scene: normal, motionMagnitudePX: 0.5, supportsBayerRAW: true, maxBracketCount: 4, thermalConstrained: false, desiredFrameCount: 4, strategyPref: .auto)
+    let evSpan = (hdrAuto.evBiases.max() ?? 0) - (hdrAuto.evBiases.min() ?? 0)
+    check(hdrAuto.strategy == .hybridExposureBracket && evSpan >= 1.5, "auto HDR must bracket distinct EVs, got \(hdrAuto.evBiases)")
+    let burstOnly = SceneAnalyzer.planHDRCapture(scene: normal, motionMagnitudePX: 0.5, supportsBayerRAW: true, maxBracketCount: 4, thermalConstrained: false, desiredFrameCount: 4, strategyPref: .burstSameEV)
+    check(burstOnly.strategy == .constantUnderexposedBurst, "explicit burstSameEV failed")
+    let dark = SceneAnalyzer.analyzeLuma(luma: [Float](repeating: 0.04, count: w * h), width: w, height: h)
+    let nightPlan = MotionMeterMath.planNightBurst(scene: dark, motion: .steady, behavior: .auto, minExposureSeconds: 0.0001, maxExposureSeconds: 1.0, minISO: 32, maxISO: 6400, maxSingleBracketCount: 4, thermal: .nominal, desiredFrameCount: 6, strategyPref: .auto)
+    check(nightPlan.frameCount == 6 && nightPlan.chunkSizes == [4, 2] && nightPlan.evOffsets.contains(-1.5), "night plan ev offsets invalid: \(nightPlan)")
+    // Legacy v1 JSON (missing v2/v3 fields) must decode cleanly with safe defaults!
+    let v1JSON = "{\"version\":1,\"defaultMode\":\"photo\",\"defaultLens\":\"main\"}".data(using: .utf8)!
+    let migrated = try JSONDecoder().decode(CameraSettingsProfile.self, from: v1JSON)
+    check(migrated.photosExportMode == .styles3Native && migrated.enableShalielieCompatibilityExport && migrated.hdrToggle == .auto, "v1->v3 settings migration failed")
+    check(FrontAspectRatioChoice.ratio16x9.portraitWidthOverHeight != nil && FrontAspectRatioChoice.ratio1x1.portraitWidthOverHeight == 1.0, "aspect ratios invalid")
+}
+
+runTest("v4 Unit-preserving shoulder, Night AE anchor, non-RAW burstSameEV, manual EV & BurstManifest") {
+    // 1. Unit-preserving soft-knee shoulder must NEVER grey out SDR white or darken midtones!
+    check(abs(ToneMappingMath.highlightShoulder(0.40, whitePoint: 5.0) - 0.40) < 1e-6, "midtone 0.40 altered!")
+    check(abs(ToneMappingMath.highlightShoulder(0.85, whitePoint: 5.0) - 0.85) < 1e-6, "knee 0.85 altered!")
+    check(ToneMappingMath.highlightShoulder(1.0, whitePoint: 5.0) >= 0.94, "SDR white greyed out: \(ToneMappingMath.highlightShoulder(1.0, whitePoint: 5.0))")
+    check(abs(ToneMappingMath.highlightShoulder(1.0, whitePoint: 1.0) - 1.0) < 1e-6, "wp=1.0 must preserve 1.0 exactly")
+
+    // 2. HDR .burstSameEV must be honored even for non-RAW (`supportsBayerRAW: false`)!
+    let w = 16, h = 16
+    let norm = SceneAnalyzer.analyzeLuma(luma: [Float](repeating: 0.45, count: w * h), width: w, height: h)
+    let nonRawBurst = SceneAnalyzer.planHDRCapture(scene: norm, motionMagnitudePX: 0.5, supportsBayerRAW: false, maxBracketCount: 4, thermalConstrained: false, desiredFrameCount: 4, strategyPref: .burstSameEV)
+    check(nonRawBurst.strategy == .constantUnderexposedBurst && nonRawBurst.frameCount == 4, "non-RAW burstSameEV ignored")
+
+    // 3. Manual per-frame EV offsets respected in both HDR & Night planners.
+    let manualEVs: [Float] = [-2.2, -0.5, 0.0, 1.0]
+    let hdrManual = SceneAnalyzer.planHDRCapture(scene: norm, motionMagnitudePX: 0.5, supportsBayerRAW: true, maxBracketCount: 4, thermalConstrained: false, manualEVOffsets: manualEVs)
+    check(hdrManual.evBiases == manualEVs, "HDR manual EV offsets mismatch")
+    let bright = SceneAnalyzer.analyzeLuma(luma: [Float](repeating: 0.55, count: w * h), width: w, height: h)
+    let nightBright = MotionMeterMath.planNightBurst(scene: bright, motion: .steady, behavior: .alwaysOn, minExposureSeconds: 0.0001, maxExposureSeconds: 1.0, minISO: 32, maxISO: 6400, maxSingleBracketCount: 4, thermal: .nominal, measuredExposureSeconds: 0.004, measuredISO: 64)
+    let brightEnergy = nightBright.exposureDurationSeconds * Double(nightBright.targetISO)
+    check(brightEnergy < 0.004 * 64.0 * 1.25, "Night On in bright light blew out exposure: \(brightEnergy)")
+    let nightManual = MotionMeterMath.planNightBurst(scene: bright, motion: .steady, behavior: .alwaysOn, minExposureSeconds: 0.0001, maxExposureSeconds: 1.0, minISO: 32, maxISO: 6400, maxSingleBracketCount: 4, thermal: .nominal, manualEVOffsets: manualEVs)
+    check(nightManual.evOffsets == manualEVs, "Night manual EV offsets mismatch")
+
+    // 4. v2 PhotosExportMode rawValue migration (`styles3WithBlur` -> `.styles3Native`, `standardHEIC` -> `.mergedHDR`).
+    let v2JSON = "{\"version\":2,\"photosExportMode\":\"styles3WithBlur\"}".data(using: .utf8)!
+    let v2Decoded = try JSONDecoder().decode(CameraSettingsProfile.self, from: v2JSON)
+    check(v2Decoded.photosExportMode == .styles3Native && !v2Decoded.applyViewfinderPresetToGallery && v2Decoded.mirrorFrontCamera && v2Decoded.autoMergeAfterCapture, "v2->v3 migration failed")
+
+    // 5. BurstManifest round-trip Codable check.
+    let bm = BurstManifest(
+        frames: [BurstManifest.FrameEntry(filename: "frame_00.dng", evBias: -1.5, isDNG: true), BurstManifest.FrameEntry(filename: "frame_01.dng", evBias: 0.0, isDNG: true)],
+        isNightMode: true, isoEstimate: 800, hdrStrength: 0.8, pinnedReferenceIndex: 1, targetPortraitAspectRatio: 0.75, isMerged: false
+    )
+    let bmRound = try JSONDecoder().decode(BurstManifest.self, from: JSONEncoder().encode(bm))
+    check(bmRound == bm, "BurstManifest round-trip failed")
+
+    // 6. Pro mode requires physical lens topology and Night Sight exposes higher ISO ceiling.
+    check(CaptureMode.pro.requiresPhysicalDeviceTopology && !CaptureMode.pro.prefersVirtualDepthTopology, "Pro mode topology mismatch")
+    let nightHiISO = MotionMeterMath.planNightBurst(scene: SceneAnalyzer.analyzeLuma(luma: [Float](repeating: 0.03, count: w * h), width: w, height: h), motion: .steady, behavior: .auto, minExposureSeconds: 0.0001, maxExposureSeconds: 1.0, minISO: 32, maxISO: 20000, maxSingleBracketCount: 4, thermal: .nominal)
+    check(nightHiISO.targetISO >= 3200, "Night Sight should leverage hardware ISO headroom, got \(nightHiISO.targetISO)")
+
+    // 7. Master Tone & Skin/Texture toggles default OFF (zero effects on newly captured gallery photos!).
+    var blank = EditRecipe.original(seed: 9)
+    check(!blank.toneEnabled && !blank.skinTextureEnabled && !blank.bokehEnabled && !blank.hasVisualEdits, "original recipe must have all 3 effect toggles OFF")
+    blank.skinSmoothing = 0.8
+    check(!blank.hasVisualEdits, "disabled skinTextureEnabled must keep hasVisualEdits == false")
+    blank.skinTextureEnabled = true
+    check(blank.hasVisualEdits, "enabled skinTextureEnabled with smoothing must flip hasVisualEdits == true")
+
+    // 8. Process Zero stays available on front camera (falls back cleanly to min-processing HEIC when Bayer RAW absent).
+    let frontCap = LensCapability(
+        lens: .front, deviceName: "TrueDepth", deviceUniqueID: "f", isVirtualDevice: false,
+        maxPhotoDimension: PhotoDimension(width: 4032, height: 3024), supportedDimensions: [PhotoDimension(width: 4032, height: 3024)],
+        supportsBayerRAW: false, bayerPixelFormats: [], supportsAppleProRAW: false, proRAWPixelFormats: [],
+        supportsDepth: true, supportsPortraitEffectsMatte: true, supportedSemanticMattes: [],
+        maxBracketedPhotoCount: 4, supportsManualExposure: true, minISO: 32, maxISO: 6400,
+        minExposureSeconds: 0.0001, maxExposureSeconds: 1.0
+    )
+    let mat = HardwareCapabilityMatrix(deviceModelIdentifier: "iPhone18,2", osVersion: "27.0", physicalCapabilities: [.front: frontCap], virtualBackDepthCapability: nil, hasLiDARSupport: false)
+    check(mat.modeAvailability(mode: .processZero, lens: .front).available, "Zero mode must be available on front camera as min-processing HEIC")
+    check(!mat.modeAvailability(mode: .bayerRAW, lens: .front).available, "RAW mode must remain honestly unavailable on front camera")
+}
+
+print("SUMMARY: \(passed) passed, \(failed) failed")
+fflush(stdout)
+exit(failed == 0 ? 0 : 1)
+
+FILE_END: Sources/FinalCamCoreVerify/main.swift
+
+FILE_START: THIRD_PARTY_NOTICES.md
+========================================================================
+# Third-Party Notices
+
+FinalCam incorporates the following third-party open-source/source-available component in a separate, isolated framework target (`StylePortCore.framework`).
+
+## 1. StylePortCore (from Shalielie / Palettify v0.7.5)
+
+- **Upstream Repository:** `https://github.com/nathanatgit/Shalielie`
+- **Release / Commit:** `v0.7.5` (HEAD `657e4ea`, MITNC-1.0)
+- **Local Path:** `Vendor/StylePortCore/`
+- **Bundled Components:** Pure-Swift `StylePortCore` HEIC ISO-BMFF item-graph interoperability code (with `MediaPipeFaces.swift` intentionally excluded so no MediaPipe dependency or external models are bundled) and donor/template profile data under `Resources/Profiles/{45-15,48-12,live-photo-video}`.
+- **Modifications:**
+  1. Removed `MediaPipeFaces.swift` (optional `#if canImport(MediaPipeTasksVision)` code path so no MediaPipe dependency or external models are bundled).
+  2. In `Texture.swift` (`addTexture`) and `StylePorter.swift`, forwarded `options.detectPeople` into `softSkinPeople(..., detect: detect, skipped:)` so native iPhone 16/17 `add-texture` photos lacking Apple MWG face/matte data can also use on-device Vision Soft Skin estimation when explicitly opted in (and surface `skippedNote`). All other `StylePortCore` files remain unmodified.
+- **License:** **MIT + NO CLAUDE License (`MITNC-1.0`, `SPDX-License-Identifier: LicenseRef-MITNC-1.0`)**
+- **Full License Text:** Included verbatim at [`Vendor/StylePortCore/LICENSE`](Vendor/StylePortCore/LICENSE) and bundled inside `StylePortCore.framework/LICENSE`.
+
+### Mandatory Notice & Flow-Down
+
+Per Section 1 and Section 2 of `MITNC-1.0`, `Copyright (c) 2026 nathanatgit`, the permission notice, and **Section 2 (NO CLAUDE EXCLUSION AND RESERVATION OF RIGHTS)** apply to all copies and substantial portions of `Vendor/StylePortCore/` and remain included verbatim in `Vendor/StylePortCore/LICENSE`.
+
+Note: FinalCam was engineered using Google Antigravity / Google Gemini models, not Anthropic/Claude. FinalCam's own first-party computational photography engines (`FinalCamCore`, `FinalCamApp`, Metal shaders, UI, tests, and documentation) are independently written and separate from `StylePortCore`.
+
+---
+
+## 2. Published Research References (No Code Copied)
+
+FinalCam's independent computational photography algorithms are informed by published peer-reviewed research and standard optics principles:
+
+- Samuel W. Hasinoff et al., *"Burst Photography for High Dynamic Range and Low-Light Imaging on Mobile Cameras"*, SIGGRAPH Asia 2016 (Google Research).
+- Orly Liba et al., *"Handheld Mobile Photography in Very Low Light"*, SIGGRAPH Asia 2019 (Google Research).
+- Kaiming He, Jian Sun, Xiaoou Tang, *"Guided Image Filtering"*, IEEE TPAMI 2013.
+- Tom Mertens, Jan Kautz, Frank Van Reeth, *"Exposure Fusion"*, Pacific Graphics 2007.
+- Classic thin-lens Circle-of-Confusion optics and aperture PSF geometry (no proprietary Vivo or ZEISS source code, trademarks, logos, or assets used).
+
+## 3. Build-Time Tooling (Not Bundled in App)
+
+- **XcodeGen** (`2.48.0`, MIT License) — project generation during CI.
+- **owngoal-dev/xcodebuild-linux-action-arm64** (`v1.3.0`, `tiann/iDroid` + Apple `xcodebuild`) — CI build orchestration on `ubuntu-24.04-arm`.
+
+FILE_END: THIRD_PARTY_NOTICES.md
+
+FILE_START: Tests/FinalCamAppTests/IntegrationContractTests.swift
+========================================================================
+import FinalCamCore
+import XCTest
+
+final class IntegrationContractTests: XCTestCase {
+    func testBundleIdentifierContract() {
+        XCTAssertEqual(CaptureMode.allCases.count, 7)
+        XCTAssertEqual(OpticalBokehProfile.allCases.count, 5)
+        XCTAssertTrue(SimulatedAperture.stops.contains(1.4))
+        XCTAssertTrue(SimulatedAperture.stops.contains(16.0))
+    }
+
+    func testAssetBundleLayoutPathsAreIsolated() {
+        let id = UUID()
+        let base = URL(fileURLWithPath: "/tmp/FinalCamTestVault", isDirectory: true)
+        let layout = AssetBundleLayout(assetID: id, assetsContainerURL: base)
+        XCTAssertNotEqual(layout.originalImageURL, layout.renderedPreviewURL)
+        XCTAssertNotEqual(layout.originalImageURL, layout.photosCompatExportURL)
+        XCTAssertNotEqual(layout.originalRAWURL, layout.originalImageURL)
+    }
+}
+
+FILE_END: Tests/FinalCamAppTests/IntegrationContractTests.swift
+
+FILE_START: Tests/FinalCamCoreTests/ComputationalTests.swift
+========================================================================
+import XCTest
+@testable import FinalCamCore
+
+final class ComputationalTests: XCTestCase {
+    func testSceneAnalyzerDetectsBacklitPortraitAndPlansHybridBracket() {
+        let w = 64, h = 64
+        var luma = [Float](repeating: 0.99, count: w * h) // bright sky / sun
+        // Dark face region centered in frame
+        for y in 20..<44 {
+            for x in 20..<44 {
+                luma[y * w + x] = 0.16
+            }
+        }
+        let face = NormalizedRect(x: 20.0 / 64.0, y: 20.0 / 64.0, width: 24.0 / 64.0, height: 24.0 / 64.0)
+        let scene = SceneAnalyzer.analyzeLuma(luma: luma, width: w, height: h, faceBoxes: [face])
+
+        XCTAssertTrue(scene.isBacklitPortrait)
+        XCTAssertGreaterThan(scene.clippedHighlightFraction, 0.5)
+        XCTAssertNotNil(scene.primaryFaceMeanLuma)
+
+        let staticPlan = SceneAnalyzer.planHDRCapture(
+            scene: scene, motionMagnitudePX: 0.5, supportsBayerRAW: true, maxBracketCount: 4, thermalConstrained: false
+        )
+        XCTAssertEqual(staticPlan.strategy, .hybridExposureBracket)
+        XCTAssertEqual(staticPlan.frameCount, 4)
+
+        let movingPlan = SceneAnalyzer.planHDRCapture(
+            scene: scene, motionMagnitudePX: 2.8, supportsBayerRAW: true, maxBracketCount: 4, thermalConstrained: false
+        )
+        XCTAssertEqual(movingPlan.strategy, .hybridExposureBracket)
+        XCTAssertGreaterThan((movingPlan.evBiases.max() ?? 0) - (movingPlan.evBiases.min() ?? 0), 1.0)
+
+        let fastBurstPlan = SceneAnalyzer.planHDRCapture(
+            scene: scene, motionMagnitudePX: 4.5, supportsBayerRAW: true, maxBracketCount: 4, thermalConstrained: false
+        )
+        XCTAssertEqual(fastBurstPlan.strategy, .constantUnderexposedBurst)
+    }
+
+    func testMotionMeterAndNightSightThermalCap() {
+        let w = 64, h = 48
+        var prev = [Float](repeating: 0, count: w * h)
+        for y in 0..<h {
+            for x in 0..<w {
+                prev[y * w + x] = Float(((x * 7 + y * 13) % 29)) / 28.0
+            }
+        }
+        let staticEst = MotionMeterMath.estimateMotion(previous: prev, current: prev, width: w, height: h)
+        XCTAssertEqual(staticEst.classification, .staticTripod)
+
+        var shifted = [Float](repeating: 0, count: w * h)
+        for y in 0..<h {
+            for x in 0..<w {
+                let sx = min(w - 1, max(0, x + 2))
+                shifted[y * w + x] = prev[y * w + sx]
+            }
+        }
+        let movedEst = MotionMeterMath.estimateMotion(previous: prev, current: shifted, width: w, height: h)
+        XCTAssertGreaterThan(movedEst.globalHandshakePX, 1.5)
+
+        let darkScene = SceneAnalyzer.analyzeLuma(luma: [Float](repeating: 0.04, count: 64 * 48), width: 64, height: 48)
+        let nominalPlan = MotionMeterMath.planNightBurst(
+            scene: darkScene, motion: staticEst, behavior: .auto,
+            minExposureSeconds: 1.0/10000, maxExposureSeconds: 1.0, minISO: 32, maxISO: 6400,
+            maxSingleBracketCount: 4, thermal: .nominal
+        )
+        XCTAssertEqual(nominalPlan.frameCount, 12)
+        XCTAssertEqual(nominalPlan.chunkSizes, [4, 4, 4])
+
+        let criticalPlan = MotionMeterMath.planNightBurst(
+            scene: darkScene, motion: staticEst, behavior: .auto,
+            minExposureSeconds: 1.0/10000, maxExposureSeconds: 1.0, minISO: 32, maxISO: 6400,
+            maxSingleBracketCount: 4, thermal: .critical
+        )
+        XCTAssertLessThanOrEqual(criticalPlan.frameCount, 2)
+    }
+
+    func testFrameAlignmentRecoversKnownShiftAndPicksSharpestReference() {
+        let w = 64, h = 64
+        var ref = [Float](repeating: 0, count: w * h)
+        for y in 0..<h {
+            for x in 0..<w {
+                let fx = Double(x) / 6.0
+                let fy = Double(y) / 6.0
+                ref[y * w + x] = Float(0.5 + 0.35 * sin(fx) * cos(fy) + 0.1 * sin(fx * 2.1 + fy * 1.4))
+            }
+        }
+        var tgt = [Float](repeating: 0, count: w * h)
+        let trueDX: Float = 2.0
+        let trueDY: Float = -1.0
+        for y in 0..<h {
+            for x in 0..<w {
+                tgt[y * w + x] = FrameAlignmentMath.sampleBilinear(ref, width: w, height: h, x: Float(x) - trueDX, y: Float(y) - trueDY)
+            }
+        }
+
+        let shift = FrameAlignmentMath.estimateGlobalShift(reference: ref, target: tgt, width: w, height: h)
+        XCTAssertEqual(shift.dx, trueDX, accuracy: 0.4)
+        XCTAssertEqual(shift.dy, trueDY, accuracy: 0.4)
+
+        let blurred = SkinTextureMath.boxFilter(ref, width: w, height: h, radius: 2)
+        let sharpIdx = FrameAlignmentMath.selectReferenceFrame(sharpnessScores: [
+            FrameAlignmentMath.sharpnessScore(blurred, width: w, height: h),
+            FrameAlignmentMath.sharpnessScore(ref, width: w, height: h)
+        ])
+        XCTAssertEqual(sharpIdx, 1)
+    }
+
+    func testWienerMergeBoostsSNRAndRejectsGhost() {
+        let w = 32, h = 32
+        var clean = [Float](repeating: 0.45, count: w * h)
+        for y in 8..<24 {
+            for x in 8..<24 {
+                clean[y * w + x] = (x % 4 < 2) ? 0.55 : 0.35
+            }
+        }
+
+        func addDeterministicNoise(_ base: [Float], seed: UInt64, amp: Float) -> [Float] {
+            var s = seed
+            return base.map { v in
+                s = s &* 6364136223846793005 &+ 1442695040888963407
+                let u = Float(Double(s >> 33) / Double(1 << 31)) - 0.5
+                return min(1.0, max(0.0, v + u * amp))
+            }
+        }
+
+        let noisyFrames = (0..<4).map { i in addDeterministicNoise(clean, seed: UInt64(100 + i * 77), amp: 0.08) }
+        let model = WienerNoiseModel(shotNoiseAlpha: 0.002, readNoiseBeta: 0.0005, blackLevel: 0, shrinkageFactorC: 10.0)
+        let merged = WienerMergeMath.mergeBurst(frames: noisyFrames, width: w, height: h, referenceIndex: 0, noiseModel: model, tileSize: 16)
+
+        func mse(_ a: [Float], _ b: [Float]) -> Double {
+            zip(a, b).reduce(0.0) { $0 + Double(($1.0 - $1.1) * ($1.0 - $1.1)) } / Double(a.count)
+        }
+        let singleMSE = mse(noisyFrames[0], clean)
+        let mergedMSE = mse(merged.merged, clean)
+        let snrGainDB = 10.0 * log10(singleMSE / max(1e-9, mergedMSE))
+        XCTAssertGreaterThan(snrGainDB, 2.5, "Expected measurable SNR boost from 4-frame Wiener merge, got \(snrGainDB) dB")
+
+        // Ghost test: add a bright moving object in alternate frames only; reference must dominate.
+        var ghostedFrames = Array(repeating: clean, count: 4)
+        for k in 1..<4 {
+            for y in 4..<12 {
+                for x in 4..<12 {
+                    ghostedFrames[k][y * w + x] = 0.98
+                }
+            }
+        }
+        let ghostOut = WienerMergeMath.mergeBurst(frames: ghostedFrames, width: w, height: h, referenceIndex: 0, noiseModel: model, tileSize: 16)
+        let refRegionAvg = clean[6 * w + 6]
+        let mergedRegionAvg = ghostOut.merged[6 * w + 6]
+        XCTAssertLessThan(abs(mergedRegionAvg - refRegionAvg), 0.12, "Moving ghost leaked heavily into reference frame!")
+    }
+
+    func testDemosaicAllBayerPatternsAndToneMapping() {
+        let w = 16, h = 16
+        let flatRaw = [Float](repeating: 0.5, count: w * h)
+        for pattern in BayerPattern.allCases {
+            let rgb = DemosaicMath.demosaic(bayer: flatRaw, width: w, height: h, pattern: pattern)
+            let mid = (8 * w + 8) * 3
+            XCTAssertEqual(rgb.pixels[mid], 0.5, accuracy: 0.02)
+            XCTAssertEqual(rgb.pixels[mid + 1], 0.5, accuracy: 0.02)
+            XCTAssertEqual(rgb.pixels[mid + 2], 0.5, accuracy: 0.02)
+        }
+
+        // Monotonic highlight shoulder roll-off
+        var prevY = -1.0
+        for step in 0...50 {
+            let x = Double(step) * 0.2
+            let y = ToneMappingMath.highlightShoulder(x, whitePoint: 4.0)
+            XCTAssertGreaterThanOrEqual(y, prevY)
+            XCTAssertLessThanOrEqual(y, 1.0)
+            prevY = y
+        }
+
+        // Night target luminance stays darker than daytime HDR
+        XCTAssertLessThan(
+            ToneMappingMath.targetMedianLuma(isNightMode: true, sceneP50: 0.12),
+            ToneMappingMath.targetMedianLuma(isNightMode: false, sceneP50: 0.12)
+        )
+    }
+
+    func testExposureFusionBalancesHighlightsAndShadows() {
+        let w = 32, h = 32
+        var hdr = [Float](repeating: 0, count: w * h * 3)
+        for y in 0..<h {
+            for x in 0..<w {
+                let val: Float = x < 16 ? 0.08 : 2.8 // dark left shadow, bright right sun/sky
+                let b = (y * w + x) * 3
+                hdr[b] = val; hdr[b + 1] = val; hdr[b + 2] = val
+            }
+        }
+        let bracket = ExposureFusionMath.makeSyntheticBracket(from: LinearRGBImage(width: w, height: h, pixels: hdr), evSpread: 1.6)
+        XCTAssertEqual(bracket.count, 3)
+
+        let fused = ExposureFusionMath.fuse(frames: bracket, levels: 4)
+        XCTAssertEqual(fused.width, w)
+        XCTAssertEqual(fused.height, h)
+        let shadowVal = fused.pixels[(16 * w + 8) * 3]
+        let brightVal = fused.pixels[(16 * w + 24) * 3]
+        XCTAssertGreaterThan(shadowVal, 0.12, "Shadow should retain readable lifted detail.")
+        XCTAssertLessThan(brightVal, 0.99, "Bright sun/sky should stay unclipped after fusion.")
+        XCTAssertGreaterThan(brightVal, shadowVal, "Contrast ordering between sun and shadow must be preserved.")
+    }
+
+    func testDNGCalibrationAndNightLowLightAWB() {
+        let cal = DNGCalibrationMetadata.fromISO(800, cfa: .bggr)
+        XCTAssertEqual(cal.cfaPattern, .bggr)
+        XCTAssertGreaterThan(cal.whiteLevel, cal.blackLevel)
+        XCTAssertGreaterThan(cal.noiseShotAlpha, 0)
+
+        // Warm orange sodium streetlight tint -> AWB should lift blue gain relative to red.
+        let w = 16, h = 16
+        var px = [Float](repeating: 0, count: w * h * 3)
+        for i in 0..<(w * h) {
+            px[i * 3] = 0.50
+            px[i * 3 + 1] = 0.30
+            px[i * 3 + 2] = 0.15
+        }
+        let wb = ToneMappingMath.estimateLowLightWhiteBalance(image: LinearRGBImage(width: w, height: h, pixels: px), blendWithNeutral: 0.7)
+        XCTAssertGreaterThan(wb.b, wb.r)
+    }
+}
+
+FILE_END: Tests/FinalCamCoreTests/ComputationalTests.swift
+
+FILE_START: Tests/FinalCamCoreTests/PersistenceAndModelsTests.swift
+========================================================================
+import XCTest
+@testable import FinalCamCore
+
+final class PersistenceAndModelsTests: XCTestCase {
+    func testCapabilityRulesEnforceProRAWBracketExclusionAndBurstCap() {
+        XCTAssertFalse(HardwareCapabilityMatrix.canBracketCapture(rawKind: .appleProRAW, maxBracketedCount: 4))
+        XCTAssertTrue(HardwareCapabilityMatrix.canBracketCapture(rawKind: .bayer, maxBracketedCount: 4))
+        XCTAssertFalse(HardwareCapabilityMatrix.canBracketCapture(rawKind: .bayer, maxBracketedCount: 1))
+
+        let dims = [
+            PhotoDimension(width: 4032, height: 3024),
+            PhotoDimension(width: 5712, height: 4284),
+            PhotoDimension(width: 8064, height: 6048)
+        ]
+        XCTAssertEqual(HardwareCapabilityMatrix.resolveDimension(preset: .mp48, supported: dims, requireBayerSafeCap: false)?.width, 8064)
+        XCTAssertEqual(HardwareCapabilityMatrix.resolveDimension(preset: .mp48, supported: dims, requireBayerSafeCap: true)?.width, 4032)
+        XCTAssertEqual(HardwareCapabilityMatrix.resolveDimension(preset: .auto, supported: dims, requireBayerSafeCap: false)?.width, 5712)
+    }
+
+    func testEditHistoryUndoRedoAndResetAlwaysPreserveOriginal() throws {
+        let orig = EditRecipe.original(seed: 77)
+        var stack = EditHistoryStack(originalRecipe: orig)
+
+        var step1 = orig
+        step1.skinSmoothing = 0.45
+        stack.commit(label: "Skin", recipe: step1)
+        XCTAssertTrue(stack.canUndo)
+        XCTAssertEqual(stack.currentRecipe.skinSmoothing, 0.45, accuracy: 1e-6)
+
+        var step2 = step1
+        step2.bokehEnabled = true
+        step2.simulatedApertureFStop = 1.4
+        stack.commit(label: "Bokeh", recipe: step2)
+        XCTAssertTrue(stack.currentRecipe.bokehEnabled)
+
+        _ = stack.undo()
+        XCTAssertFalse(stack.currentRecipe.bokehEnabled)
+        XCTAssertTrue(stack.canRedo)
+
+        _ = stack.redo()
+        XCTAssertTrue(stack.currentRecipe.bokehEnabled)
+
+        let reset = stack.resetToOriginal()
+        XCTAssertFalse(reset.hasVisualEdits)
+        XCTAssertEqual(reset.filmGrainSeed, 77)
+
+        // Codable persistence round-trip
+        let data = try JSONEncoder().encode(stack)
+        let decoded = try JSONDecoder().decode(EditHistoryStack.self, from: data)
+        XCTAssertEqual(decoded, stack)
+    }
+
+    func testAutoOrManualSemanticsAndSettingsRoundTrip() throws {
+        let profile = CameraSettingsProfile.factoryDefault
+        XCTAssertTrue(profile.hdrStrength.isAuto)
+        XCTAssertEqual(profile.hdrStrength.resolved { 0.88 }, 0.88, accuracy: 1e-6)
+
+        let manual = AutoOrManual.manual(0.25)
+        XCTAssertEqual(manual.resolved { 0.88 }, 0.25, accuracy: 1e-6)
+
+        let data = try JSONEncoder().encode(profile)
+        let decoded = try JSONDecoder().decode(CameraSettingsProfile.self, from: data)
+        XCTAssertEqual(decoded, profile)
+    }
+
+    func testDiagnosticReportStripsLocationAndMediaByDefault() throws {
+        let event = DiagnosticEvent(
+            category: .imageSave,
+            severity: .info,
+            message: "Saved photo",
+            details: ["dimensions": "4032x3024", "latitude": "28.6139", "gps": "secret", "longitude": "77.2090"]
+        )
+        let report = DiagnosticReport(
+            deviceModel: "iPhone18,2",
+            osVersion: "27.0",
+            thermalStateLabel: "nominal",
+            capabilityMatrix: nil,
+            events: [event],
+            stripLocationAndMedia: true
+        )
+        let keys = Set(report.events[0].details.keys)
+        XCTAssertTrue(keys.contains("dimensions"))
+        XCTAssertFalse(keys.contains("latitude"))
+        XCTAssertFalse(keys.contains("longitude"))
+        XCTAssertFalse(keys.contains("gps"))
+
+        let json = try report.encodedJSON()
+        XCTAssertGreaterThan(json.count, 50)
+    }
+}
+
+FILE_END: Tests/FinalCamCoreTests/PersistenceAndModelsTests.swift
+
