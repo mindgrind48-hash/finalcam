@@ -23,8 +23,18 @@ targets:
       - path: Vendor/StylePortCore/Resources/Profiles
         type: folder
         buildPhase: resources
+      - path: Vendor/StylePortCore/Resources/Models
+        type: folder
+        buildPhase: resources
       - path: Vendor/StylePortCore/LICENSE
         buildPhase: resources
+    dependencies:
+      - framework: Vendor/MediaPipe/MediaPipeTasksVision.xcframework
+        embed: false
+      - framework: Vendor/MediaPipe/MediaPipeTasksCommon.xcframework
+        embed: false
+      - framework: Vendor/MediaPipe/MediaPipeTaskGraphs.xcframework
+        embed: false
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.mindgrind.freshcam.styleportcore
@@ -36,6 +46,7 @@ targets:
         TARGETED_DEVICE_FAMILY: "1"
         SUPPORTS_MACCATALYST: NO
         CODE_SIGNING_ALLOWED: NO
+        OTHER_LDFLAGS: "$(inherited) -all_load -lc++ -lsqlite3 -framework Accelerate -framework AVFoundation -framework CoreMedia -framework AudioToolbox -framework CoreGraphics -framework CoreImage -framework CoreVideo -framework QuartzCore"
   FinalCamCore:
     type: framework
     platform: iOS

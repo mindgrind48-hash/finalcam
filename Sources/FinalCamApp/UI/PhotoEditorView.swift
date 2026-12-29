@@ -741,9 +741,7 @@ struct PhotoEditorView: View {
                 )
                 try assetManager.updateRecord(editor.record)
                 try await assetManager.exportToPhotosLibrary(fileURL: dst)
-                statusMessage = outcome.estimatedPeople
-                    ? "Saved Styles 3 copy (estimated people data)"
-                    : "Saved Styles 3 copy to Photos"
+                statusMessage = "Saved Styles 3 copy\n\(outcome.textureSummary)"
             } catch {
                 statusMessage = error.localizedDescription
             }

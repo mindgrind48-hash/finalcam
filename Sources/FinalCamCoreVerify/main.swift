@@ -281,13 +281,14 @@ runTest("v4 Unit-preserving shoulder, Night AE anchor, non-RAW burstSameEV, manu
     let v2Decoded = try JSONDecoder().decode(CameraSettingsProfile.self, from: v2JSON)
     check(v2Decoded.photosExportMode == .styles3Native && !v2Decoded.applyViewfinderPresetToGallery && v2Decoded.mirrorFrontCamera && v2Decoded.autoMergeAfterCapture, "v2->v3 migration failed")
 
-    // 5. BurstManifest round-trip Codable check.
+    // 5. BurstManifest round-trip Codable check (including faceBoxes for backlit face lift).
     let bm = BurstManifest(
         frames: [BurstManifest.FrameEntry(filename: "frame_00.dng", evBias: -1.5, isDNG: true), BurstManifest.FrameEntry(filename: "frame_01.dng", evBias: 0.0, isDNG: true)],
-        isNightMode: true, isoEstimate: 800, hdrStrength: 0.8, pinnedReferenceIndex: 1, targetPortraitAspectRatio: 0.75, isMerged: false
+        isNightMode: true, isoEstimate: 800, hdrStrength: 0.8, pinnedReferenceIndex: 1, targetPortraitAspectRatio: 0.75,
+        faceBoxes: [NormalizedRect(x: 0.3, y: 0.25, width: 0.2, height: 0.25)], isMerged: false
     )
     let bmRound = try JSONDecoder().decode(BurstManifest.self, from: JSONEncoder().encode(bm))
-    check(bmRound == bm, "BurstManifest round-trip failed")
+    check(bmRound == bm && bmRound.faceBoxes?.count == 1, "BurstManifest round-trip failed")
 
     // 6. Pro mode requires physical lens topology and Night Sight exposes higher ISO ceiling.
     check(CaptureMode.pro.requiresPhysicalDeviceTopology && !CaptureMode.pro.prefersVirtualDepthTopology, "Pro mode topology mismatch")

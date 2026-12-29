@@ -22,6 +22,8 @@ public final class ShalielieBridge: Sendable {
         public let textureSummary: String
         public let estimatedPeople: Bool
         public let findFacesSkipped: String?
+        public let hasSkinMatte: Bool
+        public let hasPortraitMatte: Bool
         public let usedContainerConversion: Bool
         public let warnings: [String]
         public let auxiliaryPreserved: Bool
@@ -33,6 +35,8 @@ public final class ShalielieBridge: Sendable {
         public let textureSummary: String
         public let estimatedPeople: Bool
         public let findFacesSkipped: String?
+        public let hasSkinMatte: Bool
+        public let hasPortraitMatte: Bool
         public let usedContainerConversion: Bool
         public let warnings: [String]
     }
@@ -174,6 +178,8 @@ public final class ShalielieBridge: Sendable {
             textureSummary: outcome.textureSummary,
             estimatedPeople: outcome.estimatedPeople,
             findFacesSkipped: outcome.findFacesSkipped,
+            hasSkinMatte: outcome.hasSkinMatte,
+            hasPortraitMatte: outcome.hasPortraitMatte,
             usedContainerConversion: outcome.usedContainerConversion,
             warnings: outcome.warnings
         )
@@ -248,6 +254,8 @@ public final class ShalielieBridge: Sendable {
         }
 
         let afterAux = MetadataPreservationManager.inspectAuxiliaryData(in: result.data)
+        let imageIOHasSkin = afterAux?.semanticMatteTypes.contains("skin") ?? false
+        let imageIOHasPortrait = afterAux?.hasPortraitEffectsMatte ?? false
         var lost: [String] = []
         if !usedConversion, let b = beforeAux, let a = afterAux {
             if b.hasHDRGainMap && !a.hasHDRGainMap { lost.append("HDR gain map") }
@@ -269,6 +277,8 @@ public final class ShalielieBridge: Sendable {
                     "texture": result.report.texture,
                     "estimatedPeople": "\(result.report.estimatedPeople)",
                     "findFacesSkipped": result.report.findFacesSkipped ?? "none",
+                    "imageIOSkinMatte": "\(imageIOHasSkin)",
+                    "imageIOPortraitMatte": "\(imageIOHasPortrait)",
                     "containerConversion": "\(didConvert)",
                     "warnings": "\(result.report.warnings.count)"
                 ]
@@ -281,6 +291,8 @@ public final class ShalielieBridge: Sendable {
             textureSummary: result.report.texture,
             estimatedPeople: result.report.estimatedPeople,
             findFacesSkipped: result.report.findFacesSkipped,
+            hasSkinMatte: imageIOHasSkin,
+            hasPortraitMatte: imageIOHasPortrait,
             usedContainerConversion: usedConversion,
             warnings: result.report.warnings,
             auxiliaryPreserved: lost.isEmpty

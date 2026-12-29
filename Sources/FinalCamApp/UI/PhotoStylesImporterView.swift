@@ -48,7 +48,7 @@ struct PhotoStylesImporterView: View {
                     }
                 } else {
                     VStack(spacing: 8) {
-                        Toggle("Find Faces for Soft Skin (Vision)", isOn: $findFacesSoftSkin)
+                        Toggle("Find Faces for Soft Skin (MediaPipe)", isOn: $findFacesSoftSkin)
                             .font(.caption.weight(.semibold))
                         Toggle("Any Image (Experimental SDR Convert)", isOn: $allowAnyImage)
                             .font(.caption.weight(.semibold))
@@ -230,7 +230,7 @@ struct PhotoStylesImporterView: View {
                 var lines = [
                     "mode: \(res.mode) | converted: \(res.usedContainerConversion)",
                     "texture: \(res.textureSummary)",
-                    "estimatedPeople: \(res.estimatedPeople)"
+                    "estimatedPeople: \(res.estimatedPeople) | skinMatte(IIO): \(res.hasSkinMatte) | portraitMatte(IIO): \(res.hasPortraitMatte)"
                 ]
                 if let skipped = res.findFacesSkipped {
                     lines.append("findFacesSkipped: \(skipped)")
