@@ -198,32 +198,32 @@ public enum MotionMeterMath {
         case (.staticTripod, false):
             desiredFrames = 12
             maxShutter = 0.5
-            targetISO = min(maxISO, max(minISO, 800))
+            targetISO = min(maxISO, max(minISO, 1600))
             rationale = "Static scene without people: long exposures and 12-frame merge maximize SNR."
         case (.staticTripod, true):
             desiredFrames = 10
             maxShutter = 1.0 / 15.0
-            targetISO = min(maxISO, max(minISO, 1000))
+            targetISO = min(maxISO, max(minISO, 2000))
             rationale = "Static scene with person: caps shutter at 1/15s to prevent subtle micro-motion blur."
         case (.handheldSteady, false):
             desiredFrames = 9
             maxShutter = 1.0 / 10.0
-            targetISO = min(maxISO, max(minISO, 1250))
+            targetISO = min(maxISO, max(minISO, 3200))
             rationale = "Handheld steady night scene: 9-frame stack balances sharpness and noise reduction."
         case (.handheldSteady, true):
             desiredFrames = 8
-            maxShutter = 1.0 / 25.0
-            targetISO = min(maxISO, max(minISO, 1600))
-            rationale = "Handheld night portrait: caps shutter at 1/25s to protect facial sharpness."
+            maxShutter = 1.0 / 15.0
+            targetISO = min(maxISO, max(minISO, 3200))
+            rationale = "Handheld night portrait: caps shutter at 1/15s to match native camera low-light range."
         case (.movingSubject, _):
             desiredFrames = 6
-            maxShutter = 1.0 / 45.0
-            targetISO = min(maxISO, max(minISO, 2000))
+            maxShutter = 1.0 / 30.0
+            targetISO = min(maxISO, max(minISO, 4800))
             rationale = "Moving subject detected: fast shutter + 6-frame ghost-rejected merge."
         case (.fastAction, _):
             desiredFrames = 4
-            maxShutter = 1.0 / 90.0
-            targetISO = min(maxISO, max(minISO, 2800))
+            maxShutter = 1.0 / 60.0
+            targetISO = min(maxISO, max(minISO, 6400))
             rationale = "Fast motion detected: prioritizes freeze-action sharpness over long integration."
         }
 

@@ -4,6 +4,7 @@ import Foundation
 /// Availability is always determined dynamically by `CameraCapabilityDetector` on device.
 public enum CaptureMode: String, Codable, CaseIterable, Identifiable, Sendable {
     case photo
+    case pro
     case hdrPlus
     case nightSight
     case portrait
@@ -16,6 +17,7 @@ public enum CaptureMode: String, Codable, CaseIterable, Identifiable, Sendable {
     public var displayName: String {
         switch self {
         case .photo: return "Photo"
+        case .pro: return "Pro"
         case .hdrPlus: return "HDR+"
         case .nightSight: return "Night"
         case .portrait: return "Portrait"
@@ -28,6 +30,7 @@ public enum CaptureMode: String, Codable, CaseIterable, Identifiable, Sendable {
     public var shortDescription: String {
         switch self {
         case .photo: return "Balanced native HEIF capture preserving HDR gain map and Exif."
+        case .pro: return "Native Auto AE or full manual Shutter Speed, ISO, Focus & White Balance within hardware limits."
         case .hdrPlus: return "Multi-frame RAW alignment & Wiener merge with balanced backlit tone mapping."
         case .nightSight: return "Motion-metered adaptive low-light burst with noise-aware merging & natural night tone."
         case .portrait: return "Depth-aware capture with Portrait matte, semantic mattes, and post-capture optical bokeh."
@@ -39,7 +42,7 @@ public enum CaptureMode: String, Codable, CaseIterable, Identifiable, Sendable {
 
     public var requiresPhysicalDeviceTopology: Bool {
         switch self {
-        case .hdrPlus, .nightSight, .bayerRAW, .processZero:
+        case .pro, .hdrPlus, .nightSight, .bayerRAW, .processZero:
             return true
         case .photo, .proRAW, .portrait:
             return false
@@ -377,6 +380,15 @@ public struct HardwareCapabilityMatrix: Codable, Equatable, Sendable {
         case .photo:
             guard physical != nil || (!lens.isFront && virtualBackDepthCapability != nil) else {
                 return (false, "\(lens.displayLabel) camera not detected on this device.")
+            }
+            return (true, nil)
+
+        case .pro:
+            guard let cap = physical else {
+                return (false, "\(lens.displayLabel) physical camera unavailable.")
+            }
+            if !cap.supportsManualExposure {
+                return (true, "Custom shutter/ISO unavailable on this lens; Auto AE remains active.")
             }
             return (true, nil)
 

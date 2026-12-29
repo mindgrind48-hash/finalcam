@@ -167,6 +167,11 @@ public enum CameraCapabilityDetector {
             let aMax = a.supportedMaxPhotoDimensions.map { Int($0.width) * Int($0.height) }.max() ?? 0
             let bMax = b.supportedMaxPhotoDimensions.map { Int($0.width) * Int($0.height) }.max() ?? 0
             if aMax != bMax { return aMax < bMax }
+            // Prefer highest hardware ISO ceiling (e.g., ISO 20,000+ vs 10,000) & longest shutter!
+            if abs(a.maxISO - b.maxISO) > 50 { return a.maxISO < b.maxISO }
+            let aDur = CMTimeGetSeconds(a.maxExposureDuration)
+            let bDur = CMTimeGetSeconds(b.maxExposureDuration)
+            if abs(aDur - bDur) > 0.01 { return aDur < bDur }
             return a.isVideoHDRSupported == false && b.isVideoHDRSupported == true
         } ?? device.activeFormat
     }

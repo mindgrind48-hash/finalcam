@@ -24,7 +24,8 @@ public enum RawCaptureEngine {
         maxDimensions: CMVideoDimensions?,
         flashMode: AVCaptureDevice.FlashMode,
         includeDepthAndMattes: Bool,
-        preferProcessedCompanion: Bool = true
+        preferProcessedCompanion: Bool = true,
+        isManualExposure: Bool = false
     ) -> (settings: AVCapturePhotoSettings, rawKind: RawKind) {
         let hevcFormat: [String: Any]? = (output.availablePhotoCodecTypes.contains(.hevc) && preferProcessedCompanion)
             ? [AVVideoCodecKey: AVVideoCodecType.hevc]
@@ -50,7 +51,7 @@ public enum RawCaptureEngine {
                 settings = AVCapturePhotoSettings(format: hevcFormat ?? [AVVideoCodecKey: AVVideoCodecType.jpeg])
             }
 
-        case .photo, .portrait, .hdrPlus, .nightSight:
+        case .photo, .pro, .portrait, .hdrPlus, .nightSight:
             settings = AVCapturePhotoSettings(format: hevcFormat ?? [AVVideoCodecKey: AVVideoCodecType.jpeg])
         }
 
@@ -63,8 +64,8 @@ public enum RawCaptureEngine {
         }
 
         // Apple requires `.speed` prioritization for Bayer RAW formats (`isBayerRAWPixelFormat`);
-        // requesting `.quality` or `.balanced` throws NSInvalidArgumentException on shutter!
-        if rawKind == .bayer || mode == .processZero {
+        // AND for manual Shutter/ISO (`setExposureModeCustom`) so multi-frame stabilization doesn't override them!
+        if rawKind == .bayer || mode == .processZero || isManualExposure {
             settings.photoQualityPrioritization = .speed
             settings.isAutoVirtualDeviceFusionEnabled = false
             settings.isAutoContentAwareDistortionCorrectionEnabled = false

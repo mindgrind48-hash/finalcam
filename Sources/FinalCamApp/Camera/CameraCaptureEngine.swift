@@ -40,6 +40,18 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
     @Published public private(set) var activeSupportedMPs: [ResolutionPreset] = [.mp12, .mp24, .mp48]
     @Published public private(set) var zoomFactor: CGFloat = 1.0
     @Published public private(set) var isZoomLockedToOneX: Bool = false
+    @Published public private(set) var liveISO: Float = 100
+    @Published public private(set) var liveExposureSeconds: Double = 1.0 / 60.0
+    @Published public private(set) var minSupportedISO: Float = 32
+    @Published public private(set) var maxSupportedISO: Float = 6400
+    @Published public private(set) var minSupportedExposureSeconds: Double = 1.0 / 12500.0
+    @Published public private(set) var maxSupportedExposureSeconds: Double = 1.0
+    @Published public private(set) var supportsCustomExposure: Bool = false
+    @Published public private(set) var isManualExposureActive: Bool = false
+    @Published public private(set) var manualShutterSeconds: Double = 1.0 / 30.0
+    @Published public private(set) var manualISOValue: Float = 400
+    @Published public private(set) var isManualFocusActive: Bool = false
+    @Published public private(set) var manualFocusPosition: Float = 0.5
     @Published public private(set) var isBacklitDetected: Bool = false
     @Published public private(set) var isLowLightDetected: Bool = false
     @Published public private(set) var currentMotionClass: MotionClass = .handheldSteady
@@ -142,6 +154,11 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                     self.currentMotionClass = snap.motion.classification
                     let thermal = CameraDiagnostics.currentThermalLevel()
                     self.isThermalConstrained = (thermal == .serious || thermal == .critical)
+                    if let dev = self.activeCaptureDevice {
+                        self.liveISO = dev.iso
+                        let d = CMTimeGetSeconds(dev.exposureDuration)
+                        if d.isFinite && d > 0 { self.liveExposureSeconds = d }
+                    }
                     self.syncLiveFXParams()
                 }
             }
@@ -221,7 +238,14 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
             }
 
             self.session.beginConfiguration()
-            self.session.sessionPreset = .photo
+            // Use `.inputPriority` on physical Pro/HDR/Night/RAW/Zero modes so iOS never downgrades
+            // our chosen format's `maxISO` (e.g. 20,000+) or `maxExposureDuration` (e.g. 1/15s–1s)!
+            // Keep `.photo` on Photo/Portrait so Apple's native virtual depth & AE pipeline runs identically.
+            if effectiveMode == .photo || effectiveMode == .portrait {
+                self.session.sessionPreset = .photo
+            } else {
+                self.session.sessionPreset = .inputPriority
+            }
 
             if let existing = self.videoInput {
                 self.session.removeInput(existing)
@@ -385,6 +409,13 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
             let isVirtual = device.isVirtualDevice
             let dimText = chosenPD?.formatted ?? "Auto"
             let currentZoom = device.videoZoomFactor
+            let fmtMinISO = bestFmt.minISO
+            let fmtMaxISO = bestFmt.maxISO
+            let fmtMinDur = max(1e-6, CMTimeGetSeconds(bestFmt.minExposureDuration))
+            let fmtMaxDur = max(fmtMinDur, CMTimeGetSeconds(bestFmt.maxExposureDuration))
+            let customOK = !device.isVirtualDevice && device.isExposureModeSupported(.custom)
+            let curISO = device.iso
+            let curDur = max(fmtMinDur, CMTimeGetSeconds(device.exposureDuration))
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.activeDeviceIsVirtual = isVirtual
@@ -392,6 +423,20 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                 self.activeDimensionLabel = dimText
                 self.activeSupportedMPs = mpOptions
                 self.zoomFactor = currentZoom
+                self.minSupportedISO = fmtMinISO
+                self.maxSupportedISO = fmtMaxISO
+                self.minSupportedExposureSeconds = fmtMinDur
+                self.maxSupportedExposureSeconds = fmtMaxDur
+                self.supportsCustomExposure = customOK
+                self.liveISO = curISO
+                self.liveExposureSeconds = curDur
+                if !customOK {
+                    self.isManualExposureActive = false
+                }
+                if !self.isManualExposureActive {
+                    self.manualISOValue = min(fmtMaxISO, max(fmtMinISO, curISO))
+                    self.manualShutterSeconds = min(fmtMaxDur, max(fmtMinDur, curDur))
+                }
                 self.state = .ready
                 self.diagnostics.log(
                     category: .cameraSwitch,
@@ -399,6 +444,9 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                     details: [
                         "virtual": "\(isVirtual)",
                         "maxDimensions": dimText,
+                        "isoRange": "\(Int(fmtMinISO))-\(Int(fmtMaxISO))",
+                        "shutterMaxS": String(format: "%.3f", fmtMaxDur),
+                        "customExposure": "\(customOK)",
                         "proRAWEnabled": "\(wantProRAW)",
                         "zoomLocked1x": "\(lockZoom1x)",
                         "depthEnabled": "\(self.photoOutput.isDepthDataDeliveryEnabled)",
@@ -436,6 +484,75 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
             do {
                 try device.lockForConfiguration()
                 device.setExposureTargetBias(clamped, completionHandler: nil)
+                device.unlockForConfiguration()
+            } catch {}
+        }
+    }
+
+    /// Switches back to native iPhone Camera continuous Auto Exposure (exact same AE behavior as native Camera).
+    public func setAutoExposure() {
+        isManualExposureActive = false
+        sessionQueue.async { [weak self] in
+            guard let device = self?.activeDevice else { return }
+            do {
+                try device.lockForConfiguration()
+                if device.isExposureModeSupported(.continuousAutoExposure) {
+                    device.exposureMode = .continuousAutoExposure
+                }
+                device.unlockForConfiguration()
+            } catch {}
+        }
+    }
+
+    /// Sets real manual Shutter Speed & ISO strictly bounded to the active format's hardware range
+    /// (supports full `format.maxISO` — e.g. ISO 20,000+ if exposed by hardware — and `format.maxExposureDuration`).
+    public func setManualExposure(durationSeconds: Double, iso: Float) {
+        guard supportsCustomExposure else {
+            lastCaptureBanner = "Switch to Pro mode (physical lens) for manual Shutter & ISO."
+            return
+        }
+        let clampedDur = min(max(durationSeconds, minSupportedExposureSeconds), maxSupportedExposureSeconds)
+        let clampedISO = min(max(iso, minSupportedISO), maxSupportedISO)
+        isManualExposureActive = true
+        manualShutterSeconds = clampedDur
+        manualISOValue = clampedISO
+        sessionQueue.async { [weak self] in
+            guard let device = self?.activeDevice, !device.isVirtualDevice, device.isExposureModeSupported(.custom) else { return }
+            let fmt = device.activeFormat
+            let dur = min(max(clampedDur, CMTimeGetSeconds(fmt.minExposureDuration)), CMTimeGetSeconds(fmt.maxExposureDuration))
+            let hwISO = min(max(clampedISO, fmt.minISO), fmt.maxISO)
+            let cmDur = CMTimeMakeWithSeconds(dur, preferredTimescale: 1_000_000_000)
+            do {
+                try device.lockForConfiguration()
+                device.setExposureModeCustom(duration: cmDur, iso: hwISO, completionHandler: nil)
+                device.unlockForConfiguration()
+            } catch {}
+        }
+    }
+
+    public func setAutoFocus() {
+        isManualFocusActive = false
+        sessionQueue.async { [weak self] in
+            guard let device = self?.activeDevice else { return }
+            do {
+                try device.lockForConfiguration()
+                if device.isFocusModeSupported(.continuousAutoFocus) {
+                    device.focusMode = .continuousAutoFocus
+                }
+                device.unlockForConfiguration()
+            } catch {}
+        }
+    }
+
+    public func setManualFocus(lensPosition: Float) {
+        let clamped = min(1.0, max(0.0, lensPosition))
+        isManualFocusActive = true
+        manualFocusPosition = clamped
+        sessionQueue.async { [weak self] in
+            guard let device = self?.activeDevice, device.isFocusModeSupported(.locked) else { return }
+            do {
+                try device.lockForConfiguration()
+                device.setFocusModeLocked(lensPosition: clamped, completionHandler: nil)
                 device.unlockForConfiguration()
             } catch {}
         }
@@ -570,7 +687,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
         }()
 
         let wantsNight: Bool = {
-            if effectiveMode == .processZero { return false }
+            if effectiveMode == .processZero || (effectiveMode == .pro && isManualExposureActive) { return false }
             if effectiveMode == .nightSight { return true }
             switch nightToggle {
             case .on: return true
@@ -579,7 +696,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
             }
         }()
         let wantsHDR: Bool = {
-            if effectiveMode == .processZero || wantsNight { return false }
+            if effectiveMode == .processZero || wantsNight || (effectiveMode == .pro && isManualExposureActive) { return false }
             if effectiveMode == .hdrPlus { return true }
             switch hdrToggle {
             case .on: return true
@@ -590,6 +707,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                     || motionSnap.scene.clippedHighlightFraction > 0.02
             }
         }()
+        let captureIsManual = isManualExposureActive && supportsCustomExposure
 
         state = .capturing(progressText: wantsNight ? "Night Sight capturing…" : (wantsHDR ? "HDR+ capturing…" : "Capturing \(effectiveMode.displayName)…"))
 
@@ -713,6 +831,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                 wantsHDR: wantsHDR,
                 wantsNight: wantsNight,
                 useBayerForBracket: useBayerForBracket,
+                isManualExposure: captureIsManual,
                 autoMergeAfterCapture: autoMerge,
                 pinnedReferenceIndex: pinnedRefIdx,
                 applyPresetToGallery: applyPreset,
@@ -767,7 +886,8 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                     output: self.photoOutput,
                     maxDimensions: self.activeMaxDimensions,
                     flashMode: st.flashMode,
-                    includeDepthAndMattes: includeDepth
+                    includeDepthAndMattes: includeDepth,
+                    isManualExposure: st.isManualExposure
                 )
                 let uid = req.settings.uniqueID
                 let coord = PhotoCaptureCoordinator(
@@ -1311,6 +1431,7 @@ private struct MultiPhaseCaptureState {
     let wantsHDR: Bool
     let wantsNight: Bool
     let useBayerForBracket: Bool
+    let isManualExposure: Bool
     let autoMergeAfterCapture: Bool
     let pinnedReferenceIndex: Int?
     let applyPresetToGallery: Bool

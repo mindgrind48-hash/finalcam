@@ -288,6 +288,11 @@ runTest("v4 Unit-preserving shoulder, Night AE anchor, non-RAW burstSameEV, manu
     )
     let bmRound = try JSONDecoder().decode(BurstManifest.self, from: JSONEncoder().encode(bm))
     check(bmRound == bm, "BurstManifest round-trip failed")
+
+    // 6. Pro mode requires physical lens topology and Night Sight exposes higher ISO ceiling.
+    check(CaptureMode.pro.requiresPhysicalDeviceTopology && !CaptureMode.pro.prefersVirtualDepthTopology, "Pro mode topology mismatch")
+    let nightHiISO = MotionMeterMath.planNightBurst(scene: SceneAnalyzer.analyzeLuma(luma: [Float](repeating: 0.03, count: w * h), width: w, height: h), motion: .steady, behavior: .auto, minExposureSeconds: 0.0001, maxExposureSeconds: 1.0, minISO: 32, maxISO: 20000, maxSingleBracketCount: 4, thermal: .nominal)
+    check(nightHiISO.targetISO >= 3200, "Night Sight should leverage hardware ISO headroom, got \(nightHiISO.targetISO)")
 }
 
 print("SUMMARY: \(passed) passed, \(failed) failed")
