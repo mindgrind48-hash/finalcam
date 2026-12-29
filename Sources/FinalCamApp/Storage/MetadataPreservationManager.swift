@@ -101,7 +101,7 @@ public enum MetadataPreservationManager {
     /// Persists a `CVPixelBuffer` single-channel matte (0...255) as lossless PNG sidecar.
     public static func saveMattePNG(pixelBuffer: CVPixelBuffer, to url: URL) throws {
         let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
-        let context = CIContext(options: [.useSoftwareRenderer: false])
+        let context = MetalContext.shared?.ciContext ?? CIContext(options: [.useSoftwareRenderer: false])
         guard let cg = context.createCGImage(ciImage, from: ciImage.extent) else {
             throw NSError(domain: "FinalCam.Metadata", code: -1, userInfo: [NSLocalizedDescriptionKey: "Failed to render matte CGImage"])
         }
@@ -194,10 +194,11 @@ public enum MetadataPreservationManager {
             return nil
         }
         let count = header.width * header.height
-        guard raw.count >= count * MemoryLayout<Float>.size else { return nil }
-        let floats: [Float] = raw.withUnsafeBytes { ptr in
-            let buf = ptr.bindMemory(to: Float.self)
-            return Array(buf.prefix(count))
+        let byteCount = count * MemoryLayout<Float>.size
+        guard raw.count >= byteCount else { return nil }
+        var floats = [Float](repeating: 0, count: count)
+        _ = floats.withUnsafeMutableBytes { dst in
+            raw.copyBytes(to: dst, count: byteCount)
         }
         return (header, floats)
     }

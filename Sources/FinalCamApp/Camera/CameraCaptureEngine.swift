@@ -29,22 +29,24 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
     @Published public private(set) var zoomFactor: CGFloat = 1.0
     @Published public private(set) var isBacklitDetected: Bool = false
     @Published public private(set) var currentMotionClass: MotionClass = .handheldSteady
+    @Published public private(set) var isThermalConstrained: Bool = false
     @Published public private(set) var lastCaptureBanner: String?
     @Published public private(set) var lastSavedAssetID: UUID?
     @Published public private(set) var focusIndicatorPoint: CGPoint?
 
-    public let session = AVCaptureSession()
+    nonisolated public let session = AVCaptureSession()
     private let sessionQueue = DispatchQueue(label: "com.mindgrind.freshcam.session", qos: .userInitiated)
     private let processingQueue = DispatchQueue(label: "com.mindgrind.freshcam.processing", qos: .userInitiated)
+    nonisolated private let motionQueue = DispatchQueue(label: "com.mindgrind.freshcam.motion", qos: .utility)
 
-    private var videoInput: AVCaptureDeviceInput?
-    private let photoOutput = AVCapturePhotoOutput()
-    private let videoDataOutput = AVCaptureVideoDataOutput()
+    nonisolated(unsafe) private var videoInput: AVCaptureDeviceInput?
+    nonisolated private let photoOutput = AVCapturePhotoOutput()
+    nonisolated private let videoDataOutput = AVCaptureVideoDataOutput()
     nonisolated private let motionMeter = MotionMeter()
-    private var activeDevice: AVCaptureDevice?
+    nonisolated(unsafe) private var activeDevice: AVCaptureDevice?
     private var activeLens: CameraLens = .main
     private var activeMode: CaptureMode = .hdrPlus
-    private var activeMaxDimensions: CMVideoDimensions?
+    nonisolated(unsafe) private var activeMaxDimensions: CMVideoDimensions?
     private var inFlightDelegates: [Int64: PhotoCaptureCoordinator] = [:]
 
     // Sequential multi-batch Night Sight accumulator (bounded up to 12 frames total).
@@ -99,6 +101,8 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                     let snap = self.motionMeter.currentSnapshot
                     self.isBacklitDetected = snap.scene.isBacklitPortrait
                     self.currentMotionClass = snap.motion.classification
+                    let thermal = CameraDiagnostics.currentThermalLevel()
+                    self.isThermalConstrained = (thermal == .serious || thermal == .critical)
                 }
             }
         }
@@ -119,6 +123,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
     public func reconfigure(mode: CaptureMode, lens: CameraLens, resolution: ResolutionPreset) {
         activeMode = mode
         activeLens = lens
+        let rawPref = settings.sessionRawFormat
         state = .configuring
 
         sessionQueue.async { [weak self] in
@@ -171,7 +176,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                 self.videoDataOutput.videoSettings = [
                     kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
                 ]
-                self.videoDataOutput.setSampleBufferDelegate(self, queue: DispatchQueue(label: "com.mindgrind.freshcam.motion"))
+                self.videoDataOutput.setSampleBufferDelegate(self, queue: self.motionQueue)
                 if self.session.canAddOutput(self.videoDataOutput) {
                     self.session.addOutput(self.videoDataOutput)
                 }
@@ -187,7 +192,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                 self.photoOutput.isFastCapturePrioritizationEnabled = true
             }
 
-            let wantProRAW = (mode == .proRAW) && self.photoOutput.isAppleProRAWSupported
+            let wantProRAW = ((mode == .proRAW) || (mode == .photo && rawPref == .appleProRAW)) && self.photoOutput.isAppleProRAWSupported
             self.photoOutput.isAppleProRAWEnabled = wantProRAW
 
             let supportedCM = bestFmt.supportedMaxPhotoDimensions
@@ -219,6 +224,23 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
             }
 
             self.session.commitConfiguration()
+
+            if device.isVirtualDevice && !lens.isFront {
+                let switches = device.virtualDeviceSwitchOverVideoZoomFactors.map { CGFloat($0.doubleValue) }
+                let targetZoom: CGFloat
+                switch lens {
+                case .ultraWide: targetZoom = device.minAvailableVideoZoomFactor
+                case .main: targetZoom = switches.first ?? 2.0
+                case .telephoto: targetZoom = switches.count >= 2 ? switches[1] : (switches.last ?? 4.0)
+                case .front: targetZoom = 1.0
+                }
+                let clampedZoom = max(device.minAvailableVideoZoomFactor, min(device.maxAvailableVideoZoomFactor, targetZoom))
+                do {
+                    try device.lockForConfiguration()
+                    device.videoZoomFactor = clampedZoom
+                    device.unlockForConfiguration()
+                } catch {}
+            }
 
             if !self.session.isRunning {
                 self.session.startRunning()
@@ -353,7 +375,14 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
         state = .capturing(progressText: "Capturing \(effectiveMode.displayName)…")
 
         sessionQueue.async { [weak self] in
-            guard let self, let device = self.activeDevice else { return }
+            guard let self else { return }
+            guard let device = self.activeDevice else {
+                Task { @MainActor in
+                    self.state = .ready
+                    self.lastCaptureBanner = "Camera unavailable; try switching lens."
+                }
+                return
+            }
             let startTime = CFAbsoluteTimeGetCurrent()
             let flashMode: AVCaptureDevice.FlashMode = {
                 switch flashPref {
@@ -502,7 +531,14 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
         state = .capturing(progressText: "Night Sight (\(totalSoFar)f captured…)")
 
         sessionQueue.async { [weak self] in
-            guard let self, let device = self.activeDevice else { return }
+            guard let self else { return }
+            guard let device = self.activeDevice else {
+                Task { @MainActor in
+                    self.activeSequentialBurst?.remainingChunks.removeAll()
+                    self.dispatchNextSequentialChunk()
+                }
+                return
+            }
             let isoHint = Double(seq.targetISO)
             guard let bracket = BurstCaptureController.makeManualExposureBracketSettings(
                 output: self.photoOutput,
@@ -579,12 +615,13 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
         }
 
         state = .processing(stageText: "Processing \(captured.mode.displayName)…")
+        let vaultURL = assetManager.containerURL
 
         processingQueue.async { [weak self] in
             guard let self else { return }
             let procStart = CFAbsoluteTimeGetCurrent()
             let assetID = UUID()
-            let bundle = self.assetManager.layout(for: assetID)
+            let bundle = AssetBundleLayout(assetID: assetID, assetsContainerURL: vaultURL)
             try? FileManager.default.createDirectory(at: bundle.auxDirectory, withIntermediateDirectories: true)
 
             var stages = captured.initialStages
@@ -786,7 +823,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
         }
     }
 
-    private func resolveDevice(for mode: CaptureMode, lens: CameraLens) -> AVCaptureDevice? {
+    nonisolated private func resolveDevice(for mode: CaptureMode, lens: CameraLens) -> AVCaptureDevice? {
         if lens.isFront {
             return CameraCapabilityDetector.findDevice(type: .builtInTrueDepthCamera, position: .front)
                 ?? CameraCapabilityDetector.findDevice(type: .builtInWideAngleCamera, position: .front)

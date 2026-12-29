@@ -106,7 +106,7 @@ public final class CameraDiagnostics: ObservableObject {
         return try report.encodedJSON()
     }
 
-    public static func currentThermalLevel() -> ThermalLevel {
+    nonisolated public static func currentThermalLevel() -> ThermalLevel {
         switch ProcessInfo.processInfo.thermalState {
         case .nominal: return .nominal
         case .fair: return .fair
@@ -116,11 +116,11 @@ public final class CameraDiagnostics: ObservableObject {
         }
     }
 
-    public static func thermalStateLabel() -> String {
+    nonisolated public static func thermalStateLabel() -> String {
         currentThermalLevel().rawValue
     }
 
-    public static func hardwareIdentifier() -> String {
+    nonisolated public static func hardwareIdentifier() -> String {
         var systemInfo = utsname()
         uname(&systemInfo)
         return withUnsafePointer(to: &systemInfo.machine) {

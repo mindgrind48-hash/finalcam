@@ -77,7 +77,7 @@ public final class NightSightEngine: Sendable {
                 var r: Float = 0, g: Float = 0, b: Float = 0, gCount: Float = 0
                 for dy in 0...1 {
                     for dx in 0...1 {
-                        let v = max(0.0, (frame.rawValues[(fy + dy) * frame.width + (fx + dx)] - frame.calibration.blackLevel) / range)
+                        let v = max(0.0, (Float(frame.rawValues[(fy + dy) * frame.width + (fx + dx)]) - frame.calibration.blackLevel) / range)
                         let ch = frame.calibration.cfaPattern.channel(atX: fx + dx, y: fy + dy)
                         if ch == 0 { r = v } else if ch == 2 { b = v } else { g += v; gCount += 1 }
                     }
@@ -105,10 +105,14 @@ public final class NightSightEngine: Sendable {
         }
         guard ok else { return (1.0, 1.0, 1.0) }
         var rgb = [Float](repeating: 0, count: sw * sh * 3)
+        func toLinear(_ byte: UInt8) -> Float {
+            let v = Float(byte) / 255.0
+            return v <= 0.04045 ? (v / 12.92) : pow((v + 0.055) / 1.055, 2.4)
+        }
         for i in 0..<(sw * sh) {
-            rgb[i * 3] = Float(bytes[i * 4]) / 255.0
-            rgb[i * 3 + 1] = Float(bytes[i * 4 + 1]) / 255.0
-            rgb[i * 3 + 2] = Float(bytes[i * 4 + 2]) / 255.0
+            rgb[i * 3] = toLinear(bytes[i * 4])
+            rgb[i * 3 + 1] = toLinear(bytes[i * 4 + 1])
+            rgb[i * 3 + 2] = toLinear(bytes[i * 4 + 2])
         }
         return ToneMappingMath.estimateLowLightWhiteBalance(image: LinearRGBImage(width: sw, height: sh, pixels: rgb), blendWithNeutral: 0.55)
     }

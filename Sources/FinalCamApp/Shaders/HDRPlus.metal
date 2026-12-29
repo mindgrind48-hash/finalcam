@@ -73,8 +73,8 @@ kernel void wienerTemporalAccumulate(
     }
 
     uint safeStride = max(1u, params.tileStride);
-    uint tx = min(params.tilesX - 1u, gid.x / safeStride);
-    uint ty = min(params.tilesY - 1u, gid.y / safeStride);
+    uint tx = params.tilesX > 0u ? min(params.tilesX - 1u, gid.x / safeStride) : 0u;
+    uint ty = params.tilesY > 0u ? min(params.tilesY - 1u, gid.y / safeStride) : 0u;
     float2 shift = tileShifts.read(uint2(tx, ty)).rg;
 
     // Snap Bayer offset to an even integer so R aligns with R, G with G, B with B.
@@ -83,6 +83,13 @@ kernel void wienerTemporalAccumulate(
 
     int altX = clamp(int(gid.x) + dx, 0, int(params.width) - 1);
     int altY = clamp(int(gid.y) + dy, 0, int(params.height) - 1);
+    // Preserve exact CFA phase parity even when border clamping hits 0 or width/height - 1.
+    if (((altX ^ int(gid.x)) & 1) != 0 && params.width > 1u) {
+        altX += (altX == 0) ? 1 : -1;
+    }
+    if (((altY ^ int(gid.y)) & 1) != 0 && params.height > 1u) {
+        altY += (altY == 0) ? 1 : -1;
+    }
 
     float refCenter = refTex.read(gid).r;
     float altCenter = altTex.read(uint2(uint(altX), uint(altY))).r;

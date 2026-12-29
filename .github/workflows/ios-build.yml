@@ -151,10 +151,11 @@ jobs:
           python3 -c '
           import plistlib, sys
           p = plistlib.load(open(sys.argv[1], "rb"))
-          print("Bundle ID:", p.get("CFBundleIdentifier"))
+          bid = p.get("CFBundleIdentifier")
+          print("Bundle ID:", bid)
           print("Display Name:", p.get("CFBundleDisplayName"))
           print("Version:", p.get("CFBundleShortVersionString"))
-          assert p.get("CFBundleIdentifier") == "com.mindgrind.freshcam", f"Unexpected Bundle ID: {p.get(\"CFBundleIdentifier\")}"
+          assert bid == "com.mindgrind.freshcam", f"Unexpected Bundle ID: {bid}"
           ' "$APP_PATH/Info.plist"
 
           echo "=== Verify embedded frameworks & StylePortCore MITNC-1.0 compliance ==="

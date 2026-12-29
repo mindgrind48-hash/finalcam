@@ -57,7 +57,7 @@ struct CameraView: View {
                             if settings.sessionMode == .nightSight {
                                 badge("NIGHT: \(motionLabel)", color: .indigo)
                             }
-                            if CameraDiagnostics.currentThermalLevel() == .serious || CameraDiagnostics.currentThermalLevel() == .critical {
+                            if engine.isThermalConstrained {
                                 badge("THERMAL CAP", color: .red)
                             }
                             Spacer()

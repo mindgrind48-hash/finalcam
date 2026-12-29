@@ -27,6 +27,7 @@ struct PhotoEditorView: View {
     @State private var allowExperimentalShalieliePeople = false
     @State private var allowExperimentalShalielieConversion = false
     @State private var showDeleteConfirm = false
+    @State private var renderTask: Task<Void, Never>?
 
     private let pipeline = ProcessingPipeline()
     private let shalielieBridge = ShalielieBridge()
@@ -51,33 +52,34 @@ struct PhotoEditorView: View {
                     ZStack {
                         Color.black
                         if let display = (comparingOriginal ? originalImage : (renderedImage ?? originalImage)) {
+                            let fit = aspectFitRect(imageSize: display.size, in: geo.size)
                             Image(uiImage: display)
                                 .resizable()
                                 .scaledToFit()
                                 .frame(width: geo.size.width, height: geo.size.height)
                                 .contentShape(Rectangle())
                                 .onTapGesture { location in
-                                    guard selectedTab == .bokeh, geo.size.width > 0, geo.size.height > 0 else { return }
-                                    editor.draftRecipe.focusPoint = NormalizedPoint(
-                                        x: location.x / geo.size.width,
-                                        y: location.y / geo.size.height
-                                    )
+                                    guard selectedTab == .bokeh, fit.width > 0, fit.height > 0 else { return }
+                                    let nx = (location.x - fit.minX) / fit.width
+                                    let ny = (location.y - fit.minY) / fit.height
+                                    guard nx >= 0, nx <= 1, ny >= 0, ny <= 1 else { return }
+                                    editor.draftRecipe.focusPoint = NormalizedPoint(x: nx, y: ny)
                                     editor.draftRecipe.bokehEnabled = true
                                     renderPreview()
                                 }
+
+                            if selectedTab == .bokeh && editor.draftRecipe.bokehEnabled && !comparingOriginal {
+                                Circle()
+                                    .stroke(Color.yellow, lineWidth: 2)
+                                    .frame(width: 44, height: 44)
+                                    .position(
+                                        x: fit.minX + fit.width * editor.draftRecipe.focusPoint.x,
+                                        y: fit.minY + fit.height * editor.draftRecipe.focusPoint.y
+                                    )
+                                    .allowsHitTesting(false)
+                            }
                         } else {
                             ProgressView().tint(.white)
-                        }
-
-                        if selectedTab == .bokeh && editor.draftRecipe.bokehEnabled && !comparingOriginal {
-                            Circle()
-                                .stroke(Color.yellow, lineWidth: 2)
-                                .frame(width: 44, height: 44)
-                                .position(
-                                    x: geo.size.width * editor.draftRecipe.focusPoint.x,
-                                    y: geo.size.height * editor.draftRecipe.focusPoint.y
-                                )
-                                .allowsHitTesting(false)
                         }
 
                         VStack {
@@ -215,6 +217,9 @@ struct PhotoEditorView: View {
             }
             .onAppear {
                 loadInitialImages()
+            }
+            .onDisappear {
+                renderTask?.cancel()
             }
         }
     }
@@ -398,7 +403,19 @@ struct PhotoEditorView: View {
         }
     }
 
+    private func aspectFitRect(imageSize: CGSize, in containerSize: CGSize) -> CGRect {
+        guard imageSize.width > 0, imageSize.height > 0,
+              containerSize.width > 0, containerSize.height > 0 else {
+            return CGRect(origin: .zero, size: containerSize)
+        }
+        let scale = min(containerSize.width / imageSize.width, containerSize.height / imageSize.height)
+        let w = imageSize.width * scale
+        let h = imageSize.height * scale
+        return CGRect(x: (containerSize.width - w) * 0.5, y: (containerSize.height - h) * 0.5, width: w, height: h)
+    }
+
     private func renderPreview() {
+        renderTask?.cancel()
         let recipe = editor.draftRecipe
         let url = baseURL
         let lay = layout
@@ -406,9 +423,13 @@ struct PhotoEditorView: View {
         let depthSrc = editor.record.metadata.depthSource
         isRendering = true
 
-        Task.detached(priority: .userInitiated) {
-            guard let cg = ProcessingPipeline.loadDisplayCGImage(from: url, maxDimension: 1200) else {
-                await MainActor.run { self.isRendering = false }
+        renderTask = Task.detached(priority: .userInitiated) {
+            guard !Task.isCancelled else { return }
+            guard let cg = ProcessingPipeline.loadDisplayCGImage(from: url, maxDimension: 1200),
+                  !Task.isCancelled else {
+                await MainActor.run {
+                    if !Task.isCancelled { self.isRendering = false }
+                }
                 return
             }
             let result = pipeline.render(
@@ -418,6 +439,7 @@ struct PhotoEditorView: View {
                 focalLengthMM: focal,
                 existingDepthSource: depthSrc
             )
+            guard !Task.isCancelled else { return }
             await MainActor.run {
                 self.renderedImage = UIImage(cgImage: result.image)
                 self.lastUsedEstimatedMasks = result.usedEstimatedSegmentation
@@ -448,9 +470,10 @@ struct PhotoEditorView: View {
                     auxiliaryItems: baseAux?.auxiliaryItems ?? []
                 )
             }
+            let finalPreviewData = previewData
             await MainActor.run {
                 do {
-                    try editor.commit(label: selectedTab.rawValue, renderedPreviewData: previewData)
+                    try editor.commit(label: selectedTab.rawValue, renderedPreviewData: finalPreviewData)
                     statusMessage = "Saved (Original preserved)"
                 } catch {
                     statusMessage = "Save failed: \(error.localizedDescription)"
@@ -461,12 +484,42 @@ struct PhotoEditorView: View {
     }
 
     private func exportToPhotos() {
-        let url = FileManager.default.fileExists(atPath: layout.renderedPreviewURL.path) ? layout.renderedPreviewURL : baseURL
+        let recipe = editor.draftRecipe
+        let hasEdits = recipe.hasVisualEdits
+        let base = baseURL
+        let lay = layout
+        let focal = editor.record.metadata.focalLengthMM ?? 24.0
+        let depthSrc = editor.record.metadata.depthSource
         let rawURL = editor.record.hasOriginalRAW ? layout.originalRAWURL : nil
-        statusMessage = "Exporting to Apple Photos…"
+        statusMessage = hasEdits ? "Rendering high-res copy for Photos…" : "Exporting original to Apple Photos…"
+
         Task {
             do {
-                try await assetManager.exportToPhotosLibrary(fileURL: url, rawURL: rawURL)
+                if hasEdits {
+                    // Render high-resolution export (capped at 3072 px to avoid jetsam in SkinTextureEngine)
+                    // rather than downscaling to the 2048 px gallery preview cache.
+                    let exportURL = FileManager.default.temporaryDirectory.appendingPathComponent("FinalCam_Export_\(editor.record.id.uuidString).heic")
+                    let wroteExport = await Task.detached(priority: .userInitiated) { () -> Bool in
+                        let baseAux = (try? Data(contentsOf: base)).flatMap { MetadataPreservationManager.inspectAuxiliaryData(in: $0) }
+                        guard let cg = ProcessingPipeline.loadDisplayCGImage(from: base, maxDimension: 3072) else { return false }
+                        let res = pipeline.render(baseCGImage: cg, assetLayout: lay, recipe: recipe, focalLengthMM: focal, existingDepthSource: depthSrc)
+                        guard let data = MetadataPreservationManager.encodeHEIC(
+                            cgImage: res.image,
+                            quality: 0.95,
+                            baseProperties: baseAux?.properties,
+                            auxiliaryItems: baseAux?.auxiliaryItems ?? []
+                        ) else { return false }
+                        return (try? data.write(to: exportURL, options: [.atomic])) != nil
+                    }.value
+                    guard wroteExport else {
+                        statusMessage = "Export render failed."
+                        return
+                    }
+                    try await assetManager.exportToPhotosLibrary(fileURL: exportURL, rawURL: rawURL)
+                    try? FileManager.default.removeItem(at: exportURL)
+                } else {
+                    try await assetManager.exportToPhotosLibrary(fileURL: base, rawURL: rawURL)
+                }
                 statusMessage = "Exported copy to Apple Photos"
             } catch {
                 statusMessage = "Export failed: \(error.localizedDescription)"

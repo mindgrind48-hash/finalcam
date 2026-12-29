@@ -9,10 +9,10 @@ public final class NonDestructiveEditManager: ObservableObject {
 
     private let assetManager: PhotoAssetManager
 
-    public init(record: FinalCamAssetRecord, assetManager: PhotoAssetManager = .shared) {
+    public init(record: FinalCamAssetRecord, assetManager: PhotoAssetManager? = nil) {
         self.record = record
         self.draftRecipe = record.currentRecipe
-        self.assetManager = assetManager
+        self.assetManager = assetManager ?? .shared
     }
 
     public var canUndo: Bool { record.editHistory.canUndo }

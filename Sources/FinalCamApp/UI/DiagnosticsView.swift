@@ -29,11 +29,11 @@ struct DiagnosticsView: View {
                                 VStack(alignment: .leading, spacing: 3) {
                                     Text("\(lens.displayLabel) — \(cap.deviceName)")
                                         .font(.caption.weight(.bold))
-                                    Text("Max: \(cap.maxPhotoDimension?.formatted ?? "—") · Bayer:\(cap.supportsBayerRAW) · ProRAW:\(cap.supportsAppleProRAW) · Depth:\(cap.supportsDepth) · Bracket:\(cap.maxBracketedPhotoCount)")
+                                    Text("Max: \(cap.maxPhotoDimension?.formatted ?? "—") · Bayer:\(cap.supportsBayerRAW ? "Yes" : "No") · ProRAW:\(cap.supportsAppleProRAW ? "Yes" : "No") · Depth:\(cap.supportsDepth ? "Yes" : "No") · Bracket:\(cap.maxBracketedPhotoCount)")
                                         .font(.caption2.monospacedDigit())
                                         .foregroundColor(.secondary)
                                     if !cap.supportedDynamicAspectRatios.isEmpty {
-                                        Text("Dynamic Aspect Ratios: \(cap.supportedDynamicAspectRatios.joined(separator: ", ")) · SmartFraming: \(cap.supportsSmartFraming)")
+                                        Text("Dynamic Aspect Ratios: \(cap.supportedDynamicAspectRatios.joined(separator: ", ")) · SmartFraming: \(cap.supportsSmartFraming ? "Yes" : "No")")
                                             .font(.caption2)
                                             .foregroundColor(.cyan)
                                     }

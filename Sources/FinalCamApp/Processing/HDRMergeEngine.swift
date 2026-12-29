@@ -22,10 +22,11 @@ import Metal
 /// Secondary / Fallback Path (processed exposure brackets or single frames):
 ///   Accelerate `vDSP_fft2d_zip` 2D FFT Wiener merge / Mertens fusion + Metal ToneMapping.
 public final class HDRMergeEngine: Sendable {
+    /// Raw un-demosaiced 14-bit sensor data stored compactly as `UInt16` (50% lower RAM than Float).
     public struct BayerFrame: @unchecked Sendable {
         public let width: Int
         public let height: Int
-        public let rawValues: [Float]
+        public let rawValues: [UInt16]
         public let calibration: DNGCalibrationMetadata
     }
 
@@ -93,13 +94,13 @@ public final class HDRMergeEngine: Sendable {
         let w = CVPixelBufferGetWidth(pb)
         let h = CVPixelBufferGetHeight(pb)
         let bytesPerRow = CVPixelBufferGetBytesPerRow(pb)
-        var raw = [Float](repeating: 0, count: w * h)
+        var raw = [UInt16](repeating: 0, count: w * h)
 
         for y in 0..<h {
             let rowPtr = base.advanced(by: y * bytesPerRow).assumingMemoryBound(to: UInt16.self)
             let dstRow = y * w
             for x in 0..<w {
-                raw[dstRow + x] = Float(rowPtr[x])
+                raw[dstRow + x] = rowPtr[x]
             }
         }
         return BayerFrame(width: w, height: h, rawValues: raw, calibration: calibration)
@@ -179,7 +180,9 @@ public final class HDRMergeEngine: Sendable {
 
         // Normalize each Bayer frame on GPU & extract 2x2 alias-free proxy for alignment.
         func uploadNormalizedAndProxy(_ frame: BayerFrame) -> (norm: MTLTexture, proxyData: [Float], pw: Int, ph: Int)? {
-            guard let rawTex = metal.makeR32FloatTexture(values: frame.rawValues, width: w, height: h),
+            var floatScratch = [Float](repeating: 0, count: w * h)
+            for i in 0..<(w * h) { floatScratch[i] = Float(frame.rawValues[i]) }
+            guard let rawTex = metal.makeR32FloatTexture(values: floatScratch, width: w, height: h),
                   let normTex = metal.makeTexture(width: w, height: h, pixelFormat: .r32Float),
                   let proxyTex = metal.makeTexture(width: max(1, w / 2), height: max(1, h / 2), pixelFormat: .r32Float),
                   let cmd = metal.commandQueue.makeCommandBuffer() else {
@@ -501,25 +504,31 @@ public final class HDRMergeEngine: Sendable {
            let outTex = metal.makeTexture(width: w, height: h, pixelFormat: .rgba32Float) {
             // Execute true 2D FFT Wiener shrinkage on RGB luminance/channels using Accelerate `vDSP_fft2d_zip`.
             let refRGBA = readRGBA(refTex)
-            var altRGBAs: [[Float]] = []
+            var altFrames: [(pixels: [Float], dx: Float, dy: Float)] = []
+            let scaleX = Float(w) / Float(max(1, pw))
+            let scaleY = Float(h) / Float(max(1, ph))
             for k in 0..<frameImages.count where k != refIdx {
                 autoreleasepool {
+                    var shiftDX: Float = 0
+                    var shiftDY: Float = 0
                     if proxies.count == frameImages.count {
                         let sh = FrameAlignmentMath.estimateGlobalShift(reference: proxies[refIdx].0, target: proxies[k].0, width: pw, height: ph)
                         residuals.append(Double(sh.residual))
                         if sh.residual > 0.25 { rejectedCount += 1; return }
+                        shiftDX = sh.dx * scaleX
+                        shiftDY = sh.dy * scaleY
                     }
                     if let t = metal.makeRGBAFloatTexture(from: frameImages[k]) {
-                        altRGBAs.append(readRGBA(t))
+                        altFrames.append((pixels: readRGBA(t), dx: shiftDX, dy: shiftDY))
                         mergedCount += 1
                     } else {
                         rejectedCount += 1
                     }
                 }
             }
-            if !altRGBAs.isEmpty {
+            if !altFrames.isEmpty {
                 let noise = WienerNoiseModel.fromISO(isoEstimate)
-                let merged = mergeRGBAWithVDSPFFT(ref: refRGBA, alts: altRGBAs, width: w, height: h, noise: noise, wbGains: wbOverride)
+                let merged = mergeRGBAWithVDSPFFT(ref: refRGBA, alts: altFrames, width: w, height: h, noise: noise, wbGains: wbOverride)
                 merged.withUnsafeBytes { ptr in
                     outTex.replace(region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0, withBytes: ptr.baseAddress!, bytesPerRow: w * 4 * MemoryLayout<Float>.size)
                 }
@@ -578,7 +587,7 @@ public final class HDRMergeEngine: Sendable {
     /// Hardware-accelerated ARM64 NEON 2D FFT Wiener merge (`vDSP_fft2d_zip`) over overlapping 32×32 tiles.
     private func mergeRGBAWithVDSPFFT(
         ref: [Float],
-        alts: [[Float]],
+        alts: [(pixels: [Float], dx: Float, dy: Float)],
         width: Int,
         height: Int,
         noise: WienerNoiseModel,
@@ -647,10 +656,12 @@ public final class HDRMergeEngine: Sendable {
                     sumI = refI
 
                     for alt in alts {
+                        let pxBuf = alt.pixels
                         for py in 0..<tileN {
-                            let rOff = (y0 + py) * width + x0
+                            let sy = min(height - 1, max(0, y0 + py + Int(alt.dy.rounded())))
                             for px in 0..<tileN {
-                                altR[py * tileN + px] = alt[(rOff + px) * 4 + ch] * win[py * tileN + px]
+                                let sx = min(width - 1, max(0, x0 + px + Int(alt.dx.rounded())))
+                                altR[py * tileN + px] = pxBuf[(sy * width + sx) * 4 + ch] * win[py * tileN + px]
                                 altI[py * tileN + px] = 0
                             }
                         }

@@ -13,7 +13,7 @@ public final class PhotoAssetManager: ObservableObject {
 
     @Published public private(set) var assets: [FinalCamAssetRecord] = []
 
-    public let containerURL: URL
+    nonisolated public let containerURL: URL
     private let fm = FileManager.default
     private let encoder: JSONEncoder = {
         let e = JSONEncoder()

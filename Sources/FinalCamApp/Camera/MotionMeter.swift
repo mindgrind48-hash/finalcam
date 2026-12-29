@@ -14,7 +14,7 @@ public final class MotionMeter: @unchecked Sendable {
     private var lastAnalyzeTime: CFTimeInterval = 0
     private var lastMotion: MotionEstimate = .steady
     private var lastScene: SceneMetrics = SceneAnalyzer.analyzeLuma(luma: [], width: 0, height: 0)
-    private var lastFaceBoxes: [NormalizedRect] = []
+    private var lastFaceBoxes: [FinalCamCore.NormalizedRect] = []
     private var frameCounter: Int = 0
     private var latestGyroRadPerSec: Double = 0.0
 
@@ -41,7 +41,7 @@ public final class MotionMeter: @unchecked Sendable {
         }
     }
 
-    public var currentSnapshot: (motion: MotionEstimate, scene: SceneMetrics, faces: [NormalizedRect]) {
+    public var currentSnapshot: (motion: MotionEstimate, scene: SceneMetrics, faces: [FinalCamCore.NormalizedRect]) {
         lock.lock()
         defer { lock.unlock() }
         return (lastMotion, lastScene, lastFaceBoxes)
@@ -64,7 +64,7 @@ public final class MotionMeter: @unchecked Sendable {
             if (try? handler.perform([req])) != nil {
                 faceBoxes = (req.results ?? []).map { obs in
                     let bb = obs.boundingBox
-                    return NormalizedRect(x: bb.origin.x, y: 1.0 - bb.origin.y - bb.height, width: bb.width, height: bb.height)
+                    return FinalCamCore.NormalizedRect(x: bb.origin.x, y: 1.0 - bb.origin.y - bb.height, width: bb.width, height: bb.height)
                 }
             }
         }

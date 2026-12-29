@@ -51,8 +51,7 @@ public enum DepthCaptureEngine {
             (.skin, "skin", bundle.skinMatteURL),
             (.hair, "hair", bundle.hairMatteURL),
             (.teeth, "teeth", bundle.teethMatteURL),
-            (.glasses, "glasses", bundle.glassesMatteURL),
-            (.sky, "sky", bundle.skyMatteURL)
+            (.glasses, "glasses", bundle.glassesMatteURL)
         ]
 
         for (matteType, name, url) in mattePairs {

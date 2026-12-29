@@ -7,7 +7,7 @@ import Vision
 /// producing exclusion masks so skin smoothing NEVER blurs eyes, brows, lashes, or lips.
 public final class FaceDetectionEngine: Sendable {
     public struct FaceAnalysis: Sendable {
-        public let faceBoxes: [NormalizedRect] // Top-left normalized coordinates
+        public let faceBoxes: [FinalCamCore.NormalizedRect] // Top-left normalized coordinates
         public let landmarkExclusionMask: [Float]?
         public let maskWidth: Int
         public let maskHeight: Int
@@ -15,13 +15,13 @@ public final class FaceDetectionEngine: Sendable {
 
     public init() {}
 
-    public func detectFaces(in cgImage: CGImage) -> [NormalizedRect] {
+    public func detectFaces(in cgImage: CGImage) -> [FinalCamCore.NormalizedRect] {
         let request = VNDetectFaceRectanglesRequest()
         let handler = VNImageRequestHandler(cgImage: cgImage, orientation: .up, options: [:])
         guard (try? handler.perform([request])) != nil else { return [] }
         return (request.results ?? []).map { obs in
             let bb = obs.boundingBox
-            return NormalizedRect(x: bb.origin.x, y: 1.0 - bb.origin.y - bb.height, width: bb.width, height: bb.height)
+            return FinalCamCore.NormalizedRect(x: bb.origin.x, y: 1.0 - bb.origin.y - bb.height, width: bb.width, height: bb.height)
         }
     }
 
@@ -34,9 +34,9 @@ public final class FaceDetectionEngine: Sendable {
             return FaceAnalysis(faceBoxes: [], landmarkExclusionMask: nil, maskWidth: maskWidth, maskHeight: maskHeight)
         }
 
-        let boxes: [NormalizedRect] = observations.map { obs in
+        let boxes: [FinalCamCore.NormalizedRect] = observations.map { obs in
             let bb = obs.boundingBox
-            return NormalizedRect(x: bb.origin.x, y: 1.0 - bb.origin.y - bb.height, width: bb.width, height: bb.height)
+            return FinalCamCore.NormalizedRect(x: bb.origin.x, y: 1.0 - bb.origin.y - bb.height, width: bb.width, height: bb.height)
         }
 
         var bytes = [UInt8](repeating: 0, count: maskWidth * maskHeight)
@@ -96,17 +96,11 @@ public final class FaceDetectionEngine: Sendable {
             return FaceAnalysis(faceBoxes: boxes, landmarkExclusionMask: nil, maskWidth: maskWidth, maskHeight: maskHeight)
         }
 
-        var floats = bytes.map { Float($0) / 255.0 }
-        // Flip vertically to match top-left pixel buffer convention used by Metal/CoreGraphics raw rows.
-        var flipped = [Float](repeating: 0, count: maskWidth * maskHeight)
-        for y in 0..<maskHeight {
-            let srcRow = (maskHeight - 1 - y) * maskWidth
-            let dstRow = y * maskWidth
-            for x in 0..<maskWidth {
-                flipped[dstRow + x] = floats[srcRow + x]
-            }
-        }
-        floats = SkinTextureMath.boxFilter(flipped, width: maskWidth, height: maskHeight, radius: max(1, maskWidth / 180))
+        // Note: In a CGBitmapContext, drawing origin is bottom-left (matching Vision normalizedPoints),
+        // while backing memory row 0 IS the visual top row (matching Metal/CoreGraphics raw rows).
+        // Do NOT flip vertically or eye/brow/lip exclusions would invert onto the chin.
+        let rawFloats = bytes.map { Float($0) / 255.0 }
+        let floats = SkinTextureMath.boxFilter(rawFloats, width: maskWidth, height: maskHeight, radius: max(1, maskWidth / 180))
         return FaceAnalysis(faceBoxes: boxes, landmarkExclusionMask: floats, maskWidth: maskWidth, maskHeight: maskHeight)
     }
 }

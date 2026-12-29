@@ -108,6 +108,7 @@ public final class ShalielieBridge: Sendable {
 
         try result.data.write(to: outputURL, options: [.atomic])
 
+        let didConvert = usedConversion
         await MainActor.run {
             CameraDiagnostics.shared.log(
                 category: .shalielie,
@@ -115,7 +116,7 @@ public final class ShalielieBridge: Sendable {
                 details: [
                     "texture": result.report.texture,
                     "estimatedPeople": "\(result.report.estimatedPeople)",
-                    "containerConversion": "\(usedConversion)",
+                    "containerConversion": "\(didConvert)",
                     "warnings": "\(result.report.warnings.count)"
                 ]
             )

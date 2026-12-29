@@ -114,7 +114,7 @@ public final class ProcessingPipeline: Sendable {
                 ) {
                     currentTex = boked
                 }
-            } else if let seg = cachedSeg, !seg.personMask.isEmpty {
+            } else if let seg = cachedSeg, seg.personMask.contains(where: { $0 > 0.25 }) {
                 // Honest fallback: invert Vision person silhouette into synthetic 2-plane depth (clearly marked ESTIMATED!).
                 let pseudoDepth = seg.personMask.map { Float(1.5 + (1.0 - $0) * 3.5) }
                 depthUsed = .estimatedVision
@@ -146,13 +146,21 @@ public final class ProcessingPipeline: Sendable {
 
     public static func loadDisplayCGImage(from url: URL, maxDimension: Int? = nil) -> CGImage? {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        let targetMax: Int
         if let maxDim = maxDimension {
-            return CGImageSourceCreateThumbnailAtIndex(source, 0, [
-                kCGImageSourceCreateThumbnailFromImageAlways: true,
-                kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceThumbnailMaxPixelSize: maxDim
-            ] as CFDictionary)
+            targetMax = max(1, maxDim)
+        } else if let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] {
+            let w = props[kCGImagePropertyPixelWidth] as? Int ?? 1
+            let h = props[kCGImagePropertyPixelHeight] as? Int ?? 1
+            targetMax = max(w, h, 1)
+        } else {
+            return CGImageSourceCreateImageAtIndex(source, 0, nil)
         }
-        return CGImageSourceCreateImageAtIndex(source, 0, nil)
+        // Always apply EXIF orientation so vertical portraits load upright for Vision and editing.
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: targetMax
+        ] as CFDictionary)
     }
 }
