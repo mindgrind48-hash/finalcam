@@ -1,0 +1,236 @@
+import Foundation
+import FinalCamCore
+
+private var passed = 0
+private var failed = 0
+
+private func check(_ condition: @autoclosure () -> Bool, _ message: String) {
+    if !condition() {
+        fputs("  FAIL: \(message)\n", stderr)
+        fflush(stderr)
+        failed += 1
+    }
+}
+
+private func runTest(_ name: String, _ block: () throws -> Void) {
+    let start = Date()
+    let prevFailed = failed
+    print("[RUN ] \(name)")
+    fflush(stdout)
+    do {
+        try block()
+    } catch {
+        fputs("  FAIL: threw \(error)\n", stderr)
+        fflush(stderr)
+        failed += 1
+    }
+    let ms = Date().timeIntervalSince(start) * 1000.0
+    if failed == prevFailed {
+        passed += 1
+        print(String(format: "[PASS] %@ (%.2f ms)", name, ms))
+    } else {
+        print(String(format: "[FAIL] %@ (%.2f ms)", name, ms))
+    }
+    fflush(stdout)
+}
+
+runTest("SceneAnalyzer backlit portrait & HDR strategy") {
+    let w = 64, h = 64
+    var luma = [Float](repeating: 0.99, count: w * h)
+    for y in 20..<44 { for x in 20..<44 { luma[y * w + x] = 0.16 } }
+    let face = NormalizedRect(x: 20.0 / 64.0, y: 20.0 / 64.0, width: 24.0 / 64.0, height: 24.0 / 64.0)
+    let scene = SceneAnalyzer.analyzeLuma(luma: luma, width: w, height: h, faceBoxes: [face])
+    check(scene.isBacklitPortrait, "expected backlit portrait")
+    check(scene.clippedHighlightFraction > 0.5, "expected high clip fraction")
+    let staticPlan = SceneAnalyzer.planHDRCapture(scene: scene, motionMagnitudePX: 0.5, supportsBayerRAW: true, maxBracketCount: 4, thermalConstrained: false)
+    check(staticPlan.strategy == .hybridExposureBracket && staticPlan.frameCount == 4, "static backlit should pick 4-frame hybrid bracket")
+    let movingPlan = SceneAnalyzer.planHDRCapture(scene: scene, motionMagnitudePX: 2.8, supportsBayerRAW: true, maxBracketCount: 4, thermalConstrained: false)
+    check(movingPlan.strategy == .constantUnderexposedBurst, "moving subject should pick constant underexposed burst")
+}
+
+runTest("MotionMeter & NightSight thermal caps") {
+    let w = 64, h = 48
+    var prev = [Float](repeating: 0, count: w * h)
+    for y in 0..<h { for x in 0..<w { prev[y * w + x] = Float((x * 7 + y * 13) % 29) / 28.0 } }
+    let staticEst = MotionMeterMath.estimateMotion(previous: prev, current: prev, width: w, height: h)
+    check(staticEst.classification == .staticTripod, "expected staticTripod")
+    var shifted = [Float](repeating: 0, count: w * h)
+    for y in 0..<h { for x in 0..<w { shifted[y * w + x] = prev[y * w + min(w - 1, max(0, x + 2))] } }
+    let movedEst = MotionMeterMath.estimateMotion(previous: prev, current: shifted, width: w, height: h)
+    check(movedEst.globalHandshakePX > 1.5, "expected shift > 1.5 px")
+    let darkScene = SceneAnalyzer.analyzeLuma(luma: [Float](repeating: 0.04, count: w * h), width: w, height: h)
+    let nominal = MotionMeterMath.planNightBurst(scene: darkScene, motion: staticEst, behavior: .auto, minExposureSeconds: 0.0001, maxExposureSeconds: 1.0, minISO: 32, maxISO: 6400, maxSingleBracketCount: 4, thermal: .nominal)
+    check(nominal.frameCount == 12 && nominal.chunkSizes == [4, 4, 4], "expected 12f [4,4,4] nominal")
+    let critical = MotionMeterMath.planNightBurst(scene: darkScene, motion: staticEst, behavior: .auto, minExposureSeconds: 0.0001, maxExposureSeconds: 1.0, minISO: 32, maxISO: 6400, maxSingleBracketCount: 4, thermal: .critical)
+    check(critical.frameCount <= 2, "expected <= 2f critical")
+}
+
+runTest("FrameAlignment shift recovery & sharpest reference") {
+    let w = 64, h = 64
+    var ref = [Float](repeating: 0, count: w * h)
+    for y in 0..<h {
+        for x in 0..<w {
+            let fx = Double(x) / 6.0, fy = Double(y) / 6.0
+            ref[y * w + x] = Float(0.5 + 0.35 * sin(fx) * cos(fy) + 0.1 * sin(fx * 2.1 + fy * 1.4))
+        }
+    }
+    var tgt = [Float](repeating: 0, count: w * h)
+    for y in 0..<h {
+        for x in 0..<w {
+            tgt[y * w + x] = FrameAlignmentMath.sampleBilinear(ref, width: w, height: h, x: Float(x) - 2.0, y: Float(y) + 1.0)
+        }
+    }
+    let sh = FrameAlignmentMath.estimateGlobalShift(reference: ref, target: tgt, width: w, height: h)
+    check(abs(sh.dx - 2.0) < 0.4 && abs(sh.dy + 1.0) < 0.4, "shift mismatch: (\(sh.dx), \(sh.dy))")
+    let blurred = SkinTextureMath.boxFilter(ref, width: w, height: h, radius: 2)
+    let best = FrameAlignmentMath.selectReferenceFrame(sharpnessScores: [
+        FrameAlignmentMath.sharpnessScore(blurred, width: w, height: h),
+        FrameAlignmentMath.sharpnessScore(ref, width: w, height: h)
+    ])
+    check(best == 1, "expected sharpest frame index 1")
+}
+
+runTest("WienerMerge 2D FFT SNR boost & ghost rejection") {
+    let w = 32, h = 32
+    var clean = [Float](repeating: 0.45, count: w * h)
+    for y in 8..<24 { for x in 8..<24 { clean[y * w + x] = (x % 4 < 2) ? 0.55 : 0.35 } }
+    func addNoise(_ base: [Float], seed: UInt64, amp: Float) -> [Float] {
+        var s = seed
+        return base.map { v in
+            s = s &* 6364136223846793005 &+ 1442695040888963407
+            return min(1.0, max(0.0, v + (Float(Double(s >> 33) / Double(1 << 31)) - 0.5) * amp))
+        }
+    }
+    let frames = (0..<4).map { addNoise(clean, seed: UInt64(100 + $0 * 77), amp: 0.08) }
+    let model = WienerNoiseModel(shotNoiseAlpha: 0.002, readNoiseBeta: 0.0005, blackLevel: 0, shrinkageFactorC: 10.0)
+    let merged = WienerMergeMath.mergeBurst(frames: frames, width: w, height: h, referenceIndex: 0, noiseModel: model, tileSize: 16)
+    func mse(_ a: [Float], _ b: [Float]) -> Double { zip(a, b).reduce(0.0) { $0 + Double(($1.0 - $1.1) * ($1.0 - $1.1)) } / Double(a.count) }
+    let snrDB = 10.0 * log10(mse(frames[0], clean) / max(1e-9, mse(merged.merged, clean)))
+    check(snrDB > 2.5, "expected SNR gain > 2.5 dB, got \(snrDB)")
+    var ghosted = Array(repeating: clean, count: 4)
+    for k in 1..<4 { for y in 4..<12 { for x in 4..<12 { ghosted[k][y * w + x] = 0.98 } } }
+    let gOut = WienerMergeMath.mergeBurst(frames: ghosted, width: w, height: h, referenceIndex: 0, noiseModel: model, tileSize: 16)
+    check(abs(gOut.merged[6 * w + 6] - clean[6 * w + 6]) < 0.12, "ghost leaked into reference frame")
+}
+
+runTest("Demosaic all 4 Bayer patterns & ToneMapping") {
+    let w = 16, h = 16
+    let flat = [Float](repeating: 0.5, count: w * h)
+    for pat in BayerPattern.allCases {
+        let rgb = DemosaicMath.demosaic(bayer: flat, width: w, height: h, pattern: pat)
+        let mid = (8 * w + 8) * 3
+        check(abs(rgb.pixels[mid] - 0.5) < 0.02 && abs(rgb.pixels[mid + 1] - 0.5) < 0.02 && abs(rgb.pixels[mid + 2] - 0.5) < 0.02, "demosaic mismatch on \(pat)")
+    }
+    var prevY = -1.0
+    for step in 0...50 {
+        let y = ToneMappingMath.highlightShoulder(Double(step) * 0.2, whitePoint: 4.0)
+        check(y >= prevY && y <= 1.0, "highlightShoulder monotonicity failed")
+        prevY = y
+    }
+    check(ToneMappingMath.targetMedianLuma(isNightMode: true, sceneP50: 0.12) < ToneMappingMath.targetMedianLuma(isNightMode: false, sceneP50: 0.12), "night target must be darker than HDR")
+}
+
+runTest("ExposureFusion 4-level Laplacian pyramid") {
+    let w = 32, h = 32
+    var hdr = [Float](repeating: 0, count: w * h * 3)
+    for y in 0..<h { for x in 0..<w { let v: Float = x < 16 ? 0.08 : 2.8; let b = (y * w + x) * 3; hdr[b] = v; hdr[b + 1] = v; hdr[b + 2] = v } }
+    let bracket = ExposureFusionMath.makeSyntheticBracket(from: LinearRGBImage(width: w, height: h, pixels: hdr), evSpread: 1.6)
+    let fused = ExposureFusionMath.fuse(frames: bracket, levels: 4)
+    let shadowVal = fused.pixels[(16 * w + 8) * 3]
+    let brightVal = fused.pixels[(16 * w + 24) * 3]
+    check(shadowVal > 0.12 && brightVal < 0.99 && brightVal > shadowVal, "fusion range invalid: shadow=\(shadowVal) bright=\(brightVal)")
+}
+
+runTest("DNGCalibration & Night low-light AWB") {
+    let cal = DNGCalibrationMetadata.fromISO(800, cfa: .bggr)
+    check(cal.cfaPattern == .bggr && cal.whiteLevel > cal.blackLevel && cal.noiseShotAlpha > 0, "invalid DNG calibration")
+    let w = 16, h = 16
+    var px = [Float](repeating: 0, count: w * h * 3)
+    for i in 0..<(w * h) { px[i * 3] = 0.50; px[i * 3 + 1] = 0.30; px[i * 3 + 2] = 0.15 }
+    let wb = ToneMappingMath.estimateLowLightWhiteBalance(image: LinearRGBImage(width: w, height: h, pixels: px), blendWithNeutral: 0.7)
+    check(wb.b > wb.r, "expected blue lift for warm sodium tint")
+}
+
+runTest("SkinTexture frequency separation & exclusions") {
+    let w = 48, h = 48
+    var pixels = [Float](repeating: 0.55, count: w * h * 3)
+    for y in 0..<h {
+        for x in 0..<w {
+            let idx = (y * w + x) * 3
+            let blotch: Float = x < 24 ? Float(sin(Double(x) * 0.7) * cos(Double(y) * 0.7) * 0.10) : 0
+            let eye: Float = (x >= 30 && x < 42 && y >= 18 && y < 30) ? ((x + y) % 2 == 0 ? 0.28 : -0.28) : 0
+            pixels[idx] = min(1, max(0, 0.62 + blotch + eye))
+            pixels[idx + 1] = min(1, max(0, 0.48 + blotch * 0.8 + eye))
+            pixels[idx + 2] = min(1, max(0, 0.39 + blotch * 0.6 + eye))
+        }
+    }
+    var mask = [Float](repeating: 0, count: w * h)
+    for y in 4..<(h - 4) { for x in 4..<22 { mask[y * w + x] = 1.0 } }
+    let img = LinearRGBImage(width: w, height: h, pixels: pixels)
+    let out = SkinTextureMath.applySkinAndTexture(image: img, skinMask: mask, smoothing: 0.85, textureAdjust: 0.0, fineDetailPreservation: 0.9, detailRecovery: 0.8, grainIntensity: 0.0, grainSeed: 42)
+    func variance(_ buf: [Float]) -> Double {
+        var vals: [Double] = []
+        for y in 6..<42 { for x in 6..<20 { vals.append(Double(buf[(y * w + x) * 3])) } }
+        let m = vals.reduce(0, +) / Double(vals.count)
+        return vals.reduce(0) { $0 + ($1 - m) * ($1 - m) } / Double(vals.count)
+    }
+    check(variance(out.pixels) < variance(img.pixels), "smoothing did not lower skin variance")
+    for y in 18..<30 { for x in 30..<42 { check(abs(out.pixels[(y * w + x) * 3] - img.pixels[(y * w + x) * 3]) < 1e-4, "eye pixel altered!") } }
+}
+
+runTest("Deterministic film grain & adaptive skin mask") {
+    let w = 24, h = 24
+    let flat = LinearRGBImage(width: w, height: h, pixels: [Float](repeating: 0.5, count: w * h * 3))
+    let z = [Float](repeating: 0, count: w * h)
+    let g1 = SkinTextureMath.applySkinAndTexture(image: flat, skinMask: z, smoothing: 0, textureAdjust: 0, fineDetailPreservation: 1, detailRecovery: 1, grainIntensity: 0.6, grainSeed: 1234)
+    let g2 = SkinTextureMath.applySkinAndTexture(image: flat, skinMask: z, smoothing: 0, textureAdjust: 0, fineDetailPreservation: 1, detailRecovery: 1, grainIntensity: 0.6, grainSeed: 1234)
+    let g3 = SkinTextureMath.applySkinAndTexture(image: flat, skinMask: z, smoothing: 0, textureAdjust: 0, fineDetailPreservation: 1, detailRecovery: 1, grainIntensity: 0.6, grainSeed: 9999)
+    check(g1.pixels == g2.pixels && g1.pixels != g3.pixels, "grain seed determinism failed")
+    for tone: (Float, Float, Float) in [(0.78, 0.58, 0.45), (0.34, 0.22, 0.16)] {
+        var px = [Float](repeating: 0.1, count: w * h * 3)
+        for y in 4..<20 { for x in 4..<20 { let b = (y * w + x) * 3; px[b] = tone.0; px[b + 1] = tone.1; px[b + 2] = tone.2 } }
+        let m = SkinTextureMath.estimateSkinMask(image: LinearRGBImage(width: w, height: h, pixels: px), faceBoxes: [NormalizedRect(x: 4.0/24.0, y: 4.0/24.0, width: 16.0/24.0, height: 16.0/24.0)])
+        check(m[12 * w + 12] > 0.7 && m[0] < 0.2, "adaptive skin mask failed for \(tone)")
+    }
+}
+
+runTest("OpticalBokeh CoC, 5 PSF kernels & joint bilateral edge") {
+    let near = OpticalBokehMath.circleOfConfusionPixels(depthMeters: 1.52, focusMeters: 1.5, focalLengthMM: 24, simulatedApertureFStop: 1.4)
+    let far = OpticalBokehMath.circleOfConfusionPixels(depthMeters: 8.0, focusMeters: 1.5, focalLengthMM: 24, simulatedApertureFStop: 1.4)
+    let stopped = OpticalBokehMath.circleOfConfusionPixels(depthMeters: 8.0, focusMeters: 1.5, focalLengthMM: 24, simulatedApertureFStop: 16.0)
+    check(far > near && far > stopped, "CoC ordering failed")
+    for prof in OpticalBokehProfile.allCases {
+        let sum = OpticalBokehMath.generatePSFKernel(profile: prof, radius: 6, normalizedScreenX: 0.9, normalizedScreenY: 0.15).reduce(0, +)
+        check(abs(sum - 1.0) < 1e-4, "PSF \(prof.rawValue) sum=\(sum)")
+    }
+    let w = 16, h = 16
+    var depth = [Float](repeating: 1.2, count: w * h)
+    var guide = [Float](repeating: 0.2, count: w * h)
+    for y in 0..<h { for x in 8..<w { depth[y * w + x] = 6.0; guide[y * w + x] = 0.95 } }
+    let ref = OpticalBokehMath.refineDepthJointBilateral(depth: depth, guideLuma: guide, width: w, height: h, spatialRadius: 2, rangeSigma: 0.05)
+    check(ref[8 * w + 7] < 1.6 && ref[8 * w + 8] > 5.6, "joint bilateral smeared across strong RGB edge")
+}
+
+runTest("Capability rules, EditHistory, Settings & Privacy report") {
+    check(!HardwareCapabilityMatrix.canBracketCapture(rawKind: .appleProRAW, maxBracketedCount: 4), "ProRAW bracket must be blocked")
+    check(HardwareCapabilityMatrix.canBracketCapture(rawKind: .bayer, maxBracketedCount: 4), "Bayer bracket should be allowed")
+    let dims = [PhotoDimension(width: 4032, height: 3024), PhotoDimension(width: 5712, height: 4284), PhotoDimension(width: 8064, height: 6048)]
+    check(HardwareCapabilityMatrix.resolveDimension(preset: .mp48, supported: dims, requireBayerSafeCap: false)?.width == 8064, "mp48 resolve mismatch")
+    check(HardwareCapabilityMatrix.resolveDimension(preset: .mp48, supported: dims, requireBayerSafeCap: true)?.width == 4032, "bayer safe cap mismatch")
+    var stack = EditHistoryStack(originalRecipe: .original(seed: 77))
+    var s1 = stack.currentRecipe; s1.skinSmoothing = 0.45; stack.commit(label: "Skin", recipe: s1)
+    var s2 = s1; s2.bokehEnabled = true; stack.commit(label: "Bokeh", recipe: s2)
+    _ = stack.undo(); check(!stack.currentRecipe.bokehEnabled && stack.canRedo, "undo failed")
+    _ = stack.redo(); check(stack.currentRecipe.bokehEnabled, "redo failed")
+    let r = stack.resetToOriginal(); check(!r.hasVisualEdits && r.filmGrainSeed == 77, "reset failed")
+    let encoded = try JSONEncoder().encode(stack)
+    check((try JSONDecoder().decode(EditHistoryStack.self, from: encoded)) == stack, "history round-trip failed")
+    let ev = DiagnosticEvent(category: .imageSave, severity: .info, message: "Saved", details: ["dimensions": "4032x3024", "latitude": "28.6", "gps": "x"])
+    let rep = DiagnosticReport(deviceModel: "iPhone18,2", osVersion: "27.0", thermalStateLabel: "nominal", capabilityMatrix: nil, events: [ev], stripLocationAndMedia: true)
+    let ks = Set(rep.events[0].details.keys)
+    check(ks.contains("dimensions") && !ks.contains("latitude") && !ks.contains("gps"), "privacy strip failed")
+}
+
+print("SUMMARY: \(passed) passed, \(failed) failed")
+fflush(stdout)
+exit(failed == 0 ? 0 : 1)

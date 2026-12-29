@@ -9,12 +9,18 @@ let package = Package(
         .macOS(.v14)
     ],
     products: [
-        .library(name: "FinalCamCore", targets: ["FinalCamCore"])
+        .library(name: "FinalCamCore", targets: ["FinalCamCore"]),
+        .executable(name: "FinalCamCoreVerify", targets: ["FinalCamCoreVerify"])
     ],
     targets: [
         .target(
             name: "FinalCamCore",
             path: "Sources/FinalCamCore"
+        ),
+        .executableTarget(
+            name: "FinalCamCoreVerify",
+            dependencies: ["FinalCamCore"],
+            path: "Sources/FinalCamCoreVerify"
         ),
         .testTarget(
             name: "FinalCamCoreTests",
