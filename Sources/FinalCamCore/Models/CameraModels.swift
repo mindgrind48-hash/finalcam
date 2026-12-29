@@ -47,7 +47,7 @@ public enum CaptureMode: String, Codable, CaseIterable, Identifiable, Sendable {
     }
 
     public var prefersVirtualDepthTopology: Bool {
-        self == .portrait
+        self == .portrait || self == .photo
     }
 }
 

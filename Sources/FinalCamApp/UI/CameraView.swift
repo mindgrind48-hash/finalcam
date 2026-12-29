@@ -87,7 +87,7 @@ struct CameraView: View {
                                 badge("DEPTH VIRTUAL", color: .cyan)
                             }
                             if settings.sessionLiveFX && engine.liveFXOverlayImage != nil {
-                                badge("LIVE FX", color: .green)
+                                badge("LIVE FX (APPROX)", color: .green)
                             }
                         }
                         .padding(10)

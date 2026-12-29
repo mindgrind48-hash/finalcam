@@ -5,6 +5,7 @@ import FinalCamCore
 import Foundation
 import ImageIO
 import UIKit
+import Vision
 
 /// Core AVFoundation camera capture engine (v4):
 /// - **Capture-First, Merge-Later (Battery Saver)**: Saves burst frames to `vault/<id>/burst/` and unlocks
@@ -83,6 +84,9 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
         var grainIntensity: Float = 0.0
         var wbKelvin: Float? = nil
         var isFrontMirrored: Bool = false
+        var previewHDRBalance: Bool = false
+        var previewNightBoost: Bool = false
+        var previewBlurIntensity: Float = 0.0
     }
 
     public override init() {
@@ -161,7 +165,13 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
         let skinVal = settings.sessionSkinSmoothing.isAuto ? 0.0 : Float(settings.sessionSkinSmoothing.manualValue)
         let texVal = settings.sessionTexture.isAuto ? 0.0 : Float(settings.sessionTexture.manualValue)
         let grainVal = settings.sessionGrain.isAuto ? 0.0 : Float(settings.sessionGrain.manualValue)
-        let hasFX = settings.sessionLiveFX && (skinVal > 0.02 || abs(texVal) > 0.03 || grainVal > 0.02)
+        let mode = settings.sessionMode
+        let nightOn = (mode == .nightSight) || (settings.sessionNightToggle == .on) || (settings.sessionNightToggle == .auto && isLowLightDetected)
+        let hdrOn = !nightOn && ((mode == .hdrPlus) || (settings.sessionHDRToggle == .on) || (settings.sessionHDRToggle == .auto && isBacklitDetected))
+        let blurVal: Float = (mode == .portrait)
+            ? (settings.sessionBokehIntensity.isAuto ? 0.55 : Float(settings.sessionBokehIntensity.manualValue))
+            : 0.0
+        let hasFX = settings.sessionLiveFX && (skinVal > 0.02 || abs(texVal) > 0.03 || grainVal > 0.02 || nightOn || hdrOn || blurVal > 0.05)
         currentLiveFXParams = LiveFXParams(
             enabled: hasFX,
             exposureEV: Float(settings.sessionExposureEV),
@@ -169,7 +179,10 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
             textureAdjust: texVal,
             grainIntensity: grainVal,
             wbKelvin: settings.sessionWhiteBalance.isAuto ? nil : Float(settings.sessionWhiteBalance.manualValue),
-            isFrontMirrored: settings.sessionLens.isFront && settings.sessionMirrorFront
+            isFrontMirrored: settings.sessionLens.isFront && settings.sessionMirrorFront,
+            previewHDRBalance: hdrOn,
+            previewNightBoost: nightOn,
+            previewBlurIntensity: blurVal
         )
         if !hasFX && liveFXOverlayImage != nil {
             liveFXOverlayImage = nil
@@ -1220,11 +1233,25 @@ extension CameraCaptureEngine: AVCaptureVideoDataOutputSampleBufferDelegate {
         let fx = currentLiveFXParams
         guard fx.enabled else { return }
         let now = CFAbsoluteTimeGetCurrent()
-        guard now - lastFXRenderTime >= 0.08 else { return }
+        let interval: CFTimeInterval = fx.previewBlurIntensity > 0.05 ? 0.14 : 0.09
+        guard now - lastFXRenderTime >= interval else { return }
         guard let pb = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         lastFXRenderTime = now
 
         var ci = CIImage(cvPixelBuffer: pb)
+        // Approximate real-time HDR+ / Night Sight preview (final capture uses multi-frame merge).
+        if fx.previewNightBoost {
+            ci = ci.applyingFilter("CIExposureAdjust", parameters: [kCIInputEVKey: 0.65])
+            ci = ci.applyingFilter("CIHighlightShadowAdjust", parameters: [
+                "inputShadowAmount": 0.45,
+                "inputHighlightAmount": 0.78
+            ])
+        } else if fx.previewHDRBalance {
+            ci = ci.applyingFilter("CIHighlightShadowAdjust", parameters: [
+                "inputShadowAmount": 0.28,
+                "inputHighlightAmount": 0.72
+            ])
+        }
         if abs(fx.textureAdjust) > 0.03 {
             ci = ci.applyingFilter("CISharpenLuminance", parameters: [kCIInputSharpnessKey: Double(fx.textureAdjust) * 0.55])
         }
@@ -1233,6 +1260,29 @@ extension CameraCaptureEngine: AVCaptureVideoDataOutputSampleBufferDelegate {
                 "inputNoiseLevel": Double(fx.skinSmoothing) * 0.04,
                 "inputSharpness": 0.45
             ])
+        }
+        // Approximate real-time Portrait background blur preview via fast Vision person segmentation.
+        if fx.previewBlurIntensity > 0.05 {
+            let segReq = VNGeneratePersonSegmentationRequest()
+            segReq.qualityLevel = .fast
+            segReq.outputPixelFormat = kCVPixelFormatType_OneComponent8
+            let handler = VNImageRequestHandler(cvPixelBuffer: pb, orientation: .up, options: [:])
+            if (try? handler.perform([segReq])),
+               let maskPB = segReq.results?.first?.pixelBuffer {
+                let radius = Double(fx.previewBlurIntensity) * 14.0
+                let blurred = ci.clampedToExtent()
+                    .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: radius])
+                    .cropped(to: ci.extent)
+                let maskCI = CIImage(cvPixelBuffer: maskPB)
+                    .transformed(by: CGAffineTransform(
+                        scaleX: ci.extent.width / max(1.0, CGFloat(CVPixelBufferGetWidth(maskPB))),
+                        y: ci.extent.height / max(1.0, CGFloat(CVPixelBufferGetHeight(maskPB)))
+                    ))
+                ci = ci.applyingFilter("CIBlendWithMask", parameters: [
+                    kCIInputBackgroundImageKey: blurred,
+                    kCIInputMaskImageKey: maskCI
+                ])
+            }
         }
         if fx.grainIntensity > 0.02, let noise = CIFilter(name: "CIRandomGenerator")?.outputImage {
             let grain = noise

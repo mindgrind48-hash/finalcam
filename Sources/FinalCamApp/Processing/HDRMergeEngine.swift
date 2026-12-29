@@ -47,9 +47,9 @@ public final class HDRMergeEngine: Sendable {
         let availMB = availBytes > 0 ? (availBytes / (1024 * 1024)) : 1200
         // Leave >= 280 MB safety headroom for AVFoundation, Metal, and iOS system buffers.
         let usableMB = max(160, availMB - 280)
-        // Approximate peak bytes per pixel across simultaneous buffers:
-        // Mertens fusion holds float RGB frames (~16 B/px each); Wiener streaming holds ref + 1 alt (~28 B/px).
-        let bytesPerPixelPeak: Double = isMultiExposure ? Double(max(3, min(frameCount, 8)) * 16 + 24) : 48.0
+        // Approximate peak bytes per pixel across simultaneous buffers (includes Laplacian pyramid headroom):
+        // Mertens fusion holds float RGB frames + pyramids (~24 B/px each); Wiener streaming holds ref + 1 alt (~48 B/px).
+        let bytesPerPixelPeak: Double = isMultiExposure ? Double(max(3, min(frameCount, 8)) * 24 + 32) : 48.0
         let maxPixels = (Double(usableMB) * 1024.0 * 1024.0) / bytesPerPixelPeak
         // For 4:3 frames, longEdge ≈ sqrt(maxPixels * 4/3).
         let rawLongEdge = Int(sqrt(max(1.0, maxPixels) * (4.0 / 3.0)))
