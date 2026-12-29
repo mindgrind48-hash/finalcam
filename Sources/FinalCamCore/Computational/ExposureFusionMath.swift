@@ -40,26 +40,26 @@ public enum ExposureFusionMath {
                     let g = Double(min(max(px[b + 1], 0), 1))
                     let bl = Double(min(max(px[b + 2], 0), 1))
 
-                    // 1) Local Laplacian contrast on luminance
+                    // 1) Local Laplacian contrast on luminance (additive floor prevents weight underflow on flat skies/walls)
                     let cL = luma[y * w + max(0, x - 1)]
                     let cR = luma[y * w + min(w - 1, x + 1)]
                     let cU = luma[max(0, y - 1) * w + x]
                     let cD = luma[min(h - 1, y + 1) * w + x]
                     let lap = abs(Double(4.0 * luma[i] - cL - cR - cU - cD))
-                    let wC = pow(max(1e-4, lap), contrastPower)
+                    let wC = pow(lap + 0.02, contrastPower)
 
-                    // 2) Saturation (standard deviation across RGB)
+                    // 2) Saturation (standard deviation across RGB; additive floor preserves neutral-gray well-exposedness)
                     let mean = (r + g + bl) / 3.0
                     let sat = sqrt(max(0.0, ((r - mean) * (r - mean) + (g - mean) * (g - mean) + (bl - mean) * (bl - mean)) / 3.0))
-                    let wS = pow(max(1e-4, sat), saturationPower)
+                    let wS = pow(sat + 0.02, saturationPower)
 
                     // 3) Well-exposedness Gaussian centered at 0.5
                     let eR = exp(-pow(r - 0.5, 2.0) / twoSigma2)
                     let eG = exp(-pow(g - 0.5, 2.0) / twoSigma2)
                     let eB = exp(-pow(bl - 0.5, 2.0) / twoSigma2)
-                    let wE = pow(max(1e-6, eR * eG * eB), exposednessPower)
+                    let wE = pow(max(1e-8, eR * eG * eB), exposednessPower)
 
-                    rawWeights[f][i] = Float(max(1e-6, wC * wS * wE))
+                    rawWeights[f][i] = Float(max(1e-12, wC * wS * wE))
                 }
             }
         }
@@ -68,7 +68,7 @@ public enum ExposureFusionMath {
         for i in 0..<count {
             var sum: Float = 0
             for f in 0..<nFrames { sum += rawWeights[f][i] }
-            let inv = sum > 1e-8 ? 1.0 / sum : (1.0 / Float(nFrames))
+            let inv = sum > 1e-12 ? 1.0 / sum : (1.0 / Float(nFrames))
             for f in 0..<nFrames { rawWeights[f][i] *= inv }
         }
         return rawWeights
@@ -104,12 +104,14 @@ public enum ExposureFusionMath {
             let lw = imgLapPyramids[0][lvl].width
             let lh = imgLapPyramids[0][lvl].height
             var acc = [Float](repeating: 0, count: lw * lh * 3)
-            for f in 0..<frames.count {
-                let wLvl = weightPyramids[f][lvl].data
-                let lapLvl = imgLapPyramids[f][lvl].pixels
-                for i in 0..<(lw * lh) {
-                    let wt = wLvl[i]
-                    let b = i * 3
+            for i in 0..<(lw * lh) {
+                var wSum: Float = 0
+                for f in 0..<frames.count { wSum += weightPyramids[f][lvl].data[i] }
+                let invW = wSum > 1e-12 ? (1.0 / wSum) : (1.0 / Float(frames.count))
+                let b = i * 3
+                for f in 0..<frames.count {
+                    let wt = weightPyramids[f][lvl].data[i] * invW
+                    let lapLvl = imgLapPyramids[f][lvl].pixels
                     acc[b] += lapLvl[b] * wt
                     acc[b + 1] += lapLvl[b + 1] * wt
                     acc[b + 2] += lapLvl[b + 2] * wt
