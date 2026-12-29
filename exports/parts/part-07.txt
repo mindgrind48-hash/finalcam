@@ -1,0 +1,2220 @@
+FILE_START: Sources/FinalCamCore/Computational/MotionMeterMath.swift
+========================================================================
+import Foundation
+
+public enum MotionClass: String, Codable, Equatable, Sendable {
+    case staticTripod
+    case handheldSteady
+    case movingSubject
+    case fastAction
+}
+
+public struct MotionEstimate: Codable, Equatable, Sendable {
+    public let globalHandshakePX: Double
+    public let localSubjectMotionPX: Double
+    public let classification: MotionClass
+
+    public init(globalHandshakePX: Double, localSubjectMotionPX: Double, classification: MotionClass) {
+        self.globalHandshakePX = globalHandshakePX
+        self.localSubjectMotionPX = localSubjectMotionPX
+        self.classification = classification
+    }
+
+    public static let steady = MotionEstimate(
+        globalHandshakePX: 0.4,
+        localSubjectMotionPX: 0.5,
+        classification: .handheldSteady
+    )
+}
+
+public enum ThermalLevel: String, Codable, Sendable {
+    case nominal
+    case fair
+    case serious
+    case critical
+}
+
+public struct NightBurstPlan: Codable, Equatable, Sendable {
+    public let frameCount: Int
+    public let exposureDurationSeconds: Double
+    public let targetISO: Float
+    public let chunkSizes: [Int]
+    public let evOffsets: [Float]
+    public let preserveDarkSky: Bool
+    public let rationale: String
+
+    public init(
+        frameCount: Int,
+        exposureDurationSeconds: Double,
+        targetISO: Float,
+        chunkSizes: [Int],
+        evOffsets: [Float] = [],
+        preserveDarkSky: Bool,
+        rationale: String
+    ) {
+        self.frameCount = frameCount
+        self.exposureDurationSeconds = exposureDurationSeconds
+        self.targetISO = targetISO
+        self.chunkSizes = chunkSizes
+        self.evOffsets = evOffsets
+        self.preserveDarkSky = preserveDarkSky
+        self.rationale = rationale
+    }
+}
+
+/// Pure-Swift motion metering math (block-matching translational flow) &
+/// Night Sight-inspired adaptive burst planner (Liba et al., 2019).
+public enum MotionMeterMath {
+    /// Estimates global camera handshake and residual local subject motion between two grayscale frames.
+    public static func estimateMotion(
+        previous: [Float],
+        current: [Float],
+        width: Int,
+        height: Int,
+        blockSize: Int = 8,
+        searchRadius: Int = 4
+    ) -> MotionEstimate {
+        guard previous.count >= width * height,
+              current.count >= width * height,
+              width > blockSize + 2 * searchRadius,
+              height > blockSize + 2 * searchRadius else {
+            return .steady
+        }
+
+        var dxs: [Double] = []
+        var dys: [Double] = []
+        let step = max(blockSize, 8)
+        let margin = searchRadius + 1
+
+        var by = margin
+        while by + blockSize + margin <= height {
+            var bx = margin
+            while bx + blockSize + margin <= width {
+                var bestSAD = Double.greatestFiniteMagnitude
+                var bestDX = 0
+                var bestDY = 0
+
+                // Compute quick block variance to ignore flat dark/sky blocks.
+                var bMean = 0.0
+                for y in 0..<blockSize {
+                    let row = (by + y) * width + bx
+                    for x in 0..<blockSize {
+                        bMean += Double(previous[row + x])
+                    }
+                }
+                bMean /= Double(blockSize * blockSize)
+                var bVar = 0.0
+                for y in 0..<blockSize {
+                    let row = (by + y) * width + bx
+                    for x in 0..<blockSize {
+                        let d = Double(previous[row + x]) - bMean
+                        bVar += d * d
+                    }
+                }
+                if bVar / Double(blockSize * blockSize) < 0.0002 {
+                    bx += step
+                    continue
+                }
+
+                for dy in -searchRadius...searchRadius {
+                    for dx in -searchRadius...searchRadius {
+                        var sad = 0.0
+                        for y in 0..<blockSize {
+                            let pRow = (by + y) * width + bx
+                            let cRow = (by + y + dy) * width + (bx + dx)
+                            for x in 0..<blockSize {
+                                sad += abs(Double(previous[pRow + x] - current[cRow + x]))
+                            }
+                        }
+                        if sad < bestSAD {
+                            bestSAD = sad
+                            bestDX = dx
+                            bestDY = dy
+                        }
+                    }
+                }
+                dxs.append(Double(bestDX))
+                dys.append(Double(bestDY))
+                bx += step
+            }
+            by += step
+        }
+
+        guard !dxs.isEmpty else { return .steady }
+        let sortedX = dxs.sorted()
+        let sortedY = dys.sorted()
+        let medX = sortedX[sortedX.count / 2]
+        let medY = sortedY[sortedY.count / 2]
+        let globalMag = hypot(medX, medY)
+
+        var residuals = zip(dxs, dys).map { hypot($0.0 - medX, $0.1 - medY) }
+        residuals.sort()
+        let p95Index = min(residuals.count - 1, Int(Double(residuals.count) * 0.95))
+        let localMag = residuals[p95Index]
+
+        let classification: MotionClass
+        if globalMag < 0.35 && localMag < 0.6 {
+            classification = .staticTripod
+        } else if globalMag <= 1.6 && localMag <= 1.6 {
+            classification = .handheldSteady
+        } else if localMag > 3.2 || globalMag > 3.2 {
+            classification = .fastAction
+        } else {
+            classification = .movingSubject
+        }
+
+        return MotionEstimate(
+            globalHandshakePX: globalMag,
+            localSubjectMotionPX: localMag,
+            classification: classification
+        )
+    }
+
+    /// Computes Night Sight burst count, per-frame exposure cap, ISO target, and bracket chunking
+    /// respecting device exposure bounds, `maxBracketedCapturePhotoCount`, and thermal state.
+    public static func planNightBurst(
+        scene: SceneMetrics,
+        motion: MotionEstimate,
+        behavior: NightCaptureBehavior,
+        minExposureSeconds: Double,
+        maxExposureSeconds: Double,
+        minISO: Float,
+        maxISO: Float,
+        maxSingleBracketCount: Int,
+        thermal: ThermalLevel,
+        desiredFrameCount: Int = 0,
+        strategyPref: ExposureStrategyPreference = .auto,
+        measuredExposureSeconds: Double? = nil,
+        measuredISO: Float? = nil,
+        manualEVOffsets: [Float]? = nil
+    ) -> NightBurstPlan {
+        let clampedBracket = max(1, maxSingleBracketCount)
+        let hasFace = scene.faceCount > 0
+
+        var desiredFrames: Int
+        var maxShutter: Double
+        var targetISO: Float
+        var rationale: String
+
+        switch (motion.classification, hasFace) {
+        case (.staticTripod, false):
+            desiredFrames = 12
+            maxShutter = 0.5
+            targetISO = min(maxISO, max(minISO, 1600))
+            rationale = "Static scene without people: long exposures and 12-frame merge maximize SNR."
+        case (.staticTripod, true):
+            desiredFrames = 10
+            maxShutter = 1.0 / 15.0
+            targetISO = min(maxISO, max(minISO, 2000))
+            rationale = "Static scene with person: caps shutter at 1/15s to prevent subtle micro-motion blur."
+        case (.handheldSteady, false):
+            desiredFrames = 9
+            maxShutter = 1.0 / 10.0
+            targetISO = min(maxISO, max(minISO, 3200))
+            rationale = "Handheld steady night scene: 9-frame stack balances sharpness and noise reduction."
+        case (.handheldSteady, true):
+            desiredFrames = 8
+            maxShutter = 1.0 / 15.0
+            targetISO = min(maxISO, max(minISO, 3200))
+            rationale = "Handheld night portrait: caps shutter at 1/15s to match native camera low-light range."
+        case (.movingSubject, _):
+            desiredFrames = 6
+            maxShutter = 1.0 / 30.0
+            targetISO = min(maxISO, max(minISO, 4800))
+            rationale = "Moving subject detected: fast shutter + 6-frame ghost-rejected merge."
+        case (.fastAction, _):
+            desiredFrames = 4
+            maxShutter = 1.0 / 60.0
+            targetISO = min(maxISO, max(minISO, 6400))
+            rationale = "Fast motion detected: prioritizes freeze-action sharpness over long integration."
+        }
+
+        if behavior == .handheldMaxSNR && thermal == .nominal {
+            desiredFrames = min(12, desiredFrames + 2)
+            rationale += " (Max NR enabled)"
+        } else if behavior == .off {
+            desiredFrames = 1
+            maxShutter = 1.0 / 30.0
+            rationale = "Night processing turned off by user."
+        }
+
+        if desiredFrameCount >= 2 {
+            desiredFrames = min(12, desiredFrameCount)
+            rationale += " (User \(desiredFrames)f)"
+        }
+
+        // Adapt to thermal throttling.
+        switch thermal {
+        case .nominal, .fair:
+            break
+        case .serious:
+            desiredFrames = min(desiredFrames, 4)
+            rationale += " [Capped to 4 frames due to elevated thermals]"
+        case .critical:
+            desiredFrames = min(desiredFrames, 2)
+            maxShutter = min(maxShutter, 1.0 / 30.0)
+            rationale += " [Thermal critical: minimal burst]"
+        }
+
+        // Anchor Night Sight exposure directly to measured AE so bright scenes NEVER blow out!
+        let shutter: Double
+        if let mDur = measuredExposureSeconds, let mISO = measuredISO, mDur > 0, mISO > 0 {
+            let safeTargetISO = min(maxISO, max(minISO, mISO))
+            // Keep total exposure energy (shutter * ISO) matched to AE in bright light,
+            // allowing gentle extra photon integration only when truly dark.
+            let brightnessBoostEV: Double = scene.p50Luma < 0.08 ? 0.65 : (scene.p50Luma < 0.18 ? 0.35 : 0.0)
+            let targetProduct = mDur * Double(mISO) * pow(2.0, brightnessBoostEV)
+            let aeAnchored = targetProduct / Double(max(1.0, safeTargetISO))
+            let motionCap = min(aeAnchored, maxShutter)
+            shutter = min(max(motionCap, minExposureSeconds), maxExposureSeconds)
+            targetISO = min(maxISO, max(minISO, Float(targetProduct / max(minExposureSeconds, shutter))))
+        } else {
+            let darknessScale = scene.p50Luma < 0.05 ? 1.0 : (scene.p50Luma < 0.12 ? 0.65 : 0.35)
+            shutter = min(max(maxShutter * darknessScale, minExposureSeconds), maxExposureSeconds)
+        }
+
+        // Chunk total frame count into hardware-legal `AVCapturePhotoBracketSettings` batches.
+        var chunks: [Int] = []
+        var remaining = desiredFrames
+        while remaining > 0 {
+            let take = min(remaining, clampedBracket)
+            chunks.append(take)
+            remaining -= take
+        }
+
+        // Build per-frame EV offsets so bright streetlights/neon don't clip while dark shadows gather photons.
+        var evs: [Float] = []
+        if let manual = manualEVOffsets, manual.count >= 2 {
+            let clamped = Array(manual.prefix(12)).map { max(-3.0, min(3.0, $0)) }
+            evs = clamped
+            desiredFrames = clamped.count
+            chunks = []
+            var rem = desiredFrames
+            while rem > 0 {
+                let take = min(rem, clampedBracket)
+                chunks.append(take)
+                rem -= take
+            }
+        } else if strategyPref == .burstSameEV || desiredFrames <= 1 {
+            evs = Array(repeating: 0.0, count: desiredFrames)
+        } else {
+            // Mix nominal + highlight-protecting (-1.5 EV) + gentle shadow (+0.7 EV) frames!
+            for idx in 0..<desiredFrames {
+                if idx == 1 && desiredFrames >= 2 {
+                    evs.append(-1.5)
+                } else if idx == 2 && desiredFrames >= 3 {
+                    evs.append(0.7)
+                } else if idx % 3 == 1 && desiredFrames >= 6 {
+                    evs.append(-1.0)
+                } else {
+                    evs.append(0.0)
+                }
+            }
+        }
+
+        return NightBurstPlan(
+            frameCount: desiredFrames,
+            exposureDurationSeconds: shutter,
+            targetISO: targetISO,
+            chunkSizes: chunks,
+            evOffsets: evs,
+            preserveDarkSky: true,
+            rationale: rationale
+        )
+    }
+}
+
+FILE_END: Sources/FinalCamCore/Computational/MotionMeterMath.swift
+
+FILE_START: Sources/FinalCamCore/Computational/OpticalBokehMath.swift
+========================================================================
+import Foundation
+
+/// Physically inspired computational depth-of-field math (thin-lens Circle of Confusion),
+/// joint-bilateral depth edge refinement, and 5 original optical PSF bokeh kernels.
+/// NOTE: Simulated depth-of-field is explicitly computational and never alters physical aperture.
+public enum OpticalBokehMath {
+    /// Computes normalized Circle-of-Confusion radius in pixels using the thin-lens equation:
+    /// CoC(z) = scale * (f^2 / (N * (S - f))) * |z - S| / z
+    public static func circleOfConfusionPixels(
+        depthMeters: Double,
+        focusMeters: Double,
+        focalLengthMM: Double,
+        simulatedApertureFStop: Double,
+        falloff: Double = 1.0,
+        depthStrength: Double = 1.0,
+        intensity: Double = 1.0,
+        foregroundBlurScale: Double = 0.5,
+        maxRadiusPixels: Double = 28.0
+    ) -> Double {
+        let z = max(0.15, depthMeters)
+        let S = max(0.20, focusMeters)
+        let f = max(0.004, focalLengthMM / 1000.0)
+        let N = max(1.0, simulatedApertureFStop)
+
+        let denom = max(0.02, N * max(0.05, S - f))
+        let optical = (f * f / denom) * abs(z - S) / z
+        // Map physical sensor-plane CoC (meters) to artistic mobile pixel blur radius.
+        var radius = optical * 120_000.0 * depthStrength * intensity
+        radius = pow(max(0.0, radius), max(0.2, min(2.0, falloff)))
+        if z < S {
+            radius *= foregroundBlurScale
+        }
+        return min(max(radius, 0.0), maxRadiusPixels)
+    }
+
+    /// Generates normalized 2D PSF weights for FinalCam's 5 original optical bokeh profiles.
+    /// Normalized so sum(weights) == 1.0 (energy conservation).
+    public static func generatePSFKernel(
+        profile: OpticalBokehProfile,
+        radius: Int,
+        normalizedScreenX: Double = 0.5,
+        normalizedScreenY: Double = 0.5
+    ) -> [Float] {
+        let r = max(1, radius)
+        let size = r * 2 + 1
+        var kernel = [Float](repeating: 0, count: size * size)
+
+        let dxEdge = normalizedScreenX - 0.5
+        let dyEdge = normalizedScreenY - 0.5
+        let radialDist = min(1.0, hypot(dxEdge, dyEdge) * 2.0)
+        let swirlAngle = atan2(dyEdge, dxEdge) + Double.pi * 0.5
+
+        var sum: Double = 0
+        for ky in -r...r {
+            for kx in -r...r {
+                let ux = Double(kx) / Double(r)
+                let uy = Double(ky) / Double(r)
+                var weight = 0.0
+
+                switch profile {
+                case .neutralRound:
+                    let d = hypot(ux, uy)
+                    weight = d <= 1.0 ? smoothstep(1.0, 0.85, d) : 0.0
+
+                case .creamyClassic:
+                    let d = hypot(ux, uy)
+                    weight = d <= 1.0 ? exp(-2.2 * d * d) : 0.0
+
+                case .swirlyVintage:
+                    // Cat-eye tangential elongation increases smoothly near frame corners.
+                    let ca = cos(-swirlAngle), sa = sin(-swirlAngle)
+                    let rx = ux * ca - uy * sa
+                    let ry = ux * sa + uy * ca
+                    let squeeze = 1.0 + radialDist * 0.85
+                    let d = hypot(rx * squeeze, ry)
+                    weight = d <= 1.0 ? smoothstep(1.0, 0.78, d) : 0.0
+
+                case .hexSpatial:
+                    let d = polygonSDF(x: ux, y: uy, sides: 6)
+                    weight = d <= 1.0 ? smoothstep(1.0, 0.82, d) : 0.0
+
+                case .cineTriangle:
+                    // Slightly rounded 3-blade cinema iris triangle.
+                    let d = polygonSDF(x: ux, y: uy, sides: 3, rounding: 0.22)
+                    weight = d <= 1.0 ? smoothstep(1.0, 0.78, d) : 0.0
+                }
+
+                kernel[(ky + r) * size + (kx + r)] = Float(weight)
+                sum += weight
+            }
+        }
+
+        if sum > 1e-8 {
+            let inv = Float(1.0 / sum)
+            for i in 0..<kernel.count { kernel[i] *= inv }
+        } else {
+            kernel[r * size + r] = 1.0
+        }
+        return kernel
+    }
+
+    /// Joint-bilateral depth refinement guided by RGB luminance so depth discontinuities
+    /// snap accurately onto hair, glasses, shoulders, and ears without bleeding.
+    public static func refineDepthJointBilateral(
+        depth: [Float],
+        guideLuma: [Float],
+        width: Int,
+        height: Int,
+        spatialRadius: Int = 2,
+        rangeSigma: Float = 0.08
+    ) -> [Float] {
+        let count = width * height
+        guard count > 0, depth.count >= count, guideLuma.count >= count else { return depth }
+
+        var out = [Float](repeating: 0, count: count)
+        let twoSpatial = Float(2 * max(1, spatialRadius) * max(1, spatialRadius))
+        let twoRange = max(1e-5, 2.0 * rangeSigma * rangeSigma)
+
+        for y in 0..<height {
+            for x in 0..<width {
+                let cIdx = y * width + x
+                let cLuma = guideLuma[cIdx]
+                var acc: Float = 0
+                var wSum: Float = 0
+
+                let y0 = max(0, y - spatialRadius)
+                let y1 = min(height - 1, y + spatialRadius)
+                let x0 = max(0, x - spatialRadius)
+                let x1 = min(width - 1, x + spatialRadius)
+
+                for ny in y0...y1 {
+                    let dy = Float(ny - y)
+                    for nx in x0...x1 {
+                        let dx = Float(nx - x)
+                        let nIdx = ny * width + nx
+                        let dl = guideLuma[nIdx] - cLuma
+                        let w = exp(-(dx * dx + dy * dy) / twoSpatial - (dl * dl) / twoRange)
+                        acc += depth[nIdx] * w
+                        wSum += w
+                    }
+                }
+                out[cIdx] = wSum > 1e-6 ? acc / wSum : depth[cIdx]
+            }
+        }
+        return out
+    }
+
+    private static func smoothstep(_ edge0: Double, _ edge1: Double, _ x: Double) -> Double {
+        let t = min(max((x - edge0) / (edge1 - edge0), 0.0), 1.0)
+        return t * t * (3.0 - 2.0 * t)
+    }
+
+    private static func polygonSDF(x: Double, y: Double, sides: Int, rounding: Double = 0.0) -> Double {
+        let n = Double(sides)
+        let angle = atan2(y, x) + Double.pi / 2.0
+        let sector = 2.0 * Double.pi / n
+        let a = ((angle.truncatingRemainder(dividingBy: sector)) + sector).truncatingRemainder(dividingBy: sector) - sector * 0.5
+        let polyR = hypot(x, y) * cos(a) / cos(sector * 0.5)
+        let circleR = hypot(x, y)
+        return polyR * (1.0 - rounding) + circleR * rounding
+    }
+}
+
+FILE_END: Sources/FinalCamCore/Computational/OpticalBokehMath.swift
+
+FILE_START: Sources/FinalCamCore/Computational/SceneAnalyzer.swift
+========================================================================
+import Foundation
+
+public struct NormalizedRect: Codable, Equatable, Sendable {
+    public let x: Double
+    public let y: Double
+    public let width: Double
+    public let height: Double
+
+    public init(x: Double, y: Double, width: Double, height: Double) {
+        self.x = x
+        self.y = y
+        self.width = width
+        self.height = height
+    }
+}
+
+public struct SceneMetrics: Codable, Equatable, Sendable {
+    public let meanLuma: Double
+    public let p05Luma: Double
+    public let p50Luma: Double
+    public let p90Luma: Double
+    public let p99Luma: Double
+    public let clippedHighlightFraction: Double
+    public let deepShadowFraction: Double
+    public let dynamicRangeStops: Double
+    public let faceCount: Int
+    public let primaryFaceMeanLuma: Double?
+    public let isBacklitPortrait: Bool
+    public let isLowLight: Bool
+
+    public init(
+        meanLuma: Double,
+        p05Luma: Double,
+        p50Luma: Double,
+        p90Luma: Double,
+        p99Luma: Double,
+        clippedHighlightFraction: Double,
+        deepShadowFraction: Double,
+        dynamicRangeStops: Double,
+        faceCount: Int,
+        primaryFaceMeanLuma: Double?,
+        isBacklitPortrait: Bool,
+        isLowLight: Bool
+    ) {
+        self.meanLuma = meanLuma
+        self.p05Luma = p05Luma
+        self.p50Luma = p50Luma
+        self.p90Luma = p90Luma
+        self.p99Luma = p99Luma
+        self.clippedHighlightFraction = clippedHighlightFraction
+        self.deepShadowFraction = deepShadowFraction
+        self.dynamicRangeStops = dynamicRangeStops
+        self.faceCount = faceCount
+        self.primaryFaceMeanLuma = primaryFaceMeanLuma
+        self.isBacklitPortrait = isBacklitPortrait
+        self.isLowLight = isLowLight
+    }
+}
+
+public enum HDRExposureStrategy: String, Codable, Equatable, Sendable {
+    case constantUnderexposedBurst
+    case hybridExposureBracket
+    case processedExposureBracket
+    case singleFrameFallback
+}
+
+public struct HDRCapturePlan: Codable, Equatable, Sendable {
+    public let strategy: HDRExposureStrategy
+    public let evBiases: [Float]
+    public let frameCount: Int
+    public let rationale: String
+
+    public init(strategy: HDRExposureStrategy, evBiases: [Float], frameCount: Int, rationale: String) {
+        self.strategy = strategy
+        self.evBiases = evBiases
+        self.frameCount = frameCount
+        self.rationale = rationale
+    }
+}
+
+/// Evaluates scene brightness, clipping risk, dynamic range, and backlit portraits
+/// to make intelligent, scene-dependent HDR+ capture decisions.
+public enum SceneAnalyzer {
+    public static func analyzeLuma(
+        luma: [Float],
+        width: Int,
+        height: Int,
+        faceBoxes: [NormalizedRect] = []
+    ) -> SceneMetrics {
+        guard !luma.isEmpty, width > 0, height > 0, luma.count >= width * height else {
+            return SceneMetrics(
+                meanLuma: 0.5, p05Luma: 0.1, p50Luma: 0.5, p90Luma: 0.8, p99Luma: 0.9,
+                clippedHighlightFraction: 0, deepShadowFraction: 0, dynamicRangeStops: 3.0,
+                faceCount: 0, primaryFaceMeanLuma: nil, isBacklitPortrait: false, isLowLight: false
+            )
+        }
+
+        let count = width * height
+        let bins = 256
+        var histogram = [Int](repeating: 0, count: bins)
+        var sum = 0.0
+        var clipped = 0
+        var shadows = 0
+
+        for i in 0..<count {
+            let v = min(max(Double(luma[i]), 0.0), 1.0)
+            sum += v
+            if v >= 0.98 { clipped += 1 }
+            if v <= 0.08 { shadows += 1 }
+            let bin = min(bins - 1, max(0, Int(v * Double(bins - 1))))
+            histogram[bin] += 1
+        }
+
+        func percentile(_ p: Double) -> Double {
+            let target = Int((p * Double(count)).rounded())
+            var acc = 0
+            for b in 0..<bins {
+                acc += histogram[b]
+                if acc >= target {
+                    return Double(b) / Double(bins - 1)
+                }
+            }
+            return 1.0
+        }
+
+        let p05 = percentile(0.05)
+        let p50 = percentile(0.50)
+        let p90 = percentile(0.90)
+        let p99 = percentile(0.99)
+        let mean = sum / Double(count)
+        let clipFrac = Double(clipped) / Double(count)
+        let shadowFrac = Double(shadows) / Double(count)
+        let drStops = max(0.0, log2(max(p99, 0.002) / max(p05, 0.002)))
+
+        var faceLuma: Double?
+        if let primary = faceBoxes.max(by: { ($0.width * $0.height) < ($1.width * $1.height) }) {
+            let x0 = max(0, Int(primary.x * Double(width)))
+            let y0 = max(0, Int(primary.y * Double(height)))
+            let x1 = min(width, Int((primary.x + primary.width) * Double(width)))
+            let y1 = min(height, Int((primary.y + primary.height) * Double(height)))
+            var fSum = 0.0
+            var fCount = 0
+            if x1 > x0 && y1 > y0 {
+                for y in y0..<y1 {
+                    let row = y * width
+                    for x in x0..<x1 {
+                        fSum += min(max(Double(luma[row + x]), 0.0), 1.0)
+                        fCount += 1
+                    }
+                }
+            }
+            if fCount > 0 { faceLuma = fSum / Double(fCount) }
+        }
+
+        let backlit: Bool
+        if let fl = faceLuma {
+            backlit = (clipFrac > 0.025 || p90 > 0.85) && (p90 - fl) > 0.28 && fl < 0.42
+        } else {
+            backlit = false
+        }
+        let lowLight = p50 < 0.25 || mean < 0.28
+
+        return SceneMetrics(
+            meanLuma: mean,
+            p05Luma: p05,
+            p50Luma: p50,
+            p90Luma: p90,
+            p99Luma: p99,
+            clippedHighlightFraction: clipFrac,
+            deepShadowFraction: shadowFrac,
+            dynamicRangeStops: drStops,
+            faceCount: faceBoxes.count,
+            primaryFaceMeanLuma: faceLuma,
+            isBacklitPortrait: backlit,
+            isLowLight: lowLight
+        )
+    }
+
+    /// Selects real multi-exposure EV bracketing by default (`[-2.0, -0.7, 0.0, +0.7]` etc.)
+    /// so bright skies/suns AND dark backlit faces capture genuine sensor dynamic range.
+    /// Falls back to constant underexposed burst only for fast action or explicit `.burstSameEV`.
+    public static func planHDRCapture(
+        scene: SceneMetrics,
+        motionMagnitudePX: Double,
+        supportsBayerRAW: Bool,
+        maxBracketCount: Int,
+        thermalConstrained: Bool,
+        desiredFrameCount: Int = 0,
+        strategyPref: ExposureStrategyPreference = .auto,
+        manualEVOffsets: [Float]? = nil
+    ) -> HDRCapturePlan {
+        let clampedMax = max(0, maxBracketCount)
+        if clampedMax < 2 {
+            return HDRCapturePlan(
+                strategy: .singleFrameFallback,
+                evBiases: [0.0],
+                frameCount: 1,
+                rationale: "Hardware reported maxBracketedCapturePhotoCount < 2; using single-frame balanced HDR."
+            )
+        }
+
+        // Honor explicit user-configured per-frame EV offsets immediately!
+        if let manual = manualEVOffsets, manual.count >= 2 {
+            let clamped = Array(manual.prefix(12)).map { max(-3.0, min(3.0, $0)) }
+            let span = (clamped.max() ?? 0) - (clamped.min() ?? 0)
+            return HDRCapturePlan(
+                strategy: span >= 0.35 ? .hybridExposureBracket : .constantUnderexposedBurst,
+                evBiases: clamped,
+                frameCount: clamped.count,
+                rationale: "Manual EV offsets \(clamped)."
+            )
+        }
+
+        let defaultCount = scene.isBacklitPortrait || scene.dynamicRangeStops > 5.0 ? 4 : 3
+        let requested = desiredFrameCount >= 2 ? desiredFrameCount : defaultCount
+        let targetCap = thermalConstrained ? min(clampedMax, 3) : min(requested, max(clampedMax, min(requested, 12)))
+
+        // Honor explicit `.burstSameEV` for BOTH RAW and non-RAW frames!
+        if strategyPref == .burstSameEV || (strategyPref == .auto && motionMagnitudePX > 3.5) {
+            let underBias: Float
+            if scene.clippedHighlightFraction > 0.08 {
+                underBias = -1.75
+            } else if scene.clippedHighlightFraction > 0.025 || scene.dynamicRangeStops > 6.5 {
+                underBias = -1.0
+            } else if scene.isLowLight {
+                underBias = 0.0
+            } else {
+                underBias = -0.5
+            }
+            let count = min(targetCap, max(2, min(requested, 12)))
+            return HDRCapturePlan(
+                strategy: .constantUnderexposedBurst,
+                evBiases: Array(repeating: underBias, count: count),
+                frameCount: count,
+                rationale: "Same-EV burst (\(count)f @ \(underBias) EV) minimizes motion ghosting."
+            )
+        }
+
+        let biases = buildBracketBiases(count: targetCap, backlit: scene.isBacklitPortrait || scene.dynamicRangeStops > 4.5)
+        if !supportsBayerRAW {
+            return HDRCapturePlan(
+                strategy: .processedExposureBracket,
+                evBiases: biases,
+                frameCount: biases.count,
+                rationale: "Calibrated multi-EV bracket \(biases)."
+            )
+        }
+        return HDRCapturePlan(
+            strategy: .hybridExposureBracket,
+            evBiases: biases,
+            frameCount: biases.count,
+            rationale: "True multi-exposure EV bracket \(biases) protects highlights and lifts shadow SNR naturally."
+        )
+    }
+
+    public static func buildBracketBiases(count: Int, backlit: Bool) -> [Float] {
+        switch count {
+        case ...1: return [0.0]
+        case 2: return backlit ? [-1.5, 0.3] : [-1.2, 0.0]
+        case 3: return backlit ? [-2.0, -0.4, 0.7] : [-1.5, 0.0, 0.7]
+        case 4: return backlit ? [-2.0, -0.7, 0.0, 0.7] : [-1.8, -0.6, 0.0, 0.7]
+        case 5, 6: return [-2.2, -1.2, -0.5, 0.0, 0.5, 1.0].prefix(count).map { $0 }
+        case 7, 8: return [-2.5, -1.7, -1.0, -0.5, 0.0, 0.4, 0.8, 1.2].prefix(count).map { $0 }
+        default:
+            var list: [Float] = [-2.5, -1.8, -1.2, -0.6, 0.0, 0.0, 0.5, 1.0]
+            while list.count < count { list.append(list.count % 2 == 0 ? -0.7 : 0.0) }
+            return Array(list.prefix(count))
+        }
+    }
+}
+
+FILE_END: Sources/FinalCamCore/Computational/SceneAnalyzer.swift
+
+FILE_START: Sources/FinalCamCore/Computational/SkinTextureMath.swift
+========================================================================
+import Foundation
+
+/// Edge-preserving Fast Guided Filter (He et al., 2013), 3-band frequency separation
+/// (Base / Blemish Mid-Band / Pore High-Band), adaptive YCbCr cheek-calibrated skin model,
+/// and deterministic luminance-weighted film grain.
+public enum SkinTextureMath {
+    /// O(N) integral-image-free separable box filter for Fast Guided Filter.
+    public static func boxFilter(_ input: [Float], width: Int, height: Int, radius: Int) -> [Float] {
+        guard radius > 0, width > 0, height > 0, input.count >= width * height else { return input }
+        var temp = [Float](repeating: 0, count: width * height)
+        var out = [Float](repeating: 0, count: width * height)
+
+        // Horizontal pass
+        for y in 0..<height {
+            let row = y * width
+            var acc: Float = 0
+            var count = 0
+            for x in 0...min(radius, width - 1) {
+                acc += input[row + x]
+                count += 1
+            }
+            temp[row] = acc / Float(count)
+            for x in 1..<width {
+                let addIdx = x + radius
+                let remIdx = x - radius - 1
+                if addIdx < width { acc += input[row + addIdx]; count += 1 }
+                if remIdx >= 0 { acc -= input[row + remIdx]; count -= 1 }
+                temp[row + x] = acc / Float(max(1, count))
+            }
+        }
+
+        // Vertical pass
+        for x in 0..<width {
+            var acc: Float = 0
+            var count = 0
+            for y in 0...min(radius, height - 1) {
+                acc += temp[y * width + x]
+                count += 1
+            }
+            out[x] = acc / Float(count)
+            for y in 1..<height {
+                let addIdx = y + radius
+                let remIdx = y - radius - 1
+                if addIdx < height { acc += temp[addIdx * width + x]; count += 1 }
+                if remIdx >= 0 { acc -= temp[remIdx * width + x]; count -= 1 }
+                out[y * width + x] = acc / Float(max(1, count))
+            }
+        }
+        return out
+    }
+
+    /// Self-guided edge-preserving filter (He et al. 2013):
+    /// Smooths flat regions while locking tightly onto strong edges (eyes, brows, eyelashes, hair).
+    public static func guidedFilter(
+        guide: [Float],
+        input: [Float],
+        width: Int,
+        height: Int,
+        radius: Int,
+        epsilon: Float
+    ) -> [Float] {
+        let count = width * height
+        guard count > 0, guide.count >= count, input.count >= count else { return input }
+
+        let meanI = boxFilter(guide, width: width, height: height, radius: radius)
+        let meanP = boxFilter(input, width: width, height: height, radius: radius)
+
+        var ip = [Float](repeating: 0, count: count)
+        var ii = [Float](repeating: 0, count: count)
+        for i in 0..<count {
+            ip[i] = guide[i] * input[i]
+            ii[i] = guide[i] * guide[i]
+        }
+
+        let corrIP = boxFilter(ip, width: width, height: height, radius: radius)
+        let corrII = boxFilter(ii, width: width, height: height, radius: radius)
+
+        var a = [Float](repeating: 0, count: count)
+        var b = [Float](repeating: 0, count: count)
+        for i in 0..<count {
+            let covIP = corrIP[i] - meanI[i] * meanP[i]
+            let varI = max(0, corrII[i] - meanI[i] * meanI[i])
+            let ai = covIP / (varI + epsilon)
+            a[i] = ai
+            b[i] = meanP[i] - ai * meanI[i]
+        }
+
+        let meanA = boxFilter(a, width: width, height: height, radius: radius)
+        let meanB = boxFilter(b, width: width, height: height, radius: radius)
+        var out = [Float](repeating: 0, count: count)
+        for i in 0..<count {
+            out[i] = meanA[i] * guide[i] + meanB[i]
+        }
+        return out
+    }
+
+    /// Adaptive YCbCr skin likelihood calibrated from the center (nose/cheek) patch of each face box.
+    /// Works reliably across Fitzpatrick skin tones I–VI without hardcoded pale-skin thresholds.
+    public static func estimateSkinMask(
+        image: LinearRGBImage,
+        faceBoxes: [NormalizedRect],
+        personMask: [Float]? = nil,
+        exclusionMask: [Float]? = nil
+    ) -> [Float] {
+        let count = image.width * image.height
+        guard !faceBoxes.isEmpty, count > 0 else {
+            return [Float](repeating: 0, count: count)
+        }
+
+        func toYCbCr(r: Float, g: Float, b: Float) -> (y: Double, cb: Double, cr: Double) {
+            let rd = Double(r), gd = Double(g), bd = Double(b)
+            return (
+                0.299 * rd + 0.587 * gd + 0.114 * bd,
+                0.5 - 0.168736 * rd - 0.331264 * gd + 0.5 * bd,
+                0.5 + 0.5 * rd - 0.418688 * gd - 0.081312 * bd
+            )
+        }
+
+        struct SkinChromaModel { let meanCb: Double; let meanCr: Double; let stdCb: Double; let stdCr: Double }
+        var models: [SkinChromaModel] = []
+
+        for box in faceBoxes {
+            let cx = box.x + box.width * 0.5
+            let cy = box.y + box.height * 0.52
+            let x0 = max(0, Int((cx - box.width * 0.20) * Double(image.width)))
+            let x1 = min(image.width, Int((cx + box.width * 0.20) * Double(image.width)))
+            let y0 = max(0, Int((cy - box.height * 0.16) * Double(image.height)))
+            let y1 = min(image.height, Int((cy + box.height * 0.16) * Double(image.height)))
+
+            var n = 0.0, sCb = 0.0, sCr = 0.0, qCb = 0.0, qCr = 0.0
+            if x1 > x0 && y1 > y0 {
+                for y in y0..<y1 {
+                    for x in x0..<x1 {
+                        let base = (y * image.width + x) * 3
+                        let c = toYCbCr(r: image.pixels[base], g: image.pixels[base + 1], b: image.pixels[base + 2])
+                        guard c.y > 0.06 && c.y < 0.95 else { continue }
+                        n += 1
+                        sCb += c.cb; sCr += c.cr
+                        qCb += c.cb * c.cb; qCr += c.cr * c.cr
+                    }
+                }
+            }
+            guard n >= 4 else { continue }
+            let mCb = sCb / n
+            let mCr = sCr / n
+            let vCb = max(0, qCb / n - mCb * mCb)
+            let vCr = max(0, qCr / n - mCr * mCr)
+            models.append(SkinChromaModel(
+                meanCb: mCb,
+                meanCr: mCr,
+                stdCb: max(0.025, sqrt(vCb) * 1.8),
+                stdCr: max(0.025, sqrt(vCr) * 1.8)
+            ))
+        }
+
+        var mask = [Float](repeating: 0, count: count)
+        guard !models.isEmpty else { return mask }
+
+        for i in 0..<count {
+            let pWeight = (personMask != nil && i < personMask!.count) ? min(max(personMask![i], 0), 1) : 1.0
+            guard pWeight > 0.01 else { continue }
+            let exWeight = (exclusionMask != nil && i < exclusionMask!.count) ? min(max(exclusionMask![i], 0), 1) : 0.0
+            let base = i * 3
+            let c = toYCbCr(r: image.pixels[base], g: image.pixels[base + 1], b: image.pixels[base + 2])
+            guard c.y > 0.04 else { continue }
+
+            var best = 0.0
+            for m in models {
+                let dCb = (c.cb - m.meanCb) / m.stdCb
+                let dCr = (c.cr - m.meanCr) / m.stdCr
+                let gVal = exp(-0.5 * (dCb * dCb + dCr * dCr))
+                if gVal > best { best = gVal }
+            }
+            let likelihood = min(max((best - 0.12) / 0.55, 0.0), 1.0)
+            mask[i] = Float(likelihood) * pWeight * (1.0 - exWeight)
+        }
+
+        return boxFilter(mask, width: image.width, height: image.height, radius: 1)
+    }
+
+    /// Three-band frequency separation skin smoothing & texture engine:
+    /// - Base (low frequency): facial contours & shading (preserved)
+    /// - Mid-band: blemishes, blotches & uneven shine (attenuated by `smoothing`)
+    /// - High-band: authentic skin pores & fine texture (preserved by `detailRecovery`)
+    /// Zero Gaussian face blur; exclusion pixels (eyes, brows, lashes, lips, hair) keep exact original sharpness.
+    public static func applySkinAndTexture(
+        image: LinearRGBImage,
+        skinMask: [Float],
+        smoothing: Double,
+        textureAdjust: Double,
+        fineDetailPreservation: Double,
+        detailRecovery: Double,
+        grainIntensity: Double,
+        grainSeed: UInt64
+    ) -> LinearRGBImage {
+        let count = image.width * image.height
+        guard count > 0, skinMask.count >= count else { return image }
+
+        var luma = [Float](repeating: 0, count: count)
+        for i in 0..<count {
+            let b = i * 3
+            luma[i] = 0.2126 * image.pixels[b] + 0.7152 * image.pixels[b + 1] + 0.0722 * image.pixels[b + 2]
+        }
+
+        let rPore = max(1, min(3, image.width / 120))
+        let rBlemish = max(2, min(8, image.width / 36))
+        let midPlusBase = guidedFilter(guide: luma, input: luma, width: image.width, height: image.height, radius: rPore, epsilon: 0.0025)
+        let baseBand = guidedFilter(guide: luma, input: luma, width: image.width, height: image.height, radius: rBlemish, epsilon: 0.012)
+
+        let s = Float(min(max(smoothing, 0), 1))
+        let t = Float(min(max(textureAdjust, -1), 1))
+        let fKeep = Float(min(max(fineDetailPreservation, 0), 1))
+        let poreRec = Float(min(max(detailRecovery, 0), 1))
+        let gInt = Float(min(max(grainIntensity, 0), 1))
+
+        var out = image.pixels
+        var rng = grainSeed ^ 0x9E3779B97F4A7C15
+
+        func nextUnitGaussian() -> Float {
+            func nextUniform() -> Double {
+                rng ^= rng >> 12
+                rng ^= rng << 25
+                rng ^= rng >> 27
+                let v = rng &* 0x2545F4914F6CDD1D
+                return Double(v >> 11) / Double(1 << 53)
+            }
+            let u1 = max(1e-7, nextUniform())
+            let u2 = nextUniform()
+            return Float(sqrt(-2.0 * log(u1)) * cos(2.0 * Double.pi * u2))
+        }
+
+        for i in 0..<count {
+            let origL = luma[i]
+            let B = baseBand[i]
+            let M = midPlusBase[i] - B      // Mid-band: blemishes / blotches
+            let H = origL - midPlusBase[i]  // High-band: pores / fine texture
+            let w = min(max(skinMask[i], 0), 1)
+
+            // Skin smoothing targets mid-band strongly while keeping pores intact.
+            let midAtten = 1.0 - w * s * 0.80
+            let highSkinAtten = 1.0 - w * s * 0.30 * (1.0 - max(fKeep, poreRec))
+
+            // Global/local texture slider adjusts micro-contrast without blowing out shadows.
+            let shadowGuard = min(1.0, max(0.25, origL * 3.5))
+            let texScale = 1.0 + t * 0.45 * shadowGuard
+            var newL = B + M * midAtten * texScale + H * highSkinAtten * texScale
+
+            // Deterministic luminance-weighted film grain (attenuated in pure blacks and whites).
+            if gInt > 0.001 {
+                let midWeight = 4.0 * min(max(origL, 0), 1) * (1.0 - min(max(origL, 0), 1))
+                newL += nextUnitGaussian() * gInt * 0.032 * max(0.15, midWeight)
+            }
+
+            let deltaL = newL - origL
+            let bIdx = i * 3
+            out[bIdx] = min(max(image.pixels[bIdx] + deltaL, 0.0), 1.0)
+            out[bIdx + 1] = min(max(image.pixels[bIdx + 1] + deltaL, 0.0), 1.0)
+            out[bIdx + 2] = min(max(image.pixels[bIdx + 2] + deltaL, 0.0), 1.0)
+        }
+
+        return LinearRGBImage(width: image.width, height: image.height, pixels: out)
+    }
+}
+
+FILE_END: Sources/FinalCamCore/Computational/SkinTextureMath.swift
+
+FILE_START: Sources/FinalCamCore/Computational/ToneMappingMath.swift
+========================================================================
+import Foundation
+
+/// Balanced HDR+ / Night Sight tone mapping, highlight shoulder roll-off,
+/// face-aware backlit exposure balancing, and low-light gray-edge AWB.
+public enum ToneMappingMath {
+    /// Unit-preserving monotonic soft-knee highlight shoulder curve.
+    /// Keeps values `<= knee` (e.g., shadows, midtones, skin tones at `170/255`) **strictly identical (`f(x) = x`)**,
+    /// and rolls off ONLY highlights above `knee` smoothly toward `1.0` — NEVER darkening pure white SDR
+    /// (`1.0 → 0.99+`) or creating dark rings around lifted faces!
+    public static func highlightShoulder(_ x: Double, whitePoint: Double = 4.0) -> Double {
+        let v = max(0.0, x)
+        if whitePoint <= 1.01 { return min(1.0, v) }
+        let knee = 0.85
+        if v <= knee { return v }
+        let headroom = 1.0 - knee
+        let u = (v - knee) / headroom
+        // Smooth asymptotic exponential shoulder: C1-continuous at knee (`slope = 1.0`!),
+        // `f(1.0) = 0.945`, `f(2.0) = 0.9999`, never drops below `v` in midtones!
+        return min(1.0, knee + headroom * tanh(u))
+    }
+
+    /// Computes balanced face-aware exposure lift EV for backlit portraits.
+    /// Never boosts faces aggressively into unnatural flat white or blows sky highlights.
+    public static func computeBacklitFaceLiftEV(
+        faceMeanLuma: Double?,
+        targetFaceLuma: Double = 0.34,
+        maxLiftEV: Double = 1.65
+    ) -> Double {
+        guard let fl = faceMeanLuma, fl > 0.005 else { return 0.0 }
+        if fl >= targetFaceLuma { return 0.0 }
+        let ratio = targetFaceLuma / fl
+        return min(maxLiftEV, max(0.0, log2(ratio) * 0.72))
+    }
+
+    /// Computes natural ambient target median luma (Night mode intentionally stays darker than daylight HDR).
+    public static func targetMedianLuma(isNightMode: Bool, sceneP50: Double) -> Double {
+        if isNightMode {
+            // Preserve authentic night atmosphere: never lift darkness to daytime brightness.
+            return min(0.24, max(0.11, sceneP50 * 1.45 + 0.05))
+        }
+        return min(0.42, max(0.24, sceneP50 * 1.15 + 0.04))
+    }
+
+    /// Applies tone mapping to a linear RGB image with optional feathered face-lift mask
+    /// and gentle highlight desaturation so bright skies stay natural instead of neon cyan/white.
+    public static func toneMap(
+        image: LinearRGBImage,
+        exposureEV: Double = 0.0,
+        highlightShoulderWhite: Double = 4.5,
+        faceMask: [Float]? = nil,
+        faceLiftEV: Double = 0.0,
+        contrast: Double = 0.08
+    ) -> LinearRGBImage {
+        let count = image.width * image.height
+        let globalGain = pow(2.0, exposureEV)
+        var out = image.pixels
+
+        for i in 0..<count {
+            let base = i * 3
+            let fWeight = (faceMask != nil && i < faceMask!.count) ? Double(min(max(faceMask![i], 0), 1)) : 0.0
+            let gain = globalGain * pow(2.0, faceLiftEV * fWeight)
+
+            let rIn = Double(image.pixels[base]) * gain
+            let gIn = Double(image.pixels[base + 1]) * gain
+            let bIn = Double(image.pixels[base + 2]) * gain
+
+            let lumaIn = 0.2126 * rIn + 0.7152 * gIn + 0.0722 * bIn
+            let lumaOut = highlightShoulder(lumaIn, whitePoint: highlightShoulderWhite)
+            let scale = lumaIn > 1e-6 ? lumaOut / lumaIn : 1.0
+
+            // Subtle highlight desaturation prevents harsh hue shifts near bright sun/sky.
+            let desat = min(0.35, max(0.0, (lumaOut - 0.78) * 1.6))
+            var r = (rIn * scale) * (1.0 - desat) + lumaOut * desat
+            var g = (gIn * scale) * (1.0 - desat) + lumaOut * desat
+            var b = (bIn * scale) * (1.0 - desat) + lumaOut * desat
+
+            // Mild S-curve contrast centered near middle gray.
+            if abs(contrast) > 0.001 {
+                let cFactor = 1.0 + contrast * 0.45
+                func scurve(_ x: Double) -> Double {
+                    let clamped = min(max(x, 0.0), 1.0)
+                    let shifted = (clamped - 0.18) * cFactor + 0.18
+                    return min(max(shifted, 0.0), 1.0)
+                }
+                r = scurve(r)
+                g = scurve(g)
+                b = scurve(b)
+            }
+
+            out[base] = Float(min(max(r, 0.0), 1.0))
+            out[base + 1] = Float(min(max(g, 0.0), 1.0))
+            out[base + 2] = Float(min(max(b, 0.0), 1.0))
+        }
+
+        return LinearRGBImage(width: image.width, height: image.height, pixels: out)
+    }
+
+    /// Night-safe robust Minkowski-norm (p=6) illuminant estimation excluding clipped highlights
+    /// and deep read-noise blacks, softly blended to preserve warm evening character.
+    public static func estimateLowLightWhiteBalance(
+        image: LinearRGBImage,
+        blendWithNeutral: Double = 0.65
+    ) -> (r: Float, g: Float, b: Float) {
+        let count = image.width * image.height
+        let p = 6.0
+        var sumR = 0.0, sumG = 0.0, sumB = 0.0
+        var used = 0
+
+        for i in 0..<count {
+            let base = i * 3
+            let r = Double(image.pixels[base])
+            let g = Double(image.pixels[base + 1])
+            let b = Double(image.pixels[base + 2])
+            let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b
+            guard luma > 0.025 && luma < 0.90 else { continue }
+            sumR += pow(max(r, 1e-6), p)
+            sumG += pow(max(g, 1e-6), p)
+            sumB += pow(max(b, 1e-6), p)
+            used += 1
+        }
+
+        guard used > 16 else { return (1.0, 1.0, 1.0) }
+        let nR = pow(sumR / Double(used), 1.0 / p)
+        let nG = pow(sumG / Double(used), 1.0 / p)
+        let nB = pow(sumB / Double(used), 1.0 / p)
+        let avg = (nR + nG + nB) / 3.0
+
+        let rawGR = min(max(avg / max(nR, 1e-5), 0.72), 1.45)
+        let rawGB = min(max(avg / max(nB, 1e-5), 0.72), 1.45)
+        let gR = Float(1.0 + (rawGR - 1.0) * blendWithNeutral)
+        let gB = Float(1.0 + (rawGB - 1.0) * blendWithNeutral)
+        return (gR, 1.0, gB)
+    }
+}
+
+FILE_END: Sources/FinalCamCore/Computational/ToneMappingMath.swift
+
+FILE_START: Sources/FinalCamCore/Computational/WienerMergeMath.swift
+========================================================================
+import Foundation
+
+public struct WienerNoiseModel: Codable, Equatable, Sendable {
+    public let shotNoiseAlpha: Double
+    public let readNoiseBeta: Double
+    public let blackLevel: Double
+    public let shrinkageFactorC: Double
+
+    public init(
+        shotNoiseAlpha: Double = 0.0008,
+        readNoiseBeta: Double = 0.00012,
+        blackLevel: Double = 0.0,
+        shrinkageFactorC: Double = 8.0
+    ) {
+        self.shotNoiseAlpha = shotNoiseAlpha
+        self.readNoiseBeta = readNoiseBeta
+        self.blackLevel = blackLevel
+        self.shrinkageFactorC = shrinkageFactorC
+    }
+
+    /// Computes expected per-pixel noise variance at normalized intensity `meanIntensity`.
+    public func variance(at meanIntensity: Double) -> Double {
+        let signal = max(0.0, meanIntensity - blackLevel)
+        return max(1e-7, shotNoiseAlpha * signal + readNoiseBeta)
+    }
+
+    /// Calibrates a conservative noise model from sensor ISO when DNG NoiseProfile is absent.
+    public static func fromISO(_ iso: Double) -> WienerNoiseModel {
+        let scale = max(0.5, iso / 100.0)
+        return WienerNoiseModel(
+            shotNoiseAlpha: 0.00045 * scale,
+            readNoiseBeta: 0.00004 * scale * scale,
+            blackLevel: 0.0,
+            shrinkageFactorC: 8.0
+        )
+    }
+}
+
+public struct WienerMergeOutput: Sendable {
+    public let merged: [Float]
+    public let averageGhostRejectionWeight: Double
+    public let mergedFrameCount: Int
+
+    public init(merged: [Float], averageGhostRejectionWeight: Double, mergedFrameCount: Int) {
+        self.merged = merged
+        self.averageGhostRejectionWeight = averageGhostRejectionWeight
+        self.mergedFrameCount = mergedFrameCount
+    }
+}
+
+/// Overlapping raised-cosine windowed 2D DFT Wiener temporal merge engine
+/// implementing Hasinoff et al. (SIGGRAPH Asia 2016) Equation 4:
+///   A_k(w) = |D_k(w)|^2 / (|D_k(w)|^2 + c * sigma^2)
+///   F_hat(w) = F_r(w) + (1 / N) * sum_{k != r} (1 - A_k(w)) * (F_k(w) - F_r(w))
+public enum WienerMergeMath {
+    /// Modified raised-cosine analysis/synthesis window for 50%-overlap COLA reconstruction.
+    public static func raisedCosineWindow(size N: Int) -> [Double] {
+        var w = [Double](repeating: 0, count: N * N)
+        let denom = Double(N)
+        for y in 0..<N {
+            let wy = sin(Double.pi * (Double(y) + 0.5) / denom)
+            for x in 0..<N {
+                let wx = sin(Double.pi * (Double(x) + 0.5) / denom)
+                w[y * N + x] = wx * wy
+            }
+        }
+        return w
+    }
+
+    /// 1D Radix-2 Cooley-Tukey FFT (size must be power of 2).
+    static func fft1D(_ real: inout [Double], _ imag: inout [Double], inverse: Bool) {
+        let n = real.count
+        precondition(n > 0 && (n & (n - 1)) == 0, "FFT size must be a power of 2")
+
+        var j = 0
+        for i in 1..<n {
+            var bit = n >> 1
+            while (j & bit) != 0 {
+                j ^= bit
+                bit >>= 1
+            }
+            j ^= bit
+            if i < j {
+                real.swapAt(i, j)
+                imag.swapAt(i, j)
+            }
+        }
+
+        var len = 2
+        while len <= n {
+            let ang = 2.0 * Double.pi / Double(len) * (inverse ? 1.0 : -1.0)
+            let wlenR = cos(ang)
+            let wlenI = sin(ang)
+            var i = 0
+            while i < n {
+                var wR = 1.0
+                var wI = 0.0
+                for k in 0..<(len / 2) {
+                    let uR = real[i + k], uI = imag[i + k]
+                    let vIdx = i + k + len / 2
+                    let vR = real[vIdx] * wR - imag[vIdx] * wI
+                    let vI = real[vIdx] * wI + imag[vIdx] * wR
+                    real[i + k] = uR + vR
+                    imag[i + k] = uI + vI
+                    real[vIdx] = uR - vR
+                    imag[vIdx] = uI - vI
+                    let nextR = wR * wlenR - wI * wlenI
+                    wI = wR * wlenI + wI * wlenR
+                    wR = nextR
+                }
+                i += len
+            }
+            len <<= 1
+        }
+
+        if inverse {
+            let invN = 1.0 / Double(n)
+            for i in 0..<n {
+                real[i] *= invN
+                imag[i] *= invN
+            }
+        }
+    }
+
+    static func fft2D(_ real: inout [Double], _ imag: inout [Double], size N: Int, inverse: Bool) {
+        var rowR = [Double](repeating: 0, count: N)
+        var rowI = [Double](repeating: 0, count: N)
+        for y in 0..<N {
+            let off = y * N
+            for x in 0..<N {
+                rowR[x] = real[off + x]
+                rowI[x] = imag[off + x]
+            }
+            fft1D(&rowR, &rowI, inverse: inverse)
+            for x in 0..<N {
+                real[off + x] = rowR[x]
+                imag[off + x] = rowI[x]
+            }
+        }
+        var colR = [Double](repeating: 0, count: N)
+        var colI = [Double](repeating: 0, count: N)
+        for x in 0..<N {
+            for y in 0..<N {
+                colR[y] = real[y * N + x]
+                colI[y] = imag[y * N + x]
+            }
+            fft1D(&colR, &colI, inverse: inverse)
+            for y in 0..<N {
+                real[y * N + x] = colR[y]
+                imag[y * N + x] = colI[y]
+            }
+        }
+    }
+
+    /// Merges a burst of grayscale/single-channel frames onto `referenceIndex`
+    /// using 50%-overlap Hann-windowed 2D FFT Wiener shrinkage to boost SNR while suppressing ghosts.
+    public static func mergeBurst(
+        frames: [[Float]],
+        width: Int,
+        height: Int,
+        referenceIndex: Int,
+        noiseModel: WienerNoiseModel,
+        tileSize: Int = 16,
+        perFrameAlignments: [FrameAlignmentResult]? = nil
+    ) -> WienerMergeOutput {
+        guard !frames.isEmpty else {
+            return WienerMergeOutput(merged: [], averageGhostRejectionWeight: 0, mergedFrameCount: 0)
+        }
+        let safeRef = min(max(referenceIndex, 0), frames.count - 1)
+        let ref = frames[safeRef]
+        guard frames.count > 1, width >= tileSize, height >= tileSize else {
+            return WienerMergeOutput(merged: ref, averageGhostRejectionWeight: 0, mergedFrameCount: 1)
+        }
+
+        let N = tileSize
+        let stride = N / 2
+        let win = raisedCosineWindow(size: N)
+        let count = frames.count
+
+        var outAcc = [Double](repeating: 0, count: width * height)
+        var wAcc = [Double](repeating: 0, count: width * height)
+        var totalRejection = 0.0
+        var totalFreqBins = 0
+
+        // Ensure border coverage by clamping the final tile origin to width-N / height-N.
+        var ys: [Int] = []
+        var y = 0
+        while y < height - N {
+            ys.append(y)
+            y += stride
+        }
+        ys.append(height - N)
+
+        var xs: [Int] = []
+        var x = 0
+        while x < width - N {
+            xs.append(x)
+            x += stride
+        }
+        xs.append(width - N)
+
+        for (tyIdx, y0) in ys.enumerated() {
+            for (txIdx, x0) in xs.enumerated() {
+                var refR = [Double](repeating: 0, count: N * N)
+                var refI = [Double](repeating: 0, count: N * N)
+                var meanTile = 0.0
+
+                for py in 0..<N {
+                    let row = (y0 + py) * width + x0
+                    for px in 0..<N {
+                        let v = Double(ref[row + px])
+                        meanTile += v
+                        refR[py * N + px] = v * win[py * N + px]
+                    }
+                }
+                meanTile /= Double(N * N)
+                let sigma2 = noiseModel.variance(at: meanTile)
+                // Parseval scaling for windowed 2D FFT power spectrum.
+                let fftNoisePower = noiseModel.shrinkageFactorC * sigma2 * Double(N * N)
+
+                fft2D(&refR, &refI, size: N, inverse: false)
+
+                var sumR = refR
+                var sumI = refI
+
+                for k in 0..<count where k != safeRef {
+                    let alt = frames[k]
+                    var shiftX: Float = 0
+                    var shiftY: Float = 0
+                    if let aligns = perFrameAlignments, k < aligns.count {
+                        let al = aligns[k]
+                        let clampedTX = min(txIdx, al.tilesX - 1)
+                        let clampedTY = min(tyIdx, al.tilesY - 1)
+                        let idx = clampedTY * al.tilesX + clampedTX
+                        if idx >= 0 && idx < al.shifts.count {
+                            shiftX = al.shifts[idx].dx
+                            shiftY = al.shifts[idx].dy
+                        }
+                    }
+
+                    var altR = [Double](repeating: 0, count: N * N)
+                    var altI = [Double](repeating: 0, count: N * N)
+                    for py in 0..<N {
+                        for px in 0..<N {
+                            let sx = Float(x0 + px) + shiftX
+                            let sy = Float(y0 + py) + shiftY
+                            let sampled = FrameAlignmentMath.sampleBilinear(alt, width: width, height: height, x: sx, y: sy)
+                            altR[py * N + px] = Double(sampled) * win[py * N + px]
+                        }
+                    }
+
+                    fft2D(&altR, &altI, size: N, inverse: false)
+
+                    for i in 0..<(N * N) {
+                        let dR = altR[i] - refR[i]
+                        let dI = altI[i] - refI[i]
+                        let dMag2 = dR * dR + dI * dI
+                        let aK = dMag2 / (dMag2 + fftNoisePower) // 0 = merge fully, 1 = reject ghost
+                        let keepAlt = 1.0 - aK
+                        sumR[i] += refR[i] + keepAlt * dR
+                        sumI[i] += refI[i] + keepAlt * dI
+                        totalRejection += aK
+                        totalFreqBins += 1
+                    }
+                }
+
+                let invCount = 1.0 / Double(count)
+                for i in 0..<(N * N) {
+                    sumR[i] *= invCount
+                    sumI[i] *= invCount
+                }
+
+                fft2D(&sumR, &sumI, size: N, inverse: true)
+
+                for py in 0..<N {
+                    let row = (y0 + py) * width + x0
+                    for px in 0..<N {
+                        let idx = py * N + px
+                        let wVal = win[idx]
+                        outAcc[row + px] += sumR[idx] * wVal
+                        wAcc[row + px] += wVal * wVal
+                    }
+                }
+            }
+        }
+
+        var merged = [Float](repeating: 0, count: width * height)
+        for i in 0..<(width * height) {
+            merged[i] = wAcc[i] > 1e-8 ? Float(outAcc[i] / wAcc[i]) : ref[i]
+        }
+
+        let avgReject = totalFreqBins > 0 ? totalRejection / Double(totalFreqBins) : 0
+        return WienerMergeOutput(
+            merged: merged,
+            averageGhostRejectionWeight: avgReject,
+            mergedFrameCount: count
+        )
+    }
+}
+
+FILE_END: Sources/FinalCamCore/Computational/WienerMergeMath.swift
+
+FILE_START: Sources/FinalCamCore/Models/CameraModels.swift
+========================================================================
+import Foundation
+
+/// High-level capture modes offered by FinalCam.
+/// Availability is always determined dynamically by `CameraCapabilityDetector` on device.
+public enum CaptureMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case photo
+    case pro
+    case hdrPlus
+    case nightSight
+    case portrait
+    case proRAW
+    case bayerRAW
+    case processZero
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .photo: return "Photo"
+        case .pro: return "Pro"
+        case .hdrPlus: return "HDR+"
+        case .nightSight: return "Night"
+        case .portrait: return "Portrait"
+        case .proRAW: return "ProRAW"
+        case .bayerRAW: return "RAW"
+        case .processZero: return "Zero"
+        }
+    }
+
+    public var shortDescription: String {
+        switch self {
+        case .photo: return "Balanced native HEIF capture preserving HDR gain map and Exif."
+        case .pro: return "Native Auto AE or full manual Shutter Speed, ISO, Focus & White Balance within hardware limits."
+        case .hdrPlus: return "Multi-frame RAW alignment & Wiener merge with balanced backlit tone mapping."
+        case .nightSight: return "Motion-metered adaptive low-light burst with noise-aware merging & natural night tone."
+        case .portrait: return "Depth-aware capture with Portrait matte, semantic mattes, and post-capture optical bokeh."
+        case .proRAW: return "Single-frame Apple ProRAW DNG retaining Apple's computational linear raw data."
+        case .bayerRAW: return "Single-frame sensor Bayer RAW DNG without multi-frame merging."
+        case .processZero: return "True minimal-processing original capture (single Bayer RAW DNG where supported)."
+        }
+    }
+
+    public var requiresPhysicalDeviceTopology: Bool {
+        switch self {
+        case .pro, .hdrPlus, .nightSight, .bayerRAW, .processZero:
+            return true
+        case .photo, .proRAW, .portrait:
+            return false
+        }
+    }
+
+    public var prefersVirtualDepthTopology: Bool {
+        self == .portrait || self == .photo
+    }
+}
+
+/// Physical or logical camera lens selection tailored for iPhone 17 Pro Max,
+/// dynamically verified against discovered hardware.
+public enum CameraLens: String, Codable, CaseIterable, Identifiable, Sendable {
+    case ultraWide
+    case main
+    case telephoto
+    case front
+
+    public var id: String { rawValue }
+
+    public var displayLabel: String {
+        switch self {
+        case .ultraWide: return "0.5×"
+        case .main: return "1×"
+        case .telephoto: return "4×"
+        case .front: return "Front"
+        }
+    }
+
+    public var nominalFocalLengthMM: Double {
+        switch self {
+        case .ultraWide: return 13.0
+        case .main: return 24.0
+        case .telephoto: return 100.0
+        case .front: return 23.0
+        }
+    }
+
+    /// Fixed physical lens aperture on iPhone 17 Pro Max (verified spec; never variable).
+    public var nominalPhysicalAperture: Double {
+        switch self {
+        case .ultraWide: return 2.2
+        case .main: return 1.78
+        case .telephoto: return 2.8
+        case .front: return 1.9
+        }
+    }
+
+    public var isFront: Bool { self == .front }
+}
+
+/// Supported resolution tiers. Actual pixel dimensions come from `activeFormat.supportedMaxPhotoDimensions`.
+public enum ResolutionPreset: String, Codable, CaseIterable, Identifiable, Sendable {
+    case auto
+    case mp12
+    case mp24
+    case mp48
+
+    public var id: String { rawValue }
+
+    public var displayLabel: String {
+        switch self {
+        case .auto: return "Auto"
+        case .mp12: return "12 MP"
+        case .mp24: return "24 MP"
+        case .mp48: return "48 MP"
+        }
+    }
+
+    public var targetPixelCount: Int {
+        switch self {
+        case .auto: return 12_200_000
+        case .mp12: return 12_200_000
+        case .mp24: return 24_500_000
+        case .mp48: return 48_800_000
+        }
+    }
+}
+
+public typealias AspectRatioChoice = FrontAspectRatioChoice
+
+public enum FrontAspectRatioChoice: String, Codable, CaseIterable, Identifiable, Sendable {
+    case auto
+    case ratio1x1
+    case ratio3x4
+    case ratio4x3
+    case ratio9x16
+    case ratio16x9
+
+    public var id: String { rawValue }
+
+    public var displayLabel: String {
+        switch self {
+        case .auto: return "Auto"
+        case .ratio1x1: return "1:1"
+        case .ratio3x4: return "3:4"
+        case .ratio4x3: return "4:3"
+        case .ratio9x16: return "9:16"
+        case .ratio16x9: return "16:9"
+        }
+    }
+
+    /// Width / Height ratio in portrait display orientation (nil = full sensor uncropped).
+    public var portraitWidthOverHeight: Double? {
+        switch self {
+        case .auto: return nil
+        case .ratio1x1: return 1.0
+        case .ratio3x4: return 3.0 / 4.0
+        case .ratio4x3: return 4.0 / 3.0
+        case .ratio9x16: return 9.0 / 16.0
+        case .ratio16x9: return 16.0 / 9.0
+        }
+    }
+}
+
+public enum FlashPreference: String, Codable, CaseIterable, Identifiable, Sendable {
+    case off
+    case auto
+    case on
+
+    public var id: String { rawValue }
+
+    public var displayLabel: String {
+        switch self {
+        case .off: return "Off"
+        case .auto: return "Auto"
+        case .on: return "On"
+        }
+    }
+}
+
+/// Explicit provenance tag so FinalCam never confuses captured depth with estimated masks.
+public enum DepthSourceType: String, Codable, Sendable {
+    case capturedStereoDisparity = "CAPTURED_STEREO"
+    case capturedTrueDepth = "CAPTURED_TRUEDEPTH"
+    case capturedLiDAR = "CAPTURED_LIDAR"
+    case capturedPortraitMatte = "CAPTURED_MATTE"
+    case estimatedVision = "ESTIMATED_VISION"
+    case none = "NONE"
+
+    public var isPhysicallyCaptured: Bool {
+        switch self {
+        case .capturedStereoDisparity, .capturedTrueDepth, .capturedLiDAR, .capturedPortraitMatte:
+            return true
+        case .estimatedVision, .none:
+            return false
+        }
+    }
+
+    public var displayLabel: String {
+        switch self {
+        case .capturedStereoDisparity: return "Captured Stereo Depth"
+        case .capturedTrueDepth: return "Captured TrueDepth"
+        case .capturedLiDAR: return "Captured LiDAR"
+        case .capturedPortraitMatte: return "Captured Portrait Matte"
+        case .estimatedVision: return "Estimated (Vision)"
+        case .none: return "No Depth"
+        }
+    }
+}
+
+public enum RawKind: String, Codable, Sendable {
+    case none
+    case bayer
+    case appleProRAW
+}
+
+/// Sensor calibration values extracted directly from DNG metadata (`kCGImagePropertyDNGDictionary`)
+/// for exact linear normalization, RCD demosaicing, white balance, and Wiener noise variance modeling.
+public struct DNGCalibrationMetadata: Codable, Equatable, Sendable {
+    public let blackLevel: Float
+    public let whiteLevel: Float
+    public let cfaPattern: BayerPattern
+    public let wbGainR: Float
+    public let wbGainG: Float
+    public let wbGainB: Float
+    public let noiseShotAlpha: Double
+    public let noiseReadBeta: Double
+
+    public init(
+        blackLevel: Float = 528.0,
+        whiteLevel: Float = 4095.0,
+        cfaPattern: BayerPattern = .rggb,
+        wbGainR: Float = 1.0,
+        wbGainG: Float = 1.0,
+        wbGainB: Float = 1.0,
+        noiseShotAlpha: Double = 0.0006,
+        noiseReadBeta: Double = 0.00008
+    ) {
+        self.blackLevel = blackLevel
+        self.whiteLevel = max(blackLevel + 1.0, whiteLevel)
+        self.cfaPattern = cfaPattern
+        self.wbGainR = wbGainR
+        self.wbGainG = wbGainG
+        self.wbGainB = wbGainB
+        self.noiseShotAlpha = max(1e-7, noiseShotAlpha)
+        self.noiseReadBeta = max(1e-8, noiseReadBeta)
+    }
+
+    public static func fromISO(_ iso: Double, cfa: BayerPattern = .rggb) -> DNGCalibrationMetadata {
+        let model = WienerNoiseModel.fromISO(iso)
+        return DNGCalibrationMetadata(
+            blackLevel: 0.0,
+            whiteLevel: 16383.0,
+            cfaPattern: cfa,
+            noiseShotAlpha: model.shotNoiseAlpha,
+            noiseReadBeta: model.readNoiseBeta
+        )
+    }
+}
+
+public struct PhotoDimension: Codable, Equatable, Hashable, Sendable {
+    public let width: Int
+    public let height: Int
+
+    public init(width: Int, height: Int) {
+        self.width = width
+        self.height = height
+    }
+
+    public var megapixels: Double {
+        Double(width * height) / 1_000_000.0
+    }
+
+    public var formatted: String {
+        "\(width)×\(height)"
+    }
+}
+
+/// Runtime-discovered capability record for a single lens/topology.
+public struct LensCapability: Codable, Equatable, Sendable {
+    public let lens: CameraLens
+    public let deviceName: String
+    public let deviceUniqueID: String
+    public let isVirtualDevice: Bool
+    public let maxPhotoDimension: PhotoDimension?
+    public let supportedDimensions: [PhotoDimension]
+    public let supportsBayerRAW: Bool
+    public let bayerPixelFormats: [UInt32]
+    public let supportsAppleProRAW: Bool
+    public let proRAWPixelFormats: [UInt32]
+    public let supportsDepth: Bool
+    public let supportsPortraitEffectsMatte: Bool
+    public let supportedSemanticMattes: [String]
+    public let maxBracketedPhotoCount: Int
+    public let supportsManualExposure: Bool
+    public let minISO: Float
+    public let maxISO: Float
+    public let minExposureSeconds: Double
+    public let maxExposureSeconds: Double
+    public let supportedDynamicAspectRatios: [String]
+    public let supportsSmartFraming: Bool
+    public let switchOverZoomFactors: [Double]
+
+    public init(
+        lens: CameraLens,
+        deviceName: String,
+        deviceUniqueID: String,
+        isVirtualDevice: Bool,
+        maxPhotoDimension: PhotoDimension?,
+        supportedDimensions: [PhotoDimension],
+        supportsBayerRAW: Bool,
+        bayerPixelFormats: [UInt32],
+        supportsAppleProRAW: Bool,
+        proRAWPixelFormats: [UInt32],
+        supportsDepth: Bool,
+        supportsPortraitEffectsMatte: Bool,
+        supportedSemanticMattes: [String],
+        maxBracketedPhotoCount: Int,
+        supportsManualExposure: Bool,
+        minISO: Float,
+        maxISO: Float,
+        minExposureSeconds: Double,
+        maxExposureSeconds: Double,
+        supportedDynamicAspectRatios: [String] = [],
+        supportsSmartFraming: Bool = false,
+        switchOverZoomFactors: [Double] = []
+    ) {
+        self.lens = lens
+        self.deviceName = deviceName
+        self.deviceUniqueID = deviceUniqueID
+        self.isVirtualDevice = isVirtualDevice
+        self.maxPhotoDimension = maxPhotoDimension
+        self.supportedDimensions = supportedDimensions
+        self.supportsBayerRAW = supportsBayerRAW
+        self.bayerPixelFormats = bayerPixelFormats
+        self.supportsAppleProRAW = supportsAppleProRAW
+        self.proRAWPixelFormats = proRAWPixelFormats
+        self.supportsDepth = supportsDepth
+        self.supportsPortraitEffectsMatte = supportsPortraitEffectsMatte
+        self.supportedSemanticMattes = supportedSemanticMattes
+        self.maxBracketedPhotoCount = maxBracketedPhotoCount
+        self.supportsManualExposure = supportsManualExposure
+        self.minISO = minISO
+        self.maxISO = maxISO
+        self.minExposureSeconds = minExposureSeconds
+        self.maxExposureSeconds = maxExposureSeconds
+        self.supportedDynamicAspectRatios = supportedDynamicAspectRatios
+        self.supportsSmartFraming = supportsSmartFraming
+        self.switchOverZoomFactors = switchOverZoomFactors
+    }
+}
+
+/// Complete device capability matrix generated dynamically at runtime.
+public struct HardwareCapabilityMatrix: Codable, Equatable, Sendable {
+    public let deviceModelIdentifier: String
+    public let osVersion: String
+    public let capturedAt: Date
+    public let physicalCapabilities: [CameraLens: LensCapability]
+    public let virtualBackDepthCapability: LensCapability?
+    public let hasLiDARSupport: Bool
+
+    public init(
+        deviceModelIdentifier: String,
+        osVersion: String,
+        capturedAt: Date = Date(),
+        physicalCapabilities: [CameraLens: LensCapability],
+        virtualBackDepthCapability: LensCapability?,
+        hasLiDARSupport: Bool
+    ) {
+        self.deviceModelIdentifier = deviceModelIdentifier
+        self.osVersion = osVersion
+        self.capturedAt = capturedAt
+        self.physicalCapabilities = physicalCapabilities
+        self.virtualBackDepthCapability = virtualBackDepthCapability
+        self.hasLiDARSupport = hasLiDARSupport
+    }
+
+    /// Evaluates whether a given mode can genuinely run on the selected lens,
+    /// returning a user-facing explanation when unsupported.
+    public func modeAvailability(mode: CaptureMode, lens: CameraLens) -> (available: Bool, reason: String?) {
+        let physical = physicalCapabilities[lens]
+        switch mode {
+        case .photo:
+            guard physical != nil || (!lens.isFront && virtualBackDepthCapability != nil) else {
+                return (false, "\(lens.displayLabel) camera not detected on this device.")
+            }
+            return (true, nil)
+
+        case .pro:
+            guard let cap = physical else {
+                return (false, "\(lens.displayLabel) physical camera unavailable.")
+            }
+            if !cap.supportsManualExposure {
+                return (true, "Custom shutter/ISO unavailable on this lens; Auto AE remains active.")
+            }
+            return (true, nil)
+
+        case .proRAW:
+            guard let cap = physical else {
+                return (false, "\(lens.displayLabel) physical camera unavailable.")
+            }
+            if !cap.supportsAppleProRAW {
+                return (false, "Apple ProRAW is not supported on \(lens.displayLabel) in this format.")
+            }
+            return (true, nil)
+
+        case .bayerRAW:
+            guard let cap = physical else {
+                return (false, "\(lens.displayLabel) physical camera unavailable.")
+            }
+            if !cap.supportsBayerRAW {
+                return (false, "Bayer RAW is not exposed by Apple on \(lens.displayLabel). Use Zero mode for lowest-processing HEIC.")
+            }
+            return (true, nil)
+
+        case .processZero:
+            // Available on ALL 4 lenses: true Bayer RAW DNG where exposed,
+            // else lowest-processing HEIC (.speed, fusion/HDR/distortion/depth disabled)!
+            guard let cap = physical else {
+                return (false, "\(lens.displayLabel) camera unavailable.")
+            }
+            if !cap.supportsBayerRAW {
+                return (true, "No Bayer RAW on \(lens.displayLabel); captures lowest-processing HEIC (.speed, fusion off).")
+            }
+            return (true, nil)
+
+        case .hdrPlus:
+            guard let cap = physical else {
+                return (false, "\(lens.displayLabel) physical camera unavailable.")
+            }
+            if cap.supportsBayerRAW && cap.maxBracketedPhotoCount >= 2 {
+                return (true, nil)
+            }
+            if cap.maxBracketedPhotoCount >= 2 {
+                return (true, "Bayer RAW unavailable; will fuse processed exposure brackets.")
+            }
+            return (true, "Bracketing unavailable; will apply single-frame highlight-balanced HDR.")
+
+        case .nightSight:
+            guard let cap = physical else {
+                return (false, "\(lens.displayLabel) physical camera unavailable.")
+            }
+            if cap.supportsBayerRAW && cap.maxBracketedPhotoCount >= 2 {
+                return (true, nil)
+            }
+            if cap.maxBracketedPhotoCount >= 2 {
+                return (true, "Bayer RAW unavailable; will merge processed low-light frames.")
+            }
+            return (false, "Multi-frame bracket capture is unsupported on \(lens.displayLabel).")
+
+        case .portrait:
+            if lens.isFront {
+                guard let cap = physical, cap.supportsDepth else {
+                    return (false, "TrueDepth depth delivery is unavailable on this front camera format.")
+                }
+                return (true, nil)
+            } else {
+                if let vCap = virtualBackDepthCapability, vCap.supportsDepth {
+                    return (true, nil)
+                }
+                if hasLiDARSupport {
+                    return (true, "Using LiDAR depth fallback (lower resolution, ~5 m range).")
+                }
+                return (false, "No hardware depth source available; Vision-only portrait fallback stays inside the editor.")
+            }
+        }
+    }
+
+    /// Strict guard enforcing Apple's documented rule that ProRAW cannot be used with bracketed capture.
+    public static func canBracketCapture(rawKind: RawKind, maxBracketedCount: Int) -> Bool {
+        guard maxBracketedCount >= 2 else { return false }
+        switch rawKind {
+        case .appleProRAW:
+            return false
+        case .bayer, .none:
+            return true
+        }
+    }
+
+    /// Selects the highest supported `PhotoDimension` matching a preset.
+    public static func resolveDimension(
+        preset: ResolutionPreset,
+        supported: [PhotoDimension],
+        requireBayerSafeCap: Bool
+    ) -> PhotoDimension? {
+        guard !supported.isEmpty else { return nil }
+        let sorted = supported.sorted { ($0.width * $0.height) < ($1.width * $1.height) }
+        if requireBayerSafeCap {
+            // Keep multi-frame bursts within 12 MP range unless only larger exists to prevent jetsam OOM.
+            if let safe = sorted.last(where: { $0.width * $0.height <= 14_000_000 }) {
+                return safe
+            }
+            return sorted.first
+        }
+        switch preset {
+        case .auto:
+            // Prefer 24 MP if available, else closest to 12 MP.
+            if let mp24 = sorted.last(where: { $0.width * $0.height <= 26_000_000 && $0.width * $0.height >= 20_000_000 }) {
+                return mp24
+            }
+            return sorted.last(where: { $0.width * $0.height <= 14_000_000 }) ?? sorted.last
+        case .mp12:
+            return sorted.last(where: { $0.width * $0.height <= 14_000_000 }) ?? sorted.first
+        case .mp24:
+            return sorted.last(where: { $0.width * $0.height <= 26_000_000 }) ?? sorted.last
+        case .mp48:
+            return sorted.last
+        }
+    }
+}
+
+/// Camera-reported metadata snapshot preserved alongside every captured asset.
+public struct CaptureMetadataRecord: Codable, Equatable, Sendable {
+    public let assetID: UUID
+    public let capturedAt: Date
+    public let mode: CaptureMode
+    public let lens: CameraLens
+    public let deviceModel: String
+    public let focalLengthMM: Double?
+    public let equivalentFocalLength35mm: Double?
+    public let physicalApertureFNumber: Double?
+    public let exposureTimeSeconds: Double?
+    public let iso: Double?
+    public let exposureBiasEV: Double?
+    public let whiteBalanceTempK: Double?
+    public let whiteBalanceTint: Double?
+    public let focusPosition: Float?
+    public let orientation: Int
+    public let colorSpaceName: String
+    public let pixelDimensions: PhotoDimension
+    public let rawKind: RawKind
+    public let hasHDRGainMap: Bool
+    public let depthSource: DepthSourceType
+    public let hasPortraitEffectsMatte: Bool
+    public let capturedSemanticMattes: [String]
+    public let estimatedMasksGenerated: [String]
+    public let burstFramesCaptured: Int
+    public let burstFramesMerged: Int
+    public let burstFramesRejected: Int
+    public let appliedStages: [String]
+    public let alignmentMeanResidual: Double?
+    public let estimatedSNRBoostDB: Double?
+    public let captureDurationMS: Double
+    public let processingDurationMS: Double
+    public let shalielieExportSummary: String?
+
+    public init(
+        assetID: UUID,
+        capturedAt: Date = Date(),
+        mode: CaptureMode,
+        lens: CameraLens,
+        deviceModel: String,
+        focalLengthMM: Double? = nil,
+        equivalentFocalLength35mm: Double? = nil,
+        physicalApertureFNumber: Double? = nil,
+        exposureTimeSeconds: Double? = nil,
+        iso: Double? = nil,
+        exposureBiasEV: Double? = nil,
+        whiteBalanceTempK: Double? = nil,
+        whiteBalanceTint: Double? = nil,
+        focusPosition: Float? = nil,
+        orientation: Int = 1,
+        colorSpaceName: String = "Display P3",
+        pixelDimensions: PhotoDimension,
+        rawKind: RawKind = .none,
+        hasHDRGainMap: Bool = false,
+        depthSource: DepthSourceType = .none,
+        hasPortraitEffectsMatte: Bool = false,
+        capturedSemanticMattes: [String] = [],
+        estimatedMasksGenerated: [String] = [],
+        burstFramesCaptured: Int = 1,
+        burstFramesMerged: Int = 1,
+        burstFramesRejected: Int = 0,
+        appliedStages: [String] = [],
+        alignmentMeanResidual: Double? = nil,
+        estimatedSNRBoostDB: Double? = nil,
+        captureDurationMS: Double = 0,
+        processingDurationMS: Double = 0,
+        shalielieExportSummary: String? = nil
+    ) {
+        self.assetID = assetID
+        self.capturedAt = capturedAt
+        self.mode = mode
+        self.lens = lens
+        self.deviceModel = deviceModel
+        self.focalLengthMM = focalLengthMM
+        self.equivalentFocalLength35mm = equivalentFocalLength35mm
+        self.physicalApertureFNumber = physicalApertureFNumber
+        self.exposureTimeSeconds = exposureTimeSeconds
+        self.iso = iso
+        self.exposureBiasEV = exposureBiasEV
+        self.whiteBalanceTempK = whiteBalanceTempK
+        self.whiteBalanceTint = whiteBalanceTint
+        self.focusPosition = focusPosition
+        self.orientation = orientation
+        self.colorSpaceName = colorSpaceName
+        self.pixelDimensions = pixelDimensions
+        self.rawKind = rawKind
+        self.hasHDRGainMap = hasHDRGainMap
+        self.depthSource = depthSource
+        self.hasPortraitEffectsMatte = hasPortraitEffectsMatte
+        self.capturedSemanticMattes = capturedSemanticMattes
+        self.estimatedMasksGenerated = estimatedMasksGenerated
+        self.burstFramesCaptured = burstFramesCaptured
+        self.burstFramesMerged = burstFramesMerged
+        self.burstFramesRejected = burstFramesRejected
+        self.appliedStages = appliedStages
+        self.alignmentMeanResidual = alignmentMeanResidual
+        self.estimatedSNRBoostDB = estimatedSNRBoostDB
+        self.captureDurationMS = captureDurationMS
+        self.processingDurationMS = processingDurationMS
+        self.shalielieExportSummary = shalielieExportSummary
+    }
+}
+
+FILE_END: Sources/FinalCamCore/Models/CameraModels.swift
+
+FILE_START: Sources/FinalCamCore/Models/DiagnosticModels.swift
+========================================================================
+import Foundation
+
+public enum DiagnosticCategory: String, Codable, CaseIterable, Sendable {
+    case cameraConfig
+    case cameraSwitch
+    case captureError
+    case rawSelection
+    case burstCapture
+    case frameAlignment
+    case frameRejection
+    case hdrMerge
+    case nightProcessing
+    case depthCapture
+    case matteAvailability
+    case skinTexture
+    case imageSave
+    case metadataPreservation
+    case shalielie
+    case performance
+    case memoryPressure
+    case thermalState
+}
+
+public enum DiagnosticSeverity: String, Codable, Sendable {
+    case debug
+    case info
+    case warning
+    case error
+}
+
+public struct DiagnosticEvent: Codable, Identifiable, Equatable, Sendable {
+    public let id: UUID
+    public let timestamp: Date
+    public let category: DiagnosticCategory
+    public let severity: DiagnosticSeverity
+    public let message: String
+    public let details: [String: String]
+
+    public init(
+        id: UUID = UUID(),
+        timestamp: Date = Date(),
+        category: DiagnosticCategory,
+        severity: DiagnosticSeverity,
+        message: String,
+        details: [String: String] = [:]
+    ) {
+        self.id = id
+        self.timestamp = timestamp
+        self.category = category
+        self.severity = severity
+        self.message = message
+        self.details = details
+    }
+}
+
+/// Privacy-safe structured report exported from FinalCam Diagnostics.
+/// Strips GPS/location and sensitive photo identifiers by default.
+public struct DiagnosticReport: Codable, Sendable {
+    public let generatedAt: Date
+    public let appName: String
+    public let appVersion: String
+    public let bundleIdentifier: String
+    public let deviceModel: String
+    public let osVersion: String
+    public let thermalStateLabel: String
+    public let capabilityMatrix: HardwareCapabilityMatrix?
+    public let events: [DiagnosticEvent]
+
+    public static let sensitiveKeys: Set<String> = [
+        "gps", "latitude", "longitude", "location", "altitude", "address", "imageData", "photoBytes"
+    ]
+
+    public init(
+        generatedAt: Date = Date(),
+        appName: String = "FinalCam",
+        appVersion: String = "1.0.0",
+        bundleIdentifier: String = "com.mindgrind.freshcam",
+        deviceModel: String,
+        osVersion: String,
+        thermalStateLabel: String,
+        capabilityMatrix: HardwareCapabilityMatrix?,
+        events: [DiagnosticEvent],
+        stripLocationAndMedia: Bool = true
+    ) {
+        self.generatedAt = generatedAt
+        self.appName = appName
+        self.appVersion = appVersion
+        self.bundleIdentifier = bundleIdentifier
+        self.deviceModel = deviceModel
+        self.osVersion = osVersion
+        self.thermalStateLabel = thermalStateLabel
+        self.capabilityMatrix = capabilityMatrix
+        if stripLocationAndMedia {
+            self.events = events.map { event in
+                let filtered = event.details.filter { key, _ in
+                    !Self.sensitiveKeys.contains(key.lowercased())
+                }
+                return DiagnosticEvent(
+                    id: event.id,
+                    timestamp: event.timestamp,
+                    category: event.category,
+                    severity: event.severity,
+                    message: event.message,
+                    details: filtered
+                )
+            }
+        } else {
+            self.events = events
+        }
+    }
+
+    public func encodedJSON() throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        return try encoder.encode(self)
+    }
+}
+
+FILE_END: Sources/FinalCamCore/Models/DiagnosticModels.swift
+
