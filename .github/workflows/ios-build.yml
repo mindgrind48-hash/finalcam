@@ -80,7 +80,10 @@ jobs:
 
             echo "=== Build & run FinalCamCoreVerify deterministic test suite (no xctest hang) ==="
             swift build --package-path /work/workspace --product FinalCamCoreVerify 2>&1 | tee build/CI/core-build.log
-            /work/workspace/.build/debug/FinalCamCoreVerify 2>&1 | tee build/CI/core-verify.log
+            VERIFY_BIN="$(swift build --package-path /work/workspace --show-bin-path)/FinalCamCoreVerify"
+            echo "Running $VERIFY_BIN"
+            test -x "$VERIFY_BIN"
+            "$VERIFY_BIN" 2>&1 | tee build/CI/core-verify.log
 
             echo "=== Verify FinalCamCoreTests XCTest target compiles ==="
             swift build --build-tests --package-path /work/workspace 2>&1 | tee build/CI/xctest-compile.log
