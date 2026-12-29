@@ -30,7 +30,7 @@ Research-first native iOS computational photography camera targeting **iPhone 17
 ## Building & Testing
 
 ### Linux ARM64 CI (Automated)
-`.github/workflows/ios-build.yml` runs on `ubuntu-24.04-arm`, verifies `StylePortCore` license & profiles, downloads SHA-256-verified XcodeGen `2.48.0`, executes `swift test` on `FinalCamCore`, compiles all Metal shaders with `-Wall` for both simulator and device targets, builds `FinalCam` Release (`arm64`, unsigned), verifies Bundle ID `com.mindgrind.freshcam`, and uploads `FinalCam-unsigned-ipa` (`FinalCam.ipa` + `FinalCam.ipa.sha256` + `BUILD_INFO.txt`).
+`.github/workflows/ios-build.yml` runs on `ubuntu-24.04-arm`, verifies `StylePortCore` license & profiles, downloads SHA-256-verified XcodeGen `2.48.0`, executes `FinalCamCoreVerify` deterministic unit tests (`11/11`) plus `swift build --build-tests` compile verification for `FinalCamCoreTests`, compiles all 5 Metal shaders with `-Wall` for both simulator and device targets, builds `FinalCam` Release (`arm64`, unsigned), verifies Bundle ID `com.mindgrind.freshcam`, and uploads `FinalCam-unsigned-ipa` (`FinalCam.ipa` + `FinalCam.ipa.sha256` + `BUILD_INFO.txt`).
 
 ### macOS Local Build
 ```bash
