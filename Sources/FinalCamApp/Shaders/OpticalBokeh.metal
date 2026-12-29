@@ -122,8 +122,8 @@ kernel void applyOpticalBokeh(
     float ca = cos(-swirlAngle);
     float sa = sin(-swirlAngle);
 
-    constant int kTapCount = 64;
-    constant float kGoldenAngle = 2.39996323f;
+    const int kTapCount = 64;
+    const float kGoldenAngle = 2.39996323f;
     float baseAngle = interleavedGradientNoise(gid) * 6.2831853f;
 
     float3 sumCol = orig.rgb * 0.15f;
