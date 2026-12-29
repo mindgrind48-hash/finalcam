@@ -1,0 +1,2288 @@
+FILE_START: Sources/FinalCamApp/Shaders/SkinTexture.metal
+========================================================================
+#include <metal_stdlib>
+using namespace metal;
+
+struct BoxBlurParams {
+    int radius;
+};
+
+struct GuidedCoeffParams {
+    float epsilon;
+};
+
+struct SkinTextureParams {
+    float smoothing;
+    float textureAdjust;
+    float fineDetailPreservation;
+    float skinDetailRecovery;
+    float naturalSkinTone;
+    float filmGrainIntensity;
+    uint grainSeed;
+};
+
+static inline float pcgHashFloat(uint state) {
+    uint s = state * 747796405u + 2891336453u;
+    uint word = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
+    uint h = (word >> 22u) ^ word;
+    return float(h) * (1.0f / 4294967296.0f);
+}
+
+static inline float luminance(float3 c) {
+    return dot(c, float3(0.2126f, 0.7152f, 0.0722f));
+}
+
+static inline float linearToPerceptual(float l) {
+    return pow(clamp(l, 0.0f, 1.0f), 1.0f / 2.2f);
+}
+
+static inline float perceptualToLinear(float p) {
+    return pow(clamp(p, 0.0f, 1.0f), 2.2f);
+}
+
+/// Extracts perceptual-gamma luminance and luma^2 so Fast Guided Filter thresholds
+/// treat dark and fair skin tones (Fitzpatrick I-VI) evenly without flattening shading.
+kernel void extractLumaAndSquare(
+    texture2d<float, access::read> inputRGB [[texture(0)]],
+    texture2d<float, access::write> outLuma [[texture(1)]],
+    texture2d<float, access::write> outLumaSq [[texture(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint w = outLuma.get_width();
+    uint h = outLuma.get_height();
+    if (gid.x >= w || gid.y >= h) {
+        return;
+    }
+    float l = linearToPerceptual(luminance(inputRGB.read(gid).rgb));
+    outLuma.write(float4(l, 0.0f, 0.0f, 1.0f), gid);
+    outLumaSq.write(float4(l * l, 0.0f, 0.0f, 1.0f), gid);
+}
+
+/// O(r) separable horizontal box blur supporting large resolution-scaled radii cleanly.
+kernel void boxFilterHorizontalR32(
+    texture2d<float, access::read> src [[texture(0)]],
+    texture2d<float, access::write> dst [[texture(1)]],
+    constant BoxBlurParams &params [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint w = dst.get_width();
+    uint h = dst.get_height();
+    if (gid.x >= w || gid.y >= h) {
+        return;
+    }
+    int r = clamp(params.radius, 1, 24);
+    float sum = 0.0f;
+    float cnt = 0.0f;
+    for (int dx = -r; dx <= r; ++dx) {
+        int nx = clamp(int(gid.x) + dx, 0, int(w) - 1);
+        sum += src.read(uint2(uint(nx), gid.y)).r;
+        cnt += 1.0f;
+    }
+    dst.write(float4(sum / cnt, 0.0f, 0.0f, 1.0f), gid);
+}
+
+kernel void boxFilterVerticalR32(
+    texture2d<float, access::read> src [[texture(0)]],
+    texture2d<float, access::write> dst [[texture(1)]],
+    constant BoxBlurParams &params [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint w = dst.get_width();
+    uint h = dst.get_height();
+    if (gid.x >= w || gid.y >= h) {
+        return;
+    }
+    int r = clamp(params.radius, 1, 24);
+    float sum = 0.0f;
+    float cnt = 0.0f;
+    for (int dy = -r; dy <= r; ++dy) {
+        int ny = clamp(int(gid.y) + dy, 0, int(h) - 1);
+        sum += src.read(uint2(gid.x, uint(ny))).r;
+        cnt += 1.0f;
+    }
+    dst.write(float4(sum / cnt, 0.0f, 0.0f, 1.0f), gid);
+}
+
+/// Computes self-guided filter coefficients (a, b) from mean(I) and mean(I^2) (He et al., 2013).
+kernel void guidedFilterCoeffs(
+    texture2d<float, access::read> meanI [[texture(0)]],
+    texture2d<float, access::read> meanII [[texture(1)]],
+    texture2d<float, access::write> outA [[texture(2)]],
+    texture2d<float, access::write> outB [[texture(3)]],
+    constant GuidedCoeffParams &params [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint w = outA.get_width();
+    uint h = outA.get_height();
+    if (gid.x >= w || gid.y >= h) {
+        return;
+    }
+    float m = meanI.read(gid).r;
+    float m2 = meanII.read(gid).r;
+    float varI = max(0.0f, m2 - m * m);
+    float a = varI / (varI + max(1e-6f, params.epsilon));
+    float b = m * (1.0f - a);
+    outA.write(float4(a, 0.0f, 0.0f, 1.0f), gid);
+    outB.write(float4(b, 0.0f, 0.0f, 1.0f), gid);
+}
+
+/// Reconstructs edge-preserving filtered luminance `q = mean(a) * I + mean(b)`.
+kernel void guidedFilterApply(
+    texture2d<float, access::read> origLuma [[texture(0)]],
+    texture2d<float, access::read> meanA [[texture(1)]],
+    texture2d<float, access::read> meanB [[texture(2)]],
+    texture2d<float, access::write> outFiltered [[texture(3)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint w = outFiltered.get_width();
+    uint h = outFiltered.get_height();
+    if (gid.x >= w || gid.y >= h) {
+        return;
+    }
+    float iVal = origLuma.read(gid).r;
+    float q = meanA.read(gid).r * iVal + meanB.read(gid).r;
+    outFiltered.write(float4(clamp(q, 0.0f, 1.0f), 0.0f, 0.0f, 1.0f), gid);
+}
+
+/// True resolution-scaled 3-band Guided-Filter frequency separation:
+/// - `baseBand`: smooth facial illumination & contour shading (large radius)
+/// - `midBand = poreBase - baseBand`: blemishes, acne, blotches (aggressively attenuated by `smoothing`)
+/// - `highBand = origL - poreBase`: authentic pores & micro-texture (preserved by `fineDetailPreservation` / `skinDetailRecovery`)
+/// Protected pixels (`skinMask == 0`: eyes, brows, lashes, lips, teeth, hair, glasses, background) stay razor-sharp.
+kernel void applyThreeBandSkinAndGrain(
+    texture2d<float, access::read> inputRGB [[texture(0)]],
+    texture2d<float, access::read> poreBaseTex [[texture(1)]],
+    texture2d<float, access::read> blemishBaseTex [[texture(2)]],
+    texture2d<float, access::read> skinMask [[texture(3)]],
+    texture2d<float, access::write> outputRGB [[texture(4)]],
+    constant SkinTextureParams &params [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint w = outputRGB.get_width();
+    uint h = outputRGB.get_height();
+    if (gid.x >= w || gid.y >= h) {
+        return;
+    }
+
+    float4 orig = inputRGB.read(gid);
+    float3 origRGB = orig.rgb;
+    float origLinearL = luminance(origRGB);
+    float origL = linearToPerceptual(origLinearL);
+    float poreBase = poreBaseTex.read(gid).r;
+    float baseL = blemishBaseTex.read(gid).r;
+    float maskW = clamp(skinMask.read(gid).r, 0.0f, 1.0f);
+
+    float midBand = poreBase - baseL;
+    float highBand = origL - poreBase;
+
+    float s = clamp(params.smoothing, 0.0f, 1.0f);
+    float t = clamp(params.textureAdjust, -1.0f, 1.0f);
+    float keepFine = max(clamp(params.fineDetailPreservation, 0.0f, 1.0f),
+                         clamp(params.skinDetailRecovery, 0.0f, 1.0f));
+
+    // Attenuate blotches strongly while keeping authentic pores intact.
+    float midAtten = 1.0f - maskW * s * 0.84f;
+    float highAtten = 1.0f - maskW * s * 0.30f * (1.0f - keepFine);
+
+    // Shadow guard prevents boosting noise in dark night-time shadows.
+    float shadowGuard = clamp(origL * 2.4f, 0.25f, 1.0f);
+    float texScale = 1.0f + t * 0.42f * shadowGuard;
+
+    float newPerceptualL = baseL + midBand * midAtten * texScale + highBand * highAtten * texScale;
+    float newLinearL = perceptualToLinear(newPerceptualL);
+    float baseLinearL = perceptualToLinear(baseL);
+
+    // Gentle blotchy chroma evening inside skin regions only (preserves natural warmth).
+    float3 chromaSmooth = mix(origRGB, float3(baseLinearL), maskW * clamp(params.naturalSkinTone, 0.0f, 1.0f) * s * 0.12f);
+    float3 outRGB = chromaSmooth + float3(newLinearL - luminance(chromaSmooth));
+
+    // Deterministic luminance-weighted film grain in perceptual space (converted cleanly back).
+    if (params.filmGrainIntensity > 0.001f) {
+        uint seed = params.grainSeed ^ (gid.x * 374761393u) ^ (gid.y * 668265263u);
+        float u1 = max(1e-6f, pcgHashFloat(seed));
+        float u2 = pcgHashFloat(seed ^ 0xA511E9B3u);
+        float gauss = sqrt(-2.0f * log(u1)) * cos(6.2831853f * u2);
+        float midWeight = max(0.15f, 4.0f * clamp(origL, 0.0f, 1.0f) * (1.0f - clamp(origL, 0.0f, 1.0f)));
+        float grainDelta = gauss * params.filmGrainIntensity * 0.032f * midWeight;
+        float gOut = perceptualToLinear(clamp(linearToPerceptual(luminance(outRGB)) + grainDelta, 0.0f, 1.0f));
+        outRGB += float3(gOut - luminance(outRGB));
+    }
+
+    outputRGB.write(float4(clamp(outRGB, 0.0f, 1.0f), orig.a), gid);
+}
+
+FILE_END: Sources/FinalCamApp/Shaders/SkinTexture.metal
+
+FILE_START: Sources/FinalCamApp/Shaders/ToneMapping.metal
+========================================================================
+#include <metal_stdlib>
+using namespace metal;
+
+struct ToneMapParams {
+    float exposureEV;
+    float highlightWhitePoint;
+    float highlightRecovery;
+    float shadowLift;
+    float contrast;
+    float vibrance;
+    float faceLiftEV;
+    float hdrBalance;
+    uint hasFaceMask;
+};
+
+static inline float highlightShoulder(float x, float wp) {
+    float v = max(0.0f, x);
+    if (wp <= 1.01f) {
+        return min(1.0f, v);
+    }
+    const float knee = 0.85f;
+    if (v <= knee) {
+        return v;
+    }
+    float headroom = 1.0f - knee;
+    return clamp(knee + headroom * tanh((v - knee) / headroom), 0.0f, 1.0f);
+}
+
+static inline float luma709(float3 c) {
+    return dot(c, float3(0.2126f, 0.7152f, 0.0722f));
+}
+
+static inline float mertensExposureWeight(float3 c, float localContrast) {
+    float inv2Sig2 = 1.0f / (2.0f * 0.24f * 0.24f);
+    float dr = c.r - 0.48f;
+    float dg = c.g - 0.48f;
+    float db = c.b - 0.48f;
+    return max(1e-5f, exp(-(dr * dr + dg * dg + db * db) * inv2Sig2 / 3.0f) * localContrast);
+}
+
+/// Synthetic 3-exposure local Mertens-inspired fusion balancing bright sun/sky highlights
+/// and dark shadow/portrait details without flat HDR halos.
+kernel void applyMertensLocalFusion(
+    texture2d<float, access::read> inputRGB [[texture(0)]],
+    texture2d<float, access::write> outputRGB [[texture(1)]],
+    constant float &strength [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint w = outputRGB.get_width();
+    uint h = outputRGB.get_height();
+    if (gid.x >= w || gid.y >= h) {
+        return;
+    }
+
+    float4 orig = inputRGB.read(gid);
+    float3 base = max(float3(0.0f), orig.rgb);
+    float amt = clamp(strength, 0.0f, 1.0f);
+    if (amt <= 0.001f) {
+        outputRGB.write(orig, gid);
+        return;
+    }
+
+    // Generate 3 synthetic linear exposures: under (-1.6 EV), base (0 EV), over (+1.6 EV).
+    float3 e0 = float3(
+        highlightShoulder(base.r * 0.33f, 6.0f),
+        highlightShoulder(base.g * 0.33f, 6.0f),
+        highlightShoulder(base.b * 0.33f, 6.0f)
+    );
+    float3 e1 = float3(
+        highlightShoulder(base.r, 6.0f),
+        highlightShoulder(base.g, 6.0f),
+        highlightShoulder(base.b, 6.0f)
+    );
+    float3 e2 = float3(
+        highlightShoulder(base.r * 3.03f, 6.0f),
+        highlightShoulder(base.g * 3.03f, 6.0f),
+        highlightShoulder(base.b * 3.03f, 6.0f)
+    );
+
+    // Local Laplacian contrast weight on luminance.
+    float cC = luma709(base);
+    float cL = luma709(inputRGB.read(uint2(uint(max(0, int(gid.x) - 1)), gid.y)).rgb);
+    float cR = luma709(inputRGB.read(uint2(uint(min(int(w) - 1, int(gid.x) + 1)), gid.y)).rgb);
+    float cU = luma709(inputRGB.read(uint2(gid.x, uint(max(0, int(gid.y) - 1)))).rgb);
+    float cD = luma709(inputRGB.read(uint2(gid.x, uint(min(int(h) - 1, int(gid.y) + 1)))).rgb);
+    float localContrast = clamp(abs(4.0f * cC - cL - cR - cU - cD) + 0.08f, 0.08f, 1.5f);
+
+    float w0 = mertensExposureWeight(e0, localContrast);
+    float w1 = mertensExposureWeight(e1, localContrast) * 1.15f; // Favor faithful middle exposure slightly
+    float w2 = mertensExposureWeight(e2, localContrast);
+    float invSum = 1.0f / (w0 + w1 + w2);
+    float3 fused = (e0 * w0 + e1 * w1 + e2 * w2) * invSum;
+
+    outputRGB.write(float4(clamp(mix(e1, fused, amt * 0.85f), 0.0f, 1.0f), orig.a), gid);
+}
+
+kernel void applyBalancedToneMap(
+    texture2d<float, access::read> inputRGB [[texture(0)]],
+    texture2d<float, access::read> faceMask [[texture(1)]],
+    texture2d<float, access::write> outputRGB [[texture(2)]],
+    constant ToneMapParams &params [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= outputRGB.get_width() || gid.y >= outputRGB.get_height()) {
+        return;
+    }
+
+    float4 src = inputRGB.read(gid);
+    float fWeight = params.hasFaceMask != 0u ? clamp(faceMask.read(gid).r, 0.0f, 1.0f) : 0.0f;
+    float gain = pow(2.0f, params.exposureEV + params.faceLiftEV * fWeight);
+
+    float3 rgb = max(float3(0.0f), src.rgb * gain);
+    float lumaIn = luma709(rgb);
+
+    // Adaptive shadow lift biased gently by hdrBalance (keeps true blacks anchored).
+    float shadowMask = pow(clamp(1.0f - lumaIn, 0.0f, 1.0f), 2.4f);
+    float shadowGain = 1.0f + (params.shadowLift * 0.65f + params.hdrBalance * 0.25f) * shadowMask;
+    rgb *= shadowGain;
+
+    // Smooth highlight recovery before shoulder roll-off.
+    float hlMask = smoothstep(0.45f, 1.25f, lumaIn);
+    float hlCompress = mix(1.0f, 0.72f, clamp(params.highlightRecovery, 0.0f, 1.0f) * hlMask);
+    rgb *= hlCompress;
+
+    // Only compress highlights when explicitly requested (`highlightRecovery > 0`) or when gain pushed values > 1.0!
+    float lumaMid = luma709(rgb);
+    float needsShoulder = (params.highlightRecovery > 0.001f || lumaMid > 1.0f) ? max(1.5f, params.highlightWhitePoint) : 1.0f;
+    float lumaOut = highlightShoulder(lumaMid, needsShoulder);
+    float scale = lumaMid > 1e-6f ? (lumaOut / lumaMid) : 1.0f;
+    rgb *= scale;
+
+    // Mild desaturation in extreme highlights preserves natural sky/sun roll-off.
+    float desat = clamp((lumaOut - 0.78f) * 1.55f, 0.0f, 0.35f);
+    rgb = mix(rgb, float3(lumaOut), desat);
+
+    // Subtle S-curve contrast centered on middle gray (0.18).
+    float cFactor = 1.0f + params.contrast * 0.45f;
+    rgb = clamp((rgb - 0.18f) * cFactor + 0.18f, 0.0f, 1.0f);
+
+    // Vibrance protects already-saturated colors and natural skin tones.
+    float mx = max(rgb.r, max(rgb.g, rgb.b));
+    float mn = min(rgb.r, min(rgb.g, rgb.b));
+    float sat = mx - mn;
+    float vibAmount = params.vibrance * (1.0f - clamp(sat, 0.0f, 1.0f)) * 0.65f;
+    float gray = luma709(rgb);
+    rgb = clamp(mix(float3(gray), rgb, 1.0f + vibAmount), 0.0f, 1.0f);
+
+    outputRGB.write(float4(rgb, src.a), gid);
+}
+
+FILE_END: Sources/FinalCamApp/Shaders/ToneMapping.metal
+
+FILE_START: Sources/FinalCamApp/Storage/MetadataPreservationManager.swift
+========================================================================
+import AVFoundation
+import CoreGraphics
+import CoreImage
+import FinalCamCore
+import Foundation
+import ImageIO
+import UniformTypeIdentifiers
+
+/// Extracts, preserves, and re-attaches rich ImageIO metadata and auxiliary pixel data
+/// (Exif, color profile, HDR gain map, depth map, Portrait matte, semantic mattes).
+public enum MetadataPreservationManager {
+    public struct AuxiliarySnapshot {
+        public let hasHDRGainMap: Bool
+        public let hasISOGainMap: Bool
+        public let hasDepthData: Bool
+        public let hasPortraitEffectsMatte: Bool
+        public let semanticMatteTypes: [String]
+        public let properties: [CFString: Any]
+        public let auxiliaryItems: [(CFString, [CFString: Any])]
+    }
+
+    public static func inspectAuxiliaryData(in imageData: Data) -> AuxiliarySnapshot? {
+        guard let source = CGImageSourceCreateWithData(imageData as CFData, nil) else { return nil }
+        let props = (CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]) ?? [:]
+        var auxList: [(CFString, [CFString: Any])] = []
+
+        var hasHDR = false
+        var hasISO = false
+        var hasDepth = false
+        var hasPortrait = false
+        var semantics: [String] = []
+
+        var checkTypes: [(CFString, String)] = [
+            (kCGImageAuxiliaryDataTypeHDRGainMap, "hdrGainMap"),
+            (kCGImageAuxiliaryDataTypeDepth, "depth"),
+            (kCGImageAuxiliaryDataTypeDisparity, "disparity"),
+            (kCGImageAuxiliaryDataTypePortraitEffectsMatte, "portraitEffectsMatte"),
+            (kCGImageAuxiliaryDataTypeSemanticSegmentationSkinMatte, "skin"),
+            (kCGImageAuxiliaryDataTypeSemanticSegmentationHairMatte, "hair"),
+            (kCGImageAuxiliaryDataTypeSemanticSegmentationTeethMatte, "teeth"),
+            (kCGImageAuxiliaryDataTypeSemanticSegmentationGlassesMatte, "glasses"),
+            (kCGImageAuxiliaryDataTypeSemanticSegmentationSkyMatte, "sky")
+        ]
+        if #available(iOS 18.0, *) {
+            checkTypes.append((kCGImageAuxiliaryDataTypeISOGainMap, "isoGainMap"))
+        }
+
+        for (auxType, name) in checkTypes {
+            if let dict = CGImageSourceCopyAuxiliaryDataInfoAtIndex(source, 0, auxType) as? [CFString: Any] {
+                auxList.append((auxType, dict))
+                switch name {
+                case "hdrGainMap": hasHDR = true
+                case "isoGainMap": hasISO = true
+                case "depth", "disparity": hasDepth = true
+                case "portraitEffectsMatte": hasPortrait = true
+                default: semantics.append(name)
+                }
+            }
+        }
+
+        return AuxiliarySnapshot(
+            hasHDRGainMap: hasHDR,
+            hasISOGainMap: hasISO,
+            hasDepthData: hasDepth,
+            hasPortraitEffectsMatte: hasPortrait,
+            semanticMatteTypes: semantics,
+            properties: props,
+            auxiliaryItems: auxList
+        )
+    }
+
+    /// Encodes a Display P3 HEIC preserving properties and optional auxiliary items from a reference capture.
+    /// Always clears nested TIFF Orientation when writing an upright CGImage so Apple Photos never displays 90° sideways.
+    /// Set `stripSpatialAux = true` whenever the output pixels were edited, resized, or cropped so Apple Photos
+    /// never applies misaligned full-res depth/disparity data onto faces or noses.
+    public static func encodeHEIC(
+        cgImage: CGImage,
+        quality: CGFloat = 0.94,
+        baseProperties: [CFString: Any]? = nil,
+        auxiliaryItems: [(CFString, [CFString: Any])] = [],
+        preserveAuxIfAspectMatches: Bool = true,
+        stripSpatialAux: Bool = false
+    ) -> Data? {
+        let out = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(
+            out,
+            UTType.heic.identifier as CFString,
+            1,
+            nil
+        ) else {
+            return nil
+        }
+
+        var mergedProps: [CFString: Any] = baseProperties ?? [:]
+        mergedProps[kCGImageDestinationLossyCompressionQuality] = quality
+        mergedProps[kCGImagePropertyOrientation] = 1
+        // Strip stale TIFF Orientation so viewers don't apply a double 90° rotation!
+        if var tiff = mergedProps[kCGImagePropertyTIFFDictionary] as? [CFString: Any] {
+            tiff[kCGImagePropertyTIFFOrientation] = 1
+            mergedProps[kCGImagePropertyTIFFDictionary] = tiff
+        }
+
+        let filteredAux: [(CFString, [CFString: Any])] = stripSpatialAux
+            ? auxiliaryItems.filter { type, _ in
+                type != kCGImageAuxiliaryDataTypeDepth
+                    && type != kCGImageAuxiliaryDataTypeDisparity
+                    && type != kCGImageAuxiliaryDataTypePortraitEffectsMatte
+            }
+            : auxiliaryItems
+
+        var allowAux = !filteredAux.isEmpty
+        if allowAux && preserveAuxIfAspectMatches, let base = baseProperties,
+           let bw = base[kCGImagePropertyPixelWidth] as? Int,
+           let bh = base[kCGImagePropertyPixelHeight] as? Int, bw > 0, bh > 0 {
+            let baseOri = (base[kCGImagePropertyOrientation] as? Int) ?? 1
+            let swapped = (baseOri >= 5 && baseOri <= 8)
+            let effW = Double(swapped ? bh : bw)
+            let effH = Double(swapped ? bw : bh)
+            let srcRatio = effW / max(1.0, effH)
+            let dstRatio = Double(cgImage.width) / max(1.0, Double(cgImage.height))
+            if abs(srcRatio - dstRatio) > 0.04 {
+                allowAux = false
+            }
+        }
+
+        CGImageDestinationAddImage(dest, cgImage, mergedProps as CFDictionary)
+        if allowAux {
+            for (auxType, auxDict) in filteredAux {
+                CGImageDestinationAddAuxiliaryDataInfo(dest, auxType, auxDict as CFDictionary)
+            }
+        }
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return out as Data
+    }
+
+    /// Centered lossless aspect-ratio crop on an upright CGImage.
+    public static func cropToAspectRatio(_ cgImage: CGImage, portraitRatio: Double?) -> CGImage {
+        guard let targetRatio = portraitRatio, targetRatio > 0.1 else { return cgImage }
+        let w = Double(cgImage.width)
+        let h = Double(cgImage.height)
+        guard w > 0, h > 0 else { return cgImage }
+        // Interpret aspect ratio relative to upright display orientation.
+        let current = w / h
+        if abs(current - targetRatio) < 0.02 { return cgImage }
+        let cropRect: CGRect
+        if current > targetRatio {
+            let newW = (h * targetRatio).rounded()
+            cropRect = CGRect(x: ((w - newW) * 0.5).rounded(), y: 0, width: newW, height: h)
+        } else {
+            let newH = (w / targetRatio).rounded()
+            cropRect = CGRect(x: 0, y: ((h - newH) * 0.5).rounded(), width: w, height: newH)
+        }
+        return cgImage.cropping(to: cropRect) ?? cgImage
+    }
+
+    /// Returns a copy of a HEIC with depth/disparity auxiliary data removed (used ONLY on
+    /// Apple Photos export copies when the user explicitly selects `Texture Only`).
+    public static func stripDepthAuxiliary(from heicData: Data) -> Data? {
+        guard let source = CGImageSourceCreateWithData(heicData as CFData, nil),
+              let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                  kCGImageSourceCreateThumbnailFromImageAlways: true,
+                  kCGImageSourceCreateThumbnailWithTransform: true,
+                  kCGImageSourceThumbnailMaxPixelSize: max(
+                      ((CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any])?[kCGImagePropertyPixelWidth] as? Int) ?? 1,
+                      ((CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any])?[kCGImagePropertyPixelHeight] as? Int) ?? 1
+                  )
+              ] as CFDictionary),
+              let snap = inspectAuxiliaryData(in: heicData) else {
+            return nil
+        }
+        let filtered = snap.auxiliaryItems.filter { type, _ in
+            type != kCGImageAuxiliaryDataTypeDepth && type != kCGImageAuxiliaryDataTypeDisparity
+        }
+        return encodeHEIC(cgImage: cg, quality: 0.95, baseProperties: snap.properties, auxiliaryItems: filtered)
+    }
+
+    /// Centered crop of a float32 depth/disparity plane matching `cropToAspectRatio` pixel-for-pixel.
+    public static func cropFloatPlane(
+        _ src: [Float],
+        srcW: Int,
+        srcH: Int,
+        portraitRatio: Double?
+    ) -> (values: [Float], width: Int, height: Int) {
+        guard let targetRatio = portraitRatio, targetRatio > 0.1, srcW > 0, srcH > 0, src.count >= srcW * srcH else {
+            return (src, srcW, srcH)
+        }
+        let current = Double(srcW) / Double(srcH)
+        if abs(current - targetRatio) < 0.02 { return (src, srcW, srcH) }
+        let x0: Int
+        let y0: Int
+        let outW: Int
+        let outH: Int
+        if current > targetRatio {
+            outW = max(1, min(srcW, Int((Double(srcH) * targetRatio).rounded())))
+            outH = srcH
+            x0 = (srcW - outW) / 2
+            y0 = 0
+        } else {
+            outW = srcW
+            outH = max(1, min(srcH, Int((Double(srcW) / targetRatio).rounded())))
+            x0 = 0
+            y0 = (srcH - outH) / 2
+        }
+        var out = [Float](repeating: 0, count: outW * outH)
+        for y in 0..<outH {
+            let sOff = (y0 + y) * srcW + x0
+            let dOff = y * outW
+            for x in 0..<outW {
+                out[dOff + x] = src[sOff + x]
+            }
+        }
+        return (out, outW, outH)
+    }
+
+    /// Persists a `CVPixelBuffer` single-channel matte (0...255) as lossless PNG sidecar, optionally cropped.
+    public static func saveMattePNG(pixelBuffer: CVPixelBuffer, portraitRatio: Double? = nil, to url: URL) throws {
+        let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
+        let context = MetalContext.shared?.ciContext ?? CIContext(options: [.useSoftwareRenderer: false])
+        guard let cg = context.createCGImage(ciImage, from: ciImage.extent) else {
+            throw NSError(domain: "FinalCam.Metadata", code: -1, userInfo: [NSLocalizedDescriptionKey: "Failed to render matte CGImage"])
+        }
+        let finalCG = cropToAspectRatio(cg, portraitRatio: portraitRatio)
+        try saveCGImagePNG(finalCG, to: url)
+    }
+
+    public static func saveCGImagePNG(_ cgImage: CGImage, to url: URL) throws {
+        guard let dest = CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil) else {
+            throw NSError(domain: "FinalCam.Metadata", code: -2, userInfo: [NSLocalizedDescriptionKey: "Failed to open PNG destination"])
+        }
+        CGImageDestinationAddImage(dest, cgImage, nil)
+        guard CGImageDestinationFinalize(dest) else {
+            throw NSError(domain: "FinalCam.Metadata", code: -3, userInfo: [NSLocalizedDescriptionKey: "Failed to finalize PNG"])
+        }
+    }
+
+    /// Saves a float32 depth/disparity buffer alongside JSON header with units, source provenance & intrinsics.
+    public static func saveDepthSidecar(
+        depthData: AVDepthData,
+        sourceType: DepthSourceType,
+        portraitRatio: Double? = nil,
+        dataURL: URL,
+        headerURL: URL
+    ) throws {
+        var converted = depthData.converting(toDepthDataType: kCVPixelFormatType_DepthFloat32)
+        var isDisparity = false
+        var pb = converted.depthDataMap
+        CVPixelBufferLockBaseAddress(pb, .readOnly)
+
+        func scanBuffer(_ buf: CVPixelBuffer) -> (vals: [Float], minV: Float, maxV: Float, validCount: Int)? {
+            let w = CVPixelBufferGetWidth(buf)
+            let h = CVPixelBufferGetHeight(buf)
+            let bpr = CVPixelBufferGetBytesPerRow(buf)
+            guard let base = CVPixelBufferGetBaseAddress(buf) else { return nil }
+            var out = [Float](repeating: 0, count: w * h)
+            var mn: Float = .greatestFiniteMagnitude
+            var mx: Float = -.greatestFiniteMagnitude
+            var valid = 0
+            for y in 0..<h {
+                let rowPtr = base.advanced(by: y * bpr).assumingMemoryBound(to: Float.self)
+                for x in 0..<w {
+                    let v = rowPtr[x]
+                    let safe = v.isFinite ? v : 0.0
+                    out[y * w + x] = safe
+                    if safe > 0 {
+                        valid += 1
+                        if safe < mn { mn = safe }
+                        if safe > mx { mx = safe }
+                    }
+                }
+            }
+            return (out, mn, mx, valid)
+        }
+
+        var scanned = scanBuffer(pb)
+        CVPixelBufferUnlockBaseAddress(pb, .readOnly)
+
+        // Stereo Portrait disparity buffers without metric calibration may convert to all-zeros in DepthFloat32.
+        if (scanned?.validCount ?? 0) < 16 {
+            converted = depthData.converting(toDepthDataType: kCVPixelFormatType_DisparityFloat32)
+            pb = converted.depthDataMap
+            isDisparity = true
+            CVPixelBufferLockBaseAddress(pb, .readOnly)
+            scanned = scanBuffer(pb)
+            CVPixelBufferUnlockBaseAddress(pb, .readOnly)
+        }
+
+        guard let finalScan = scanned else {
+            throw NSError(domain: "FinalCam.Depth", code: -1, userInfo: [NSLocalizedDescriptionKey: "Depth pixel buffer base address nil"])
+        }
+        let rawW = CVPixelBufferGetWidth(pb)
+        let rawH = CVPixelBufferGetHeight(pb)
+        let cropped = cropFloatPlane(finalScan.vals, srcW: rawW, srcH: rawH, portraitRatio: portraitRatio)
+        let width = cropped.width
+        let height = cropped.height
+        let floats = cropped.values
+        var minVal: Float = .greatestFiniteMagnitude
+        var maxVal: Float = -.greatestFiniteMagnitude
+        for v in floats where v > 0 && v.isFinite {
+            if v < minVal { minVal = v }
+            if v > maxVal { maxVal = v }
+        }
+        if minVal > maxVal { minVal = 0.5; maxVal = 5.0 }
+
+        let rawData = floats.withUnsafeBytes { Data($0) }
+        try rawData.write(to: dataURL, options: [.atomic])
+
+        var intrinsics: [Float]?
+        var refW: Int?
+        var refH: Int?
+        if let cal = converted.cameraCalibrationData {
+            let m = cal.intrinsicMatrix
+            intrinsics = [
+                m.columns.0.x, m.columns.1.x, m.columns.2.x,
+                m.columns.0.y, m.columns.1.y, m.columns.2.y,
+                m.columns.0.z, m.columns.1.z, m.columns.2.z
+            ]
+            refW = Int(cal.intrinsicMatrixReferenceDimensions.width)
+            refH = Int(cal.intrinsicMatrixReferenceDimensions.height)
+        }
+
+        let header = DepthSidecarHeader(
+            width: width,
+            height: height,
+            isDisparity: isDisparity,
+            source: sourceType,
+            minValue: minVal,
+            maxValue: maxVal,
+            intrinsicMatrix: intrinsics,
+            referenceWidth: refW,
+            referenceHeight: refH
+        )
+        let encoded = try JSONEncoder().encode(header)
+        try encoded.write(to: headerURL, options: [.atomic])
+    }
+
+    public static func loadDepthSidecar(dataURL: URL, headerURL: URL) -> (header: DepthSidecarHeader, values: [Float])? {
+        guard let hData = try? Data(contentsOf: headerURL),
+              let header = try? JSONDecoder().decode(DepthSidecarHeader.self, from: hData),
+              let raw = try? Data(contentsOf: dataURL) else {
+            return nil
+        }
+        let count = header.width * header.height
+        let byteCount = count * MemoryLayout<Float>.size
+        guard raw.count >= byteCount else { return nil }
+        var floats = [Float](repeating: 0, count: count)
+        _ = floats.withUnsafeMutableBytes { dst in
+            raw.copyBytes(to: dst, count: byteCount)
+        }
+        return (header, floats)
+    }
+
+    public static func hashSeed(from uuid: UUID) -> UInt64 {
+        let bytes = withUnsafeBytes(of: uuid.uuid) { Array($0) }
+        var hash: UInt64 = 14695981039346656037
+        for b in bytes {
+            hash ^= UInt64(b)
+            hash = hash &* 1099511628211
+        }
+        return hash == 0 ? 1 : hash
+    }
+}
+
+FILE_END: Sources/FinalCamApp/Storage/MetadataPreservationManager.swift
+
+FILE_START: Sources/FinalCamApp/Storage/NonDestructiveEditManager.swift
+========================================================================
+import Foundation
+import FinalCamCore
+
+/// Manages undo/redo, reset-to-original, and persistent edit recipe updates across app restarts.
+@MainActor
+public final class NonDestructiveEditManager: ObservableObject {
+    @Published public var record: FinalCamAssetRecord
+    @Published public var draftRecipe: EditRecipe
+
+    private let assetManager: PhotoAssetManager
+
+    public init(record: FinalCamAssetRecord, assetManager: PhotoAssetManager? = nil) {
+        self.record = record
+        self.draftRecipe = record.currentRecipe
+        self.assetManager = assetManager ?? .shared
+    }
+
+    public var canUndo: Bool { record.editHistory.canUndo }
+    public var canRedo: Bool { record.editHistory.canRedo }
+
+    public func commit(label: String, renderedPreviewData: Data?) throws {
+        record.editHistory.commit(label: label, recipe: draftRecipe)
+        draftRecipe = record.currentRecipe
+        try assetManager.updateRecord(record, renderedPreviewData: renderedPreviewData)
+    }
+
+    public func undo(renderedPreviewData: Data? = nil) throws {
+        draftRecipe = record.editHistory.undo()
+        try assetManager.updateRecord(record, renderedPreviewData: renderedPreviewData)
+    }
+
+    public func redo(renderedPreviewData: Data? = nil) throws {
+        draftRecipe = record.editHistory.redo()
+        try assetManager.updateRecord(record, renderedPreviewData: renderedPreviewData)
+    }
+
+    public func resetToOriginal(renderedPreviewData: Data? = nil) throws {
+        draftRecipe = record.editHistory.resetToOriginal()
+        try assetManager.updateRecord(record, renderedPreviewData: renderedPreviewData)
+    }
+}
+
+FILE_END: Sources/FinalCamApp/Storage/NonDestructiveEditManager.swift
+
+FILE_START: Sources/FinalCamApp/Storage/PhotoAssetManager.swift
+========================================================================
+import CoreGraphics
+import FinalCamCore
+import Foundation
+import ImageIO
+import Photos
+import UniformTypeIdentifiers
+
+/// Manages FinalCam's local immutable photo vault, gallery index, PhotoKit library export,
+/// and editable project package export/import.
+@MainActor
+public final class PhotoAssetManager: ObservableObject {
+    public static let shared = PhotoAssetManager()
+
+    @Published public private(set) var assets: [FinalCamAssetRecord] = []
+    @Published public private(set) var mergingAssetIDs: Set<UUID> = []
+
+    nonisolated public let containerURL: URL
+    nonisolated private let mergeQueue = DispatchQueue(label: "com.mindgrind.freshcam.merge", qos: .utility)
+    private let fm = FileManager.default
+    private let encoder: JSONEncoder = {
+        let e = JSONEncoder()
+        e.outputFormatting = [.prettyPrinted, .sortedKeys]
+        e.dateEncodingStrategy = .iso8601
+        return e
+    }()
+    private let decoder: JSONDecoder = {
+        let d = JSONDecoder()
+        d.dateDecodingStrategy = .iso8601
+        return d
+    }()
+
+    private init() {
+        let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? fm.temporaryDirectory
+        self.containerURL = appSupport.appendingPathComponent("FinalCam/Vault", isDirectory: true)
+        try? fm.createDirectory(at: containerURL, withIntermediateDirectories: true)
+        reloadAssets()
+    }
+
+    public func layout(for assetID: UUID) -> AssetBundleLayout {
+        AssetBundleLayout(assetID: assetID, assetsContainerURL: containerURL)
+    }
+
+    public func reloadAssets() {
+        guard let entries = try? fm.contentsOfDirectory(at: containerURL, includingPropertiesForKeys: nil) else {
+            assets = []
+            return
+        }
+        var loaded: [FinalCamAssetRecord] = []
+        for dir in entries where dir.hasDirectoryPath {
+            guard let id = UUID(uuidString: dir.lastPathComponent) else { continue }
+            let bundle = layout(for: id)
+            guard let mData = try? Data(contentsOf: bundle.metadataURL),
+                  let meta = try? decoder.decode(CaptureMetadataRecord.self, from: mData) else {
+                continue
+            }
+            let history: EditHistoryStack
+            if let hData = try? Data(contentsOf: bundle.editHistoryURL),
+               let parsed = try? decoder.decode(EditHistoryStack.self, from: hData) {
+                history = parsed
+            } else {
+                history = EditHistoryStack(originalRecipe: .original(seed: MetadataPreservationManager.hashSeed(from: id)))
+            }
+            let pendingMerge: Bool = {
+                guard fm.fileExists(atPath: bundle.burstManifestURL.path),
+                      let bData = try? Data(contentsOf: bundle.burstManifestURL),
+                      let manifest = try? decoder.decode(BurstManifest.self, from: bData) else {
+                    return false
+                }
+                return !manifest.isMerged
+            }()
+            let record = FinalCamAssetRecord(
+                id: id,
+                metadata: meta,
+                editHistory: history,
+                hasOriginalRAW: fm.fileExists(atPath: bundle.originalRAWURL.path),
+                hasProcessedBase: fm.fileExists(atPath: bundle.processedBaseURL.path),
+                hasDepthSidecar: fm.fileExists(atPath: bundle.depthMapURL.path) && fm.fileExists(atPath: bundle.depthHeaderURL.path),
+                hasShalielieCompatCopy: fm.fileExists(atPath: bundle.photosCompatExportURL.path),
+                hasPendingBurstMerge: pendingMerge
+            )
+            loaded.append(record)
+        }
+        assets = loaded.sorted { $0.metadata.capturedAt > $1.metadata.capturedAt }
+    }
+
+    /// Saves a new immutable capture bundle atomically.
+    public func saveCapturedAsset(
+        assetID: UUID,
+        originalHEICData: Data,
+        originalRAWData: Data?,
+        processedBaseData: Data?,
+        thumbnailCGImage: CGImage?,
+        metadata: CaptureMetadataRecord,
+        initialRecipe: EditRecipe,
+        hasPendingBurstMerge: Bool = false
+    ) throws -> FinalCamAssetRecord {
+        let bundle = layout(for: assetID)
+        try fm.createDirectory(at: bundle.auxDirectory, withIntermediateDirectories: true)
+
+        try originalHEICData.write(to: bundle.originalImageURL, options: [.atomic])
+        if let rawData = originalRAWData, !rawData.isEmpty {
+            try rawData.write(to: bundle.originalRAWURL, options: [.atomic])
+        }
+        if let proc = processedBaseData, !proc.isEmpty {
+            try proc.write(to: bundle.processedBaseURL, options: [.atomic])
+            try proc.write(to: bundle.renderedPreviewURL, options: [.atomic])
+        }
+        if let thumb = thumbnailCGImage {
+            writeThumbnailJPEG(thumb, to: bundle.thumbnailURL)
+        } else if let src = CGImageSourceCreateWithData(originalHEICData as CFData, nil),
+                  let thumb = CGImageSourceCreateThumbnailAtIndex(src, 0, [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceThumbnailMaxPixelSize: 480
+                  ] as CFDictionary) {
+            writeThumbnailJPEG(thumb, to: bundle.thumbnailURL)
+        }
+
+        let history = EditHistoryStack(originalRecipe: initialRecipe)
+        try encoder.encode(metadata).write(to: bundle.metadataURL, options: [.atomic])
+        try encoder.encode(history).write(to: bundle.editHistoryURL, options: [.atomic])
+
+        let record = FinalCamAssetRecord(
+            id: assetID,
+            metadata: metadata,
+            editHistory: history,
+            hasOriginalRAW: originalRAWData != nil,
+            hasProcessedBase: processedBaseData != nil,
+            hasDepthSidecar: fm.fileExists(atPath: bundle.depthMapURL.path) && fm.fileExists(atPath: bundle.depthHeaderURL.path),
+            hasShalielieCompatCopy: false,
+            hasPendingBurstMerge: hasPendingBurstMerge
+        )
+        assets.insert(record, at: 0)
+        CameraDiagnostics.shared.log(
+            category: .imageSave,
+            message: "Saved asset \(assetID.uuidString) (\(metadata.mode.displayName)).",
+            details: [
+                "dimensions": metadata.pixelDimensions.formatted,
+                "hasRAW": "\(originalRAWData != nil)",
+                "hasHDRGainMap": "\(metadata.hasHDRGainMap)",
+                "depthSource": metadata.depthSource.rawValue
+            ]
+        )
+        return record
+    }
+
+    public func updateRecord(_ updated: FinalCamAssetRecord, renderedPreviewData: Data? = nil) throws {
+        let bundle = layout(for: updated.id)
+        try encoder.encode(updated.metadata).write(to: bundle.metadataURL, options: [.atomic])
+        try encoder.encode(updated.editHistory).write(to: bundle.editHistoryURL, options: [.atomic])
+        if let preview = renderedPreviewData {
+            try preview.write(to: bundle.renderedPreviewURL, options: [.atomic])
+        }
+        if let idx = assets.firstIndex(where: { $0.id == updated.id }) {
+            assets[idx] = updated
+        }
+    }
+
+    public func deleteAsset(_ id: UUID) {
+        let bundle = layout(for: id)
+        try? fm.removeItem(at: bundle.rootDirectory)
+        assets.removeAll { $0.id == id }
+    }
+
+    /// Saves captured burst frames to disk so the shutter unlocks immediately and
+    /// merging can run asynchronously OR later on demand (Battery Saver mode).
+    nonisolated public static func saveBurstFrames(
+        bundle: AssetBundleLayout,
+        dngFrames: [(data: Data, evBias: Float)],
+        heicFrames: [(data: Data, evBias: Float)],
+        isNightMode: Bool,
+        isoEstimate: Double,
+        hdrStrength: Double,
+        pinnedReferenceIndex: Int?,
+        targetPortraitAspectRatio: Double?,
+        isMerged: Bool = false
+    ) throws -> BurstManifest {
+        let fileMgr = FileManager.default
+        try fileMgr.createDirectory(at: bundle.burstDirectory, withIntermediateDirectories: true)
+        var entries: [BurstManifest.FrameEntry] = []
+        for (idx, f) in dngFrames.enumerated() {
+            let name = String(format: "frame_%02d.dng", idx)
+            try f.data.write(to: bundle.burstDirectory.appendingPathComponent(name), options: [.atomic])
+            entries.append(BurstManifest.FrameEntry(filename: name, evBias: f.evBias, isDNG: true))
+        }
+        for (idx, f) in heicFrames.enumerated() {
+            let name = String(format: "frame_%02d.heic", dngFrames.count + idx)
+            try f.data.write(to: bundle.burstDirectory.appendingPathComponent(name), options: [.atomic])
+            entries.append(BurstManifest.FrameEntry(filename: name, evBias: f.evBias, isDNG: false))
+        }
+        let manifest = BurstManifest(
+            frames: entries,
+            isNightMode: isNightMode,
+            isoEstimate: isoEstimate,
+            hdrStrength: hdrStrength,
+            pinnedReferenceIndex: pinnedReferenceIndex,
+            targetPortraitAspectRatio: targetPortraitAspectRatio,
+            isMerged: isMerged
+        )
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try enc.encode(manifest).write(to: bundle.burstManifestURL, options: [.atomic])
+        return manifest
+    }
+
+    nonisolated public static func loadBurstManifest(bundle: AssetBundleLayout) -> BurstManifest? {
+        guard let data = try? Data(contentsOf: bundle.burstManifestURL) else { return nil }
+        return try? JSONDecoder().decode(BurstManifest.self, from: data)
+    }
+
+    nonisolated public static func markBurstMerged(bundle: AssetBundleLayout) {
+        guard var manifest = loadBurstManifest(bundle: bundle) else { return }
+        manifest.isMerged = true
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try? enc.encode(manifest).write(to: bundle.burstManifestURL, options: [.atomic])
+    }
+
+    public func updateMergedBase(
+        assetID: UUID,
+        processedData: Data,
+        thumbnailCGImage: CGImage?,
+        metadata: CaptureMetadataRecord
+    ) throws {
+        let bundle = layout(for: assetID)
+        try processedData.write(to: bundle.processedBaseURL, options: [.atomic])
+        try processedData.write(to: bundle.renderedPreviewURL, options: [.atomic])
+        if let thumb = thumbnailCGImage {
+            writeThumbnailJPEG(thumb, to: bundle.thumbnailURL)
+        }
+        Self.markBurstMerged(bundle: bundle)
+        try encoder.encode(metadata).write(to: bundle.metadataURL, options: [.atomic])
+        if let idx = assets.firstIndex(where: { $0.id == assetID }) {
+            assets[idx].metadata = metadata
+            assets[idx].hasProcessedBase = true
+            assets[idx].hasPendingBurstMerge = false
+        }
+    }
+
+    /// Runs `HDRMergeEngine.mergeBurstFromDisk` on a background serial utility queue
+    /// (safe for both immediate auto-merge and battery-saving "Merge Later" from Gallery/Editor).
+    public func mergePendingBurst(assetID: UUID, onComplete: ((Result<CaptureMetadataRecord, Error>) -> Void)? = nil) {
+        guard !mergingAssetIDs.contains(assetID) else { return }
+        guard let existing = assets.first(where: { $0.id == assetID }) else { return }
+        let bundle = layout(for: assetID)
+        guard let manifest = Self.loadBurstManifest(bundle: bundle) else { return }
+
+        mergingAssetIDs.insert(assetID)
+        let originalHEICURL = bundle.originalImageURL
+        let baseMeta = existing.metadata
+
+        mergeQueue.async { [weak self] in
+            let procStart = CFAbsoluteTimeGetCurrent()
+            let merger = HDRMergeEngine()
+            guard let merged = merger.mergeBurstFromDisk(bundle: bundle, manifest: manifest) else {
+                Task { @MainActor [weak self] in
+                    self?.mergingAssetIDs.remove(assetID)
+                    let err = NSError(domain: "FinalCam.Merge", code: -1, userInfo: [NSLocalizedDescriptionKey: "Failed to merge saved burst frames."])
+                    CameraDiagnostics.shared.log(category: .hdrMerge, severity: .error, message: err.localizedDescription)
+                    onComplete?(.failure(err))
+                }
+                return
+            }
+
+            let auxInspect = (try? Data(contentsOf: originalHEICURL))
+                .flatMap { MetadataPreservationManager.inspectAuxiliaryData(in: $0) }
+            // Strip spatial aux on merged HEIC if aspect ratio OR exact pixel dimensions changed
+            // (e.g., Jetsam RAM budgeter downscaled 24MP -> 3200px) so Apple Photos never mis-blurs faces!
+            let baseW = (auxInspect?.properties[kCGImagePropertyPixelWidth] as? Int) ?? merged.image.width
+            let baseH = (auxInspect?.properties[kCGImagePropertyPixelHeight] as? Int) ?? merged.image.height
+            let baseOri = (auxInspect?.properties[kCGImagePropertyOrientation] as? Int) ?? 1
+            let swapped = (baseOri >= 5 && baseOri <= 8)
+            let effW = swapped ? baseH : baseW
+            let effH = swapped ? baseW : baseH
+            let dimsChanged = (effW != merged.image.width || effH != merged.image.height)
+            let stripSpatial = (manifest.targetPortraitAspectRatio != nil) || dimsChanged
+            guard let encoded = MetadataPreservationManager.encodeHEIC(
+                cgImage: merged.image,
+                quality: 0.95,
+                baseProperties: auxInspect?.properties,
+                auxiliaryItems: auxInspect?.auxiliaryItems ?? [],
+                preserveAuxIfAspectMatches: true,
+                stripSpatialAux: stripSpatial
+            ) else {
+                Task { @MainActor [weak self] in
+                    self?.mergingAssetIDs.remove(assetID)
+                    let err = NSError(domain: "FinalCam.Merge", code: -2, userInfo: [NSLocalizedDescriptionKey: "Failed to encode merged Display P3 HEIC."])
+                    onComplete?(.failure(err))
+                }
+                return
+            }
+
+            let procMS = (CFAbsoluteTimeGetCurrent() - procStart) * 1000.0
+            let updatedStages = baseMeta.appliedStages + merged.appliedStages
+            let updatedMeta = CaptureMetadataRecord(
+                assetID: baseMeta.assetID,
+                capturedAt: baseMeta.capturedAt,
+                mode: manifest.isNightMode ? .nightSight : .hdrPlus,
+                lens: baseMeta.lens,
+                deviceModel: baseMeta.deviceModel,
+                focalLengthMM: baseMeta.focalLengthMM,
+                equivalentFocalLength35mm: baseMeta.equivalentFocalLength35mm,
+                physicalApertureFNumber: baseMeta.physicalApertureFNumber,
+                exposureTimeSeconds: baseMeta.exposureTimeSeconds,
+                iso: baseMeta.iso,
+                exposureBiasEV: baseMeta.exposureBiasEV,
+                focusPosition: baseMeta.focusPosition,
+                orientation: 1,
+                colorSpaceName: "Display P3",
+                pixelDimensions: PhotoDimension(width: merged.image.width, height: merged.image.height),
+                rawKind: baseMeta.rawKind,
+                hasHDRGainMap: baseMeta.hasHDRGainMap,
+                depthSource: baseMeta.depthSource,
+                hasPortraitEffectsMatte: baseMeta.hasPortraitEffectsMatte,
+                capturedSemanticMattes: baseMeta.capturedSemanticMattes,
+                estimatedMasksGenerated: baseMeta.estimatedMasksGenerated,
+                burstFramesCaptured: manifest.frames.count,
+                burstFramesMerged: merged.framesMerged,
+                burstFramesRejected: merged.framesRejected,
+                appliedStages: updatedStages,
+                alignmentMeanResidual: merged.meanAlignmentResidual,
+                estimatedSNRBoostDB: merged.estimatedSNRBoostDB,
+                captureDurationMS: baseMeta.captureDurationMS,
+                processingDurationMS: procMS,
+                shalielieExportSummary: baseMeta.shalielieExportSummary
+            )
+
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                do {
+                    try self.updateMergedBase(
+                        assetID: assetID,
+                        processedData: encoded,
+                        thumbnailCGImage: merged.image,
+                        metadata: updatedMeta
+                    )
+                    self.mergingAssetIDs.remove(assetID)
+                    CameraDiagnostics.shared.log(
+                        category: manifest.isNightMode ? .nightProcessing : .hdrMerge,
+                        message: "Merged \(merged.framesMerged)/\(manifest.frames.count) frames in \(String(format: "%.0f", procMS)) ms.",
+                        details: ["stages": merged.appliedStages.joined(separator: ", ")]
+                    )
+                    onComplete?(.success(updatedMeta))
+                } catch {
+                    self.mergingAssetIDs.remove(assetID)
+                    onComplete?(.failure(error))
+                }
+            }
+        }
+    }
+
+    /// Saves a copy of an image (and optional paired RAW DNG) into Apple Photos without modifying FinalCam's vault.
+    public func exportToPhotosLibrary(fileURL: URL, rawURL: URL? = nil) async throws {
+        let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+        guard status == .authorized || status == .limited else {
+            throw NSError(domain: "FinalCam.Photos", code: -1, userInfo: [NSLocalizedDescriptionKey: "Photo Library add permission denied."])
+        }
+        try await PHPhotoLibrary.shared().performChanges {
+            let request = PHAssetCreationRequest.forAsset()
+            request.addResource(with: .photo, fileURL: fileURL, options: nil)
+            if let raw = rawURL, FileManager.default.fileExists(atPath: raw.path) {
+                let opts = PHAssetResourceCreationOptions()
+                opts.shouldMoveFile = false
+                request.addResource(with: .alternatePhoto, fileURL: raw, options: opts)
+            }
+        }
+    }
+
+    /// Exports an editable FinalCam folder copy (original + sidecars + edit history JSON).
+    public func exportEditablePackageURL(for id: UUID) throws -> URL {
+        let bundle = layout(for: id)
+        let exportRoot = fm.temporaryDirectory.appendingPathComponent("FinalCam_Export_\(id.uuidString)", isDirectory: true)
+        if fm.fileExists(atPath: exportRoot.path) {
+            try fm.removeItem(at: exportRoot)
+        }
+        try fm.copyItem(at: bundle.rootDirectory, to: exportRoot)
+        return exportRoot
+    }
+
+    private func writeThumbnailJPEG(_ image: CGImage, to url: URL) {
+        guard let dest = CGImageDestinationCreateWithURL(url as CFURL, UTType.jpeg.identifier as CFString, 1, nil) else { return }
+        CGImageDestinationAddImage(dest, image, [kCGImageDestinationLossyCompressionQuality: 0.80] as CFDictionary)
+        CGImageDestinationFinalize(dest)
+    }
+}
+
+FILE_END: Sources/FinalCamApp/Storage/PhotoAssetManager.swift
+
+FILE_START: Sources/FinalCamApp/Storage/SettingsManager.swift
+========================================================================
+import Foundation
+import FinalCamCore
+
+/// Persists global default settings separately from temporary camera-session overrides
+/// and per-photo editing recipes. Survives app restarts cleanly via atomic JSON storage.
+@MainActor
+public final class SettingsManager: ObservableObject {
+    public static let shared = SettingsManager()
+
+    @Published public var defaults: CameraSettingsProfile {
+        didSet { saveDefaults() }
+    }
+
+    /// Temporary session overrides reset when returning to defaults or relaunching.
+    @Published public var sessionMode: CaptureMode
+    @Published public var sessionLens: CameraLens
+    @Published public var sessionResolution: ResolutionPreset
+    @Published public var sessionRawFormat: RawCaptureFormatPreference
+    @Published public var sessionFlash: FlashPreference
+    @Published public var sessionExposureEV: Double
+    @Published public var sessionWhiteBalance: AutoOrManual<Double>
+    @Published public var sessionFrontAspectRatio: FrontAspectRatioChoice
+    @Published public var sessionHDRToggle: ComputationalToggle
+    @Published public var sessionNightToggle: ComputationalToggle
+    @Published public var sessionFrameCount: FrameCountPreference
+    @Published public var sessionExposureStrategy: ExposureStrategyPreference
+    @Published public var sessionAutoMerge: Bool
+    @Published public var sessionManualEVMode: Bool
+    @Published public var sessionManualEVOffsets: [Float]
+    @Published public var sessionPinnedRefIndex: Int
+    @Published public var sessionMirrorFront: Bool
+    @Published public var sessionApplyPresetToGallery: Bool
+    @Published public var sessionPhotosExportMode: PhotosExportMode
+    @Published public var sessionLiveFX: Bool
+    @Published public var sessionSkinSmoothing: AutoOrManual<Double>
+    @Published public var sessionTexture: AutoOrManual<Double>
+    @Published public var sessionGrain: AutoOrManual<Double>
+    @Published public var sessionBokehIntensity: AutoOrManual<Double>
+    @Published public var sessionSimulatedAperture: AutoOrManual<Double>
+    @Published public var sessionBokehProfile: OpticalBokehProfile
+
+    private let fileURL: URL
+
+    private init() {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let dir = appSupport.appendingPathComponent("FinalCam", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        self.fileURL = dir.appendingPathComponent("settings_defaults.json")
+
+        let loaded = Self.load(from: fileURL) ?? .factoryDefault
+        self.defaults = loaded
+        self.sessionMode = loaded.defaultMode
+        self.sessionLens = loaded.defaultLens
+        self.sessionResolution = loaded.resolution
+        self.sessionRawFormat = loaded.rawFormat
+        self.sessionFlash = loaded.flash
+        self.sessionExposureEV = loaded.exposureCompensationEV
+        self.sessionWhiteBalance = loaded.whiteBalanceKelvin
+        self.sessionFrontAspectRatio = loaded.frontAspectRatio
+        self.sessionHDRToggle = loaded.hdrToggle
+        self.sessionNightToggle = loaded.nightToggle
+        self.sessionFrameCount = loaded.frameCountPreference
+        self.sessionExposureStrategy = loaded.exposureStrategy
+        self.sessionAutoMerge = loaded.autoMergeAfterCapture
+        self.sessionManualEVMode = loaded.manualEVMode
+        self.sessionManualEVOffsets = loaded.manualEVOffsets
+        self.sessionPinnedRefIndex = loaded.pinnedReferenceFrameIndex
+        self.sessionMirrorFront = loaded.mirrorFrontCamera
+        self.sessionApplyPresetToGallery = loaded.applyViewfinderPresetToGallery
+        self.sessionPhotosExportMode = loaded.photosExportMode
+        self.sessionLiveFX = loaded.liveViewfinderFX
+        self.sessionSkinSmoothing = loaded.skinSmoothingIntensity
+        self.sessionTexture = loaded.textureIntensity
+        self.sessionGrain = loaded.grainIntensity
+        self.sessionBokehIntensity = loaded.bokehIntensity
+        self.sessionSimulatedAperture = loaded.simulatedAperture
+        self.sessionBokehProfile = loaded.bokehProfile
+    }
+
+    public func saveSessionAsDefault() {
+        var next = defaults
+        next.defaultMode = sessionMode
+        next.defaultLens = sessionLens
+        next.resolution = sessionResolution
+        next.rawFormat = sessionRawFormat
+        next.flash = sessionFlash
+        next.exposureCompensationEV = sessionExposureEV
+        next.whiteBalanceKelvin = sessionWhiteBalance
+        next.frontAspectRatio = sessionFrontAspectRatio
+        next.hdrToggle = sessionHDRToggle
+        next.nightToggle = sessionNightToggle
+        next.frameCountPreference = sessionFrameCount
+        next.exposureStrategy = sessionExposureStrategy
+        next.autoMergeAfterCapture = sessionAutoMerge
+        next.manualEVMode = sessionManualEVMode
+        next.manualEVOffsets = sessionManualEVOffsets
+        next.pinnedReferenceFrameIndex = sessionPinnedRefIndex
+        next.mirrorFrontCamera = sessionMirrorFront
+        next.applyViewfinderPresetToGallery = sessionApplyPresetToGallery
+        next.photosExportMode = sessionPhotosExportMode
+        next.liveViewfinderFX = sessionLiveFX
+        next.skinSmoothingIntensity = sessionSkinSmoothing
+        next.textureIntensity = sessionTexture
+        next.grainIntensity = sessionGrain
+        next.bokehIntensity = sessionBokehIntensity
+        next.simulatedAperture = sessionSimulatedAperture
+        next.bokehProfile = sessionBokehProfile
+        defaults = next
+        CameraDiagnostics.shared.log(
+            category: .cameraConfig,
+            message: "Saved current session configuration as global defaults."
+        )
+    }
+
+    public func resetCurrentSessionToDefaults() {
+        syncSessionFromDefaults()
+    }
+
+    /// Pushes edited global defaults live into the active camera session (no app restart needed).
+    public func syncSessionFromDefaults() {
+        sessionMode = defaults.defaultMode
+        sessionLens = defaults.defaultLens
+        sessionResolution = defaults.resolution
+        sessionRawFormat = defaults.rawFormat
+        sessionFlash = defaults.flash
+        sessionExposureEV = defaults.exposureCompensationEV
+        sessionWhiteBalance = defaults.whiteBalanceKelvin
+        sessionFrontAspectRatio = defaults.frontAspectRatio
+        sessionHDRToggle = defaults.hdrToggle
+        sessionNightToggle = defaults.nightToggle
+        sessionFrameCount = defaults.frameCountPreference
+        sessionExposureStrategy = defaults.exposureStrategy
+        sessionAutoMerge = defaults.autoMergeAfterCapture
+        sessionManualEVMode = defaults.manualEVMode
+        sessionManualEVOffsets = defaults.manualEVOffsets
+        sessionPinnedRefIndex = defaults.pinnedReferenceFrameIndex
+        sessionMirrorFront = defaults.mirrorFrontCamera
+        sessionApplyPresetToGallery = defaults.applyViewfinderPresetToGallery
+        sessionPhotosExportMode = defaults.photosExportMode
+        sessionLiveFX = defaults.liveViewfinderFX
+        sessionSkinSmoothing = defaults.skinSmoothingIntensity
+        sessionTexture = defaults.textureIntensity
+        sessionGrain = defaults.grainIntensity
+        sessionBokehIntensity = defaults.bokehIntensity
+        sessionSimulatedAperture = defaults.simulatedAperture
+        sessionBokehProfile = defaults.bokehProfile
+    }
+
+    public func resetAllToFactoryDefaults() {
+        defaults = .factoryDefault
+        resetCurrentSessionToDefaults()
+        CameraDiagnostics.shared.log(
+            category: .cameraConfig,
+            message: "Reset all FinalCam settings to factory defaults."
+        )
+    }
+
+    private func saveDefaults() {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        do {
+            let data = try encoder.encode(defaults)
+            try data.write(to: fileURL, options: [.atomic])
+        } catch {
+            CameraDiagnostics.shared.log(
+                category: .cameraConfig,
+                severity: .error,
+                message: "Failed to persist default settings: \(error.localizedDescription)"
+            )
+        }
+    }
+
+    private static func load(from url: URL) -> CameraSettingsProfile? {
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(CameraSettingsProfile.self, from: data)
+    }
+}
+
+FILE_END: Sources/FinalCamApp/Storage/SettingsManager.swift
+
+FILE_START: Sources/FinalCamApp/UI/CameraPreviewView.swift
+========================================================================
+import AVFoundation
+import SwiftUI
+import UIKit
+
+/// Hardware-backed live camera preview using `AVCaptureDevice.RotationCoordinator` (iOS 17+)
+/// so preview orientation always matches physical capture orientation (never 90° sideways),
+/// with optional real-time Core Image FX preview overlay, tap-to-focus, and pinch-to-zoom.
+struct CameraPreviewView: UIViewRepresentable {
+    let session: AVCaptureSession
+    let device: AVCaptureDevice?
+    let currentZoom: CGFloat
+    let liveFXOverlay: UIImage?
+    let onFocus: (CGPoint, CGPoint) -> Void
+    let onZoom: (CGFloat) -> Void
+
+    func makeUIView(context: Context) -> PreviewUIView {
+        let view = PreviewUIView()
+        view.backgroundColor = .black
+        view.previewLayer.session = session
+        // Use .resizeAspect so the user sees 100% of the captured 4:3 sensor frame (matches saved photo & crop guides!).
+        view.previewLayer.videoGravity = .resizeAspect
+        view.fxImageView.contentMode = .scaleAspectFit
+        view.fxImageView.clipsToBounds = true
+        view.fxImageView.isUserInteractionEnabled = false
+        view.addSubview(view.fxImageView)
+        view.onFocus = onFocus
+        view.onZoom = onZoom
+        view.installGestures()
+        return view
+    }
+
+    func updateUIView(_ uiView: PreviewUIView, context: Context) {
+        uiView.baseZoom = currentZoom
+        uiView.onFocus = onFocus
+        uiView.onZoom = onZoom
+        uiView.updateRotationCoordinator(for: device)
+        uiView.fxImageView.image = liveFXOverlay
+        uiView.fxImageView.isHidden = (liveFXOverlay == nil)
+    }
+
+    final class PreviewUIView: UIView {
+        override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
+        var previewLayer: AVCaptureVideoPreviewLayer { layer as! AVCaptureVideoPreviewLayer }
+        let fxImageView = UIImageView()
+
+        var baseZoom: CGFloat = 1.0
+        private var pinchStartZoom: CGFloat = 1.0
+        private var observedDeviceID: String?
+        private var rotationCoordinator: AVCaptureDevice.RotationCoordinator?
+        private var rotationObservation: NSKeyValueObservation?
+        var onFocus: ((CGPoint, CGPoint) -> Void)?
+        var onZoom: ((CGFloat) -> Void)?
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            fxImageView.frame = bounds
+            applyCurrentPreviewAngle()
+        }
+
+        func updateRotationCoordinator(for device: AVCaptureDevice?) {
+            guard let device else {
+                observedDeviceID = nil
+                rotationObservation = nil
+                rotationCoordinator = nil
+                applyPortraitFallbackAngle()
+                return
+            }
+            guard observedDeviceID != device.uniqueID else {
+                applyCurrentPreviewAngle()
+                return
+            }
+            observedDeviceID = device.uniqueID
+            rotationCoordinator = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: previewLayer)
+            applyCurrentPreviewAngle()
+            rotationObservation = rotationCoordinator?.observe(\.videoRotationAngleForHorizonLevelPreview, options: [.new]) { [weak self] _, _ in
+                Task { @MainActor in
+                    self?.applyCurrentPreviewAngle()
+                }
+            }
+        }
+
+        private func applyCurrentPreviewAngle() {
+            guard let conn = previewLayer.connection else { return }
+            if let angle = rotationCoordinator?.videoRotationAngleForHorizonLevelPreview,
+               conn.isVideoRotationAngleSupported(angle) {
+                conn.videoRotationAngle = angle
+            } else {
+                applyPortraitFallbackAngle()
+            }
+        }
+
+        private func applyPortraitFallbackAngle() {
+            if let conn = previewLayer.connection, conn.isVideoRotationAngleSupported(90) {
+                conn.videoRotationAngle = 90
+            }
+        }
+
+        func installGestures() {
+            let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap(_:)))
+            let pinch = UIPinchGestureRecognizer(target: self, action: #selector(handlePinch(_:)))
+            addGestureRecognizer(tap)
+            addGestureRecognizer(pinch)
+        }
+
+        @objc private func handleTap(_ gesture: UITapGestureRecognizer) {
+            let point = gesture.location(in: self)
+            let devicePoint = previewLayer.captureDevicePointConverted(fromLayerPoint: point)
+            onFocus?(devicePoint, point)
+        }
+
+        @objc private func handlePinch(_ gesture: UIPinchGestureRecognizer) {
+            switch gesture.state {
+            case .began:
+                pinchStartZoom = baseZoom
+            case .changed:
+                onZoom?(pinchStartZoom * gesture.scale)
+            default:
+                break
+            }
+        }
+    }
+}
+
+FILE_END: Sources/FinalCamApp/UI/CameraPreviewView.swift
+
+FILE_START: Sources/FinalCamApp/UI/CameraView.swift
+========================================================================
+import FinalCamCore
+import SwiftUI
+
+/// Remade specifically for **iPhone 17 Pro Max** (`440 × 956 pt`, `@3x`, `62 pt` Dynamic Island top safe area,
+/// `34 pt` bottom home indicator -> `440 × 860 pt` usable area).
+/// ALL Pro, FX, and Manual-EV controls sit in an **upper collapsible deck ABOVE the live preview**,
+/// so the center viewfinder stays **100% unobstructed** while adjusting Shutter Speed, ISO, Focus, WB, or FX!
+struct CameraView: View {
+    enum UpperDeckTab: String, CaseIterable, Identifiable {
+        case pro = "PRO"
+        case fx = "FX"
+        case ev = "EV"
+        var id: String { rawValue }
+    }
+
+    @StateObject private var engine = CameraCaptureEngine()
+    @EnvironmentObject private var settings: SettingsManager
+    @EnvironmentObject private var assetManager: PhotoAssetManager
+    @EnvironmentObject private var diagnostics: CameraDiagnostics
+
+    @State private var showGallery = false
+    @State private var showSettings = false
+    @State private var showDiagnostics = false
+    @State private var activeDeckTab: UpperDeckTab? = nil
+    @State private var unavailableReason: String?
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+
+            VStack(spacing: 4) {
+                // === UPPER CONTROL ZONE (strictly beneath 62 pt Dynamic Island safe area) ===
+                topStatusBar
+                    .padding(.horizontal, 12)
+                    .padding(.top, 2)
+
+                quickToggleBar
+                    .padding(.horizontal, 12)
+
+                if let tab = activeDeckTab {
+                    upperControlDeck(for: tab)
+                        .padding(.horizontal, 10)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                }
+
+                // === UNOBSTRUCTED LIVE VIEWFINDER (zero overlays blocking the subject!) ===
+                ZStack {
+                    GeometryReader { geo in
+                        ZStack {
+                            CameraPreviewView(
+                                session: engine.session,
+                                device: engine.activeCaptureDevice,
+                                currentZoom: engine.zoomFactor,
+                                liveFXOverlay: settings.sessionLiveFX ? engine.liveFXOverlayImage : nil,
+                                onFocus: { devPt, uiPt in
+                                    engine.focus(at: devPt, uiPoint: uiPt)
+                                },
+                                onZoom: { factor in
+                                    engine.setZoom(factor)
+                                }
+                            )
+
+                            if let ratio = settings.sessionFrontAspectRatio.portraitWidthOverHeight {
+                                AspectCropOverlay(containerSize: geo.size, widthOverHeight: ratio)
+                                    .allowsHitTesting(false)
+                            }
+                        }
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 18, style: .continuous)
+                            .stroke(Color.white.opacity(0.12), lineWidth: 1)
+                    )
+
+                    if let pt = engine.focusIndicatorPoint {
+                        RoundedRectangle(cornerRadius: 6)
+                            .stroke(Color.yellow, lineWidth: 1.5)
+                            .frame(width: 64, height: 64)
+                            .position(pt)
+                            .transition(.scale.combined(with: .opacity))
+                    }
+
+                    if case .unauthorized = engine.state {
+                        VStack(spacing: 10) {
+                            Image(systemName: "camera.fill").font(.largeTitle).foregroundColor(.white.opacity(0.8))
+                            Text("Camera Access Required").font(.headline).foregroundColor(.white)
+                            Text("Enable Camera permission in iOS Settings to capture RAW bursts and depth maps.")
+                                .font(.footnote).foregroundColor(.white.opacity(0.7)).multilineTextAlignment(.center)
+                        }
+                        .padding(22)
+                        .background(.black.opacity(0.85), in: RoundedRectangle(cornerRadius: 16))
+                        .padding()
+                    }
+
+                    if case .failed(let msg) = engine.state {
+                        Text(msg)
+                            .font(.footnote.weight(.medium))
+                            .foregroundColor(.red)
+                            .padding(12)
+                            .background(Color.black.opacity(0.85), in: RoundedRectangle(cornerRadius: 12))
+                            .padding()
+                    }
+                }
+                .padding(.horizontal, 6)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                // === COMPACT STATUS STRIP (below viewfinder — never covers faces!) ===
+                statusStripBelowViewfinder
+                    .padding(.horizontal, 12)
+                    .frame(height: 22)
+
+                // === BOTTOM DOCK (fits cleanly above 34 pt home indicator) ===
+                lensSelectorBar
+                    .padding(.top, 2)
+
+                modeStrip
+                    .padding(.top, 4)
+
+                shutterRow
+                    .padding(.horizontal, 28)
+                    .padding(.top, 6)
+                    .padding(.bottom, 8)
+            }
+        }
+        .onAppear { engine.start() }
+        .onDisappear { engine.stop() }
+        .sheet(isPresented: $showGallery) {
+            GalleryView()
+                .environmentObject(assetManager)
+                .environmentObject(settings)
+                .environmentObject(diagnostics)
+        }
+        .sheet(isPresented: $showSettings) {
+            SettingsView(onApplyToSession: {
+                settings.syncSessionFromDefaults()
+                engine.syncLiveFXParams()
+                engine.setWhiteBalance(settings.sessionWhiteBalance)
+                engine.reconfigure(mode: settings.sessionMode, lens: settings.sessionLens, resolution: settings.sessionResolution)
+            })
+            .environmentObject(settings)
+        }
+        .sheet(isPresented: $showDiagnostics) {
+            DiagnosticsView()
+                .environmentObject(diagnostics)
+                .environmentObject(settings)
+        }
+        .alert("Mode Unavailable", isPresented: Binding(get: { unavailableReason != nil }, set: { if !$0 { unavailableReason = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(unavailableReason ?? "")
+        }
+    }
+
+    // MARK: - Top Header Strip (Always Above Viewfinder)
+
+    private var topStatusBar: some View {
+        HStack(spacing: 7) {
+            Button {
+                let all = FlashPreference.allCases
+                if let idx = all.firstIndex(of: settings.sessionFlash) {
+                    settings.sessionFlash = all[(idx + 1) % all.count]
+                }
+            } label: {
+                Image(systemName: flashIcon)
+                    .font(.caption.weight(.semibold))
+                    .foregroundColor(settings.sessionFlash == .on ? .yellow : .white)
+                    .frame(width: 30, height: 30)
+                    .background(Color.white.opacity(0.12), in: Circle())
+            }
+
+            Menu {
+                ForEach(engine.activeSupportedMPs) { preset in
+                    Button {
+                        settings.sessionResolution = preset
+                        engine.reconfigure(mode: settings.sessionMode, lens: settings.sessionLens, resolution: preset)
+                    } label: {
+                        Label(preset.displayLabel, systemImage: settings.sessionResolution == preset ? "checkmark" : "")
+                    }
+                }
+            } label: {
+                Text(resolutionShortLabel)
+                    .font(.caption2.monospacedDigit().weight(.bold))
+                    .foregroundColor(settings.sessionResolution == .mp48 ? .yellow : .white)
+                    .padding(.horizontal, 8)
+                    .frame(height: 26)
+                    .background(Color.white.opacity(0.14), in: Capsule())
+            }
+            .disabled(isBusy)
+
+            Menu {
+                ForEach(FrontAspectRatioChoice.allCases) { ratio in
+                    Button {
+                        settings.sessionFrontAspectRatio = ratio
+                        engine.applyAspectRatio(ratio)
+                    } label: {
+                        Label(ratio.displayLabel, systemImage: settings.sessionFrontAspectRatio == ratio ? "checkmark" : "")
+                    }
+                }
+            } label: {
+                Text(settings.sessionFrontAspectRatio.displayLabel)
+                    .font(.caption2.weight(.bold))
+                    .foregroundColor(settings.sessionFrontAspectRatio == .ratio4x3 || settings.sessionFrontAspectRatio == .auto ? .white : .cyan)
+                    .padding(.horizontal, 8)
+                    .frame(height: 26)
+                    .background(Color.white.opacity(0.14), in: Capsule())
+            }
+
+            Spacer()
+
+            // Live Shutter & ISO telemetry pill (tap to open upper PRO controls!)
+            Button {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    activeDeckTab = (activeDeckTab == .pro) ? nil : .pro
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Text(formatShutter(engine.isManualExposureActive ? engine.manualShutterSeconds : engine.liveExposureSeconds))
+                    Text("·")
+                    Text("ISO \(Int((engine.isManualExposureActive ? engine.manualISOValue : engine.liveISO).rounded()))")
+                }
+                .font(.system(size: 10, weight: .bold).monospacedDigit())
+                .foregroundColor(engine.isManualExposureActive ? .yellow : .white.opacity(0.92))
+                .padding(.horizontal, 8)
+                .frame(height: 26)
+                .background(engine.isManualExposureActive ? Color.yellow.opacity(0.22) : Color.white.opacity(0.12), in: Capsule())
+                .overlay(Capsule().stroke(engine.isManualExposureActive ? Color.yellow.opacity(0.8) : Color.clear, lineWidth: 1))
+            }
+
+            Button { showDiagnostics = true } label: {
+                Image(systemName: "waveform.path.ecg")
+                    .font(.caption.weight(.semibold))
+                    .foregroundColor(.white.opacity(0.9))
+                    .frame(width: 30, height: 30)
+                    .background(Color.white.opacity(0.12), in: Circle())
+            }
+
+            Button { showSettings = true } label: {
+                Image(systemName: "gearshape.fill")
+                    .font(.caption.weight(.semibold))
+                    .foregroundColor(.white.opacity(0.9))
+                    .frame(width: 30, height: 30)
+                    .background(Color.white.opacity(0.12), in: Circle())
+            }
+        }
+    }
+
+    private var quickToggleBar: some View {
+        HStack(spacing: 5) {
+            cyclePill(title: "HDR+", value: settings.sessionHDRToggle.displayLabel, activeColor: .orange, isOn: settings.sessionHDRToggle != .off) {
+                let all = ComputationalToggle.allCases
+                if let i = all.firstIndex(of: settings.sessionHDRToggle) {
+                    settings.sessionHDRToggle = all[(i + 1) % all.count]
+                }
+            }
+            cyclePill(title: "Night", value: settings.sessionNightToggle.displayLabel, activeColor: .indigo, isOn: settings.sessionNightToggle != .off) {
+                let all = ComputationalToggle.allCases
+                if let i = all.firstIndex(of: settings.sessionNightToggle) {
+                    settings.sessionNightToggle = all[(i + 1) % all.count]
+                }
+            }
+            cyclePill(title: "Frames", value: settings.sessionFrameCount.displayLabel, activeColor: .cyan, isOn: settings.sessionFrameCount != .auto) {
+                let all = FrameCountPreference.allCases
+                if let i = all.firstIndex(of: settings.sessionFrameCount) {
+                    settings.sessionFrameCount = all[(i + 1) % all.count]
+                }
+            }
+            Spacer()
+            ForEach(UpperDeckTab.allCases) { tab in
+                let isOpen = activeDeckTab == tab
+                Button {
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        activeDeckTab = isOpen ? nil : tab
+                    }
+                } label: {
+                    Text(tab.rawValue)
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundColor(isOpen ? .black : .yellow)
+                        .padding(.horizontal, 9)
+                        .frame(height: 25)
+                        .background(isOpen ? Color.yellow : Color.white.opacity(0.14), in: Capsule())
+                }
+            }
+        }
+    }
+
+    // MARK: - Upper Collapsible Control Deck (Sits ABOVE the Live Preview!)
+
+    private func upperControlDeck(for tab: UpperDeckTab) -> some View {
+        ScrollView {
+            VStack(spacing: 7) {
+                switch tab {
+                case .pro: proControlsDeck
+                case .fx: fxControlsDeck
+                case .ev: evControlsDeck
+                }
+            }
+            .padding(10)
+        }
+        .frame(maxHeight: 190)
+        .background(Color(white: 0.10), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Color.white.opacity(0.14), lineWidth: 1))
+    }
+
+    private var proControlsDeck: some View {
+        VStack(spacing: 7) {
+            HStack {
+                Text("Exposure").font(.caption2.weight(.bold)).foregroundColor(.white)
+                Button {
+                    if engine.isManualExposureActive {
+                        engine.setAutoExposure()
+                    } else if engine.supportsCustomExposure {
+                        engine.setManualExposure(durationSeconds: engine.liveExposureSeconds, iso: engine.liveISO)
+                    } else {
+                        settings.sessionMode = .pro
+                        engine.reconfigure(mode: .pro, lens: settings.sessionLens, resolution: settings.sessionResolution)
+                    }
+                } label: {
+                    Text(engine.isManualExposureActive ? "MANUAL" : "AUTO AE")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundColor(.black)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(engine.isManualExposureActive ? Color.yellow : Color.green, in: Capsule())
+                }
+                Spacer()
+                Text("HW: \(formatShutter(engine.maxSupportedExposureSeconds)) · ISO \(Int(engine.maxSupportedISO))")
+                    .font(.system(size: 9, design: .monospaced))
+                    .foregroundColor(.white.opacity(0.65))
+            }
+
+            // Shutter Speed (logarithmic slider bounded strictly to activeFormat!)
+            if engine.supportsCustomExposure {
+                let minLog = log2(max(1e-6, engine.minSupportedExposureSeconds))
+                let maxLog = log2(max(engine.minSupportedExposureSeconds * 1.1, engine.maxSupportedExposureSeconds))
+                HStack(spacing: 6) {
+                    Text("SS").font(.caption2.weight(.bold)).foregroundColor(.yellow).frame(width: 28, alignment: .leading)
+                    Slider(
+                        value: Binding(
+                            get: { log2(max(engine.minSupportedExposureSeconds, engine.isManualExposureActive ? engine.manualShutterSeconds : engine.liveExposureSeconds)) },
+                            set: { engine.setManualExposure(durationSeconds: pow(2.0, $0), iso: engine.isManualExposureActive ? engine.manualISOValue : engine.liveISO) }
+                        ),
+                        in: minLog...maxLog
+                    )
+                    .tint(.yellow)
+                    Text(formatShutter(engine.isManualExposureActive ? engine.manualShutterSeconds : engine.liveExposureSeconds))
+                        .font(.caption2.monospacedDigit().weight(.semibold))
+                        .foregroundColor(.yellow)
+                        .frame(width: 48, alignment: .trailing)
+                }
+
+                // Quick shutter stops filtered dynamically to hardware range
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 5) {
+                        ForEach([1.0/4000.0, 1.0/1000.0, 1.0/250.0, 1.0/125.0, 1.0/60.0, 1.0/30.0, 1.0/15.0, 1.0/8.0, 1.0/4.0, 1.0/2.0, 1.0].filter {
+                            $0 >= engine.minSupportedExposureSeconds * 0.98 && $0 <= engine.maxSupportedExposureSeconds * 1.02
+                        }, id: \.self) { sec in
+                            let active = engine.isManualExposureActive && abs(engine.manualShutterSeconds - sec) / max(1e-6, sec) < 0.12
+                            Button(formatShutter(sec)) {
+                                engine.setManualExposure(durationSeconds: sec, iso: engine.isManualExposureActive ? engine.manualISOValue : engine.liveISO)
+                            }
+                            .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                            .foregroundColor(active ? .black : .white)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(active ? Color.yellow : Color.white.opacity(0.12), in: Capsule())
+                        }
+                    }
+                }
+
+                // ISO (logarithmic slider bounded strictly to activeFormat minISO...maxISO!)
+                let isoMinLog = log2(max(1.0, Double(engine.minSupportedISO)))
+                let isoMaxLog = log2(max(Double(engine.minSupportedISO) + 1.0, Double(engine.maxSupportedISO)))
+                HStack(spacing: 6) {
+                    Text("ISO").font(.caption2.weight(.bold)).foregroundColor(.cyan).frame(width: 28, alignment: .leading)
+                    Slider(
+                        value: Binding(
+                            get: { log2(max(1.0, Double(engine.isManualExposureActive ? engine.manualISOValue : engine.liveISO))) },
+                            set: { engine.setManualExposure(durationSeconds: engine.isManualExposureActive ? engine.manualShutterSeconds : engine.liveExposureSeconds, iso: Float(pow(2.0, $0))) }
+                        ),
+                        in: isoMinLog...isoMaxLog
+                    )
+                    .tint(.cyan)
+                    Text("\(Int((engine.isManualExposureActive ? engine.manualISOValue : engine.liveISO).rounded()))")
+                        .font(.caption2.monospacedDigit().weight(.semibold))
+                        .foregroundColor(.cyan)
+                        .frame(width: 48, alignment: .trailing)
+                }
+            } else {
+                Button("Switch to Physical Lens (Pro Mode) to Unlock Shutter & ISO") {
+                    settings.sessionMode = .pro
+                    engine.reconfigure(mode: .pro, lens: settings.sessionLens, resolution: settings.sessionResolution)
+                }
+                .font(.caption2.weight(.semibold))
+                .foregroundColor(.yellow)
+                .padding(.vertical, 4)
+            }
+
+            // EV bias (works in Auto AE)
+            HStack(spacing: 6) {
+                Text("EV").font(.caption2.weight(.bold)).foregroundColor(.white).frame(width: 28, alignment: .leading)
+                Slider(value: $settings.sessionExposureEV, in: -2.0...2.0, step: 0.1)
+                    .tint(.yellow)
+                    .onChange(of: settings.sessionExposureEV) { _, val in
+                        engine.setExposureBias(Float(val))
+                    }
+                Text(String(format: "%+.1f", settings.sessionExposureEV))
+                    .font(.caption2.monospacedDigit()).foregroundColor(.yellow).frame(width: 48, alignment: .trailing)
+            }
+
+            autoSliderRow("WB", binding: $settings.sessionWhiteBalance, range: 2800...7800, format: "%.0fK") {
+                engine.setWhiteBalance(settings.sessionWhiteBalance)
+            }
+
+            HStack(spacing: 6) {
+                Text("FOC").font(.caption2.weight(.bold)).foregroundColor(.white).frame(width: 28, alignment: .leading)
+                Button {
+                    if engine.isManualFocusActive { engine.setAutoFocus() } else { engine.setManualFocus(lensPosition: 0.5) }
+                } label: {
+                    Text(engine.isManualFocusActive ? "MAN" : "AF")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundColor(.black)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3)
+                        .background(engine.isManualFocusActive ? Color.yellow : Color.green, in: Capsule())
+                }
+                if engine.isManualFocusActive {
+                    Slider(
+                        value: Binding(get: { Double(engine.manualFocusPosition) }, set: { engine.setManualFocus(lensPosition: Float($0)) }),
+                        in: 0.0...1.0
+                    )
+                    .tint(.yellow)
+                    Text(String(format: "%.2f", engine.manualFocusPosition))
+                        .font(.caption2.monospacedDigit()).foregroundColor(.yellow).frame(width: 36, alignment: .trailing)
+                } else {
+                    Spacer()
+                    Text("Continuous AF").font(.caption2).foregroundColor(.green)
+                }
+            }
+        }
+    }
+
+    private var fxControlsDeck: some View {
+        VStack(spacing: 7) {
+            HStack {
+                Toggle("Live FX (Approx)", isOn: $settings.sessionLiveFX)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundColor(.white)
+                    .onChange(of: settings.sessionLiveFX) { _, _ in engine.syncLiveFXParams() }
+                Spacer()
+                Toggle("Auto-Merge", isOn: $settings.sessionAutoMerge)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundColor(.white)
+            }
+            HStack {
+                Toggle("Mirror Front", isOn: $settings.sessionMirrorFront)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundColor(.white)
+                Spacer()
+                Picker("Export", selection: $settings.sessionPhotosExportMode) {
+                    ForEach(PhotosExportMode.allCases) { m in Text(m.displayLabel).tag(m) }
+                }
+                .pickerStyle(.menu)
+                .tint(.yellow)
+            }
+            autoSliderRow("Skin", binding: $settings.sessionSkinSmoothing, range: 0...1) { engine.syncLiveFXParams() }
+            autoSliderRow("Tex", binding: $settings.sessionTexture, range: -1...1) { engine.syncLiveFXParams() }
+            autoSliderRow("Grain", binding: $settings.sessionGrain, range: 0...1) { engine.syncLiveFXParams() }
+            autoSliderRow("Blur", binding: $settings.sessionBokehIntensity, range: 0...1) { engine.syncLiveFXParams() }
+        }
+    }
+
+    private var evControlsDeck: some View {
+        VStack(spacing: 6) {
+            HStack {
+                Picker("Strategy", selection: $settings.sessionExposureStrategy) {
+                    ForEach(ExposureStrategyPreference.allCases) { s in Text(s.displayLabel).tag(s) }
+                }
+                .pickerStyle(.segmented)
+            }
+            Toggle("Manual Per-Frame EV + Main Frame Pin", isOn: $settings.sessionManualEVMode)
+                .font(.caption2.weight(.semibold))
+                .foregroundColor(.cyan)
+            if settings.sessionManualEVMode {
+                HStack {
+                    Text("Frames: \(settings.sessionManualEVOffsets.count)").font(.caption2).foregroundColor(.white.opacity(0.85))
+                    Spacer()
+                    Button("-") {
+                        guard settings.sessionManualEVOffsets.count > 2 else { return }
+                        settings.sessionManualEVOffsets.removeLast()
+                        if settings.sessionPinnedRefIndex >= settings.sessionManualEVOffsets.count {
+                            settings.sessionPinnedRefIndex = settings.sessionManualEVOffsets.count - 1
+                        }
+                    }
+                    .buttonStyle(.bordered).font(.caption2)
+                    Button("+") {
+                        guard settings.sessionManualEVOffsets.count < 8 else { return }
+                        settings.sessionManualEVOffsets.append(0.0)
+                    }
+                    .buttonStyle(.bordered).font(.caption2)
+                }
+                ForEach(settings.sessionManualEVOffsets.indices, id: \.self) { idx in
+                    let isPinned = settings.sessionPinnedRefIndex == idx
+                    HStack(spacing: 6) {
+                        Button {
+                            settings.sessionPinnedRefIndex = isPinned ? -1 : idx
+                        } label: {
+                            Image(systemName: isPinned ? "star.fill" : "star")
+                                .font(.caption2)
+                                .foregroundColor(isPinned ? .yellow : .gray)
+                        }
+                        Text("F\(idx + 1)").font(.caption2.monospacedDigit()).foregroundColor(isPinned ? .yellow : .white).frame(width: 24, alignment: .leading)
+                        Slider(
+                            value: Binding(
+                                get: { Double(settings.sessionManualEVOffsets[idx]) },
+                                set: { settings.sessionManualEVOffsets[idx] = Float($0) }
+                            ),
+                            in: -3.0...3.0,
+                            step: 0.1
+                        )
+                        .tint(isPinned ? .yellow : .cyan)
+                        Text(String(format: "%+.1f", settings.sessionManualEVOffsets[idx]))
+                            .font(.caption2.monospacedDigit()).foregroundColor(isPinned ? .yellow : .cyan).frame(width: 36, alignment: .trailing)
+                    }
+                }
+                Text(settings.sessionPinnedRefIndex < 0 ? "Main frame: Auto sharpest near 0 EV" : "Main frame pinned: F\(settings.sessionPinnedRefIndex + 1)")
+                    .font(.system(size: 9)).foregroundColor(.white.opacity(0.7)).frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+
+    // MARK: - Below-Viewfinder Status Strip
+
+    private var statusStripBelowViewfinder: some View {
+        HStack(spacing: 6) {
+            if case .processing(let text) = engine.state {
+                ProgressView().scaleEffect(0.65).tint(.yellow)
+                Text(text).font(.caption2.weight(.semibold)).foregroundColor(.yellow)
+            } else if let banner = engine.lastCaptureBanner {
+                Text(banner)
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundColor(.white.opacity(0.9))
+                    .lineLimit(1)
+            } else {
+                Text(engine.activeDimensionLabel)
+                    .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                    .foregroundColor(.white.opacity(0.55))
+            }
+            Spacer()
+            if engine.isZoomLockedToOneX { badge("1× RAW", color: .yellow) }
+            if engine.isThermalConstrained { badge("THERMAL", color: .red) }
+            if engine.isBacklitDetected && settings.sessionHDRToggle != .off { badge("HDR", color: .orange) }
+            if engine.isLowLightDetected && settings.sessionNightToggle != .off { badge("NGT:\(motionLabel)", color: .indigo) }
+            if engine.activeDeviceIsVirtual { badge("DEPTH", color: .cyan) }
+            if settings.sessionLiveFX && engine.liveFXOverlayImage != nil { badge("FX~", color: .green) }
+        }
+    }
+
+    // MARK: - Bottom Control Dock
+
+    private var lensSelectorBar: some View {
+        HStack(spacing: 8) {
+            ForEach([CameraLens.ultraWide, .main, .telephoto], id: \.self) { lens in
+                let isSelected = settings.sessionLens == lens
+                Button {
+                    settings.sessionLens = lens
+                    engine.reconfigure(mode: settings.sessionMode, lens: lens, resolution: settings.sessionResolution)
+                } label: {
+                    Text(lens.displayLabel)
+                        .font(.caption.weight(isSelected ? .bold : .medium))
+                        .foregroundColor(isSelected ? .yellow : .white)
+                        .frame(width: 40, height: 30)
+                        .background(isSelected ? Color.black.opacity(0.85) : Color.white.opacity(0.10), in: Circle())
+                        .overlay(Circle().stroke(isSelected ? Color.yellow.opacity(0.85) : Color.clear, lineWidth: 1))
+                }
+            }
+        }
+        .padding(3)
+        .background(Color.white.opacity(0.08), in: Capsule())
+        .disabled(isBusy)
+    }
+
+    private var modeStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 15) {
+                ForEach(CaptureMode.allCases) { mode in
+                    let check = engine.capabilityMatrix?.modeAvailability(mode: mode, lens: settings.sessionLens)
+                    let available = check?.available ?? true
+                    let selected = settings.sessionMode == mode
+                    Button {
+                        if available {
+                            settings.sessionMode = mode
+                            if mode == .pro && activeDeckTab == nil {
+                                withAnimation(.easeInOut(duration: 0.18)) { activeDeckTab = .pro }
+                            }
+                            engine.reconfigure(mode: mode, lens: settings.sessionLens, resolution: settings.sessionResolution)
+                        } else {
+                            unavailableReason = check?.reason ?? "\(mode.displayName) is unsupported on this camera."
+                        }
+                    } label: {
+                        Text(mode.displayName.uppercased())
+                            .font(.caption.weight(selected ? .bold : .medium))
+                            .tracking(0.8)
+                            .foregroundColor(selected ? .yellow : (available ? .white.opacity(0.78) : .gray.opacity(0.5)))
+                            .padding(.vertical, 3)
+                            .overlay(alignment: .bottom) {
+                                if selected {
+                                    Capsule().fill(Color.yellow).frame(width: 18, height: 2)
+                                }
+                            }
+                    }
+                }
+            }
+            .padding(.horizontal, 18)
+        }
+        .disabled(isBusy)
+    }
+
+    private var shutterRow: some View {
+        HStack {
+            Button { showGallery = true } label: {
+                Group {
+                    if let first = assetManager.assets.first,
+                       let uiImg = UIImage(contentsOfFile: assetManager.layout(for: first.id).thumbnailURL.path) {
+                        Image(uiImage: uiImg).resizable().scaledToFill()
+                    } else {
+                        Image(systemName: "photo.on.rectangle")
+                            .font(.title3)
+                            .foregroundColor(.white.opacity(0.85))
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .background(Color.white.opacity(0.12))
+                    }
+                }
+                .frame(width: 52, height: 52)
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color.white.opacity(0.35), lineWidth: 1))
+            }
+
+            Spacer()
+
+            Button {
+                engine.capturePhoto()
+            } label: {
+                ZStack {
+                    Circle().stroke(Color.white, lineWidth: 3.5).frame(width: 74, height: 74)
+                    Circle()
+                        .fill(isBusy ? Color.orange : Color.white)
+                        .frame(width: 62, height: 62)
+                        .scaleEffect(isBusy ? 0.86 : 1.0)
+                        .animation(.easeInOut(duration: 0.15), value: isBusy)
+                }
+            }
+            .disabled(isBusy)
+
+            Spacer()
+
+            Button {
+                let next: CameraLens = settings.sessionLens.isFront ? .main : .front
+                settings.sessionLens = next
+                engine.reconfigure(mode: settings.sessionMode, lens: next, resolution: settings.sessionResolution)
+            } label: {
+                Image(systemName: "arrow.triangle.2.circlepath.camera.fill")
+                    .font(.title3)
+                    .foregroundColor(.white)
+                    .frame(width: 52, height: 52)
+                    .background(Color.white.opacity(0.14), in: Circle())
+            }
+        }
+    }
+
+    // MARK: - Helpers
+
+    private func autoSliderRow(
+        _ label: String,
+        binding: Binding<AutoOrManual<Double>>,
+        range: ClosedRange<Double>,
+        format: String = "%.2f",
+        onChanged: @escaping () -> Void
+    ) -> some View {
+        HStack(spacing: 6) {
+            Text(label).font(.caption2.weight(.bold)).foregroundColor(.white).frame(width: 32, alignment: .leading)
+            Button {
+                binding.wrappedValue.isAuto.toggle()
+                onChanged()
+            } label: {
+                Text(binding.wrappedValue.isAuto ? "AUTO" : "MAN")
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundColor(.black)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 3)
+                    .background(binding.wrappedValue.isAuto ? Color.green : Color.yellow, in: Capsule())
+            }
+            if binding.wrappedValue.isAuto {
+                Spacer()
+                Text("Scene-auto").font(.caption2).foregroundColor(.green)
+            } else {
+                Slider(value: binding.manualValue, in: range)
+                    .tint(.yellow)
+                    .onChange(of: binding.wrappedValue.manualValue) { _, _ in onChanged() }
+                Text(String(format: format, binding.wrappedValue.manualValue))
+                    .font(.caption2.monospacedDigit()).foregroundColor(.yellow).frame(width: 44, alignment: .trailing)
+            }
+        }
+    }
+
+    private func cyclePill(title: String, value: String, activeColor: Color, isOn: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 2) {
+                Text(title).font(.system(size: 9, weight: .semibold))
+                Text(value).font(.system(size: 9, weight: .bold))
+            }
+            .foregroundColor(isOn ? .black : .white.opacity(0.8))
+            .padding(.horizontal, 7)
+            .frame(height: 25)
+            .background(isOn ? activeColor : Color.white.opacity(0.14), in: Capsule())
+        }
+    }
+
+    private func formatShutter(_ sec: Double) -> String {
+        guard sec.isFinite && sec > 0 else { return "—" }
+        if sec >= 0.8 {
+            return String(format: "%.1fs", sec)
+        }
+        let denom = max(1, Int((1.0 / sec).rounded()))
+        return "1/\(denom)"
+    }
+
+    private var resolutionShortLabel: String {
+        switch settings.sessionResolution {
+        case .auto: return "AUTO"
+        case .mp12: return "12MP"
+        case .mp24: return "24MP"
+        case .mp48: return "48MP"
+        }
+    }
+
+    private var isBusy: Bool {
+        if case .capturing = engine.state { return true }
+        if case .processing = engine.state { return true }
+        return false
+    }
+
+    private var flashIcon: String {
+        switch settings.sessionFlash {
+        case .off: return "bolt.slash.fill"
+        case .auto: return "bolt.badge.a.fill"
+        case .on: return "bolt.fill"
+        }
+    }
+
+    private var motionLabel: String {
+        switch engine.currentMotionClass {
+        case .staticTripod: return "TRP"
+        case .handheldSteady: return "STD"
+        case .movingSubject: return "MOV"
+        case .fastAction: return "FST"
+        }
+    }
+
+    private func badge(_ text: String, color: Color) -> some View {
+        Text(text)
+            .font(.system(size: 8, weight: .bold))
+            .foregroundColor(.black)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 2)
+            .background(color, in: Capsule())
+    }
+}
+
+/// Visualizes the exact capture aspect-ratio crop relative to the active **3:4 portrait sensor frame**
+/// (matching `AVCaptureVideoPreviewLayer.videoGravity = .resizeAspect` pixel-for-pixel).
+private struct AspectCropOverlay: View {
+    let containerSize: CGSize
+    let widthOverHeight: Double
+
+    var body: some View {
+        let cw = containerSize.width
+        let ch = containerSize.height
+        if cw > 0 && ch > 0 {
+            let sensorRatio = 3.0 / 4.0
+            let containerRatio = Double(cw / ch)
+            let sensorW: CGFloat = containerRatio > sensorRatio ? ch * CGFloat(sensorRatio) : cw
+            let sensorH: CGFloat = containerRatio > sensorRatio ? ch : cw / CGFloat(sensorRatio)
+            let sensorX = (cw - sensorW) * 0.5
+            let sensorY = (ch - sensorH) * 0.5
+
+            let cropW: CGFloat = sensorRatio > widthOverHeight ? sensorH * CGFloat(widthOverHeight) : sensorW
+            let cropH: CGFloat = sensorRatio > widthOverHeight ? sensorH : sensorW / CGFloat(widthOverHeight)
+            ZStack {
+                Path { path in
+                    path.addRect(CGRect(x: sensorX, y: sensorY, width: sensorW, height: sensorH))
+                    let inner = CGRect(x: (cw - cropW) * 0.5, y: (ch - cropH) * 0.5, width: cropW, height: cropH)
+                    path.addRect(inner)
+                }
+                .fill(Color.black.opacity(0.58), style: FillStyle(eoFill: true))
+                Rectangle()
+                    .stroke(Color.white.opacity(0.65), lineWidth: 1)
+                    .frame(width: cropW, height: cropH)
+            }
+        }
+    }
+}
+
+FILE_END: Sources/FinalCamApp/UI/CameraView.swift
+
