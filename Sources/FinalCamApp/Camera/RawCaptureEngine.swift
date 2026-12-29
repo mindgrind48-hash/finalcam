@@ -70,6 +70,17 @@ public enum RawCaptureEngine {
             settings.maxPhotoDimensions = dims
         }
 
+        // Request an embedded HEVC thumbnail item (`thmb` with `hvcC`/`ispe`/`pixi`) so Shalielie's
+        // StylePortCore can graft Styles 3 directly onto FinalCam's native HEIC item graph while
+        // preserving HDR gain maps, depth, Portrait matte, and semantic mattes (zero SDR wrap!).
+        if rawKind == .none, settings.availableEmbeddedThumbnailPhotoCodecTypes.contains(.hevc) {
+            settings.embeddedThumbnailPhotoFormat = [
+                AVVideoCodecKey: AVVideoCodecType.hevc,
+                AVVideoWidthKey: 416,
+                AVVideoHeightKey: 416
+            ]
+        }
+
         if output.supportedFlashModes.contains(flashMode) {
             settings.flashMode = flashMode
         }

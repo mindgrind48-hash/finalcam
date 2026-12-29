@@ -456,10 +456,15 @@ struct PhotoEditorView: View {
 
             Divider().background(Color.white.opacity(0.2))
 
-            Toggle("Experimental SDR Container Conversion (for processed renders)", isOn: $allowExperimentalShalielieConversion)
+            Toggle("Allow SDR Wrap for RAW / Cropped / Merged Photos", isOn: $allowExperimentalShalielieConversion)
                 .font(.caption)
-            Toggle("Experimental Vision People Data (Shalielie)", isOn: $allowExperimentalShalieliePeople)
+            Toggle("Find Faces for Soft Skin (MediaPipe / Vision)", isOn: $allowExperimentalShalieliePeople)
                 .font(.caption)
+            if m.depthSource == .none {
+                Text("Note: \(m.mode.displayName) on \(m.lens.displayLabel) has no Apple hardware depth/face mattes (RAW or single-lens API limit). FinalCam uses Vision masks locally; Styles 3 export uses MediaPipe Find Faces.")
+                    .font(.caption2)
+                    .foregroundColor(.orange)
+            }
 
             VStack(spacing: 8) {
                 HStack(spacing: 8) {
@@ -684,7 +689,7 @@ struct PhotoEditorView: View {
         let src = fromMergedBase ? layout.processedBaseURL : layout.originalImageURL
         let dst = layout.photosCompatExportURL
         let allowEst = allowExperimentalShalieliePeople
-        let allowConv = allowExperimentalShalielieConversion || textureOnly || fromMergedBase
+        let allowConv = allowExperimentalShalielieConversion || allowExperimentalShalieliePeople || textureOnly || fromMergedBase
         let assetID = editor.record.id
         Task {
             do {
@@ -737,11 +742,13 @@ struct PhotoEditorView: View {
                     estimatedSNRBoostDB: m.estimatedSNRBoostDB,
                     captureDurationMS: m.captureDurationMS,
                     processingDurationMS: m.processingDurationMS,
-                    shalielieExportSummary: "\(outcome.mode): \(outcome.textureSummary)"
+                    shalielieExportSummary: "\(outcome.mode)\(outcome.usedContainerConversion ? " [SDR wrap]" : "") · skin:\(outcome.hasSkinMatte) portrait:\(outcome.hasPortraitMatte): \(outcome.textureSummary)"
                 )
                 try assetManager.updateRecord(editor.record)
                 try await assetManager.exportToPhotosLibrary(fileURL: dst)
-                statusMessage = "Saved Styles 3 copy\n\(outcome.textureSummary)"
+                statusMessage = outcome.usedContainerConversion
+                    ? "Saved Styles 3 copy (SDR wrapped — no HDR/depth in Photos)\n\(outcome.textureSummary)"
+                    : "Saved Styles 3 copy\n\(outcome.textureSummary)"
             } catch {
                 statusMessage = error.localizedDescription
             }

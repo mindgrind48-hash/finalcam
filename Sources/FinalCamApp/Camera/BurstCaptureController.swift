@@ -39,6 +39,12 @@ public enum BurstCaptureController {
             bracket.photoQualityPrioritization = .speed
             bracket.isAutoVirtualDeviceFusionEnabled = false
             bracket.isAutoContentAwareDistortionCorrectionEnabled = false
+        } else if bracket.availableEmbeddedThumbnailPhotoCodecTypes.contains(.hevc) {
+            bracket.embeddedThumbnailPhotoFormat = [
+                AVVideoCodecKey: AVVideoCodecType.hevc,
+                AVVideoWidthKey: 416,
+                AVVideoHeightKey: 416
+            ]
         }
         bracket.isLensStabilizationEnabled = output.isLensStabilizationDuringBracketedCaptureSupported
         if let dims = maxDimensions, bayerFmt == nil {
@@ -101,6 +107,12 @@ public enum BurstCaptureController {
             bracket.photoQualityPrioritization = .speed
             bracket.isAutoVirtualDeviceFusionEnabled = false
             bracket.isAutoContentAwareDistortionCorrectionEnabled = false
+        } else if bracket.availableEmbeddedThumbnailPhotoCodecTypes.contains(.hevc) {
+            bracket.embeddedThumbnailPhotoFormat = [
+                AVVideoCodecKey: AVVideoCodecType.hevc,
+                AVVideoWidthKey: 416,
+                AVVideoHeightKey: 416
+            ]
         }
         bracket.isLensStabilizationEnabled = output.isLensStabilizationDuringBracketedCaptureSupported
         if let dims = maxDimensions, bayerFmt == nil {

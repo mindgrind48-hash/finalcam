@@ -221,14 +221,15 @@ public final class ShalielieBridge: Sendable {
         case .alreadyStyled:
             throw BridgeError.ineligible("Photo already contains iOS 27 Texture/Grain metadata.")
         case .unsupported:
+            let detail = Self.describeUnsupportedReason(rawSourceData)
             guard allowContainerConversion else {
-                throw BridgeError.ineligible("HEIC lacks an embedded thumbnail, Apple iOS MakerNote, or native StyleDeltaMap dimensions. Enable Any Image conversion to wrap as an experimental SDR HEIC.")
+                throw BridgeError.ineligible("HEIC incompatible (\(detail)). Enable SDR Wrap or Find Faces conversion to wrap as an experimental SDR HEIC.")
             }
             if let converted = try RasterImport.convertedForPort(rawSourceData, captureDate: captureDate, allowSDR: allowSDR) {
                 workingData = converted
                 usedConversion = true
             } else {
-                throw BridgeError.ineligible("Container conversion returned no compatible HEIC.")
+                throw BridgeError.ineligible("Container conversion returned no compatible HEIC (\(detail)).")
             }
         case .addTexture, .port:
             break
@@ -297,6 +298,30 @@ public final class ShalielieBridge: Sendable {
             warnings: result.report.warnings,
             auxiliaryPreserved: lost.isEmpty
         )
+    }
+
+    private static func describeUnsupportedReason(_ data: Data) -> String {
+        guard let src = CGImageSourceCreateWithData(data as CFData, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any] else {
+            return "unreadable image"
+        }
+        var reasons: [String] = []
+        let w = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 0
+        let h = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 0
+        if data.range(of: Data("thmb".utf8)) == nil { reasons.append("no embedded thmb") }
+        if props[kCGImagePropertyExifDictionary] == nil { reasons.append("no Exif") }
+        if props[kCGImagePropertyMakerAppleDictionary] == nil { reasons.append("no Apple MakerNote") }
+        let hasHDR = CGImageSourceCopyAuxiliaryDataInfoAtIndex(src, 0, kCGImageAuxiliaryDataTypeHDRGainMap) != nil
+        if !hasHDR {
+            let nativeSizes: Set<String> = ["4032x3024", "3024x4032", "5712x4284", "4284x5712", "3088x2316", "2316x3088", "8064x6048", "6048x8064"]
+            if !nativeSizes.contains("\(w)x\(h)") {
+                reasons.append("SDR non-native size \(w)x\(h)")
+            } else {
+                reasons.append("no HDR gain map")
+            }
+        }
+        if data.range(of: Data("dimg".utf8)) == nil { reasons.append("non-grid HEIC") }
+        return reasons.isEmpty ? "unsupported HEIC layout (\(w)x\(h))" : reasons.joined(separator: ", ")
     }
 }
 

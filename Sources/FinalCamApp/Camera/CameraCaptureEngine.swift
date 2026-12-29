@@ -326,7 +326,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
             }
 
             let wantProRAW = (effectiveMode == .proRAW) && self.photoOutput.isAppleProRAWSupported
-            let wantDepth = !wantProRAW && !lockZoom1x && (effectiveMode == .portrait || effectiveMode == .photo || effectiveMode == .hdrPlus || effectiveMode == .nightSight)
+            let wantDepth = !wantProRAW && !lockZoom1x && (effectiveMode == .portrait || effectiveMode == .photo || effectiveMode == .pro || effectiveMode == .hdrPlus || effectiveMode == .nightSight)
             self.photoOutput.maxPhotoQualityPrioritization = .quality
 
             // Always turn off mutually-exclusive delivery modes FIRST so switching between
@@ -1350,7 +1350,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                         from: sourceForPatch,
                         to: bundle.photosCompatExportURL,
                         allowSDR: true,
-                        allowContainerConversion: isMergedExport || st.exportMode == .styles3TextureOnly,
+                        allowContainerConversion: isMergedExport || st.exportMode == .styles3TextureOnly || st.defaults.allowExperimentalEstimatedPeopleForShalielie,
                         allowExperimentalPeopleEstimation: st.defaults.allowExperimentalEstimatedPeopleForShalielie
                     )
                     if let tmp = tempNoDepthURL { try? FileManager.default.removeItem(at: tmp) }
@@ -1378,7 +1378,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                         estimatedSNRBoostDB: m.estimatedSNRBoostDB,
                         captureDurationMS: m.captureDurationMS,
                         processingDurationMS: m.processingDurationMS,
-                        shalielieExportSummary: "\(compat.mode): \(compat.textureSummary)"
+                        shalielieExportSummary: "\(compat.mode)\(compat.usedContainerConversion ? " [SDR wrap]" : "") · skin:\(compat.hasSkinMatte) portrait:\(compat.hasPortraitMatte): \(compat.textureSummary)"
                     )
                     try? self.assetManager.updateRecord(currentRecord)
                 } catch {
