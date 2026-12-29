@@ -1,0 +1,158 @@
+import CoreGraphics
+import FinalCamCore
+import Foundation
+import ImageIO
+import Metal
+
+/// Unified non-destructive rendering pipeline executing:
+/// Base Image (original or HDR+/Night merged base) -> Tone/HDR -> Skin/Texture/Grain -> Depth/Optical Bokeh.
+public final class ProcessingPipeline: Sendable {
+    public struct RenderResult: Sendable {
+        public let image: CGImage
+        public let usedEstimatedSegmentation: Bool
+        public let depthSourceUsed: DepthSourceType
+        public let renderDurationMS: Double
+    }
+
+    private let faceEngine = FaceDetectionEngine()
+    private let segEngine = SubjectSegmentationEngine()
+    private let toneEngine = ToneMappingEngine()
+    private let skinEngine = SkinTextureEngine()
+    private let bokehEngine = PortraitBokehEngine()
+
+    public init() {}
+
+    public func render(
+        baseCGImage: CGImage,
+        assetLayout: AssetBundleLayout?,
+        recipe: EditRecipe,
+        focalLengthMM: Double,
+        existingDepthSource: DepthSourceType
+    ) -> RenderResult {
+        let start = CFAbsoluteTimeGetCurrent()
+        if !recipe.hasVisualEdits {
+            return RenderResult(
+                image: baseCGImage,
+                usedEstimatedSegmentation: false,
+                depthSourceUsed: existingDepthSource,
+                renderDurationMS: (CFAbsoluteTimeGetCurrent() - start) * 1000.0
+            )
+        }
+
+        guard let metal = MetalContext.shared,
+              var currentTex = metal.makeRGBAFloatTexture(from: baseCGImage) else {
+            return RenderResult(
+                image: baseCGImage,
+                usedEstimatedSegmentation: false,
+                depthSourceUsed: existingDepthSource,
+                renderDurationMS: (CFAbsoluteTimeGetCurrent() - start) * 1000.0
+            )
+        }
+
+        // Stage 1: HDR & Tone Balance
+        let needsTone = abs(recipe.exposureEV) > 0.001
+            || recipe.hdrBalance > 0.001
+            || recipe.highlightRecovery > 0.001
+            || recipe.shadowLift > 0.001
+            || abs(recipe.contrast) > 0.001
+            || abs(recipe.vibrance) > 0.001
+
+        if needsTone,
+           let toned = toneEngine.applyToneMap(
+               input: currentTex,
+               faceMask: nil,
+               exposureEV: recipe.exposureEV,
+               highlightRecovery: recipe.highlightRecovery,
+               shadowLift: recipe.shadowLift,
+               hdrBalance: recipe.hdrBalance,
+               contrast: recipe.contrast,
+               vibrance: recipe.vibrance
+           ) {
+            currentTex = toned
+        }
+
+        // Stage 2: Skin Smoothing, Texture, Detail Preservation & Film Grain
+        var usedEstimatedSeg = false
+        let needsSkinOrTexture = recipe.skinSmoothing > 0.001
+            || abs(recipe.textureAdjust) > 0.001
+            || recipe.filmGrainIntensity > 0.001
+
+        var cachedSeg: SubjectSegmentationEngine.SegmentationResult?
+        let maskW = min(512, max(64, baseCGImage.width / 3))
+        let maskH = max(64, Int((Double(maskW) * Double(baseCGImage.height) / Double(max(1, baseCGImage.width))).rounded()))
+
+        if needsSkinOrTexture || recipe.bokehEnabled {
+            let faces = faceEngine.analyzeFacesWithExclusionMask(in: baseCGImage, maskWidth: maskW, maskHeight: maskH)
+            cachedSeg = segEngine.buildMasks(for: baseCGImage, assetLayout: assetLayout, faceAnalysis: faces, width: maskW, height: maskH)
+            usedEstimatedSeg = cachedSeg?.isEstimated ?? false
+        }
+
+        if needsSkinOrTexture, let seg = cachedSeg,
+           let skinned = skinEngine.apply(to: currentTex, skinMask: seg.skinMask, maskWidth: seg.width, maskHeight: seg.height, recipe: recipe) {
+            currentTex = skinned
+        }
+
+        // Stage 3: Depth-Aware Optical Bokeh
+        var depthUsed: DepthSourceType = .none
+        if recipe.bokehEnabled {
+            let loadedDepth: (header: DepthSidecarHeader, values: [Float])? = assetLayout.flatMap {
+                MetadataPreservationManager.loadDepthSidecar(dataURL: $0.depthMapURL, headerURL: $0.depthHeaderURL)
+            }
+            if let ld = loadedDepth {
+                depthUsed = ld.header.source
+                let matte = cachedSeg?.personMask ?? []
+                if let boked = bokehEngine.apply(
+                    to: currentTex,
+                    depthValues: ld.values,
+                    depthWidth: ld.header.width,
+                    depthHeight: ld.header.height,
+                    subjectMatte: matte,
+                    matteWidth: cachedSeg?.width ?? 0,
+                    matteHeight: cachedSeg?.height ?? 0,
+                    focalLengthMM: focalLengthMM,
+                    recipe: recipe
+                ) {
+                    currentTex = boked
+                }
+            } else if let seg = cachedSeg, !seg.personMask.isEmpty {
+                // Honest fallback: invert Vision person silhouette into synthetic 2-plane depth (clearly marked ESTIMATED!).
+                let pseudoDepth = seg.personMask.map { Float(1.5 + (1.0 - $0) * 3.5) }
+                depthUsed = .estimatedVision
+                usedEstimatedSeg = true
+                if let boked = bokehEngine.apply(
+                    to: currentTex,
+                    depthValues: pseudoDepth,
+                    depthWidth: seg.width,
+                    depthHeight: seg.height,
+                    subjectMatte: seg.personMask,
+                    matteWidth: seg.width,
+                    matteHeight: seg.height,
+                    focalLengthMM: focalLengthMM,
+                    recipe: recipe
+                ) {
+                    currentTex = boked
+                }
+            }
+        }
+
+        let outputCG = metal.makeCGImage(from: currentTex) ?? baseCGImage
+        return RenderResult(
+            image: outputCG,
+            usedEstimatedSegmentation: usedEstimatedSeg,
+            depthSourceUsed: depthUsed,
+            renderDurationMS: (CFAbsoluteTimeGetCurrent() - start) * 1000.0
+        )
+    }
+
+    public static func loadDisplayCGImage(from url: URL, maxDimension: Int? = nil) -> CGImage? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        if let maxDim = maxDimension {
+            return CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxDim
+            ] as CFDictionary)
+        }
+        return CGImageSourceCreateImageAtIndex(source, 0, nil)
+    }
+}

@@ -1,0 +1,266 @@
+import Foundation
+
+public enum MotionClass: String, Codable, Equatable, Sendable {
+    case staticTripod
+    case handheldSteady
+    case movingSubject
+    case fastAction
+}
+
+public struct MotionEstimate: Codable, Equatable, Sendable {
+    public let globalHandshakePX: Double
+    public let localSubjectMotionPX: Double
+    public let classification: MotionClass
+
+    public init(globalHandshakePX: Double, localSubjectMotionPX: Double, classification: MotionClass) {
+        self.globalHandshakePX = globalHandshakePX
+        self.localSubjectMotionPX = localSubjectMotionPX
+        self.classification = classification
+    }
+
+    public static let steady = MotionEstimate(
+        globalHandshakePX: 0.4,
+        localSubjectMotionPX: 0.5,
+        classification: .handheldSteady
+    )
+}
+
+public enum ThermalLevel: String, Codable, Sendable {
+    case nominal
+    case fair
+    case serious
+    case critical
+}
+
+public struct NightBurstPlan: Codable, Equatable, Sendable {
+    public let frameCount: Int
+    public let exposureDurationSeconds: Double
+    public let targetISO: Float
+    public let chunkSizes: [Int]
+    public let preserveDarkSky: Bool
+    public let rationale: String
+
+    public init(
+        frameCount: Int,
+        exposureDurationSeconds: Double,
+        targetISO: Float,
+        chunkSizes: [Int],
+        preserveDarkSky: Bool,
+        rationale: String
+    ) {
+        self.frameCount = frameCount
+        self.exposureDurationSeconds = exposureDurationSeconds
+        self.targetISO = targetISO
+        self.chunkSizes = chunkSizes
+        self.preserveDarkSky = preserveDarkSky
+        self.rationale = rationale
+    }
+}
+
+/// Pure-Swift motion metering math (block-matching translational flow) &
+/// Night Sight-inspired adaptive burst planner (Liba et al., 2019).
+public enum MotionMeterMath {
+    /// Estimates global camera handshake and residual local subject motion between two grayscale frames.
+    public static func estimateMotion(
+        previous: [Float],
+        current: [Float],
+        width: Int,
+        height: Int,
+        blockSize: Int = 8,
+        searchRadius: Int = 4
+    ) -> MotionEstimate {
+        guard previous.count >= width * height,
+              current.count >= width * height,
+              width > blockSize + 2 * searchRadius,
+              height > blockSize + 2 * searchRadius else {
+            return .steady
+        }
+
+        var dxs: [Double] = []
+        var dys: [Double] = []
+        let step = max(blockSize, 8)
+        let margin = searchRadius + 1
+
+        var by = margin
+        while by + blockSize + margin <= height {
+            var bx = margin
+            while bx + blockSize + margin <= width {
+                var bestSAD = Double.greatestFiniteMagnitude
+                var bestDX = 0
+                var bestDY = 0
+
+                // Compute quick block variance to ignore flat dark/sky blocks.
+                var bMean = 0.0
+                for y in 0..<blockSize {
+                    let row = (by + y) * width + bx
+                    for x in 0..<blockSize {
+                        bMean += Double(previous[row + x])
+                    }
+                }
+                bMean /= Double(blockSize * blockSize)
+                var bVar = 0.0
+                for y in 0..<blockSize {
+                    let row = (by + y) * width + bx
+                    for x in 0..<blockSize {
+                        let d = Double(previous[row + x]) - bMean
+                        bVar += d * d
+                    }
+                }
+                if bVar / Double(blockSize * blockSize) < 0.0002 {
+                    bx += step
+                    continue
+                }
+
+                for dy in -searchRadius...searchRadius {
+                    for dx in -searchRadius...searchRadius {
+                        var sad = 0.0
+                        for y in 0..<blockSize {
+                            let pRow = (by + y) * width + bx
+                            let cRow = (by + y + dy) * width + (bx + dx)
+                            for x in 0..<blockSize {
+                                sad += abs(Double(previous[pRow + x] - current[cRow + x]))
+                            }
+                        }
+                        if sad < bestSAD {
+                            bestSAD = sad
+                            bestDX = dx
+                            bestDY = dy
+                        }
+                    }
+                }
+                dxs.append(Double(bestDX))
+                dys.append(Double(bestDY))
+                bx += step
+            }
+            by += step
+        }
+
+        guard !dxs.isEmpty else { return .steady }
+        let sortedX = dxs.sorted()
+        let sortedY = dys.sorted()
+        let medX = sortedX[sortedX.count / 2]
+        let medY = sortedY[sortedY.count / 2]
+        let globalMag = hypot(medX, medY)
+
+        var residuals = zip(dxs, dys).map { hypot($0.0 - medX, $0.1 - medY) }
+        residuals.sort()
+        let p95Index = min(residuals.count - 1, Int(Double(residuals.count) * 0.95))
+        let localMag = residuals[p95Index]
+
+        let classification: MotionClass
+        if globalMag < 0.35 && localMag < 0.6 {
+            classification = .staticTripod
+        } else if globalMag <= 1.6 && localMag <= 1.6 {
+            classification = .handheldSteady
+        } else if localMag > 3.2 || globalMag > 3.2 {
+            classification = .fastAction
+        } else {
+            classification = .movingSubject
+        }
+
+        return MotionEstimate(
+            globalHandshakePX: globalMag,
+            localSubjectMotionPX: localMag,
+            classification: classification
+        )
+    }
+
+    /// Computes Night Sight burst count, per-frame exposure cap, ISO target, and bracket chunking
+    /// respecting device exposure bounds, `maxBracketedCapturePhotoCount`, and thermal state.
+    public static func planNightBurst(
+        scene: SceneMetrics,
+        motion: MotionEstimate,
+        behavior: NightCaptureBehavior,
+        minExposureSeconds: Double,
+        maxExposureSeconds: Double,
+        minISO: Float,
+        maxISO: Float,
+        maxSingleBracketCount: Int,
+        thermal: ThermalLevel
+    ) -> NightBurstPlan {
+        let clampedBracket = max(1, maxSingleBracketCount)
+        let hasFace = scene.faceCount > 0
+
+        var desiredFrames: Int
+        var maxShutter: Double
+        var targetISO: Float
+        var rationale: String
+
+        switch (motion.classification, hasFace) {
+        case (.staticTripod, false):
+            desiredFrames = 12
+            maxShutter = 0.5
+            targetISO = min(maxISO, max(minISO, 800))
+            rationale = "Static scene without people: long exposures and 12-frame merge maximize SNR."
+        case (.staticTripod, true):
+            desiredFrames = 10
+            maxShutter = 1.0 / 15.0
+            targetISO = min(maxISO, max(minISO, 1000))
+            rationale = "Static scene with person: caps shutter at 1/15s to prevent subtle micro-motion blur."
+        case (.handheldSteady, false):
+            desiredFrames = 9
+            maxShutter = 1.0 / 10.0
+            targetISO = min(maxISO, max(minISO, 1250))
+            rationale = "Handheld steady night scene: 9-frame stack balances sharpness and noise reduction."
+        case (.handheldSteady, true):
+            desiredFrames = 8
+            maxShutter = 1.0 / 25.0
+            targetISO = min(maxISO, max(minISO, 1600))
+            rationale = "Handheld night portrait: caps shutter at 1/25s to protect facial sharpness."
+        case (.movingSubject, _):
+            desiredFrames = 6
+            maxShutter = 1.0 / 45.0
+            targetISO = min(maxISO, max(minISO, 2000))
+            rationale = "Moving subject detected: fast shutter + 6-frame ghost-rejected merge."
+        case (.fastAction, _):
+            desiredFrames = 4
+            maxShutter = 1.0 / 90.0
+            targetISO = min(maxISO, max(minISO, 2800))
+            rationale = "Fast motion detected: prioritizes freeze-action sharpness over long integration."
+        }
+
+        if behavior == .handheldMaxSNR && thermal == .nominal {
+            desiredFrames = min(12, desiredFrames + 2)
+            rationale += " (Max NR enabled)"
+        } else if behavior == .off {
+            desiredFrames = 1
+            maxShutter = 1.0 / 30.0
+            rationale = "Night processing turned off by user."
+        }
+
+        // Adapt to thermal throttling.
+        switch thermal {
+        case .nominal, .fair:
+            break
+        case .serious:
+            desiredFrames = min(desiredFrames, 4)
+            rationale += " [Capped to 4 frames due to elevated thermals]"
+        case .critical:
+            desiredFrames = min(desiredFrames, 2)
+            maxShutter = min(maxShutter, 1.0 / 30.0)
+            rationale += " [Thermal critical: minimal burst]"
+        }
+
+        // Scale exposure duration gently based on scene darkness.
+        let darknessScale = scene.p50Luma < 0.05 ? 1.0 : (scene.p50Luma < 0.12 ? 0.65 : 0.35)
+        let shutter = min(max(maxShutter * darknessScale, minExposureSeconds), maxExposureSeconds)
+
+        // Chunk total frame count into hardware-legal `AVCapturePhotoBracketSettings` batches.
+        var chunks: [Int] = []
+        var remaining = desiredFrames
+        while remaining > 0 {
+            let take = min(remaining, clampedBracket)
+            chunks.append(take)
+            remaining -= take
+        }
+
+        return NightBurstPlan(
+            frameCount: desiredFrames,
+            exposureDurationSeconds: shutter,
+            targetISO: targetISO,
+            chunkSizes: chunks,
+            preserveDarkSky: true,
+            rationale: rationale
+        )
+    }
+}

@@ -1,0 +1,531 @@
+import FinalCamCore
+import SwiftUI
+import UIKit
+
+struct PhotoEditorView: View {
+    enum EditorTab: String, CaseIterable, Identifiable {
+        case tone = "Tone"
+        case skin = "Skin & Tex"
+        case bokeh = "Bokeh"
+        case info = "Data"
+        var id: String { rawValue }
+    }
+
+    @StateObject private var editor: NonDestructiveEditManager
+    @EnvironmentObject private var assetManager: PhotoAssetManager
+    @EnvironmentObject private var settings: SettingsManager
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var selectedTab: EditorTab = .skin
+    @State private var originalImage: UIImage?
+    @State private var renderedImage: UIImage?
+    @State private var isRendering = false
+    @State private var comparingOriginal = false
+    @State private var statusMessage: String?
+    @State private var lastUsedEstimatedMasks = false
+    @State private var lastDepthUsed: DepthSourceType = .none
+    @State private var allowExperimentalShalieliePeople = false
+    @State private var showDeleteConfirm = false
+
+    private let pipeline = ProcessingPipeline()
+    private let shalielieBridge = ShalielieBridge()
+
+    init(record: FinalCamAssetRecord) {
+        _editor = StateObject(wrappedValue: NonDestructiveEditManager(record: record))
+    }
+
+    private var layout: AssetBundleLayout {
+        assetManager.layout(for: editor.record.id)
+    }
+
+    private var baseURL: URL {
+        editor.record.hasProcessedBase ? layout.processedBaseURL : layout.originalImageURL
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                // Interactive image canvas (tap to set focus point in Bokeh mode; hold Compare button for original)
+                GeometryReader { geo in
+                    ZStack {
+                        Color.black
+                        if let display = (comparingOriginal ? originalImage : (renderedImage ?? originalImage)) {
+                            Image(uiImage: display)
+                                .resizable()
+                                .scaledToFit()
+                                .frame(width: geo.size.width, height: geo.size.height)
+                                .contentShape(Rectangle())
+                                .onTapGesture { location in
+                                    guard selectedTab == .bokeh, geo.size.width > 0, geo.size.height > 0 else { return }
+                                    editor.draftRecipe.focusPoint = NormalizedPoint(
+                                        x: location.x / geo.size.width,
+                                        y: location.y / geo.size.height
+                                    )
+                                    editor.draftRecipe.bokehEnabled = true
+                                    renderPreview()
+                                }
+                        } else {
+                            ProgressView().tint(.white)
+                        }
+
+                        if selectedTab == .bokeh && editor.draftRecipe.bokehEnabled && !comparingOriginal {
+                            Circle()
+                                .stroke(Color.yellow, lineWidth: 2)
+                                .frame(width: 44, height: 44)
+                                .position(
+                                    x: geo.size.width * editor.draftRecipe.focusPoint.x,
+                                    y: geo.size.height * editor.draftRecipe.focusPoint.y
+                                )
+                                .allowsHitTesting(false)
+                        }
+
+                        VStack {
+                            HStack {
+                                if comparingOriginal {
+                                    Text("ORIGINAL")
+                                        .font(.caption2.weight(.bold))
+                                        .foregroundColor(.black)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 4)
+                                        .background(Color.white, in: Capsule())
+                                } else if lastUsedEstimatedMasks {
+                                    Text("ESTIMATED MASKS")
+                                        .font(.caption2.weight(.bold))
+                                        .foregroundColor(.black)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 4)
+                                        .background(Color.orange, in: Capsule())
+                                }
+                                Spacer()
+                                if isRendering {
+                                    ProgressView().tint(.white).scaleEffect(0.85)
+                                }
+                            }
+                            .padding(10)
+
+                            Spacer()
+
+                            if let status = statusMessage {
+                                Text(status)
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundColor(.white)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(Color.black.opacity(0.75), in: Capsule())
+                                    .padding(.bottom, 8)
+                            }
+                        }
+                    }
+                }
+                .frame(maxHeight: .infinity)
+
+                // Tab bar
+                Picker("Section", selection: $selectedTab) {
+                    ForEach(EditorTab.allCases) { tab in
+                        Text(tab.rawValue).tag(tab)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+
+                // Active tool controls
+                ScrollView {
+                    VStack(spacing: 12) {
+                        switch selectedTab {
+                        case .tone: toneControls
+                        case .skin: skinControls
+                        case .bokeh: bokehControls
+                        case .info: infoAndExportControls
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                }
+                .frame(height: 270)
+                .background(Color(white: 0.08))
+
+                // Bottom action strip: Undo / Redo / Compare / Reset / Save
+                HStack(spacing: 12) {
+                    Button {
+                        try? editor.undo()
+                        renderPreview()
+                    } label: { Image(systemName: "arrow.uturn.backward") }
+                    .disabled(!editor.canUndo)
+
+                    Button {
+                        try? editor.redo()
+                        renderPreview()
+                    } label: { Image(systemName: "arrow.uturn.forward") }
+                    .disabled(!editor.canRedo)
+
+                    Spacer()
+
+                    Text("Hold Compare")
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(Color.white.opacity(0.16), in: Capsule())
+                        .onLongPressGesture(minimumDuration: 0, maximumDistance: 40, pressing: { pressing in
+                            comparingOriginal = pressing
+                        }, perform: {})
+
+                    Spacer()
+
+                    Button("Reset") {
+                        try? editor.resetToOriginal()
+                        renderPreview()
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundColor(.orange)
+
+                    Button("Save") {
+                        saveEditedRecipe()
+                    }
+                    .font(.caption.weight(.bold))
+                    .foregroundColor(.black)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 7)
+                    .background(Color.yellow, in: Capsule())
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .background(Color.black)
+            }
+            .background(Color.black)
+            .navigationTitle("Edit Photo")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Close") { dismiss() }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(role: .destructive) {
+                        showDeleteConfirm = true
+                    } label: { Image(systemName: "trash").foregroundColor(.red) }
+                }
+            }
+            .confirmationDialog("Delete this capture and all sidecars?", isPresented: $showDeleteConfirm, titleVisibility: .visible) {
+                Button("Delete Permanently", role: .destructive) {
+                    assetManager.deleteAsset(editor.record.id)
+                    dismiss()
+                }
+            }
+            .onAppear {
+                loadInitialImages()
+            }
+        }
+    }
+
+    private var toneControls: some View {
+        VStack(spacing: 10) {
+            sliderRow("Exposure", value: $editor.draftRecipe.exposureEV, range: -2.0...2.0, format: "%+.2f EV")
+            sliderRow("HDR Balance", value: $editor.draftRecipe.hdrBalance, range: 0.0...1.0)
+            sliderRow("Highlight Recovery", value: $editor.draftRecipe.highlightRecovery, range: 0.0...1.0)
+            sliderRow("Shadow Lift", value: $editor.draftRecipe.shadowLift, range: 0.0...1.0)
+            sliderRow("Contrast", value: $editor.draftRecipe.contrast, range: -1.0...1.0)
+            sliderRow("Vibrance", value: $editor.draftRecipe.vibrance, range: -1.0...1.0)
+        }
+    }
+
+    private var skinControls: some View {
+        VStack(spacing: 10) {
+            HStack {
+                Text("Independent 3-band frequency separation (eyes, brows, lashes & hair protected).")
+                    .font(.caption2)
+                    .foregroundColor(.gray)
+                Spacer()
+                Button("Natural") {
+                    let seed = editor.draftRecipe.filmGrainSeed
+                    editor.draftRecipe = .naturalPortrait(seed: seed, enableBokeh: editor.draftRecipe.bokehEnabled)
+                    renderPreview()
+                }
+                .font(.caption2.weight(.bold))
+                .foregroundColor(.yellow)
+            }
+            sliderRow("Skin Smoothing", value: $editor.draftRecipe.skinSmoothing, range: 0.0...1.0)
+            sliderRow("Texture (-Soft / +Crisp)", value: $editor.draftRecipe.textureAdjust, range: -1.0...1.0)
+            sliderRow("Fine Detail Preserve", value: $editor.draftRecipe.fineDetailPreservation, range: 0.0...1.0)
+            sliderRow("Skin Detail Recovery", value: $editor.draftRecipe.skinDetailRecovery, range: 0.0...1.0)
+            sliderRow("Natural Skin Tone", value: $editor.draftRecipe.naturalSkinTone, range: 0.0...1.0)
+            sliderRow("Film Grain", value: $editor.draftRecipe.filmGrainIntensity, range: 0.0...1.0)
+        }
+    }
+
+    private var bokehControls: some View {
+        VStack(spacing: 10) {
+            Toggle(isOn: $editor.draftRecipe.bokehEnabled) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Computational Depth-of-Field").font(.subheadline.weight(.semibold))
+                    Text("Simulated effect — iPhone 17 Pro Max has fixed physical apertures.")
+                        .font(.caption2).foregroundColor(.orange)
+                }
+            }
+            .onChange(of: editor.draftRecipe.bokehEnabled) { _, _ in renderPreview() }
+
+            if editor.draftRecipe.bokehEnabled {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(OpticalBokehProfile.allCases) { profile in
+                            let selected = editor.draftRecipe.bokehProfile == profile
+                            Button {
+                                editor.draftRecipe.bokehProfile = profile
+                                renderPreview()
+                            } label: {
+                                VStack(spacing: 2) {
+                                    Text(profile.displayName).font(.caption2.weight(.bold))
+                                    Text(profile.subtitle).font(.system(size: 9))
+                                }
+                                .foregroundColor(selected ? .black : .white)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(selected ? Color.yellow : Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
+                            }
+                        }
+                    }
+                }
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(SimulatedAperture.stops, id: \.self) { stop in
+                            let active = abs(editor.draftRecipe.simulatedApertureFStop - stop) < 0.05
+                            Button {
+                                editor.draftRecipe.simulatedApertureFStop = stop
+                                renderPreview()
+                            } label: {
+                                Text(SimulatedAperture.label(for: stop))
+                                    .font(.caption.monospacedDigit().weight(.semibold))
+                                    .foregroundColor(active ? .black : .white)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(active ? Color.cyan : Color.white.opacity(0.12), in: Capsule())
+                            }
+                        }
+                    }
+                }
+
+                sliderRow("Background Blur", value: $editor.draftRecipe.bokehIntensity, range: 0.0...1.0)
+                sliderRow("Foreground Blur", value: $editor.draftRecipe.foregroundBlur, range: 0.0...1.0)
+                sliderRow("Blur Falloff", value: $editor.draftRecipe.blurFalloff, range: 0.2...2.0)
+                sliderRow("Depth Strength", value: $editor.draftRecipe.depthStrength, range: 0.0...2.0)
+                sliderRow("Edge Refinement", value: $editor.draftRecipe.subjectEdgeRefinement, range: 0.0...1.0)
+            }
+        }
+    }
+
+    private var infoAndExportControls: some View {
+        let m = editor.record.metadata
+        return VStack(alignment: .leading, spacing: 8) {
+            Group {
+                infoRow("Mode / Lens", "\(m.mode.displayName) · \(m.lens.displayLabel)")
+                infoRow("Resolution", m.pixelDimensions.formatted)
+                infoRow("RAW Format", m.rawKind.rawValue)
+                infoRow("HDR Gain Map", m.hasHDRGainMap ? "Preserved" : "Absent")
+                infoRow("Depth Provenance", m.depthSource.displayLabel)
+                infoRow("Portrait Matte", m.hasPortraitEffectsMatte ? "Captured" : "None")
+                infoRow("Semantic Mattes", m.capturedSemanticMattes.isEmpty ? "None" : m.capturedSemanticMattes.joined(separator: ", "))
+                infoRow("Burst Frames", "\(m.burstFramesMerged)/\(m.burstFramesCaptured) merged (\(m.burstFramesRejected) rejected)")
+                if let snr = m.estimatedSNRBoostDB {
+                    infoRow("Est. SNR Boost", String(format: "+%.2f dB", snr))
+                }
+                infoRow("Stages", m.appliedStages.joined(separator: " → "))
+                infoRow("Processing", String(format: "%.0f ms", m.processingDurationMS))
+            }
+
+            Divider().background(Color.white.opacity(0.2))
+
+            Toggle("Experimental Vision People Data (Shalielie)", isOn: $allowExperimentalShalieliePeople)
+                .font(.caption)
+
+            HStack(spacing: 10) {
+                Button("Save Copy to Photos") {
+                    exportToPhotos()
+                }
+                .buttonStyle(.borderedProminent)
+                .font(.caption.weight(.semibold))
+
+                Button("iOS 27 Styles 3 Copy") {
+                    exportShalielieCopy()
+                }
+                .buttonStyle(.bordered)
+                .font(.caption.weight(.semibold))
+            }
+            if let compat = m.shalielieExportSummary {
+                Text("Styles 3 export: \(compat)").font(.caption2).foregroundColor(.green)
+            }
+        }
+    }
+
+    private func sliderRow(_ label: String, value: Binding<Double>, range: ClosedRange<Double>, format: String = "%.2f") -> some View {
+        VStack(spacing: 2) {
+            HStack {
+                Text(label).font(.caption).foregroundColor(.white.opacity(0.85))
+                Spacer()
+                Text(String(format: format, value.wrappedValue))
+                    .font(.caption2.monospacedDigit())
+                    .foregroundColor(.yellow)
+            }
+            Slider(value: value, in: range) { editing in
+                if !editing { renderPreview() }
+            }
+            .tint(.yellow)
+        }
+    }
+
+    private func infoRow(_ key: String, _ val: String) -> some View {
+        HStack(alignment: .top) {
+            Text(key).font(.caption2).foregroundColor(.gray).frame(width: 118, alignment: .leading)
+            Text(val).font(.caption2.weight(.medium)).foregroundColor(.white)
+            Spacer()
+        }
+    }
+
+    private func loadInitialImages() {
+        let origURL = layout.originalImageURL
+        let base = baseURL
+        Task.detached(priority: .userInitiated) {
+            let origCG = ProcessingPipeline.loadDisplayCGImage(from: origURL, maxDimension: 1400)
+            let baseCG = ProcessingPipeline.loadDisplayCGImage(from: base, maxDimension: 1400)
+            await MainActor.run {
+                self.originalImage = origCG.map { UIImage(cgImage: $0) }
+                self.renderedImage = baseCG.map { UIImage(cgImage: $0) }
+                self.renderPreview()
+            }
+        }
+    }
+
+    private func renderPreview() {
+        let recipe = editor.draftRecipe
+        let url = baseURL
+        let lay = layout
+        let focal = editor.record.metadata.focalLengthMM ?? 24.0
+        let depthSrc = editor.record.metadata.depthSource
+        isRendering = true
+
+        Task.detached(priority: .userInitiated) {
+            guard let cg = ProcessingPipeline.loadDisplayCGImage(from: url, maxDimension: 1200) else {
+                await MainActor.run { self.isRendering = false }
+                return
+            }
+            let result = pipeline.render(
+                baseCGImage: cg,
+                assetLayout: lay,
+                recipe: recipe,
+                focalLengthMM: focal,
+                existingDepthSource: depthSrc
+            )
+            await MainActor.run {
+                self.renderedImage = UIImage(cgImage: result.image)
+                self.lastUsedEstimatedMasks = result.usedEstimatedSegmentation
+                self.lastDepthUsed = result.depthSourceUsed
+                self.isRendering = false
+            }
+        }
+    }
+
+    private func saveEditedRecipe() {
+        let recipe = editor.draftRecipe
+        let url = baseURL
+        let lay = layout
+        let focal = editor.record.metadata.focalLengthMM ?? 24.0
+        let depthSrc = editor.record.metadata.depthSource
+        isRendering = true
+        statusMessage = "Saving non-destructive recipe…"
+
+        Task.detached(priority: .userInitiated) {
+            let baseAux = (try? Data(contentsOf: url)).flatMap { MetadataPreservationManager.inspectAuxiliaryData(in: $0) }
+            var previewData: Data?
+            if let cg = ProcessingPipeline.loadDisplayCGImage(from: url, maxDimension: 2048) {
+                let res = pipeline.render(baseCGImage: cg, assetLayout: lay, recipe: recipe, focalLengthMM: focal, existingDepthSource: depthSrc)
+                previewData = MetadataPreservationManager.encodeHEIC(
+                    cgImage: res.image,
+                    quality: 0.94,
+                    baseProperties: baseAux?.properties,
+                    auxiliaryItems: baseAux?.auxiliaryItems ?? []
+                )
+            }
+            await MainActor.run {
+                do {
+                    try editor.commit(label: selectedTab.rawValue, renderedPreviewData: previewData)
+                    statusMessage = "Saved (Original preserved)"
+                } catch {
+                    statusMessage = "Save failed: \(error.localizedDescription)"
+                }
+                isRendering = false
+            }
+        }
+    }
+
+    private func exportToPhotos() {
+        let url = FileManager.default.fileExists(atPath: layout.renderedPreviewURL.path) ? layout.renderedPreviewURL : baseURL
+        let rawURL = editor.record.hasOriginalRAW ? layout.originalRAWURL : nil
+        statusMessage = "Exporting to Apple Photos…"
+        Task {
+            do {
+                try await assetManager.exportToPhotosLibrary(fileURL: url, rawURL: rawURL)
+                statusMessage = "Exported copy to Apple Photos"
+            } catch {
+                statusMessage = "Export failed: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func exportShalielieCopy() {
+        statusMessage = "Preparing iOS 27 Styles 3 copy…"
+        let src = layout.originalImageURL
+        let dst = layout.photosCompatExportURL
+        let allowEst = allowExperimentalShalieliePeople
+        Task {
+            do {
+                let outcome = try await shalielieBridge.exportCompatibleCopy(
+                    from: src,
+                    to: dst,
+                    allowSDR: true,
+                    allowExperimentalPeopleEstimation: allowEst
+                )
+                editor.record.hasShalielieCompatCopy = true
+                let m = editor.record.metadata
+                editor.record.metadata = CaptureMetadataRecord(
+                    assetID: m.assetID,
+                    capturedAt: m.capturedAt,
+                    mode: m.mode,
+                    lens: m.lens,
+                    deviceModel: m.deviceModel,
+                    focalLengthMM: m.focalLengthMM,
+                    equivalentFocalLength35mm: m.equivalentFocalLength35mm,
+                    physicalApertureFNumber: m.physicalApertureFNumber,
+                    exposureTimeSeconds: m.exposureTimeSeconds,
+                    iso: m.iso,
+                    exposureBiasEV: m.exposureBiasEV,
+                    focusPosition: m.focusPosition,
+                    orientation: m.orientation,
+                    colorSpaceName: m.colorSpaceName,
+                    pixelDimensions: m.pixelDimensions,
+                    rawKind: m.rawKind,
+                    hasHDRGainMap: m.hasHDRGainMap,
+                    depthSource: m.depthSource,
+                    hasPortraitEffectsMatte: m.hasPortraitEffectsMatte,
+                    capturedSemanticMattes: m.capturedSemanticMattes,
+                    estimatedMasksGenerated: m.estimatedMasksGenerated,
+                    burstFramesCaptured: m.burstFramesCaptured,
+                    burstFramesMerged: m.burstFramesMerged,
+                    burstFramesRejected: m.burstFramesRejected,
+                    appliedStages: m.appliedStages,
+                    alignmentMeanResidual: m.alignmentMeanResidual,
+                    estimatedSNRBoostDB: m.estimatedSNRBoostDB,
+                    captureDurationMS: m.captureDurationMS,
+                    processingDurationMS: m.processingDurationMS,
+                    shalielieExportSummary: "\(outcome.mode): \(outcome.textureSummary)"
+                )
+                try assetManager.updateRecord(editor.record)
+                try await assetManager.exportToPhotosLibrary(fileURL: dst)
+                statusMessage = outcome.estimatedPeople
+                    ? "Saved Styles 3 copy (estimated people data)"
+                    : "Saved Styles 3 copy to Photos"
+            } catch {
+                statusMessage = error.localizedDescription
+            }
+        }
+    }
+}

@@ -1,0 +1,173 @@
+import ARKit
+import AVFoundation
+import FinalCamCore
+import Foundation
+import UIKit
+
+/// Dynamically queries actual iPhone hardware capabilities via AVFoundation and ARKit.
+/// Never guesses or hardcodes resolution, RAW, ProRAW, depth, or bracket support.
+public enum CameraCapabilityDetector {
+    public static func detectAll() -> HardwareCapabilityMatrix {
+        var physical: [CameraLens: LensCapability] = [:]
+
+        let mapping: [(CameraLens, AVCaptureDevice.DeviceType, AVCaptureDevice.Position)] = [
+            (.ultraWide, .builtInUltraWideCamera, .back),
+            (.main, .builtInWideAngleCamera, .back),
+            (.telephoto, .builtInTelephotoCamera, .back)
+        ]
+
+        for (lens, type, pos) in mapping {
+            if let device = findDevice(type: type, position: pos) {
+                physical[lens] = probeDevice(device, lens: lens)
+            }
+        }
+
+        // Front: prefer TrueDepth (provides hardware depth + Portrait mattes), else wide front camera.
+        if let frontTrueDepth = findDevice(type: .builtInTrueDepthCamera, position: .front) {
+            physical[.front] = probeDevice(frontTrueDepth, lens: .front)
+        } else if let frontWide = findDevice(type: .builtInWideAngleCamera, position: .front) {
+            physical[.front] = probeDevice(frontWide, lens: .front)
+        }
+
+        var virtualBack: LensCapability?
+        if let triple = findDevice(type: .builtInTripleCamera, position: .back) {
+            virtualBack = probeDevice(triple, lens: .main)
+        } else if let dualWide = findDevice(type: .builtInDualWideCamera, position: .back) {
+            virtualBack = probeDevice(dualWide, lens: .main)
+        } else if let dual = findDevice(type: .builtInDualCamera, position: .back) {
+            virtualBack = probeDevice(dual, lens: .main)
+        }
+
+        let hasLiDAR = ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth)
+            || ARWorldTrackingConfiguration.supportsFrameSemantics(.smoothedSceneDepth)
+
+        return HardwareCapabilityMatrix(
+            deviceModelIdentifier: CameraDiagnostics.hardwareIdentifier(),
+            osVersion: UIDevice.current.systemVersion,
+            physicalCapabilities: physical,
+            virtualBackDepthCapability: virtualBack,
+            hasLiDARSupport: hasLiDAR
+        )
+    }
+
+    public static func findDevice(type: AVCaptureDevice.DeviceType, position: AVCaptureDevice.Position) -> AVCaptureDevice? {
+        AVCaptureDevice.DiscoverySession(
+            deviceTypes: [type],
+            mediaType: .video,
+            position: position
+        ).devices.first
+    }
+
+    /// Probes a specific camera device using a temporary photo-preset session to accurately query
+    /// `AVCapturePhotoOutput` flags (Bayer RAW, ProRAW, Depth, Mattes, Bracket count).
+    private static func probeDevice(_ device: AVCaptureDevice, lens: CameraLens) -> LensCapability {
+        let format = bestPhotoFormat(for: device)
+        let dims = format.supportedMaxPhotoDimensions.map {
+            PhotoDimension(width: Int($0.width), height: Int($0.height))
+        }
+        let maxDim = dims.max { ($0.width * $0.height) < ($1.width * $1.height) }
+
+        var dynamicRatios: [String] = []
+        var smartFraming = false
+        if #available(iOS 26.0, *) {
+            dynamicRatios = format.supportedDynamicAspectRatios.map { "\($0.rawValue)" }
+            smartFraming = format.isSmartFramingSupported
+        }
+
+        var supportsBayer = false
+        var bayerFormats: [UInt32] = []
+        var supportsProRAW = false
+        var proRAWFormats: [UInt32] = []
+        var supportsDepth = false
+        var supportsPortraitMatte = false
+        var semanticMattes: [String] = []
+        var maxBracket = 0
+
+        let tempSession = AVCaptureSession()
+        tempSession.beginConfiguration()
+        tempSession.sessionPreset = .photo
+        if let input = try? AVCaptureDeviceInput(device: device), tempSession.canAddInput(input) {
+            tempSession.addInput(input)
+            let photoOut = AVCapturePhotoOutput()
+            if tempSession.canAddOutput(photoOut) {
+                tempSession.addOutput(photoOut)
+                photoOut.maxPhotoQualityPrioritization = .quality
+                if let maxD = format.supportedMaxPhotoDimensions.max(by: { (Int($0.width) * Int($0.height)) < (Int($1.width) * Int($1.height)) }) {
+                    photoOut.maxPhotoDimensions = maxD
+                }
+
+                // 1) Inspect Bayer RAW formats before enabling ProRAW.
+                for fmt in photoOut.availableRawPhotoPixelFormatTypes {
+                    if AVCapturePhotoOutput.isBayerRAWPixelFormat(fmt) {
+                        supportsBayer = true
+                        bayerFormats.append(fmt)
+                    }
+                }
+
+                // 2) Inspect Apple ProRAW support & formats.
+                if photoOut.isAppleProRAWSupported {
+                    supportsProRAW = true
+                    photoOut.isAppleProRAWEnabled = true
+                    for fmt in photoOut.availableRawPhotoPixelFormatTypes {
+                        if AVCapturePhotoOutput.isAppleProRAWPixelFormat(fmt) {
+                            proRAWFormats.append(fmt)
+                        }
+                    }
+                    photoOut.isAppleProRAWEnabled = false
+                }
+
+                // 3) Inspect Depth, Portrait matte, and Semantic segmentation mattes.
+                if photoOut.isDepthDataDeliverySupported {
+                    supportsDepth = true
+                    photoOut.isDepthDataDeliveryEnabled = true
+                    supportsPortraitMatte = photoOut.isPortraitEffectsMatteDeliverySupported
+                    if supportsPortraitMatte {
+                        photoOut.isPortraitEffectsMatteDeliveryEnabled = true
+                    }
+                    semanticMattes = photoOut.availableSemanticSegmentationMatteTypes.map { $0.rawValue }
+                }
+
+                maxBracket = photoOut.maxBracketedCapturePhotoCount
+            }
+        }
+        tempSession.commitConfiguration()
+
+        let switchFactors = device.isVirtualDevice
+            ? device.virtualDeviceSwitchOverVideoZoomFactors.map { $0.doubleValue }
+            : []
+
+        return LensCapability(
+            lens: lens,
+            deviceName: device.localizedName,
+            deviceUniqueID: device.uniqueID,
+            isVirtualDevice: device.isVirtualDevice,
+            maxPhotoDimension: maxDim,
+            supportedDimensions: dims,
+            supportsBayerRAW: supportsBayer,
+            bayerPixelFormats: bayerFormats,
+            supportsAppleProRAW: supportsProRAW,
+            proRAWPixelFormats: proRAWFormats,
+            supportsDepth: supportsDepth,
+            supportsPortraitEffectsMatte: supportsPortraitMatte,
+            supportedSemanticMattes: semanticMattes,
+            maxBracketedPhotoCount: maxBracket,
+            supportsManualExposure: device.isExposureModeSupported(.custom),
+            minISO: format.minISO,
+            maxISO: format.maxISO,
+            minExposureSeconds: CMTimeGetSeconds(format.minExposureDuration),
+            maxExposureSeconds: CMTimeGetSeconds(format.maxExposureDuration),
+            supportedDynamicAspectRatios: dynamicRatios,
+            supportsSmartFraming: smartFraming,
+            switchOverZoomFactors: switchFactors
+        )
+    }
+
+    public static func bestPhotoFormat(for device: AVCaptureDevice) -> AVCaptureDevice.Format {
+        device.formats.max { a, b in
+            let aMax = a.supportedMaxPhotoDimensions.map { Int($0.width) * Int($0.height) }.max() ?? 0
+            let bMax = b.supportedMaxPhotoDimensions.map { Int($0.width) * Int($0.height) }.max() ?? 0
+            if aMax != bMax { return aMax < bMax }
+            return a.isVideoHDRSupported == false && b.isVideoHDRSupported == true
+        } ?? device.activeFormat
+    }
+}

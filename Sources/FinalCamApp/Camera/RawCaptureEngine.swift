@@ -1,0 +1,85 @@
+import AVFoundation
+import FinalCamCore
+import Foundation
+
+/// Builds validated single-frame RAW/ProRAW/Process Zero `AVCapturePhotoSettings`
+/// strictly honoring runtime-discovered `availableRawPhotoPixelFormatTypes`.
+public enum RawCaptureEngine {
+    public static func preferredBayerFormat(in output: AVCapturePhotoOutput) -> OSType? {
+        output.availableRawPhotoPixelFormatTypes.first {
+            AVCapturePhotoOutput.isBayerRAWPixelFormat($0)
+        }
+    }
+
+    public static func preferredProRAWFormat(in output: AVCapturePhotoOutput) -> OSType? {
+        guard output.isAppleProRAWEnabled else { return nil }
+        return output.availableRawPhotoPixelFormatTypes.first {
+            AVCapturePhotoOutput.isAppleProRAWPixelFormat($0)
+        }
+    }
+
+    public static func makePhotoSettings(
+        mode: CaptureMode,
+        output: AVCapturePhotoOutput,
+        maxDimensions: CMVideoDimensions?,
+        flashMode: AVCaptureDevice.FlashMode,
+        includeDepthAndMattes: Bool,
+        preferProcessedCompanion: Bool = true
+    ) -> (settings: AVCapturePhotoSettings, rawKind: RawKind) {
+        let hevcFormat: [String: Any]? = (output.availablePhotoCodecTypes.contains(.hevc) && preferProcessedCompanion)
+            ? [AVVideoCodecKey: AVVideoCodecType.hevc]
+            : (preferProcessedCompanion ? [AVVideoCodecKey: AVVideoCodecType.jpeg] : nil)
+
+        var settings: AVCapturePhotoSettings
+        var rawKind: RawKind = .none
+
+        switch mode {
+        case .proRAW:
+            if let proFmt = preferredProRAWFormat(in: output) {
+                settings = AVCapturePhotoSettings(rawPixelFormatType: proFmt, processedFormat: hevcFormat)
+                rawKind = .appleProRAW
+            } else {
+                settings = AVCapturePhotoSettings(format: hevcFormat ?? [AVVideoCodecKey: AVVideoCodecType.jpeg])
+            }
+
+        case .bayerRAW, .processZero:
+            if let bayerFmt = preferredBayerFormat(in: output) {
+                settings = AVCapturePhotoSettings(rawPixelFormatType: bayerFmt, processedFormat: hevcFormat)
+                rawKind = .bayer
+            } else {
+                settings = AVCapturePhotoSettings(format: hevcFormat ?? [AVVideoCodecKey: AVVideoCodecType.jpeg])
+            }
+
+        case .photo, .portrait, .hdrPlus, .nightSight:
+            settings = AVCapturePhotoSettings(format: hevcFormat ?? [AVVideoCodecKey: AVVideoCodecType.jpeg])
+        }
+
+        if let dims = maxDimensions {
+            settings.maxPhotoDimensions = dims
+        }
+
+        if output.supportedFlashModes.contains(flashMode) {
+            settings.flashMode = flashMode
+        }
+
+        if mode == .processZero {
+            settings.photoQualityPrioritization = .speed
+        } else {
+            settings.photoQualityPrioritization = output.maxPhotoQualityPrioritization
+        }
+
+        if includeDepthAndMattes && output.isDepthDataDeliveryEnabled {
+            settings.isDepthDataDeliveryEnabled = true
+            settings.embedsDepthDataInPhoto = true
+            if output.isPortraitEffectsMatteDeliveryEnabled {
+                settings.isPortraitEffectsMatteDeliveryEnabled = true
+                settings.embedsPortraitEffectsMatteInPhoto = true
+            }
+            if !output.enabledSemanticSegmentationMatteTypes.isEmpty {
+                settings.enabledSemanticSegmentationMatteTypes = output.enabledSemanticSegmentationMatteTypes
+            }
+        }
+
+        return (settings, rawKind)
+    }
+}

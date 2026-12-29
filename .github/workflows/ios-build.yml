@@ -1,0 +1,208 @@
+name: FinalCam iOS Build
+
+on:
+  push:
+    branches: ["main", "dev/**"]
+    tags: ["v*"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+concurrency:
+  group: finalcam-arm64-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-package:
+    name: Build, Test & Package FinalCam.ipa (ubuntu-24.04-arm + iDroid Xcode 27.3)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 75
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify ARM64 Linux runner
+        run: |
+          set -euo pipefail
+          test "$(uname -s)" = "Linux"
+          test "$(uname -m)" = "aarch64"
+          echo "Confirmed Linux ARM64 runner: $(uname -s) $(uname -m)"
+          uname -a
+
+      - name: Verify vendored StylePortCore (MITNC-1.0 compliance & profiles)
+        run: |
+          set -euo pipefail
+          test -f "Vendor/StylePortCore/LICENSE"
+          grep -q "MITNC-1.0" "Vendor/StylePortCore/LICENSE"
+          grep -q "NO CLAUDE EXCLUSION" "Vendor/StylePortCore/LICENSE"
+          test ! -f "Vendor/StylePortCore/Sources/StylePortCore/MediaPipeFaces.swift"
+          test -d "Vendor/StylePortCore/Sources/StylePortCore"
+          test -f "Vendor/StylePortCore/Resources/Profiles/48-12/manifest.json"
+          test -f "Vendor/StylePortCore/Resources/Profiles/45-15/manifest.json"
+          test -f "Vendor/StylePortCore/Resources/Profiles/live-photo-video/template.mov"
+          echo "Verified StylePortCore license, exclusion of MediaPipe, and resource profiles."
+
+      - name: Download and verify XcodeGen 2.48.0
+        run: |
+          set -euo pipefail
+          mkdir -p .tools
+          curl -fL --retry 3 --retry-delay 2 \
+            -o .tools/xcodegen.zip \
+            https://github.com/yonaskolb/XcodeGen/releases/download/2.48.0/xcodegen.zip
+          echo "620c9f0dc10849f94728ab5df52d225ebab8187439dd6fee1925e59e80dff892  .tools/xcodegen.zip" | sha256sum -c -
+          unzip -qo .tools/xcodegen.zip -d .tools
+          find .tools -type f -name xcodegen -exec chmod +x {} \;
+          test -n "$(find .tools -type f -name xcodegen -print -quit)"
+
+      - name: Generate project, run FinalCamCore tests, compile Metal and build unsigned iOS app via iDroid
+        id: idroid
+        uses: owngoal-dev/xcodebuild-linux-action-arm64@v1.3.0
+        with:
+          toolchain-tag: toolchain-xcode-27.3
+          toolchain-asset: xcode-27.3-trimmed.tar.zst
+          toolchain-extras-asset: xcode-27.3-metal.tar.zst
+          xcode-version: Xcode 27.3
+          command: |
+            set -e
+            export USER=root LOGNAME=root HOME=/var/root
+            cd /work/workspace
+            mkdir -p build/CI
+
+            echo "=== iDroid Xcode version ==="
+            xcodebuild -version | tee build/CI/xcode-version.txt
+            echo "=== Installed SDKs ==="
+            xcodebuild -showsdks | tee build/CI/xcode-sdks.txt
+
+            echo "=== Run FinalCamCore Swift Package unit tests ==="
+            swift test --package-path /work/workspace 2>&1 | tee build/CI/swift-test.log
+
+            echo "=== Generate FinalCam.xcodeproj ==="
+            XCG="$(find /work/workspace/.tools -type f -name xcodegen -print -quit)"
+            test -n "$XCG"
+            "$XCG" generate --spec project.yml
+            test -d FinalCam.xcodeproj
+
+            echo "=== Verify ALL Metal shader compilations (-Wall, device + simulator) ==="
+            xcrun -sdk iphonesimulator metal --version
+            for METAL_FILE in Sources/FinalCamApp/Shaders/*.metal; do
+              BASE="$(basename "$METAL_FILE" .metal)"
+              echo "Compiling $METAL_FILE..."
+              xcrun -sdk iphonesimulator metal -c -Wall -target air64-apple-ios17.0-simulator "$METAL_FILE" -o "build/CI/${BASE}_sim.air" > "build/CI/${BASE}_sim.log" 2>&1 || { cat "build/CI/${BASE}_sim.log"; exit 65; }
+              xcrun -sdk iphoneos metal -c -Wall -target air64-apple-ios17.0 "$METAL_FILE" -o "build/CI/${BASE}_device.air" > "build/CI/${BASE}_device.log" 2>&1 || { cat "build/CI/${BASE}_device.log"; exit 65; }
+              cat "build/CI/${BASE}_device.log" || true
+            done
+
+            echo "=== Build Release for physical iPhone (arm64, unsigned) ==="
+            xcodebuild build \
+              -project FinalCam.xcodeproj \
+              -scheme FinalCam \
+              -configuration Release \
+              -destination "generic/platform=iOS" \
+              -derivedDataPath /work/workspace/build/DerivedData \
+              -jobs 2 \
+              ARCHS=arm64 \
+              ONLY_ACTIVE_ARCH=NO \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGN_IDENTITY="" \
+              ENABLE_BITCODE=NO \
+              > /work/workspace/build/CI/build.log 2>&1 || {
+                echo "=== XCODEBUILD ERRORS ==="
+                grep -nE "error:|BUILD FAILED|fatal error:" /work/workspace/build/CI/build.log | head -n 200 || true
+                echo "=== BUILD LOG TAIL ==="
+                tail -n 160 /work/workspace/build/CI/build.log || true
+                exit 65
+              }
+
+            echo "=== Compiler warnings summary ==="
+            grep -E "warning:" /work/workspace/build/CI/build.log | head -n 100 || true
+            tail -n 35 /work/workspace/build/CI/build.log
+            echo "=== iDroid build & test completed ==="
+
+      - name: Clean up iDroid workspace mount
+        if: always() && steps.idroid.outputs.cleanup != ''
+        env:
+          CLEANUP: ${{ steps.idroid.outputs.cleanup }}
+        run: bash "$CLEANUP"
+
+      - name: Validate app bundle and package unsigned IPA
+        run: |
+          set -euo pipefail
+          APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/FinalCam.app"
+          test -d "$APP_PATH" || { echo "ERROR: Missing $APP_PATH"; exit 1; }
+          test -s "$APP_PATH/FinalCam" || { echo "ERROR: Missing app executable"; exit 1; }
+          test -s "$APP_PATH/default.metallib" || { echo "ERROR: default.metallib missing or empty"; exit 1; }
+
+          file "$APP_PATH/FinalCam" | tee build/CI/binary-info.txt
+          grep -qi arm64 build/CI/binary-info.txt || { echo "ERROR: arm64 executable not found"; exit 1; }
+
+          python3 -c '
+          import plistlib, sys
+          p = plistlib.load(open(sys.argv[1], "rb"))
+          print("Bundle ID:", p.get("CFBundleIdentifier"))
+          print("Display Name:", p.get("CFBundleDisplayName"))
+          print("Version:", p.get("CFBundleShortVersionString"))
+          assert p.get("CFBundleIdentifier") == "com.mindgrind.freshcam", f"Unexpected Bundle ID: {p.get(\"CFBundleIdentifier\")}"
+          ' "$APP_PATH/Info.plist"
+
+          echo "=== Verify embedded frameworks & StylePortCore MITNC-1.0 compliance ==="
+          test -d "$APP_PATH/Frameworks/FinalCamCore.framework"
+          test -d "$APP_PATH/Frameworks/StylePortCore.framework"
+          test -f "$APP_PATH/Frameworks/StylePortCore.framework/LICENSE"
+          test -f "$APP_PATH/Frameworks/StylePortCore.framework/Profiles/48-12/manifest.json"
+          test -f "$APP_PATH/Frameworks/StylePortCore.framework/Profiles/45-15/manifest.json"
+          test -f "$APP_PATH/Frameworks/StylePortCore.framework/Profiles/live-photo-video/template.mov"
+
+          rm -rf dist
+          mkdir -p dist/Payload
+          cp -R "$APP_PATH" dist/Payload/FinalCam.app
+          (cd dist && zip -qry FinalCam.ipa Payload)
+          unzip -t dist/FinalCam.ipa | tail -n 10
+          (cd dist && sha256sum FinalCam.ipa > FinalCam.ipa.sha256)
+          (cd dist && sha256sum -c FinalCam.ipa.sha256)
+
+          XCODE_VER="$(tr '\n' ' ' < build/CI/xcode-version.txt)"
+          SDK_VER="$(grep iphoneos build/CI/xcode-sdks.txt | tail -n 1 | xargs)"
+          SHA_SUM="$(awk '{print $1}' dist/FinalCam.ipa.sha256)"
+          IPA_SIZE="$(wc -c < dist/FinalCam.ipa | xargs)"
+          cat > dist/BUILD_INFO.txt <<EOF
+          Application: FinalCam
+          Bundle ID: com.mindgrind.freshcam
+          Build Number: ${GITHUB_RUN_NUMBER}
+          Branch: ${GITHUB_REF_NAME}
+          Commit SHA: ${GITHUB_SHA}
+          Runner: ubuntu-24.04-arm (Linux ARM64) + owngoal-dev/xcodebuild-linux-action-arm64@v1.3.0
+          Toolchain: iDroid Xcode 27.3 (${XCODE_VER})
+          iOS SDK: ${SDK_VER}
+          Target Architecture: arm64
+          Signing Status: UNSIGNED (requires signing via AltStore / SideStore / Sideloadly / Xcode before installation)
+          IPA Filename: FinalCam.ipa
+          IPA Size (bytes): ${IPA_SIZE}
+          SHA-256: ${SHA_SUM}
+          Built At (UTC): $(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          EOF
+          cat dist/BUILD_INFO.txt
+
+      - name: Upload build and test logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: FinalCam-build-logs
+          path: build/CI/
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: Upload unsigned IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: FinalCam-unsigned-ipa
+          path: |
+            dist/FinalCam.ipa
+            dist/FinalCam.ipa.sha256
+            dist/BUILD_INFO.txt
+          if-no-files-found: error
+          retention-days: 90

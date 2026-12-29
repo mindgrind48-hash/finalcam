@@ -1,0 +1,300 @@
+import Foundation
+
+/// Original FinalCam optical bokeh PSF profiles inspired by classical lens optics.
+/// Uses zero proprietary Vivo or ZEISS trademarks, code, or lens names.
+public enum OpticalBokehProfile: String, Codable, CaseIterable, Identifiable, Sendable {
+    case neutralRound
+    case creamyClassic
+    case swirlyVintage
+    case hexSpatial
+    case cineTriangle
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .neutralRound: return "Neutral Round"
+        case .creamyClassic: return "Creamy Classic"
+        case .swirlyVintage: return "Swirly Vintage"
+        case .hexSpatial: return "Hex Spatial"
+        case .cineTriangle: return "Cine Triangle"
+        }
+    }
+
+    public var subtitle: String {
+        switch self {
+        case .neutralRound: return "Clean circular discs"
+        case .creamyClassic: return "Gaussian-soft transitions"
+        case .swirlyVintage: return "Peripheral cat-eye swirl"
+        case .hexSpatial: return "6-blade structured geometry"
+        case .cineTriangle: return "3-blade arc-triangle highlights"
+        }
+    }
+
+    public var bladeCount: Int {
+        switch self {
+        case .neutralRound, .creamyClassic, .swirlyVintage: return 0
+        case .hexSpatial: return 6
+        case .cineTriangle: return 3
+        }
+    }
+}
+
+/// Available computational (simulated) depth-of-field f-stops.
+/// IMPORTANT: iPhone 17 Pro Max has FIXED physical apertures; these never actuate a physical iris.
+public enum SimulatedAperture {
+    public static let stops: [Double] = [1.4, 1.8, 2.0, 2.8, 4.0, 5.6, 8.0, 16.0]
+
+    public static func nearestStop(to value: Double) -> Double {
+        stops.min(by: { abs($0 - value) < abs($1 - value) }) ?? 2.8
+    }
+
+    public static func label(for value: Double) -> String {
+        String(format: "f/%.1f", value)
+    }
+}
+
+/// Normalized 2D point (0...1 in upright displayed orientation, top-left origin).
+public struct NormalizedPoint: Codable, Equatable, Sendable {
+    public var x: Double
+    public var y: Double
+
+    public init(x: Double, y: Double) {
+        self.x = min(max(x, 0.0), 1.0)
+        self.y = min(max(y, 0.0), 1.0)
+    }
+
+    public static let center = NormalizedPoint(x: 0.5, y: 0.5)
+}
+
+/// Complete non-destructive editing recipe for a single photograph.
+/// Applied dynamically on top of the immutable original asset.
+public struct EditRecipe: Codable, Equatable, Sendable {
+    public static let currentSchemaVersion = 1
+
+    public var schemaVersion: Int
+    public var updatedAt: Date
+
+    // HDR & Tone Balance
+    public var exposureEV: Double              // -2.0 ... +2.0
+    public var hdrBalance: Double              // 0.0 ... 1.0 (0 = neutral, 1 = full balanced dynamic range)
+    public var highlightRecovery: Double       // 0.0 ... 1.0
+    public var shadowLift: Double              // 0.0 ... 1.0
+    public var contrast: Double                // -1.0 ... +1.0
+    public var whiteBalanceShiftK: Double      // -2000 ... +2000
+    public var tintShift: Double               // -50 ... +50
+    public var vibrance: Double                // -1.0 ... +1.0
+
+    // Skin Smoothing & Texture (Photographic Styles 3-inspired independent engine)
+    public var skinSmoothing: Double           // 0.0 ... 1.0 (attenuates mid-band blemishes, preserves pores)
+    public var textureAdjust: Double           // -1.0 ... +1.0 (negative = soft/glow, positive = crisp)
+    public var fineDetailPreservation: Double  // 0.0 ... 1.0 (protects pores, eyes, eyebrows, lashes)
+    public var skinDetailRecovery: Double      // 0.0 ... 1.0 (re-injects subtle natural micro-texture)
+    public var naturalSkinTone: Double         // 0.0 ... 1.0 (reduces blotchy redness spikes)
+    public var filmGrainIntensity: Double      // 0.0 ... 1.0 (luminance-weighted deterministic grain)
+    public var filmGrainSeed: UInt64
+
+    // Computational Depth & Optical Bokeh
+    public var bokehEnabled: Bool
+    public var focusPoint: NormalizedPoint
+    public var simulatedApertureFStop: Double  // Computational DoF: 1.4 ... 16.0
+    public var bokehIntensity: Double          // 0.0 ... 1.0
+    public var foregroundBlur: Double          // 0.0 ... 1.0
+    public var blurFalloff: Double             // 0.2 ... 2.0 (1.0 = physical thin-lens baseline)
+    public var depthStrength: Double           // 0.0 ... 2.0
+    public var subjectEdgeRefinement: Double   // 0.0 ... 1.0
+    public var bokehProfile: OpticalBokehProfile
+
+    public init(
+        schemaVersion: Int = EditRecipe.currentSchemaVersion,
+        updatedAt: Date = Date(),
+        exposureEV: Double = 0.0,
+        hdrBalance: Double = 0.0,
+        highlightRecovery: Double = 0.0,
+        shadowLift: Double = 0.0,
+        contrast: Double = 0.0,
+        whiteBalanceShiftK: Double = 0.0,
+        tintShift: Double = 0.0,
+        vibrance: Double = 0.0,
+        skinSmoothing: Double = 0.0,
+        textureAdjust: Double = 0.0,
+        fineDetailPreservation: Double = 0.85,
+        skinDetailRecovery: Double = 0.65,
+        naturalSkinTone: Double = 0.4,
+        filmGrainIntensity: Double = 0.0,
+        filmGrainSeed: UInt64 = 1,
+        bokehEnabled: Bool = false,
+        focusPoint: NormalizedPoint = .center,
+        simulatedApertureFStop: Double = 2.8,
+        bokehIntensity: Double = 0.65,
+        foregroundBlur: Double = 0.45,
+        blurFalloff: Double = 1.0,
+        depthStrength: Double = 1.0,
+        subjectEdgeRefinement: Double = 0.75,
+        bokehProfile: OpticalBokehProfile = .neutralRound
+    ) {
+        self.schemaVersion = schemaVersion
+        self.updatedAt = updatedAt
+        self.exposureEV = exposureEV
+        self.hdrBalance = hdrBalance
+        self.highlightRecovery = highlightRecovery
+        self.shadowLift = shadowLift
+        self.contrast = contrast
+        self.whiteBalanceShiftK = whiteBalanceShiftK
+        self.tintShift = tintShift
+        self.vibrance = vibrance
+        self.skinSmoothing = skinSmoothing
+        self.textureAdjust = textureAdjust
+        self.fineDetailPreservation = fineDetailPreservation
+        self.skinDetailRecovery = skinDetailRecovery
+        self.naturalSkinTone = naturalSkinTone
+        self.filmGrainIntensity = filmGrainIntensity
+        self.filmGrainSeed = filmGrainSeed
+        self.bokehEnabled = bokehEnabled
+        self.focusPoint = focusPoint
+        self.simulatedApertureFStop = simulatedApertureFStop
+        self.bokehIntensity = bokehIntensity
+        self.foregroundBlur = foregroundBlur
+        self.blurFalloff = blurFalloff
+        self.depthStrength = depthStrength
+        self.subjectEdgeRefinement = subjectEdgeRefinement
+        self.bokehProfile = bokehProfile
+    }
+
+    /// True neutral baseline matching the untouched original image.
+    public static func original(seed: UInt64 = 1) -> EditRecipe {
+        EditRecipe(filmGrainSeed: seed)
+    }
+
+    /// Natural default portrait preset keeping pores, eyes, brows, and hair crisp.
+    public static func naturalPortrait(seed: UInt64 = 1, enableBokeh: Bool = true) -> EditRecipe {
+        EditRecipe(
+            highlightRecovery: 0.25,
+            shadowLift: 0.15,
+            skinSmoothing: 0.30,
+            textureAdjust: -0.10,
+            fineDetailPreservation: 0.88,
+            skinDetailRecovery: 0.72,
+            naturalSkinTone: 0.45,
+            filmGrainIntensity: 0.0,
+            filmGrainSeed: seed,
+            bokehEnabled: enableBokeh,
+            simulatedApertureFStop: 2.8,
+            bokehIntensity: 0.60,
+            foregroundBlur: 0.35,
+            blurFalloff: 1.0,
+            depthStrength: 1.0,
+            subjectEdgeRefinement: 0.80,
+            bokehProfile: .creamyClassic
+        )
+    }
+
+    /// Returns whether any destructive-equivalent visual adjustment differs from neutral baseline.
+    public var hasVisualEdits: Bool {
+        abs(exposureEV) > 0.001
+            || hdrBalance > 0.001
+            || highlightRecovery > 0.001
+            || shadowLift > 0.001
+            || abs(contrast) > 0.001
+            || abs(whiteBalanceShiftK) > 1.0
+            || abs(tintShift) > 0.1
+            || abs(vibrance) > 0.001
+            || skinSmoothing > 0.001
+            || abs(textureAdjust) > 0.001
+            || filmGrainIntensity > 0.001
+            || bokehEnabled
+    }
+
+    public mutating func clamp() {
+        exposureEV = min(max(exposureEV, -2.0), 2.0)
+        hdrBalance = min(max(hdrBalance, 0.0), 1.0)
+        highlightRecovery = min(max(highlightRecovery, 0.0), 1.0)
+        shadowLift = min(max(shadowLift, 0.0), 1.0)
+        contrast = min(max(contrast, -1.0), 1.0)
+        whiteBalanceShiftK = min(max(whiteBalanceShiftK, -2000.0), 2000.0)
+        tintShift = min(max(tintShift, -50.0), 50.0)
+        vibrance = min(max(vibrance, -1.0), 1.0)
+        skinSmoothing = min(max(skinSmoothing, 0.0), 1.0)
+        textureAdjust = min(max(textureAdjust, -1.0), 1.0)
+        fineDetailPreservation = min(max(fineDetailPreservation, 0.0), 1.0)
+        skinDetailRecovery = min(max(skinDetailRecovery, 0.0), 1.0)
+        naturalSkinTone = min(max(naturalSkinTone, 0.0), 1.0)
+        filmGrainIntensity = min(max(filmGrainIntensity, 0.0), 1.0)
+        simulatedApertureFStop = min(max(simulatedApertureFStop, 1.4), 16.0)
+        bokehIntensity = min(max(bokehIntensity, 0.0), 1.0)
+        foregroundBlur = min(max(foregroundBlur, 0.0), 1.0)
+        blurFalloff = min(max(blurFalloff, 0.2), 2.0)
+        depthStrength = min(max(depthStrength, 0.0), 2.0)
+        subjectEdgeRefinement = min(max(subjectEdgeRefinement, 0.0), 1.0)
+        updatedAt = Date()
+    }
+}
+
+public struct EditHistoryEntry: Codable, Identifiable, Equatable, Sendable {
+    public let id: UUID
+    public let timestamp: Date
+    public let label: String
+    public let recipe: EditRecipe
+
+    public init(id: UUID = UUID(), timestamp: Date = Date(), label: String, recipe: EditRecipe) {
+        self.id = id
+        self.timestamp = timestamp
+        self.label = label
+        self.recipe = recipe
+    }
+}
+
+/// Manages undo/redo non-destructive edit history while always keeping the original recipe reachable.
+public struct EditHistoryStack: Codable, Equatable, Sendable {
+    public let originalRecipe: EditRecipe
+    public private(set) var entries: [EditHistoryEntry]
+    public private(set) var currentIndex: Int
+
+    public init(originalRecipe: EditRecipe) {
+        self.originalRecipe = originalRecipe
+        self.entries = [EditHistoryEntry(label: "Original", recipe: originalRecipe)]
+        self.currentIndex = 0
+    }
+
+    public var currentRecipe: EditRecipe {
+        entries[currentIndex].recipe
+    }
+
+    public var canUndo: Bool { currentIndex > 0 }
+    public var canRedo: Bool { currentIndex < entries.count - 1 }
+
+    public mutating func commit(label: String, recipe: EditRecipe, maxEntries: Int = 40) {
+        var clamped = recipe
+        clamped.clamp()
+        if currentIndex < entries.count - 1 {
+            entries.removeSubrange((currentIndex + 1)..<entries.count)
+        }
+        entries.append(EditHistoryEntry(label: label, recipe: clamped))
+        if entries.count > maxEntries {
+            let overflow = entries.count - maxEntries
+            // Always retain index 0 (Original) by removing oldest non-original entries.
+            entries.removeSubrange(1...(overflow))
+        }
+        currentIndex = entries.count - 1
+    }
+
+    @discardableResult
+    public mutating func undo() -> EditRecipe {
+        guard canUndo else { return currentRecipe }
+        currentIndex -= 1
+        return currentRecipe
+    }
+
+    @discardableResult
+    public mutating func redo() -> EditRecipe {
+        guard canRedo else { return currentRecipe }
+        currentIndex += 1
+        return currentRecipe
+    }
+
+    @discardableResult
+    public mutating func resetToOriginal() -> EditRecipe {
+        commit(label: "Reset to Original", recipe: originalRecipe)
+        return currentRecipe
+    }
+}

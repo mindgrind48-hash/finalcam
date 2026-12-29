@@ -1,0 +1,93 @@
+import AVFoundation
+import FinalCamCore
+import Foundation
+
+/// Constructs hardware-legal `AVCapturePhotoBracketSettings` for HDR+ and Night Sight bursts.
+/// Enforces Apple's documented rule that ProRAW cannot be used with bracketed capture and
+/// never exceeds `maxBracketedCapturePhotoCount`.
+public enum BurstCaptureController {
+    public static func makeAutoExposureBracketSettings(
+        output: AVCapturePhotoOutput,
+        evBiases: [Float],
+        useBayerRAW: Bool,
+        maxDimensions: CMVideoDimensions?
+    ) -> (settings: AVCapturePhotoBracketSettings, rawKind: RawKind)? {
+        let maxCount = output.maxBracketedCapturePhotoCount
+        guard maxCount >= 2, !evBiases.isEmpty else { return nil }
+
+        let safeBiases = Array(evBiases.prefix(maxCount))
+        let bracketItems: [AVCaptureBracketedStillImageSettings] = safeBiases.map { bias in
+            AVCaptureAutoExposureBracketedStillImageSettings.autoExposureSettings(exposureTargetBias: bias)
+        }
+
+        let bayerFmt = useBayerRAW ? RawCaptureEngine.preferredBayerFormat(in: output) : nil
+        let rawKind: RawKind = bayerFmt != nil ? .bayer : .none
+        guard HardwareCapabilityMatrix.canBracketCapture(rawKind: rawKind, maxBracketedCount: maxCount) else {
+            return nil
+        }
+
+        let processedFmt: [String: Any]? = output.availablePhotoCodecTypes.contains(.hevc)
+            ? [AVVideoCodecKey: AVVideoCodecType.hevc]
+            : [AVVideoCodecKey: AVVideoCodecType.jpeg]
+
+        let bracket = AVCapturePhotoBracketSettings(
+            rawPixelFormatType: bayerFmt ?? 0,
+            processedFormat: bayerFmt != nil ? nil : processedFmt,
+            bracketedSettings: bracketItems
+        )
+        bracket.isLensStabilizationEnabled = output.isLensStabilizationDuringBracketedCaptureSupported
+        if let dims = maxDimensions, bayerFmt == nil {
+            bracket.maxPhotoDimensions = dims
+        }
+        return (bracket, rawKind)
+    }
+
+    public static func makeManualExposureBracketSettings(
+        output: AVCapturePhotoOutput,
+        device: AVCaptureDevice,
+        frameCount: Int,
+        exposureDurationSeconds: Double,
+        targetISO: Float,
+        useBayerRAW: Bool,
+        maxDimensions: CMVideoDimensions?
+    ) -> (settings: AVCapturePhotoBracketSettings, rawKind: RawKind)? {
+        let maxCount = output.maxBracketedCapturePhotoCount
+        guard maxCount >= 2, frameCount >= 2 else { return nil }
+        let safeCount = min(frameCount, maxCount)
+
+        let format = device.activeFormat
+        let minDur = CMTimeGetSeconds(format.minExposureDuration)
+        let maxDur = CMTimeGetSeconds(format.maxExposureDuration)
+        let clampedDur = min(max(exposureDurationSeconds, minDur), maxDur)
+        let cmDur = CMTimeMakeWithSeconds(clampedDur, preferredTimescale: 1_000_000)
+        let clampedISO = min(max(targetISO, format.minISO), format.maxISO)
+
+        let bracketItems: [AVCaptureBracketedStillImageSettings] = (0..<safeCount).map { _ in
+            AVCaptureManualExposureBracketedStillImageSettings.manualExposureSettings(
+                exposureDuration: cmDur,
+                iso: clampedISO
+            )
+        }
+
+        let bayerFmt = useBayerRAW ? RawCaptureEngine.preferredBayerFormat(in: output) : nil
+        let rawKind: RawKind = bayerFmt != nil ? .bayer : .none
+        guard HardwareCapabilityMatrix.canBracketCapture(rawKind: rawKind, maxBracketedCount: maxCount) else {
+            return nil
+        }
+
+        let processedFmt: [String: Any]? = output.availablePhotoCodecTypes.contains(.hevc)
+            ? [AVVideoCodecKey: AVVideoCodecType.hevc]
+            : [AVVideoCodecKey: AVVideoCodecType.jpeg]
+
+        let bracket = AVCapturePhotoBracketSettings(
+            rawPixelFormatType: bayerFmt ?? 0,
+            processedFormat: bayerFmt != nil ? nil : processedFmt,
+            bracketedSettings: bracketItems
+        )
+        bracket.isLensStabilizationEnabled = output.isLensStabilizationDuringBracketedCaptureSupported
+        if let dims = maxDimensions, bayerFmt == nil {
+            bracket.maxPhotoDimensions = dims
+        }
+        return (bracket, rawKind)
+    }
+}

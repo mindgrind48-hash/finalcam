@@ -1,0 +1,126 @@
+import Foundation
+
+/// Balanced HDR+ / Night Sight tone mapping, highlight shoulder roll-off,
+/// face-aware backlit exposure balancing, and low-light gray-edge AWB.
+public enum ToneMappingMath {
+    /// Smooth AgX/filmic-inspired monotonic highlight shoulder roll-off.
+    /// Keeps middle gray slope faithful while compressing HDR highlights (`x > 1.0`) asymptotically.
+    public static func highlightShoulder(_ x: Double, whitePoint: Double = 4.0) -> Double {
+        let v = max(0.0, x)
+        let num = v * (1.0 + v / (whitePoint * whitePoint))
+        return min(1.0, num / (1.0 + v))
+    }
+
+    /// Computes balanced face-aware exposure lift EV for backlit portraits.
+    /// Never boosts faces aggressively into unnatural flat white or blows sky highlights.
+    public static func computeBacklitFaceLiftEV(
+        faceMeanLuma: Double?,
+        targetFaceLuma: Double = 0.34,
+        maxLiftEV: Double = 1.65
+    ) -> Double {
+        guard let fl = faceMeanLuma, fl > 0.005 else { return 0.0 }
+        if fl >= targetFaceLuma { return 0.0 }
+        let ratio = targetFaceLuma / fl
+        return min(maxLiftEV, max(0.0, log2(ratio) * 0.72))
+    }
+
+    /// Computes natural ambient target median luma (Night mode intentionally stays darker than daylight HDR).
+    public static func targetMedianLuma(isNightMode: Bool, sceneP50: Double) -> Double {
+        if isNightMode {
+            // Preserve authentic night atmosphere: never lift darkness to daytime brightness.
+            return min(0.24, max(0.11, sceneP50 * 1.45 + 0.05))
+        }
+        return min(0.42, max(0.24, sceneP50 * 1.15 + 0.04))
+    }
+
+    /// Applies tone mapping to a linear RGB image with optional feathered face-lift mask
+    /// and gentle highlight desaturation so bright skies stay natural instead of neon cyan/white.
+    public static func toneMap(
+        image: LinearRGBImage,
+        exposureEV: Double = 0.0,
+        highlightShoulderWhite: Double = 4.5,
+        faceMask: [Float]? = nil,
+        faceLiftEV: Double = 0.0,
+        contrast: Double = 0.08
+    ) -> LinearRGBImage {
+        let count = image.width * image.height
+        let globalGain = pow(2.0, exposureEV)
+        var out = image.pixels
+
+        for i in 0..<count {
+            let base = i * 3
+            let fWeight = (faceMask != nil && i < faceMask!.count) ? Double(min(max(faceMask![i], 0), 1)) : 0.0
+            let gain = globalGain * pow(2.0, faceLiftEV * fWeight)
+
+            let rIn = Double(image.pixels[base]) * gain
+            let gIn = Double(image.pixels[base + 1]) * gain
+            let bIn = Double(image.pixels[base + 2]) * gain
+
+            let lumaIn = 0.2126 * rIn + 0.7152 * gIn + 0.0722 * bIn
+            let lumaOut = highlightShoulder(lumaIn, whitePoint: highlightShoulderWhite)
+            let scale = lumaIn > 1e-6 ? lumaOut / lumaIn : 1.0
+
+            // Subtle highlight desaturation prevents harsh hue shifts near bright sun/sky.
+            let desat = min(0.35, max(0.0, (lumaOut - 0.78) * 1.6))
+            var r = (rIn * scale) * (1.0 - desat) + lumaOut * desat
+            var g = (gIn * scale) * (1.0 - desat) + lumaOut * desat
+            var b = (bIn * scale) * (1.0 - desat) + lumaOut * desat
+
+            // Mild S-curve contrast centered near middle gray.
+            if abs(contrast) > 0.001 {
+                let cFactor = 1.0 + contrast * 0.45
+                func scurve(_ x: Double) -> Double {
+                    let clamped = min(max(x, 0.0), 1.0)
+                    let shifted = (clamped - 0.18) * cFactor + 0.18
+                    return min(max(shifted, 0.0), 1.0)
+                }
+                r = scurve(r)
+                g = scurve(g)
+                b = scurve(b)
+            }
+
+            out[base] = Float(min(max(r, 0.0), 1.0))
+            out[base + 1] = Float(min(max(g, 0.0), 1.0))
+            out[base + 2] = Float(min(max(b, 0.0), 1.0))
+        }
+
+        return LinearRGBImage(width: image.width, height: image.height, pixels: out)
+    }
+
+    /// Night-safe robust Minkowski-norm (p=6) illuminant estimation excluding clipped highlights
+    /// and deep read-noise blacks, softly blended to preserve warm evening character.
+    public static func estimateLowLightWhiteBalance(
+        image: LinearRGBImage,
+        blendWithNeutral: Double = 0.65
+    ) -> (r: Float, g: Float, b: Float) {
+        let count = image.width * image.height
+        let p = 6.0
+        var sumR = 0.0, sumG = 0.0, sumB = 0.0
+        var used = 0
+
+        for i in 0..<count {
+            let base = i * 3
+            let r = Double(image.pixels[base])
+            let g = Double(image.pixels[base + 1])
+            let b = Double(image.pixels[base + 2])
+            let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b
+            guard luma > 0.025 && luma < 0.90 else { continue }
+            sumR += pow(max(r, 1e-6), p)
+            sumG += pow(max(g, 1e-6), p)
+            sumB += pow(max(b, 1e-6), p)
+            used += 1
+        }
+
+        guard used > 16 else { return (1.0, 1.0, 1.0) }
+        let nR = pow(sumR / Double(used), 1.0 / p)
+        let nG = pow(sumG / Double(used), 1.0 / p)
+        let nB = pow(sumB / Double(used), 1.0 / p)
+        let avg = (nR + nG + nB) / 3.0
+
+        let rawGR = min(max(avg / max(nR, 1e-5), 0.72), 1.45)
+        let rawGB = min(max(avg / max(nB, 1e-5), 0.72), 1.45)
+        let gR = Float(1.0 + (rawGR - 1.0) * blendWithNeutral)
+        let gB = Float(1.0 + (rawGB - 1.0) * blendWithNeutral)
+        return (gR, 1.0, gB)
+    }
+}
