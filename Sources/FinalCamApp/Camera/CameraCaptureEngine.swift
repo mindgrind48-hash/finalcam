@@ -1521,9 +1521,7 @@ extension CameraCaptureEngine: AVCaptureVideoDataOutputSampleBufferDelegate {
             let img = UIImage(cgImage: cg)
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                self.liveFXLock.lock()
-                let stillEnabled = self.currentLiveFXParams.enabled
-                self.liveFXLock.unlock()
+                let stillEnabled = self.liveFXLock.withLock { self.currentLiveFXParams.enabled }
                 guard stillEnabled else { return }
                 self.liveFXOverlayImage = img
             }

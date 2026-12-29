@@ -28,7 +28,7 @@ Note: FinalCam was engineered using Google Antigravity / Google Gemini models, n
 - **Pinned Revision:** `f329091f2f20a9143209897d7081e629421b9c9a` (referenced by `Shalielie/swiftPort/Package.swift`)
 - **Prebuilt XCFrameworks (version `1.2.0`, SHA-256 verified during CI):**
   - `MediaPipeTasksCommon-1.2.0.xcframework.zip` (`4785f1fe4d4caa1abe393f32522984674c391fccbaf11a8508f62bf1e4cc4b25`)
-  - `MediaPipeTaskGraphs-1.2.0.xcframework.zip` (`c8a63ec2f899dd9055558c02565440bb0001842f54038dcb8dc2868447c0ca5`)
+  - `MediaPipeTaskGraphs-1.2.0.xcframework.zip` (`c8a63ec2f899dd90555558c02565440bb0001842f54038dcb8dc2868447c0ca5`)
   - `MediaPipeTasksVision-1.2.0.xcframework.zip` (`3e621f63ced11c18745182f1f2daf256529a27d484ec8ceea542bf8bb3c6a2c4`)
 - **Bundled Find Faces Models (pinned in `Shalielie/tools/models.json`, SHA-256 verified during CI):**
   - `face_landmarker.task` (`3,758,596` bytes, SHA-256 `64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff`)

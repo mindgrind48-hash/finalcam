@@ -60,7 +60,7 @@ jobs:
 
           curl -fL --retry 3 --retry-delay 2 -o .tools/mp/graphs.zip \
             "https://dl.google.com/cpdc/20261026-192222/MediaPipeTaskGraphs-1.2.0.xcframework.zip"
-          echo "c8a63ec2f899dd9055558c02565440bb0001842f54038dcb8dc2868447c0ca5  .tools/mp/graphs.zip" | sha256sum -c -
+          echo "c8a63ec2f899dd90555558c02565440bb0001842f54038dcb8dc2868447c0ca5  .tools/mp/graphs.zip" | sha256sum -c -
           unzip -qo .tools/mp/graphs.zip -d Vendor/MediaPipe
 
           curl -fL --retry 3 --retry-delay 2 -o .tools/mp/vision.zip \
