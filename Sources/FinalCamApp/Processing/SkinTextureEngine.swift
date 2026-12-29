@@ -4,9 +4,18 @@ import Foundation
 import Metal
 
 /// FinalCam's independent GPU skin smoothing, texture, detail preservation, and film grain engine.
-/// Uses 3-band edge-preserving frequency separation inside a feature-excluded skin mask so
-/// eyes, eyebrows, eyelashes, lips, teeth, hair, and background ALWAYS retain original sharpness.
+/// Executes O(N) multi-pass separable Fast Guided Filters (`SkinTexture.metal`) at resolution-scaled
+/// radii so real blemishes smooth cleanly while pores, eyes, brows, lashes, lips, teeth, hair,
+/// glasses, and background retain authentic sharpness.
 public final class SkinTextureEngine: Sendable {
+    private struct BoxBlurParams {
+        var radius: Int32
+    }
+
+    private struct GuidedCoeffParams {
+        var epsilon: Float
+    }
+
     private struct Params {
         var smoothing: Float
         var textureAdjust: Float
@@ -15,8 +24,6 @@ public final class SkinTextureEngine: Sendable {
         var naturalSkinTone: Float
         var filmGrainIntensity: Float
         var grainSeed: UInt32
-        var radiusPore: UInt32
-        var radiusBlemish: UInt32
     }
 
     public init() {}
@@ -28,47 +35,131 @@ public final class SkinTextureEngine: Sendable {
         maskHeight: Int,
         recipe: EditRecipe
     ) -> MTLTexture? {
+        let w = input.width
+        let h = input.height
         guard let metal = MetalContext.shared,
-              let pipeline = try? metal.pipeline(named: "applyFrequencySeparationSkin"),
-              let outTex = metal.makeTexture(width: input.width, height: input.height, pixelFormat: .rgba32Float),
-              let cmd = metal.commandQueue.makeCommandBuffer(),
-              let enc = cmd.makeComputeCommandEncoder() else {
+              let pipeExtract = try? metal.pipeline(named: "extractLumaAndSquare"),
+              let pipeBoxH = try? metal.pipeline(named: "boxFilterHorizontalR32"),
+              let pipeBoxV = try? metal.pipeline(named: "boxFilterVerticalR32"),
+              let pipeCoeff = try? metal.pipeline(named: "guidedFilterCoeffs"),
+              let pipeApply = try? metal.pipeline(named: "guidedFilterApply"),
+              let pipeSkin = try? metal.pipeline(named: "applyThreeBandSkinAndGrain"),
+              let lumaTex = metal.makeTexture(width: w, height: h, pixelFormat: .r32Float),
+              let lumaSqTex = metal.makeTexture(width: w, height: h, pixelFormat: .r32Float),
+              let scratch1 = metal.makeTexture(width: w, height: h, pixelFormat: .r32Float),
+              let scratch2 = metal.makeTexture(width: w, height: h, pixelFormat: .r32Float),
+              let meanI = metal.makeTexture(width: w, height: h, pixelFormat: .r32Float),
+              let meanII = metal.makeTexture(width: w, height: h, pixelFormat: .r32Float),
+              let coeffA = metal.makeTexture(width: w, height: h, pixelFormat: .r32Float),
+              let coeffB = metal.makeTexture(width: w, height: h, pixelFormat: .r32Float),
+              let poreBase = metal.makeTexture(width: w, height: h, pixelFormat: .r32Float),
+              let blemishBase = metal.makeTexture(width: w, height: h, pixelFormat: .r32Float),
+              let outTex = metal.makeTexture(width: w, height: h, pixelFormat: .rgba32Float),
+              let cmd = metal.commandQueue.makeCommandBuffer() else {
             return nil
         }
 
-        // Upsample mask if needed so Metal texture matches input dimensions exactly.
         let sizedMask: [Float]
-        if maskWidth == input.width && maskHeight == input.height && skinMask.count >= input.width * input.height {
+        if maskWidth == w && maskHeight == h && skinMask.count >= w * h {
             sizedMask = skinMask
         } else {
-            sizedMask = resampleMaskBilinear(skinMask, srcW: maskWidth, srcH: maskHeight, dstW: input.width, dstH: input.height)
+            sizedMask = resampleMaskBilinear(skinMask, srcW: maskWidth, srcH: maskHeight, dstW: w, dstH: h)
         }
-        guard let maskTex = metal.makeR32FloatTexture(values: sizedMask, width: input.width, height: input.height) else {
+        guard let maskTex = metal.makeR32FloatTexture(values: sizedMask, width: w, height: h) else {
             return nil
         }
 
-        let rPore = UInt32(max(1, min(3, input.width / 480)))
-        let rBlemish = UInt32(max(2, min(6, input.width / 160)))
+        // Resolution-scaled guided filter radii: authentic pore vs blemish separation at 1–48 MP.
+        let rPore = Int32(max(2, min(6, Int((Double(w) * 0.0022).rounded()))))
+        let rBlemish = Int32(max(6, min(22, Int((Double(w) * 0.0110).rounded()))))
+        let meanBTarget = meanII
 
-        var params = Params(
-            smoothing: Float(recipe.skinSmoothing),
-            textureAdjust: Float(recipe.textureAdjust),
-            fineDetailPreservation: Float(recipe.fineDetailPreservation),
-            skinDetailRecovery: Float(recipe.skinDetailRecovery),
-            naturalSkinTone: Float(recipe.naturalSkinTone),
-            filmGrainIntensity: Float(recipe.filmGrainIntensity),
-            grainSeed: UInt32(truncatingIfNeeded: recipe.filmGrainSeed),
-            radiusPore: rPore,
-            radiusBlemish: rBlemish
-        )
+        // Step 1: Extract I and I^2
+        if let enc = cmd.makeComputeCommandEncoder() {
+            enc.setComputePipelineState(pipeExtract)
+            enc.setTexture(input, index: 0)
+            enc.setTexture(lumaTex, index: 1)
+            enc.setTexture(lumaSqTex, index: 2)
+            metal.dispatch(enc, pipeline: pipeExtract, width: w, height: h)
+            enc.endEncoding()
+        }
 
-        enc.setComputePipelineState(pipeline)
-        enc.setTexture(input, index: 0)
-        enc.setTexture(maskTex, index: 1)
-        enc.setTexture(outTex, index: 2)
-        enc.setBytes(&params, length: MemoryLayout<Params>.stride, index: 0)
-        metal.dispatch(enc, pipeline: pipeline, width: input.width, height: input.height)
-        enc.endEncoding()
+        func runGuided(radius: Int32, epsilon: Float, dst: MTLTexture) {
+            var bp = BoxBlurParams(radius: radius)
+            var cp = GuidedCoeffParams(epsilon: epsilon)
+
+            func boxBlur(_ src: MTLTexture, _ out: MTLTexture, _ tmp: MTLTexture) {
+                if let e = cmd.makeComputeCommandEncoder() {
+                    e.setComputePipelineState(pipeBoxH)
+                    e.setTexture(src, index: 0)
+                    e.setTexture(tmp, index: 1)
+                    e.setBytes(&bp, length: MemoryLayout<BoxBlurParams>.stride, index: 0)
+                    metal.dispatch(e, pipeline: pipeBoxH, width: w, height: h)
+                    e.endEncoding()
+                }
+                if let e = cmd.makeComputeCommandEncoder() {
+                    e.setComputePipelineState(pipeBoxV)
+                    e.setTexture(tmp, index: 0)
+                    e.setTexture(out, index: 1)
+                    e.setBytes(&bp, length: MemoryLayout<BoxBlurParams>.stride, index: 0)
+                    metal.dispatch(e, pipeline: pipeBoxV, width: w, height: h)
+                    e.endEncoding()
+                }
+            }
+
+            boxBlur(lumaTex, meanI, scratch1)
+            boxBlur(lumaSqTex, meanII, scratch1)
+
+            if let e = cmd.makeComputeCommandEncoder() {
+                e.setComputePipelineState(pipeCoeff)
+                e.setTexture(meanI, index: 0)
+                e.setTexture(meanII, index: 1)
+                e.setTexture(coeffA, index: 2)
+                e.setTexture(coeffB, index: 3)
+                e.setBytes(&cp, length: MemoryLayout<GuidedCoeffParams>.stride, index: 0)
+                metal.dispatch(e, pipeline: pipeCoeff, width: w, height: h)
+                e.endEncoding()
+            }
+
+            boxBlur(coeffA, scratch2, scratch1)
+            boxBlur(coeffB, meanBTarget, scratch1)
+
+            if let e = cmd.makeComputeCommandEncoder() {
+                e.setComputePipelineState(pipeApply)
+                e.setTexture(lumaTex, index: 0)
+                e.setTexture(scratch2, index: 1)
+                e.setTexture(meanBTarget, index: 2)
+                e.setTexture(dst, index: 3)
+                metal.dispatch(e, pipeline: pipeApply, width: w, height: h)
+                e.endEncoding()
+            }
+        }
+
+        runGuided(radius: rPore, epsilon: 0.0022, dst: poreBase)
+        runGuided(radius: rBlemish, epsilon: 0.0120, dst: blemishBase)
+
+        // Step 4: Combine 3 frequency bands + chroma evenness + seeded film grain.
+        if let enc = cmd.makeComputeCommandEncoder() {
+            var params = Params(
+                smoothing: Float(recipe.skinSmoothing),
+                textureAdjust: Float(recipe.textureAdjust),
+                fineDetailPreservation: Float(recipe.fineDetailPreservation),
+                skinDetailRecovery: Float(recipe.skinDetailRecovery),
+                naturalSkinTone: Float(recipe.naturalSkinTone),
+                filmGrainIntensity: Float(recipe.filmGrainIntensity),
+                grainSeed: UInt32(truncatingIfNeeded: recipe.filmGrainSeed)
+            )
+            enc.setComputePipelineState(pipeSkin)
+            enc.setTexture(input, index: 0)
+            enc.setTexture(poreBase, index: 1)
+            enc.setTexture(blemishBase, index: 2)
+            enc.setTexture(maskTex, index: 3)
+            enc.setTexture(outTex, index: 4)
+            enc.setBytes(&params, length: MemoryLayout<Params>.stride, index: 0)
+            metal.dispatch(enc, pipeline: pipeSkin, width: w, height: h)
+            enc.endEncoding()
+        }
+
         cmd.commit()
         cmd.waitUntilCompleted()
         return outTex

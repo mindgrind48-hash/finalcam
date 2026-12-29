@@ -4,14 +4,21 @@ import ImageIO
 import StylePortCore
 
 /// Safe wrapper around Shalielie's pure-Swift `StylePortCore` (`v0.7.5-swift`, MITNC-1.0).
-/// NEVER modifies or overwrites FinalCam's original capture; validates decoding & auxiliary preservation
-/// before persisting `<id>/photos_compat.heic`.
+///
+/// Verified from `StylePortCore/Exif.swift` & `StylePorter.swift`:
+/// - Direct `photo-graph` / `add-texture` requires an embedded thumbnail AND `"Apple iOS"` MakerNote.
+///   Untouched native `AVCapturePhotoOutput` HEICs contain both; `CGImageDestination`-encoded processed
+///   renders do NOT.
+/// - Non-native images (processed HDR+/Night renders or non-standard dimensions) are rejected unless
+///   the user explicitly enables `allowContainerConversion` (via `RasterImport.convertedForPort`, SDR).
+/// NEVER modifies or overwrites FinalCam's original capture.
 public final class ShalielieBridge: Sendable {
     public struct ExportOutcome: Sendable {
         public let outputURL: URL
         public let mode: String
         public let textureSummary: String
         public let estimatedPeople: Bool
+        public let usedContainerConversion: Bool
         public let warnings: [String]
         public let auxiliaryPreserved: Bool
     }
@@ -40,50 +47,57 @@ public final class ShalielieBridge: Sendable {
         return StylePorter.eligibility(of: data, allowSDR: allowSDR)
     }
 
-    /// Exports an Apple Photos iOS 27 Texture/Grain-compatible HEIC copy alongside the original.
-    /// `allowExperimentalPeopleEstimation` defaults to `false` so FinalCam never fabricates Apple's private mattes silently.
     public func exportCompatibleCopy(
         from originalURL: URL,
         to outputURL: URL,
         allowSDR: Bool = true,
+        allowContainerConversion: Bool = false,
         allowExperimentalPeopleEstimation: Bool = false
     ) async throws -> ExportOutcome {
-        let originalData = try Data(contentsOf: originalURL)
-        let eligibility = StylePorter.eligibility(of: originalData, allowSDR: allowSDR)
+        let rawSourceData = try Data(contentsOf: originalURL)
+        var workingData = rawSourceData
+        var usedConversion = false
 
-        switch eligibility {
-        case .unsupported:
-            throw BridgeError.ineligible("HEIC lacks supported thumbnail, Apple MakerNote, or native StyleDeltaMap dimensions.")
+        let initialEligibility = StylePorter.eligibility(of: rawSourceData, allowSDR: allowSDR)
+        switch initialEligibility {
         case .alreadyStyled:
             throw BridgeError.ineligible("Photo already contains iOS 27 Texture/Grain metadata.")
+        case .unsupported:
+            guard allowContainerConversion else {
+                throw BridgeError.ineligible("HEIC lacks an embedded thumbnail, Apple iOS MakerNote, or native StyleDeltaMap dimensions. Enable Container Conversion to wrap as an experimental SDR HEIC.")
+            }
+            if let converted = try RasterImport.convertedForPort(rawSourceData, captureDate: Date(), allowSDR: allowSDR) {
+                workingData = converted
+                usedConversion = true
+            } else {
+                throw BridgeError.ineligible("Container conversion returned no compatible HEIC.")
+            }
         case .addTexture, .port:
             break
         }
 
-        let beforeAux = MetadataPreservationManager.inspectAuxiliaryData(in: originalData)
+        let beforeAux = MetadataPreservationManager.inspectAuxiliaryData(in: rawSourceData)
 
         let options = StylePortOptions(
             analyzePhoto: true,
             texture: true,
             livePhoto: false,
-            sdr: allowSDR,
-            converted: false,
+            sdr: allowSDR || usedConversion,
+            converted: usedConversion,
             detectPeople: allowExperimentalPeopleEstimation
         )
 
-        let result = try StylePorter().patch(originalData, options: options)
+        let result = try StylePorter().patch(workingData, options: options)
 
-        // Validate patched HEIC actually decodes cleanly.
         guard let source = CGImageSourceCreateWithData(result.data as CFData, nil),
               let cg = CGImageSourceCreateImageAtIndex(source, 0, nil),
               cg.width > 0, cg.height > 0 else {
             throw BridgeError.decodeValidationFailed
         }
 
-        // Verify source auxiliary items were not silently dropped.
         let afterAux = MetadataPreservationManager.inspectAuxiliaryData(in: result.data)
         var lost: [String] = []
-        if let b = beforeAux, let a = afterAux {
+        if !usedConversion, let b = beforeAux, let a = afterAux {
             if b.hasHDRGainMap && !a.hasHDRGainMap { lost.append("HDR gain map") }
             if b.hasDepthData && !a.hasDepthData { lost.append("depth map") }
             if b.hasPortraitEffectsMatte && !a.hasPortraitEffectsMatte { lost.append("Portrait matte") }
@@ -101,6 +115,7 @@ public final class ShalielieBridge: Sendable {
                 details: [
                     "texture": result.report.texture,
                     "estimatedPeople": "\(result.report.estimatedPeople)",
+                    "containerConversion": "\(usedConversion)",
                     "warnings": "\(result.report.warnings.count)"
                 ]
             )
@@ -111,6 +126,7 @@ public final class ShalielieBridge: Sendable {
             mode: result.report.mode.rawValue,
             textureSummary: result.report.texture,
             estimatedPeople: result.report.estimatedPeople,
+            usedContainerConversion: usedConversion,
             warnings: result.report.warnings,
             auxiliaryPreserved: lost.isEmpty
         )

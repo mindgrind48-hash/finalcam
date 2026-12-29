@@ -105,7 +105,7 @@ Key terms verified verbatim from `LICENSE`:
    - `.addTexture` → Native iPhone 16/17 route (preserves pixels/style/HDR/depth byte-identically).
    - `.port` → Full `photo-graph` route (only if MakerNote `Apple iOS` header, thumbnail, and supported dimensions exist).
    - `.alreadyStyled` → Skip cleanly (no duplicate patching).
-   - `.unsupported` → Report reason to user (do **not** silently convert unless user enables experimental `Any Image` conversion!).
+   - **Non-native / processed images:** Auditing `Vendor/StylePortCore/Sources/StylePortCore/Exif.swift` (lines 139–144) and `RasterImport.swift` (lines 16–39) confirmed `StylePorter.patch` strictly requires BOTH an embedded thumbnail AND an `"Apple iOS"` MakerNote header. `CGImageDestination`-encoded processed HDR+/Night renders lack both and return `.unsupported` unless the user explicitly enables **`allowContainerConversion`** (`RasterImport.convertedForPort`, creating an experimental SDR HEIC copy carrying Exif while leaving the original untouched).
 3. Run `StylePorter().patch(_:options:)` off the main thread.
 4. Post-patch validation:
    - Parse output with `CGImageSourceCreateWithData` — verify primary image decodes with matching pixel dimensions.

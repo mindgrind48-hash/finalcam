@@ -76,7 +76,12 @@ For each frame $k$ in the burst:
   - When frame $k$ matches cleanly ($|D_k|^2 \ll c\sigma^2$), shrinkage weight $A_k \to 0$ → full temporal noise averaging (SNR gain up to $\sqrt{N}$!).
   - When a person moves or occludes ($|D_k|^2 \gg c\sigma^2$), $A_k \to 1$ → cleanly falls back to the sharp reference frame $F_r$, **eliminating double faces and ghost edges**.
 - **Spatial Noise Floor:** Residual noise after merging can receive gentle frequency-domain Wiener attenuation scaled by `1 / mergedCount` so high-contrast detail stays razor sharp.
-- Pure-Swift CPU implementation exists in `FinalCamCore` for deterministic unit testing and Linux CI verification; Metal compute kernels (`HDRPlus.metal`) accelerate real-time device execution.
+- **Processing (v2 GPU-Wired Pipeline):**
+  - **Primary Bayer RAW Path:** Extracts raw `CVPixelBuffer` + DNG `BlackLevel`/`WhiteLevel`/`AsShotNeutral`/`NoiseProfile`/`CFAPattern` → GPU `normalizeBayer` → GPU `buildBayerProxy` → `FrameAlignmentMath.alignTiles` → GPU `wienerTemporalAccumulate` (per-tile even-parity CFA shift texture) → GPU `wienerNormalizeOutput` → GPU `demosaicGreenPass` + `demosaicColorPass` → GPU `applyMertensLocalFusion` + `applyBalancedToneMap`.
+  - **Secondary / Fallback Path:** Processed brackets invoke `Accelerate` `vDSP_fft2d_zip` 32×32 overlapping 2D FFT Wiener merge + GPU `applyMertensLocalFusion` + `applyBalancedToneMap`.
+  - **Night Sight:** Chains sequential `AVCapturePhotoBracketSettings` chunks (up to 12 frames) guided by `CMMotionManager` gyro + optical flow `MotionMeter`, and runs `ToneMappingMath.estimateLowLightWhiteBalance` (Minkowski `p=6` low-light AWB).
+  - **Skin & Texture:** O(N) multi-pass separable GPU Fast Guided Filter (`SkinTexture.metal`) with resolution-scaled radii (`rPore ≈ 0.22%`, `rBlemish ≈ 1.1%` width).
+  - **Optical Bokeh:** 64-tap Golden-Angle Vogel Spiral (`137.508°`) with IGN rotation jitter, CoC depth guard, and 5 original optical PSF profiles up to 44 px.
 
 ### 2.5 Demosaicing & Linear Color Pipeline (`Shaders/Demosaic.metal`)
 - **Black level subtraction & white level normalization** using DNG `BlackLevel` / `WhiteLevel` and Bayer CFA pattern (`RGGB`, `BGGR`, `GRBG`, `GBRG` detected dynamically — never hardcoded!).

@@ -1,6 +1,14 @@
 #include <metal_stdlib>
 using namespace metal;
 
+struct BoxBlurParams {
+    int radius;
+};
+
+struct GuidedCoeffParams {
+    float epsilon;
+};
+
 struct SkinTextureParams {
     float smoothing;
     float textureAdjust;
@@ -9,8 +17,6 @@ struct SkinTextureParams {
     float naturalSkinTone;
     float filmGrainIntensity;
     uint grainSeed;
-    uint radiusPore;
-    uint radiusBlemish;
 };
 
 static inline float pcgHashFloat(uint state) {
@@ -24,88 +30,159 @@ static inline float luminance(float3 c) {
     return dot(c, float3(0.2126f, 0.7152f, 0.0722f));
 }
 
-/// Edge-preserving bilateral blur pass approximating base / mid-band decomposition on GPU.
-static float3 bilateralSample(
-    texture2d<float, access::read> tex,
-    int2 center,
-    int radius,
-    float rangeSigma
+/// Extracts luminance and luma^2 (for O(N) separable Fast Guided Filter statistics).
+kernel void extractLumaAndSquare(
+    texture2d<float, access::read> inputRGB [[texture(0)]],
+    texture2d<float, access::write> outLuma [[texture(1)]],
+    texture2d<float, access::write> outLumaSq [[texture(2)]],
+    uint2 gid [[thread_position_in_grid]]
 ) {
-    int w = int(tex.get_width());
-    int h = int(tex.get_height());
-    float3 cCol = tex.read(uint2(center)).rgb;
-    float cLuma = luminance(cCol);
-    float twoSpace = max(1.0f, 2.0f * float(radius * radius));
-    float twoRange = max(1e-5f, 2.0f * rangeSigma * rangeSigma);
-
-    float3 sum = float3(0.0f);
-    float wSum = 0.0f;
-    for (int dy = -radius; dy <= radius; ++dy) {
-        int ny = clamp(center.y + dy, 0, h - 1);
-        for (int dx = -radius; dx <= radius; ++dx) {
-            int nx = clamp(center.x + dx, 0, w - 1);
-            float3 nCol = tex.read(uint2(uint(nx), uint(ny))).rgb;
-            float dl = luminance(nCol) - cLuma;
-            float d2 = float(dx * dx + dy * dy);
-            float wt = exp(-d2 / twoSpace - (dl * dl) / twoRange);
-            sum += nCol * wt;
-            wSum += wt;
-        }
+    uint w = outLuma.get_width();
+    uint h = outLuma.get_height();
+    if (gid.x >= w || gid.y >= h) {
+        return;
     }
-    return wSum > 1e-6f ? (sum / wSum) : cCol;
+    float l = luminance(inputRGB.read(gid).rgb);
+    outLuma.write(float4(l, 0.0f, 0.0f, 1.0f), gid);
+    outLumaSq.write(float4(l * l, 0.0f, 0.0f, 1.0f), gid);
 }
 
-/// Three-band frequency separation skin smoothing & texture engine:
-/// - Smooths blemish mid-band aggressively inside `skinMask`
-/// - Preserves authentic pores in high-band according to `fineDetailPreservation` / `skinDetailRecovery`
-/// - Leaves eyes, brows, eyelashes, lips, hair, glasses, and background untouched (`skinMask == 0`)
-kernel void applyFrequencySeparationSkin(
+/// O(r) separable horizontal box blur supporting large resolution-scaled radii cleanly.
+kernel void boxFilterHorizontalR32(
+    texture2d<float, access::read> src [[texture(0)]],
+    texture2d<float, access::write> dst [[texture(1)]],
+    constant BoxBlurParams &params [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint w = dst.get_width();
+    uint h = dst.get_height();
+    if (gid.x >= w || gid.y >= h) {
+        return;
+    }
+    int r = clamp(params.radius, 1, 24);
+    float sum = 0.0f;
+    float cnt = 0.0f;
+    for (int dx = -r; dx <= r; ++dx) {
+        int nx = clamp(int(gid.x) + dx, 0, int(w) - 1);
+        sum += src.read(uint2(uint(nx), gid.y)).r;
+        cnt += 1.0f;
+    }
+    dst.write(float4(sum / cnt, 0.0f, 0.0f, 1.0f), gid);
+}
+
+kernel void boxFilterVerticalR32(
+    texture2d<float, access::read> src [[texture(0)]],
+    texture2d<float, access::write> dst [[texture(1)]],
+    constant BoxBlurParams &params [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint w = dst.get_width();
+    uint h = dst.get_height();
+    if (gid.x >= w || gid.y >= h) {
+        return;
+    }
+    int r = clamp(params.radius, 1, 24);
+    float sum = 0.0f;
+    float cnt = 0.0f;
+    for (int dy = -r; dy <= r; ++dy) {
+        int ny = clamp(int(gid.y) + dy, 0, int(h) - 1);
+        sum += src.read(uint2(gid.x, uint(ny))).r;
+        cnt += 1.0f;
+    }
+    dst.write(float4(sum / cnt, 0.0f, 0.0f, 1.0f), gid);
+}
+
+/// Computes self-guided filter coefficients (a, b) from mean(I) and mean(I^2) (He et al., 2013).
+kernel void guidedFilterCoeffs(
+    texture2d<float, access::read> meanI [[texture(0)]],
+    texture2d<float, access::read> meanII [[texture(1)]],
+    texture2d<float, access::write> outA [[texture(2)]],
+    texture2d<float, access::write> outB [[texture(3)]],
+    constant GuidedCoeffParams &params [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint w = outA.get_width();
+    uint h = outA.get_height();
+    if (gid.x >= w || gid.y >= h) {
+        return;
+    }
+    float m = meanI.read(gid).r;
+    float m2 = meanII.read(gid).r;
+    float varI = max(0.0f, m2 - m * m);
+    float a = varI / (varI + max(1e-6f, params.epsilon));
+    float b = m * (1.0f - a);
+    outA.write(float4(a, 0.0f, 0.0f, 1.0f), gid);
+    outB.write(float4(b, 0.0f, 0.0f, 1.0f), gid);
+}
+
+/// Reconstructs edge-preserving filtered luminance `q = mean(a) * I + mean(b)`.
+kernel void guidedFilterApply(
+    texture2d<float, access::read> origLuma [[texture(0)]],
+    texture2d<float, access::read> meanA [[texture(1)]],
+    texture2d<float, access::read> meanB [[texture(2)]],
+    texture2d<float, access::write> outFiltered [[texture(3)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint w = outFiltered.get_width();
+    uint h = outFiltered.get_height();
+    if (gid.x >= w || gid.y >= h) {
+        return;
+    }
+    float iVal = origLuma.read(gid).r;
+    float q = meanA.read(gid).r * iVal + meanB.read(gid).r;
+    outFiltered.write(float4(clamp(q, 0.0f, 1.0f), 0.0f, 0.0f, 1.0f), gid);
+}
+
+/// True resolution-scaled 3-band Guided-Filter frequency separation:
+/// - `baseBand`: smooth facial illumination & contour shading (large radius)
+/// - `midBand = poreBase - baseBand`: blemishes, acne, blotches (aggressively attenuated by `smoothing`)
+/// - `highBand = origL - poreBase`: authentic pores & micro-texture (preserved by `fineDetailPreservation` / `skinDetailRecovery`)
+/// Protected pixels (`skinMask == 0`: eyes, brows, lashes, lips, teeth, hair, glasses, background) stay razor-sharp.
+kernel void applyThreeBandSkinAndGrain(
     texture2d<float, access::read> inputRGB [[texture(0)]],
-    texture2d<float, access::read> skinMask [[texture(1)]],
-    texture2d<float, access::write> outputRGB [[texture(2)]],
+    texture2d<float, access::read> poreBaseTex [[texture(1)]],
+    texture2d<float, access::read> blemishBaseTex [[texture(2)]],
+    texture2d<float, access::read> skinMask [[texture(3)]],
+    texture2d<float, access::write> outputRGB [[texture(4)]],
     constant SkinTextureParams &params [[buffer(0)]],
     uint2 gid [[thread_position_in_grid]]
 ) {
-    if (gid.x >= outputRGB.get_width() || gid.y >= outputRGB.get_height()) {
+    uint w = outputRGB.get_width();
+    uint h = outputRGB.get_height();
+    if (gid.x >= w || gid.y >= h) {
         return;
     }
 
     float4 orig = inputRGB.read(gid);
     float3 origRGB = orig.rgb;
     float origL = luminance(origRGB);
-    float w = clamp(skinMask.read(gid).r, 0.0f, 1.0f);
+    float poreBase = poreBaseTex.read(gid).r;
+    float baseL = blemishBaseTex.read(gid).r;
+    float maskW = clamp(skinMask.read(gid).r, 0.0f, 1.0f);
 
-    int2 c = int2(gid);
-    int rP = int(clamp(params.radiusPore, 1u, 3u));
-    int rB = int(clamp(params.radiusBlemish, 2u, 6u));
-
-    float3 poreBaseRGB = bilateralSample(inputRGB, c, rP, 0.045f);
-    float3 blemishBaseRGB = bilateralSample(inputRGB, c, rB, 0.095f);
-
-    float midPlusBase = luminance(poreBaseRGB);
-    float baseL = luminance(blemishBaseRGB);
-    float midBand = midPlusBase - baseL;     // Blemishes / blotches
-    float highBand = origL - midPlusBase;    // Pores / fine texture
+    float midBand = poreBase - baseL;
+    float highBand = origL - poreBase;
 
     float s = clamp(params.smoothing, 0.0f, 1.0f);
     float t = clamp(params.textureAdjust, -1.0f, 1.0f);
     float keepFine = max(clamp(params.fineDetailPreservation, 0.0f, 1.0f),
                          clamp(params.skinDetailRecovery, 0.0f, 1.0f));
 
-    float midAtten = 1.0f - w * s * 0.80f;
-    float highAtten = 1.0f - w * s * 0.30f * (1.0f - keepFine);
+    // Attenuate blotches strongly while keeping authentic pores intact.
+    float midAtten = 1.0f - maskW * s * 0.84f;
+    float highAtten = 1.0f - maskW * s * 0.32f * (1.0f - keepFine);
 
-    // Protect deep shadow noise from being exaggerated when boosting positive texture.
+    // Shadow guard prevents boosting noise in dark night-time shadows.
     float shadowGuard = clamp(origL * 3.5f, 0.25f, 1.0f);
     float texScale = 1.0f + t * 0.45f * shadowGuard;
 
     float newL = baseL + midBand * midAtten * texScale + highBand * highAtten * texScale;
 
-    // Gentle blotch/redness evening in chroma while maintaining natural skin warmth.
-    float3 blendedChroma = mix(origRGB, blemishBaseRGB, w * clamp(params.naturalSkinTone, 0.0f, 1.0f) * s * 0.35f);
-    float3 outRGB = blendedChroma + float3(newL - luminance(blendedChroma));
+    // Gentle blotchy chroma evening inside skin regions only (preserves natural warmth).
+    float3 chromaSmooth = mix(origRGB, float3(baseL), maskW * clamp(params.naturalSkinTone, 0.0f, 1.0f) * s * 0.14f);
+    float3 outRGB = chromaSmooth + float3(newL - luminance(chromaSmooth));
 
-    // Deterministic per-photo seeded luminance-weighted film grain.
+    // Deterministic luminance-weighted film grain.
     if (params.filmGrainIntensity > 0.001f) {
         uint seed = params.grainSeed ^ (gid.x * 374761393u) ^ (gid.y * 668265263u);
         float u1 = max(1e-6f, pcgHashFloat(seed));

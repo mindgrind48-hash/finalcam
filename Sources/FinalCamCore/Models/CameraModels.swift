@@ -194,6 +194,50 @@ public enum RawKind: String, Codable, Sendable {
     case appleProRAW
 }
 
+/// Sensor calibration values extracted directly from DNG metadata (`kCGImagePropertyDNGDictionary`)
+/// for exact linear normalization, RCD demosaicing, white balance, and Wiener noise variance modeling.
+public struct DNGCalibrationMetadata: Codable, Equatable, Sendable {
+    public let blackLevel: Float
+    public let whiteLevel: Float
+    public let cfaPattern: BayerPattern
+    public let wbGainR: Float
+    public let wbGainG: Float
+    public let wbGainB: Float
+    public let noiseShotAlpha: Double
+    public let noiseReadBeta: Double
+
+    public init(
+        blackLevel: Float = 528.0,
+        whiteLevel: Float = 4095.0,
+        cfaPattern: BayerPattern = .rggb,
+        wbGainR: Float = 1.0,
+        wbGainG: Float = 1.0,
+        wbGainB: Float = 1.0,
+        noiseShotAlpha: Double = 0.0006,
+        noiseReadBeta: Double = 0.00008
+    ) {
+        self.blackLevel = blackLevel
+        self.whiteLevel = max(blackLevel + 1.0, whiteLevel)
+        self.cfaPattern = cfaPattern
+        self.wbGainR = wbGainR
+        self.wbGainG = wbGainG
+        self.wbGainB = wbGainB
+        self.noiseShotAlpha = max(1e-7, noiseShotAlpha)
+        self.noiseReadBeta = max(1e-8, noiseReadBeta)
+    }
+
+    public static func fromISO(_ iso: Double, cfa: BayerPattern = .rggb) -> DNGCalibrationMetadata {
+        let model = WienerNoiseModel.fromISO(iso)
+        return DNGCalibrationMetadata(
+            blackLevel: 0.0,
+            whiteLevel: 16383.0,
+            cfaPattern: cfa,
+            noiseShotAlpha: model.shotNoiseAlpha,
+            noiseReadBeta: model.readNoiseBeta
+        )
+    }
+}
+
 public struct PhotoDimension: Codable, Equatable, Hashable, Sendable {
     public let width: Int
     public let height: Int

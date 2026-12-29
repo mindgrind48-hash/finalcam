@@ -15,8 +15,9 @@ struct TemporalMergeParams {
     float blendWeight;
     uint width;
     uint height;
-    int shiftX;
-    int shiftY;
+    uint tileStride;
+    uint tilesX;
+    uint tilesY;
 };
 
 kernel void normalizeBayer(
@@ -53,9 +54,9 @@ kernel void buildBayerProxy(
     proxy.write(float4(avg, 0.0f, 0.0f, 1.0f), gid);
 }
 
-/// Streaming noise-aware Wiener shrinkage accumulator kernel for HDR+ and Night Sight bursts.
-/// Evaluates local 3x3 patch difference against shot+read noise variance so moved regions
-/// cleanly fall back to the reference frame without double-face ghosting.
+/// Per-tile aligned noise-aware Wiener shrinkage accumulator for HDR+ and Night Sight Bayer bursts.
+/// Reads per-tile `(dx, dy)` displacements from `tileShifts` (RG32Float) and enforces even-parity
+/// Bayer CFA phase preservation when sampling alternate frames so color channels never cross-swap.
 kernel void wienerTemporalAccumulate(
     texture2d<float, access::read> refTex [[texture(0)]],
     texture2d<float, access::read> altTex [[texture(1)]],
@@ -63,6 +64,7 @@ kernel void wienerTemporalAccumulate(
     texture2d<float, access::write> nextAccum [[texture(3)]],
     texture2d<float, access::read> prevWeight [[texture(4)]],
     texture2d<float, access::write> nextWeight [[texture(5)]],
+    texture2d<float, access::read> tileShifts [[texture(6)]],
     constant TemporalMergeParams &params [[buffer(0)]],
     uint2 gid [[thread_position_in_grid]]
 ) {
@@ -70,21 +72,30 @@ kernel void wienerTemporalAccumulate(
         return;
     }
 
-    int altX = clamp(int(gid.x) + params.shiftX, 0, int(params.width) - 1);
-    int altY = clamp(int(gid.y) + params.shiftY, 0, int(params.height) - 1);
+    uint safeStride = max(1u, params.tileStride);
+    uint tx = min(params.tilesX - 1u, gid.x / safeStride);
+    uint ty = min(params.tilesY - 1u, gid.y / safeStride);
+    float2 shift = tileShifts.read(uint2(tx, ty)).rg;
+
+    // Snap Bayer offset to an even integer so R aligns with R, G with G, B with B.
+    int dx = int(rint(shift.x * 0.5f)) * 2;
+    int dy = int(rint(shift.y * 0.5f)) * 2;
+
+    int altX = clamp(int(gid.x) + dx, 0, int(params.width) - 1);
+    int altY = clamp(int(gid.y) + dy, 0, int(params.height) - 1);
 
     float refCenter = refTex.read(gid).r;
     float altCenter = altTex.read(uint2(uint(altX), uint(altY))).r;
 
-    // Evaluate local patch power difference to reject ghosts and alignment outliers.
+    // Evaluate same-phase 3x3 patch difference (stride 2) against noise model to suppress ghosts.
     float diffSqSum = 0.0f;
     float meanSum = 0.0f;
-    for (int dy = -1; dy <= 1; ++dy) {
-        for (int dx = -1; dx <= 1; ++dx) {
-            uint rx = uint(clamp(int(gid.x) + dx, 0, int(params.width) - 1));
-            uint ry = uint(clamp(int(gid.y) + dy, 0, int(params.height) - 1));
-            uint ax = uint(clamp(altX + dx, 0, int(params.width) - 1));
-            uint ay = uint(clamp(altY + dy, 0, int(params.height) - 1));
+    for (int py = -2; py <= 2; py += 2) {
+        for (int px = -2; px <= 2; px += 2) {
+            uint rx = uint(clamp(int(gid.x) + px, 0, int(params.width) - 1));
+            uint ry = uint(clamp(int(gid.y) + py, 0, int(params.height) - 1));
+            uint ax = uint(clamp(altX + px, 0, int(params.width) - 1));
+            uint ay = uint(clamp(altY + py, 0, int(params.height) - 1));
             float rv = refTex.read(uint2(rx, ry)).r;
             float av = altTex.read(uint2(ax, ay)).r;
             float d = av - rv;
@@ -102,7 +113,6 @@ kernel void wienerTemporalAccumulate(
     float mergedVal = prevAccum.read(gid).r + altCenter * keepW;
     float totalW = prevWeight.read(gid).r + keepW;
 
-    // Suppress unaligned border drift by keeping reference dominant when keepW is near zero.
     if (totalW < 1e-5f) {
         mergedVal = refCenter;
         totalW = 1.0f;

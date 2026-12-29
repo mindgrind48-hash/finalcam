@@ -66,6 +66,7 @@ final class PersistenceAndModelsTests: XCTestCase {
     func testDiagnosticReportStripsLocationAndMediaByDefault() throws {
         let event = DiagnosticEvent(
             category: .imageSave,
+            severity: .info,
             message: "Saved photo",
             details: ["dimensions": "4032x3024", "latitude": "28.6139", "gps": "secret", "longitude": "77.2090"]
         )

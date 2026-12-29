@@ -25,6 +25,7 @@ struct PhotoEditorView: View {
     @State private var lastUsedEstimatedMasks = false
     @State private var lastDepthUsed: DepthSourceType = .none
     @State private var allowExperimentalShalieliePeople = false
+    @State private var allowExperimentalShalielieConversion = false
     @State private var showDeleteConfirm = false
 
     private let pipeline = ProcessingPipeline()
@@ -335,6 +336,8 @@ struct PhotoEditorView: View {
 
             Divider().background(Color.white.opacity(0.2))
 
+            Toggle("Experimental SDR Container Conversion (for processed renders)", isOn: $allowExperimentalShalielieConversion)
+                .font(.caption)
             Toggle("Experimental Vision People Data (Shalielie)", isOn: $allowExperimentalShalieliePeople)
                 .font(.caption)
 
@@ -476,12 +479,14 @@ struct PhotoEditorView: View {
         let src = layout.originalImageURL
         let dst = layout.photosCompatExportURL
         let allowEst = allowExperimentalShalieliePeople
+        let allowConv = allowExperimentalShalielieConversion
         Task {
             do {
                 let outcome = try await shalielieBridge.exportCompatibleCopy(
                     from: src,
                     to: dst,
                     allowSDR: true,
+                    allowContainerConversion: allowConv,
                     allowExperimentalPeopleEstimation: allowEst
                 )
                 editor.record.hasShalielieCompatCopy = true

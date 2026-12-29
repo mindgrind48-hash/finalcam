@@ -8,7 +8,8 @@ import UIKit
 
 /// Core AVFoundation camera capture engine managing session lifecycle, hardware topology switching
 /// (physical single cameras for Bayer RAW/bursts/manual vs virtual cameras for Portrait depth),
-/// live motion metering, zoom, focus/exposure, capture execution, and non-blocking post-processing.
+/// CoreMotion + optical-flow motion metering, sequential multi-batch bracket chaining (up to 12 frames),
+/// direct un-demosaiced Bayer `CVPixelBuffer` GPU routing, and non-blocking post-processing.
 @MainActor
 public final class CameraCaptureEngine: NSObject, ObservableObject {
     public enum CaptureState: Equatable {
@@ -46,12 +47,14 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
     private var activeMaxDimensions: CMVideoDimensions?
     private var inFlightDelegates: [Int64: PhotoCaptureCoordinator] = [:]
 
+    // Sequential multi-batch Night Sight accumulator (bounded up to 12 frames total).
+    private var activeSequentialBurst: SequentialBurstState?
+
     private let settings = SettingsManager.shared
     private let assetManager = PhotoAssetManager.shared
     private let diagnostics = CameraDiagnostics.shared
     private let hdrEngine = HDRMergeEngine()
     private let nightEngine = NightSightEngine()
-    private let pipeline = ProcessingPipeline()
     private let shalielieBridge = ShalielieBridge()
 
     private var hudTimer: Timer?
@@ -79,8 +82,8 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                 return
             }
 
+            motionMeter.startGyro()
             state = .configuring
-            // Run dynamic capability detection once off main thread.
             let matrix = await Task.detached(priority: .userInitiated) {
                 CameraCapabilityDetector.detectAll()
             }.value
@@ -104,6 +107,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
     public func stop() {
         hudTimer?.invalidate()
         hudTimer = nil
+        motionMeter.stopGyro()
         sessionQueue.async { [weak self] in
             guard let self else { return }
             if self.session.isRunning {
@@ -147,7 +151,6 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
             self.videoInput = newInput
             self.activeDevice = device
 
-            // Lock format BEFORE configuring photoOutput caps.
             let bestFmt = CameraCapabilityDetector.bestPhotoFormat(for: device)
             do {
                 try device.lockForConfiguration()
@@ -177,11 +180,16 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
             // Mandatory pre-startRunning() order on AVCapturePhotoOutput:
             self.photoOutput.maxPhotoQualityPrioritization = (mode == .processZero) ? .balanced : .quality
 
-            // ProRAW MUST be toggled before reading availableRawPhotoPixelFormatTypes or startRunning.
+            if self.photoOutput.isResponsiveCaptureSupported {
+                self.photoOutput.isResponsiveCaptureEnabled = true
+            }
+            if self.photoOutput.isFastCapturePrioritizationSupported && mode == .photo {
+                self.photoOutput.isFastCapturePrioritizationEnabled = true
+            }
+
             let wantProRAW = (mode == .proRAW) && self.photoOutput.isAppleProRAWSupported
             self.photoOutput.isAppleProRAWEnabled = wantProRAW
 
-            // Resolve maxPhotoDimensions safely from active format.
             let supportedCM = bestFmt.supportedMaxPhotoDimensions
             let supportedPD = supportedCM.map { PhotoDimension(width: Int($0.width), height: Int($0.height)) }
             let burstMode = (mode == .hdrPlus || mode == .nightSight)
@@ -199,7 +207,6 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                 self.activeMaxDimensions = cm
             }
 
-            // Depth delivery: enabled when Portrait mode or supported without ProRAW conflict.
             let wantDepth = (mode == .portrait) || (mode == .photo && !wantProRAW)
             if wantDepth && self.photoOutput.isDepthDataDeliverySupported {
                 self.photoOutput.isDepthDataDeliveryEnabled = true
@@ -233,7 +240,8 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                         "maxDimensions": dimText,
                         "proRAWEnabled": "\(wantProRAW)",
                         "depthEnabled": "\(self.photoOutput.isDepthDataDeliveryEnabled)",
-                        "maxBracket": "\(self.photoOutput.maxBracketedCapturePhotoCount)"
+                        "maxBracket": "\(self.photoOutput.maxBracketedCapturePhotoCount)",
+                        "responsive": "\(self.photoOutput.isResponsiveCaptureEnabled)"
                     ]
                 )
             }
@@ -359,6 +367,36 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
             let isThermalConstrained = (thermal == .serious || thermal == .critical)
             let bayerAvailable = RawCaptureEngine.preferredBayerFormat(in: self.photoOutput) != nil
 
+            // Multi-batch sequential Night Sight chaining (up to 12 frames across chunkSizes).
+            if effectiveMode == .nightSight, let cap = lensCap {
+                let nightPlan = self.nightEngine.planCapture(
+                    scene: motionSnap.scene,
+                    motion: motionSnap.motion,
+                    behavior: defaults.nightBehavior,
+                    capability: cap,
+                    thermal: thermal
+                )
+                if (nightPlan.chunkSizes.first ?? 0) >= 2 {
+                    let seq = SequentialBurstState(
+                        remainingChunks: nightPlan.chunkSizes,
+                        exposureDurationSeconds: nightPlan.exposureDurationSeconds,
+                        targetISO: nightPlan.targetISO,
+                        useBayerRAW: bayerAvailable,
+                        mode: .nightSight,
+                        lens: lens,
+                        initialStages: ["night_plan:\(nightPlan.frameCount)f_chunks\(nightPlan.chunkSizes)"],
+                        startTime: startTime,
+                        faceBoxes: motionSnap.faces,
+                        defaults: defaults
+                    )
+                    Task { @MainActor in
+                        self.activeSequentialBurst = seq
+                        self.dispatchNextSequentialChunk()
+                    }
+                    return
+                }
+            }
+
             let chosenRequest: (AVCapturePhotoSettings, RawKind, Int, [String])
             if effectiveMode == .hdrPlus {
                 let plan = SceneAnalyzer.planHDRCapture(
@@ -385,36 +423,6 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                     )
                     chosenRequest = (single.settings, single.rawKind, 1, ["hdr_single_fallback"])
                 }
-            } else if effectiveMode == .nightSight, let cap = lensCap {
-                let nightPlan = self.nightEngine.planCapture(
-                    scene: motionSnap.scene,
-                    motion: motionSnap.motion,
-                    behavior: defaults.nightBehavior,
-                    capability: cap,
-                    thermal: thermal
-                )
-                if let firstChunk = nightPlan.chunkSizes.first,
-                   firstChunk >= 2,
-                   let bracket = BurstCaptureController.makeManualExposureBracketSettings(
-                       output: self.photoOutput,
-                       device: device,
-                       frameCount: firstChunk,
-                       exposureDurationSeconds: nightPlan.exposureDurationSeconds,
-                       targetISO: nightPlan.targetISO,
-                       useBayerRAW: bayerAvailable,
-                       maxDimensions: self.activeMaxDimensions
-                   ) {
-                    chosenRequest = (bracket.settings, bracket.rawKind, firstChunk, ["night_plan:\(firstChunk)f"])
-                } else {
-                    let single = RawCaptureEngine.makePhotoSettings(
-                        mode: .photo,
-                        output: self.photoOutput,
-                        maxDimensions: self.activeMaxDimensions,
-                        flashMode: .off,
-                        includeDepthAndMattes: false
-                    )
-                    chosenRequest = (single.settings, single.rawKind, 1, ["night_single_fallback"])
-                }
             } else {
                 let includeDepth = (effectiveMode == .portrait || effectiveMode == .photo) && self.photoOutput.isDepthDataDeliveryEnabled
                 let req = RawCaptureEngine.makePhotoSettings(
@@ -429,18 +437,24 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
 
             let reqSettings = chosenRequest.0
             let uid = reqSettings.uniqueID
+            let isoHint = Double(device.iso)
+            let expHint = CMTimeGetSeconds(device.exposureDuration)
+            let focusHint = device.lensPosition
+
             let coordinator = PhotoCaptureCoordinator(
-                expectedCount: chosenRequest.2,
                 rawKind: chosenRequest.1,
                 mode: effectiveMode,
                 lens: lens,
                 initialStages: chosenRequest.3,
                 captureStartTime: startTime,
-                isoHint: Double(device.iso),
-                exposureHint: CMTimeGetSeconds(device.exposureDuration),
-                focusPositionHint: device.lensPosition,
+                isoHint: isoHint,
+                exposureHint: expHint,
+                focusPositionHint: focusHint,
                 faceBoxes: motionSnap.faces,
-                defaults: defaults
+                defaults: defaults,
+                bayerExtractor: { [weak self] photo in
+                    self?.hdrEngine.extractBayerFrame(from: photo, isoHint: isoHint)
+                }
             ) { [weak self] captured in
                 Task { @MainActor in
                     guard let self else { return }
@@ -456,8 +470,108 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
         }
     }
 
+    private func dispatchNextSequentialChunk() {
+        guard var seq = activeSequentialBurst else { return }
+        guard !seq.remainingChunks.isEmpty else {
+            activeSequentialBurst = nil
+            let elapsed = (CFAbsoluteTimeGetCurrent() - seq.startTime) * 1000.0
+            let payload = CapturedBundlePayload(
+                mode: seq.mode,
+                lens: seq.lens,
+                rawKind: seq.useBayerRAW ? .bayer : .none,
+                initialStages: seq.initialStages,
+                processedFrames: seq.processedFrames,
+                rawFrames: seq.rawFrames,
+                bayerFrames: seq.bayerFrames,
+                referencePhoto: seq.referencePhoto,
+                isoHint: Double(seq.targetISO),
+                exposureHint: seq.exposureDurationSeconds,
+                focusPositionHint: seq.focusPositionHint,
+                faceBoxes: seq.faceBoxes,
+                captureDurationMS: elapsed,
+                defaults: seq.defaults,
+                error: seq.firstError
+            )
+            handleCaptureCompletion(payload)
+            return
+        }
+
+        let chunkSize = seq.remainingChunks.removeFirst()
+        activeSequentialBurst = seq
+        let totalSoFar = seq.bayerFrames.count + seq.processedFrames.count
+        state = .capturing(progressText: "Night Sight (\(totalSoFar)f captured…)")
+
+        sessionQueue.async { [weak self] in
+            guard let self, let device = self.activeDevice else { return }
+            let isoHint = Double(seq.targetISO)
+            guard let bracket = BurstCaptureController.makeManualExposureBracketSettings(
+                output: self.photoOutput,
+                device: device,
+                frameCount: chunkSize,
+                exposureDurationSeconds: seq.exposureDurationSeconds,
+                targetISO: seq.targetISO,
+                useBayerRAW: seq.useBayerRAW,
+                maxDimensions: self.activeMaxDimensions
+            ) else {
+                Task { @MainActor in
+                    self.activeSequentialBurst?.remainingChunks.removeAll()
+                    self.dispatchNextSequentialChunk()
+                }
+                return
+            }
+
+            let uid = bracket.settings.uniqueID
+            let focusPos = device.lensPosition
+            let coordinator = PhotoCaptureCoordinator(
+                rawKind: bracket.rawKind,
+                mode: seq.mode,
+                lens: seq.lens,
+                initialStages: seq.initialStages,
+                captureStartTime: seq.startTime,
+                isoHint: isoHint,
+                exposureHint: seq.exposureDurationSeconds,
+                focusPositionHint: focusPos,
+                faceBoxes: seq.faceBoxes,
+                defaults: seq.defaults,
+                bayerExtractor: { [weak self] photo in
+                    self?.hdrEngine.extractBayerFrame(from: photo, isoHint: isoHint)
+                }
+            ) { [weak self] chunk in
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.inFlightDelegates.removeValue(forKey: uid)
+                    if var current = self.activeSequentialBurst {
+                        if current.rawFrames.isEmpty, let firstDNG = chunk.rawFrames.first {
+                            current.rawFrames.append(firstDNG)
+                        }
+                        if current.processedFrames.count < 1, let firstProc = chunk.processedFrames.first {
+                            current.processedFrames.append(firstProc)
+                        } else if !chunk.useRawOnly {
+                            current.processedFrames.append(contentsOf: chunk.processedFrames)
+                        }
+                        current.bayerFrames.append(contentsOf: chunk.bayerFrames)
+                        if current.referencePhoto == nil { current.referencePhoto = chunk.referencePhoto }
+                        if current.firstError == nil { current.firstError = chunk.error }
+                        current.focusPositionHint = chunk.focusPositionHint
+                        // Abort extra batches gracefully if thermal hits critical.
+                        if CameraDiagnostics.currentThermalLevel() == .critical {
+                            current.remainingChunks.removeAll()
+                        }
+                        self.activeSequentialBurst = current
+                        self.dispatchNextSequentialChunk()
+                    }
+                }
+            }
+
+            Task { @MainActor in
+                self.inFlightDelegates[uid] = coordinator
+            }
+            self.photoOutput.capturePhoto(with: bracket.settings, delegate: coordinator)
+        }
+    }
+
     private func handleCaptureCompletion(_ captured: CapturedBundlePayload) {
-        if let err = captured.error {
+        if let err = captured.error, captured.bayerFrames.isEmpty && captured.processedFrames.isEmpty && captured.rawFrames.isEmpty {
             state = .ready
             lastCaptureBanner = "Capture failed: \(err.localizedDescription)"
             diagnostics.log(category: .captureError, severity: .error, message: err.localizedDescription)
@@ -475,42 +589,47 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
 
             var stages = captured.initialStages
             var primaryHEIC = captured.processedFrames.first
-            var rawData = captured.rawFrames.first
+            let rawData = captured.rawFrames.first
             var mergedCG: CGImage?
-            var mergedCount = max(1, captured.processedFrames.count + captured.rawFrames.count)
+            var mergedCount = max(1, captured.bayerFrames.count + captured.processedFrames.count)
             var rejectedCount = 0
             var alignResidual: Double?
             var snrDB: Double?
 
-            // Multi-frame HDR+ or Night Sight merge (supports Bayer DNG linear decode OR processed frames).
             if captured.mode == .hdrPlus || captured.mode == .nightSight {
-                var linearFrames: [CGImage] = []
-                if !captured.rawFrames.isEmpty {
-                    for dng in captured.rawFrames {
-                        if let cg = self.hdrEngine.decodeLinearRAW(dngData: dng, draftMode: false) {
-                            linearFrames.append(cg)
-                        }
-                    }
-                    stages.append("bayer_linear_decode(\(linearFrames.count))")
+                let hdrStrength = captured.defaults.hdrStrength.isAuto ? 0.72 : captured.defaults.hdrStrength.manualValue
+                let result: HDRMergeEngine.MergeResult?
+                if !captured.bayerFrames.isEmpty {
+                    // PRIMARY TRUE GPU BAYER PIPELINE!
+                    result = (captured.mode == .nightSight)
+                        ? self.nightEngine.processRawBurst(bayerFrames: captured.bayerFrames, faceBoxes: captured.faceBoxes)
+                        : self.hdrEngine.mergeRawBayerBurst(
+                            frames: captured.bayerFrames,
+                            isNightMode: false,
+                            hdrStrength: hdrStrength,
+                            faceBoxes: captured.faceBoxes
+                        )
                 } else {
+                    // SECONDARY FALLBACK (processed frames -> vDSP 2D FFT Wiener merge + Mertens fusion)
+                    var imgs: [CGImage] = []
                     for data in captured.processedFrames {
                         if let src = CGImageSourceCreateWithData(data as CFData, nil),
                            let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) {
-                            linearFrames.append(cg)
+                            imgs.append(cg)
                         }
                     }
-                    stages.append("processed_frame_decode(\(linearFrames.count))")
+                    result = (captured.mode == .nightSight)
+                        ? self.nightEngine.processBurst(frameImages: imgs, isoEstimate: captured.isoHint, faceBoxes: captured.faceBoxes)
+                        : self.hdrEngine.mergeAndToneMap(
+                            frameImages: imgs,
+                            isoEstimate: captured.isoHint,
+                            isNightMode: false,
+                            hdrStrength: hdrStrength,
+                            faceBoxes: captured.faceBoxes
+                        )
                 }
 
-                if let merged = (captured.mode == .nightSight)
-                    ? self.nightEngine.processBurst(frameImages: linearFrames, isoEstimate: captured.isoHint, faceBoxes: captured.faceBoxes)
-                    : self.hdrEngine.mergeAndToneMap(
-                        frameImages: linearFrames,
-                        isoEstimate: captured.isoHint,
-                        isNightMode: false,
-                        hdrStrength: captured.defaults.hdrStrength.isAuto ? 0.72 : captured.defaults.hdrStrength.manualValue,
-                        faceBoxes: captured.faceBoxes
-                    ) {
+                if let merged = result {
                     mergedCG = merged.image
                     mergedCount = merged.framesMerged
                     rejectedCount = merged.framesRejected
@@ -520,7 +639,6 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                 }
             }
 
-            // Ensure an original HEIC image always exists (Process Zero keeps untouched DNG + minimal preview).
             if primaryHEIC == nil, let raw = rawData, let previewCG = self.hdrEngine.decodeLinearRAW(dngData: raw, draftMode: true) {
                 primaryHEIC = MetadataPreservationManager.encodeHEIC(cgImage: previewCG, quality: 0.92)
             }
@@ -536,7 +654,6 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                 return
             }
 
-            // Save depth, Portrait matte & semantic mattes from reference photo.
             var auxSummary = DepthCaptureEngine.SavedAuxSummary(depthSource: .none, hasPortraitEffectsMatte: false, savedSemanticMattes: [])
             if let refPhoto = captured.referencePhoto {
                 auxSummary = DepthCaptureEngine.saveCapturedDepthAndMattes(photo: refPhoto, lens: captured.lens, bundle: bundle)
@@ -578,7 +695,6 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                 physicalApertureFNumber: captured.lens.nominalPhysicalAperture,
                 exposureTimeSeconds: captured.exposureHint,
                 iso: captured.isoHint,
-                exposureBiasEV: nil,
                 focusPosition: captured.focusPositionHint,
                 orientation: 1,
                 colorSpaceName: "Display P3",
@@ -588,7 +704,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                 depthSource: auxSummary.depthSource,
                 hasPortraitEffectsMatte: auxSummary.hasPortraitEffectsMatte,
                 capturedSemanticMattes: auxSummary.savedSemanticMattes,
-                burstFramesCaptured: captured.rawFrames.count + captured.processedFrames.count,
+                burstFramesCaptured: max(captured.bayerFrames.count, captured.processedFrames.count, captured.rawFrames.count),
                 burstFramesMerged: mergedCount,
                 burstFramesRejected: rejectedCount,
                 appliedStages: stages,
@@ -616,42 +732,34 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                                 from: bundle.originalImageURL,
                                 to: bundle.photosCompatExportURL,
                                 allowSDR: true,
+                                allowContainerConversion: false,
                                 allowExperimentalPeopleEstimation: captured.defaults.allowExperimentalEstimatedPeopleForShalielie
                             )
                             saved.hasShalielieCompatCopy = true
-                            let updatedMeta = CaptureMetadataRecord(
-                                assetID: saved.metadata.assetID,
-                                capturedAt: saved.metadata.capturedAt,
-                                mode: saved.metadata.mode,
-                                lens: saved.metadata.lens,
-                                deviceModel: saved.metadata.deviceModel,
-                                focalLengthMM: saved.metadata.focalLengthMM,
-                                equivalentFocalLength35mm: saved.metadata.equivalentFocalLength35mm,
-                                physicalApertureFNumber: saved.metadata.physicalApertureFNumber,
-                                exposureTimeSeconds: saved.metadata.exposureTimeSeconds,
-                                iso: saved.metadata.iso,
-                                exposureBiasEV: saved.metadata.exposureBiasEV,
-                                focusPosition: saved.metadata.focusPosition,
-                                orientation: saved.metadata.orientation,
-                                colorSpaceName: saved.metadata.colorSpaceName,
-                                pixelDimensions: saved.metadata.pixelDimensions,
-                                rawKind: saved.metadata.rawKind,
-                                hasHDRGainMap: saved.metadata.hasHDRGainMap,
-                                depthSource: saved.metadata.depthSource,
-                                hasPortraitEffectsMatte: saved.metadata.hasPortraitEffectsMatte,
-                                capturedSemanticMattes: saved.metadata.capturedSemanticMattes,
-                                estimatedMasksGenerated: saved.metadata.estimatedMasksGenerated,
-                                burstFramesCaptured: saved.metadata.burstFramesCaptured,
-                                burstFramesMerged: saved.metadata.burstFramesMerged,
-                                burstFramesRejected: saved.metadata.burstFramesRejected,
-                                appliedStages: saved.metadata.appliedStages,
-                                alignmentMeanResidual: saved.metadata.alignmentMeanResidual,
-                                estimatedSNRBoostDB: saved.metadata.estimatedSNRBoostDB,
-                                captureDurationMS: saved.metadata.captureDurationMS,
-                                processingDurationMS: saved.metadata.processingDurationMS,
+                            let m = saved.metadata
+                            saved.metadata = CaptureMetadataRecord(
+                                assetID: m.assetID, capturedAt: m.capturedAt, mode: m.mode, lens: m.lens,
+                                deviceModel: m.deviceModel, focalLengthMM: m.focalLengthMM,
+                                equivalentFocalLength35mm: m.equivalentFocalLength35mm,
+                                physicalApertureFNumber: m.physicalApertureFNumber,
+                                exposureTimeSeconds: m.exposureTimeSeconds, iso: m.iso,
+                                exposureBiasEV: m.exposureBiasEV, focusPosition: m.focusPosition,
+                                orientation: m.orientation, colorSpaceName: m.colorSpaceName,
+                                pixelDimensions: m.pixelDimensions, rawKind: m.rawKind,
+                                hasHDRGainMap: m.hasHDRGainMap, depthSource: m.depthSource,
+                                hasPortraitEffectsMatte: m.hasPortraitEffectsMatte,
+                                capturedSemanticMattes: m.capturedSemanticMattes,
+                                estimatedMasksGenerated: m.estimatedMasksGenerated,
+                                burstFramesCaptured: m.burstFramesCaptured,
+                                burstFramesMerged: m.burstFramesMerged,
+                                burstFramesRejected: m.burstFramesRejected,
+                                appliedStages: m.appliedStages,
+                                alignmentMeanResidual: m.alignmentMeanResidual,
+                                estimatedSNRBoostDB: m.estimatedSNRBoostDB,
+                                captureDurationMS: m.captureDurationMS,
+                                processingDurationMS: m.processingDurationMS,
                                 shalielieExportSummary: "\(compat.mode): \(compat.textureSummary)"
                             )
-                            saved.metadata = updatedMeta
                             try self.assetManager.updateRecord(saved)
                         } catch {
                             self.diagnostics.log(
@@ -711,6 +819,26 @@ extension CameraCaptureEngine: AVCaptureVideoDataOutputSampleBufferDelegate {
     }
 }
 
+private struct SequentialBurstState {
+    var remainingChunks: [Int]
+    let exposureDurationSeconds: Double
+    let targetISO: Float
+    let useBayerRAW: Bool
+    let mode: CaptureMode
+    let lens: CameraLens
+    let initialStages: [String]
+    let startTime: CFAbsoluteTime
+    let faceBoxes: [NormalizedRect]
+    let defaults: CameraSettingsProfile
+
+    var processedFrames: [Data] = []
+    var rawFrames: [Data] = []
+    var bayerFrames: [HDRMergeEngine.BayerFrame] = []
+    var referencePhoto: AVCapturePhoto?
+    var focusPositionHint: Float = 0.5
+    var firstError: Error?
+}
+
 private struct CapturedBundlePayload: @unchecked Sendable {
     let mode: CaptureMode
     let lens: CameraLens
@@ -718,6 +846,7 @@ private struct CapturedBundlePayload: @unchecked Sendable {
     let initialStages: [String]
     let processedFrames: [Data]
     let rawFrames: [Data]
+    let bayerFrames: [HDRMergeEngine.BayerFrame]
     let referencePhoto: AVCapturePhoto?
     let isoHint: Double
     let exposureHint: Double
@@ -726,10 +855,11 @@ private struct CapturedBundlePayload: @unchecked Sendable {
     let captureDurationMS: Double
     let defaults: CameraSettingsProfile
     let error: Error?
+
+    var useRawOnly: Bool { !bayerFrames.isEmpty }
 }
 
 private final class PhotoCaptureCoordinator: NSObject, AVCapturePhotoCaptureDelegate {
-    private let expectedCount: Int
     private let rawKind: RawKind
     private let mode: CaptureMode
     private let lens: CameraLens
@@ -740,15 +870,16 @@ private final class PhotoCaptureCoordinator: NSObject, AVCapturePhotoCaptureDele
     private let focusPositionHint: Float
     private let faceBoxes: [NormalizedRect]
     private let defaults: CameraSettingsProfile
+    private let bayerExtractor: (AVCapturePhoto) -> HDRMergeEngine.BayerFrame?
     private let completion: (CapturedBundlePayload) -> Void
 
     private var processedFrames: [Data] = []
     private var rawFrames: [Data] = []
+    private var bayerFrames: [HDRMergeEngine.BayerFrame] = []
     private var referencePhoto: AVCapturePhoto?
     private var firstError: Error?
 
     init(
-        expectedCount: Int,
         rawKind: RawKind,
         mode: CaptureMode,
         lens: CameraLens,
@@ -759,9 +890,9 @@ private final class PhotoCaptureCoordinator: NSObject, AVCapturePhotoCaptureDele
         focusPositionHint: Float,
         faceBoxes: [NormalizedRect],
         defaults: CameraSettingsProfile,
+        bayerExtractor: @escaping (AVCapturePhoto) -> HDRMergeEngine.BayerFrame?,
         completion: @escaping (CapturedBundlePayload) -> Void
     ) {
-        self.expectedCount = expectedCount
         self.rawKind = rawKind
         self.mode = mode
         self.lens = lens
@@ -772,6 +903,7 @@ private final class PhotoCaptureCoordinator: NSObject, AVCapturePhotoCaptureDele
         self.focusPositionHint = focusPositionHint
         self.faceBoxes = faceBoxes
         self.defaults = defaults
+        self.bayerExtractor = bayerExtractor
         self.completion = completion
     }
 
@@ -783,17 +915,20 @@ private final class PhotoCaptureCoordinator: NSObject, AVCapturePhotoCaptureDele
         if referencePhoto == nil {
             referencePhoto = photo
         }
-        guard let data = photo.fileDataRepresentation() else { return }
         if photo.isRawPhoto {
-            rawFrames.append(data)
-        } else {
+            if let bayer = bayerExtractor(photo) {
+                bayerFrames.append(bayer)
+            }
+            if rawFrames.isEmpty, let dng = photo.fileDataRepresentation() {
+                rawFrames.append(dng)
+            }
+        } else if let data = photo.fileDataRepresentation() {
             processedFrames.append(data)
         }
     }
 
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings, error: Error?) {
         let elapsed = (CFAbsoluteTimeGetCurrent() - captureStartTime) * 1000.0
-        _ = expectedCount
         completion(CapturedBundlePayload(
             mode: mode,
             lens: lens,
@@ -801,6 +936,7 @@ private final class PhotoCaptureCoordinator: NSObject, AVCapturePhotoCaptureDele
             initialStages: initialStages,
             processedFrames: processedFrames,
             rawFrames: rawFrames,
+            bayerFrames: bayerFrames,
             referencePhoto: referencePhoto,
             isoHint: isoHint,
             exposureHint: exposureHint,

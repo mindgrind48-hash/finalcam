@@ -102,7 +102,7 @@ public final class PortraitBokehEngine: Sendable {
                 depthStrength: Float(recipe.depthStrength),
                 subjectEdgeRefinement: Float(recipe.subjectEdgeRefinement),
                 profile: profileIdx,
-                maxRadiusPX: Float(max(8, min(28, input.width / 48)))
+                maxRadiusPX: Float(max(12, min(44, input.width / 34)))
             )
             bEnc.setComputePipelineState(bokehPipe)
             bEnc.setTexture(input, index: 0)

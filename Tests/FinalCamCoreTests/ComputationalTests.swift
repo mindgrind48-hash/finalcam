@@ -171,4 +171,45 @@ final class ComputationalTests: XCTestCase {
             ToneMappingMath.targetMedianLuma(isNightMode: false, sceneP50: 0.12)
         )
     }
+
+    func testExposureFusionBalancesHighlightsAndShadows() {
+        let w = 32, h = 32
+        var hdr = [Float](repeating: 0, count: w * h * 3)
+        for y in 0..<h {
+            for x in 0..<w {
+                let val: Float = x < 16 ? 0.08 : 2.8 // dark left shadow, bright right sun/sky
+                let b = (y * w + x) * 3
+                hdr[b] = val; hdr[b + 1] = val; hdr[b + 2] = val
+            }
+        }
+        let bracket = ExposureFusionMath.makeSyntheticBracket(from: LinearRGBImage(width: w, height: h, pixels: hdr), evSpread: 1.6)
+        XCTAssertEqual(bracket.count, 3)
+
+        let fused = ExposureFusionMath.fuse(frames: bracket, levels: 4)
+        XCTAssertEqual(fused.width, w)
+        XCTAssertEqual(fused.height, h)
+        let shadowVal = fused.pixels[(16 * w + 8) * 3]
+        let brightVal = fused.pixels[(16 * w + 24) * 3]
+        XCTAssertGreaterThan(shadowVal, 0.12, "Shadow should retain readable lifted detail.")
+        XCTAssertLessThan(brightVal, 0.99, "Bright sun/sky should stay unclipped after fusion.")
+        XCTAssertGreaterThan(brightVal, shadowVal, "Contrast ordering between sun and shadow must be preserved.")
+    }
+
+    func testDNGCalibrationAndNightLowLightAWB() {
+        let cal = DNGCalibrationMetadata.fromISO(800, cfa: .bggr)
+        XCTAssertEqual(cal.cfaPattern, .bggr)
+        XCTAssertGreaterThan(cal.whiteLevel, cal.blackLevel)
+        XCTAssertGreaterThan(cal.noiseShotAlpha, 0)
+
+        // Warm orange sodium streetlight tint -> AWB should lift blue gain relative to red.
+        let w = 16, h = 16
+        var px = [Float](repeating: 0, count: w * h * 3)
+        for i in 0..<(w * h) {
+            px[i * 3] = 0.50
+            px[i * 3 + 1] = 0.30
+            px[i * 3 + 2] = 0.15
+        }
+        let wb = ToneMappingMath.estimateLowLightWhiteBalance(image: LinearRGBImage(width: w, height: h, pixels: px), blendWithNeutral: 0.7)
+        XCTAssertGreaterThan(wb.b, wb.r)
+    }
 }

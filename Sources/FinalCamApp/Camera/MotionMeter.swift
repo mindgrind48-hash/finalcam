@@ -1,26 +1,45 @@
 import AVFoundation
+import CoreMotion
 import CoreVideo
 import FinalCamCore
 import Foundation
 import Vision
 
-/// Consumes live viewfinder video buffers at a throttled cadence to measure:
-/// - Handshake & subject motion (`MotionMeterMath`)
-/// - Scene histogram, clipping risk & backlit portrait detection (`SceneAnalyzer`)
-/// Runs completely off the main thread without slowing the preview UI.
+/// Consumes live viewfinder video buffers AND `CMMotionManager` gyroscope angular velocity
+/// at a throttled cadence to accurately separate handheld camera shake from moving subjects.
 public final class MotionMeter: @unchecked Sendable {
     private let lock = NSLock()
+    private let motionManager = CMMotionManager()
     private var previousLuma: [Float]?
     private var lastAnalyzeTime: CFTimeInterval = 0
     private var lastMotion: MotionEstimate = .steady
     private var lastScene: SceneMetrics = SceneAnalyzer.analyzeLuma(luma: [], width: 0, height: 0)
     private var lastFaceBoxes: [NormalizedRect] = []
     private var frameCounter: Int = 0
+    private var latestGyroRadPerSec: Double = 0.0
 
     private let targetW = 128
     private let targetH = 96
 
     public init() {}
+
+    public func startGyro() {
+        guard motionManager.isGyroAvailable, !motionManager.isGyroActive else { return }
+        motionManager.gyroUpdateInterval = 1.0 / 30.0
+        motionManager.startGyroUpdates(to: OperationQueue()) { [weak self] data, _ in
+            guard let self, let r = data?.rotationRate else { return }
+            let mag = sqrt(r.x * r.x + r.y * r.y + r.z * r.z)
+            self.lock.lock()
+            self.latestGyroRadPerSec = mag
+            self.lock.unlock()
+        }
+    }
+
+    public func stopGyro() {
+        if motionManager.isGyroActive {
+            motionManager.stopGyroUpdates()
+        }
+    }
 
     public var currentSnapshot: (motion: MotionEstimate, scene: SceneMetrics, faces: [NormalizedRect]) {
         lock.lock()
@@ -30,7 +49,8 @@ public final class MotionMeter: @unchecked Sendable {
 
     public func processSampleBuffer(_ sampleBuffer: CMSampleBuffer) {
         let now = CFAbsoluteTimeGetCurrent()
-        guard now - lastAnalyzeTime >= 0.12 else { return } // ~8 Hz lightweight analysis
+        let dt = now - lastAnalyzeTime
+        guard dt >= 0.12 else { return }
         guard let pb = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         lastAnalyzeTime = now
         frameCounter += 1
@@ -38,7 +58,6 @@ public final class MotionMeter: @unchecked Sendable {
         guard let luma = extractDownsampledLuma(from: pb, outW: targetW, outH: targetH) else { return }
 
         var faceBoxes = lastFaceBoxes
-        // Detect face boxes every 3rd analysis tick to minimize ANE/CPU overhead.
         if frameCounter % 3 == 0 {
             let req = VNDetectFaceRectanglesRequest()
             let handler = VNImageRequestHandler(cvPixelBuffer: pb, orientation: .right, options: [:])
@@ -53,7 +72,28 @@ public final class MotionMeter: @unchecked Sendable {
         let scene = SceneAnalyzer.analyzeLuma(luma: luma, width: targetW, height: targetH, faceBoxes: faceBoxes)
         var motion = MotionEstimate.steady
         if let prev = previousLuma {
-            motion = MotionMeterMath.estimateMotion(previous: prev, current: luma, width: targetW, height: targetH)
+            let optical = MotionMeterMath.estimateMotion(previous: prev, current: luma, width: targetW, height: targetH)
+            // Fuse gyroscope angular velocity (approx 60° FOV => 1 rad ≈ 122 proxy px) into handshake estimate.
+            lock.lock()
+            let gyroRate = latestGyroRadPerSec
+            lock.unlock()
+            let gyroShiftPX = gyroRate * min(0.15, max(0.03, dt)) * 122.0
+            let fusedGlobal = max(optical.globalHandshakePX, gyroShiftPX * 0.5)
+            let cls: MotionClass
+            if fusedGlobal < 0.35 && optical.localSubjectMotionPX < 0.6 {
+                cls = .staticTripod
+            } else if fusedGlobal <= 1.6 && optical.localSubjectMotionPX <= 1.6 {
+                cls = .handheldSteady
+            } else if optical.localSubjectMotionPX > 3.2 || fusedGlobal > 3.2 {
+                cls = .fastAction
+            } else {
+                cls = .movingSubject
+            }
+            motion = MotionEstimate(
+                globalHandshakePX: fusedGlobal,
+                localSubjectMotionPX: optical.localSubjectMotionPX,
+                classification: cls
+            )
         }
 
         lock.lock()
