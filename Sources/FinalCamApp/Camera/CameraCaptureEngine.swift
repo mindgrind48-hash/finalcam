@@ -232,6 +232,8 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
         let evPref = Float(settings.sessionExposureEV)
         let wbPref = settings.sessionWhiteBalance
         let mirrorFront = settings.sessionMirrorFront
+        let hdrEnhancedPref = settings.sessionHDREnhancedEnabled
+        let hdrEnhancedMethodPref = settings.sessionHDREnhancedMethod
         let effectiveMode: CaptureMode = {
             if mode == .photo && rawPref == .appleProRAW { return .proRAW }
             if mode == .photo && rawPref == .bayerDNG { return .bayerRAW }
@@ -342,11 +344,11 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
             // ProRAW reconfigure order: clear mutually-exclusive depth/mattes/responsive/fast flags FIRST,
             // set maxPhotoDimensions SECOND, and ONLY THEN query isAppleProRAWSupported & enable ProRAW!
             let wantProRAWRequest = (effectiveMode == .proRAW)
-                || (settings.sessionHDREnhancedEnabled
+                || (hdrEnhancedPref
                     && effectiveMode != .portrait
                     && effectiveMode != .bayerRAW
                     && effectiveMode != .processZero
-                    && settings.sessionHDREnhancedMethod == .proRAWTrueTone)
+                    && hdrEnhancedMethodPref == .proRAWTrueTone)
             self.photoOutput.maxPhotoQualityPrioritization = .quality
             if self.photoOutput.isPortraitEffectsMatteDeliverySupported {
                 self.photoOutput.isPortraitEffectsMatteDeliveryEnabled = false
@@ -367,7 +369,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
 
             let supportedCM = bestFmt.supportedMaxPhotoDimensions
             let supportedPD = supportedCM.map { PhotoDimension(width: Int($0.width), height: Int($0.height)) }
-            let hdrEnhancedLock12 = settings.sessionHDREnhancedEnabled
+            let hdrEnhancedLock12 = hdrEnhancedPref
                 && (effectiveMode == .photo || effectiveMode == .hdrPlus || effectiveMode == .nightSight || effectiveMode == .portrait)
             let effectiveResPreset: ResolutionPreset = hdrEnhancedLock12
                 ? .mp12
