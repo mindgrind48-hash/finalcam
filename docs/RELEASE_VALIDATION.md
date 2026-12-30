@@ -1,7 +1,7 @@
-# FinalCam Release Validation Report (v9.1)
+# FinalCam Release Validation Report (v10)
 
-> **Date (UTC):** 2026-12-30T03:41Z  
-> **Status:** CI Green — **0 Errors, 0 Swift/Code Warnings, 0 Metal `-Wall` Warnings, 14/14 Core Tests Passed**, Unsigned IPA Built with Merged+Edited+Metadata (Styles 3) Toggle + v9 Audit Stabilization + MediaPipe + `DepthAnythingV2SmallF16.mlpackage`; **Physical iPhone 17 Pro Max Retest Pending (`NOT VERIFIED`)**
+> **Date (UTC):** 2026-12-30T04:26Z  
+> **Status:** CI Green — **0 Errors, 0 Swift/Code Warnings, 0 Metal `-Wall` Warnings, 15/15 Core Tests Passed**, Unsigned IPA Built with **HDR Enhanced** (12 MP 16-bit Linear Float Luminance-Only 6-Level Laplacian + Ranked `#1–#5` Picker & `i` Info Guide) + All 6 Run #22 Bug Fixes + MediaPipe + `DepthAnythingV2SmallF16.mlpackage`; **Physical iPhone 17 Pro Max Retest Pending (`NOT VERIFIED`)**
 
 ---
 
@@ -13,17 +13,17 @@
 | Application Display Name | `FinalCam` |
 | Bundle Identifier | `com.mindgrind.freshcam` |
 | Branch | `dev/initial-implementation` (`main` intentionally left clean pending device sign-off) |
-| Verified Build Commit SHA | `9c1dde55c90a6594d960f605f64a9f7d56568098` |
-| GitHub Actions Run URL | `https://github.com/mindgrind48-hash/finalcam/actions/runs/52671435893` |
-| Build Number | `22` |
+| Verified Build Commit SHA | `8cf91b2a0eca99716c11df5c59eeb0c585e5b59c` |
+| GitHub Actions Run URL | `https://github.com/mindgrind48-hash/finalcam/actions/runs/52677443336` |
+| Build Number | `23` |
 | Runner Used | `ubuntu-24.04-arm` (Linux `aarch64`) |
 | Toolchain Used | `owngoal-dev/xcodebuild-linux-action-arm64@v1.3.0` (`tiann/iDroid`), `Xcode 27.3` (`Build version 27C47`), `iOS 27.3 -sdk iphoneos27.3`, XcodeGen `2.48.0` (SHA-256 verified) |
 | Build Result | **SUCCESS** (all 12 build/verify/package steps passed, **0 errors, 0 Swift/code warnings, 0 Metal `-Wall` warnings**) |
 | Target Architecture | `arm64` |
 | Minimum iOS Version | `17.0` (`UIRequiredDeviceCapabilities`: `arm64`, `metal`) |
 | IPA Artifact Name | `FinalCam-unsigned-ipa` (`FinalCam.ipa`, `FinalCam.ipa.sha256`, `BUILD_INFO.txt`) |
-| IPA Size | `90,433,475` bytes (~86.2 MiB, includes MediaPipe + Find Faces models + `DepthAnythingV2SmallF16.mlpackage`) |
-| SHA-256 Checksum | `dbeecff428d4cef75c7e5c6c5b2424414cb0eb548cebb1bb5c34f15c16daea69` |
+| IPA Size | `90,520,119` bytes (~86.3 MiB, `testzip(): None`, 137 entries) |
+| SHA-256 Checksum | `f51af656df6c294029261730f7d501108d931233f397ddf06336c01014117225` |
 | Signing Status | **UNSIGNED** — requires signing via AltStore, SideStore, Sideloadly, or Xcode before installing |
 
 ---
@@ -60,14 +60,22 @@
   - Added `Include Gallery Edits (Tone/Skin/Bokeh) in Merged + Styles 3` toggle (`exportEditedWithMetadata`, default `ON`) in `PhotoEditorView` & `SettingsView`, plus `ShalielieBridge.exportMergedWithAnchorCG(...)` grafting edited merged pixels into the Anchor HEIC's intact Depth/Portrait/Semantic/Exif/MakerNote graph (with baked-bokeh hint & `[Edited]` label).
   - Fixed all confirmed real bugs from the v8 audit: Front `.pro`/`.nightSight`/`.bayerRAW`/`.processZero` routed to `.builtInWideAngleCamera` first (honest `supportsManualExposure`); `handleAutoExportAfterCapture` fixed to keep Hybrid Tile Swap output via `usedHybridGraft` and skip Styles 3 on pure RAW/Zero; Pass 1 exact native Anchor dimensions; top-down `CVPixelBuffer` reader + size-scoped cache key in `AIDepthEstimator`; invalid disparity mapped to `0.0` + 8-pass dilation + median fallback in `PortraitBokehEngine`; 2-pass half-res bokeh (`<= 112` taps, `maxRadiusPX <= 72`) + full-res composite + smooth subject-gated anamorphic flare (`OpticalBokeh.metal` declaration order fixed in `9c1dde5`); `1/15s` frame-rate drop in Photo/Portrait; ProRAW reconfigure ordering; `aiPin` hoisted into `MultiPhaseCaptureState`; `autoDeleteAfterExport` guarded against unmerged bursts; `stripDepthAuxiliary` passes `stripSpatialAux: (baseOri != 1)`; cross-chunk EV calibration in `finalizeCaptureFast`; `isHighestPhotoQualitySupported` tie-breaks; torch reset, `removeObserver`, `HDR+`/`Night` pill reconfigure, `resolutionShortLabel` clamp, letterbox tap rejection, and manual bilinear `access::read` in `SkinTexture.metal`.
 
+- **v10 (`8cf91b2`) — HDR Enhanced (12 MP 16-bit Linear Float Luminance-Only 6-Level Laplacian) + All 6 Run #22 Bug Fixes**:
+  - Added **HDR Enhanced** (`hdrEnhancedEnabled = false` default, `defaultHDRMethod = .maxHybrid`) in Settings with a ranked `#1–#5` selector (`#1 Max HDR`, `#2 Dual-ProRAW Rescue`, `#3 Bayer HDR+`, `#4 ProRAW Fusion`, `#5 Classic Merge`) plus an **`i` capability guide sheet** explaining each rank, honest Apple API limits (why Dual-ProRAW uses two ProRAW shots instead of ProRAW + Bayer in one `AVCapturePhotoOutput` state), and the **12 MP cap** (keeping 24 MP / 48 MP intact when HDR Enhanced is OFF or in Photo/ProRAW).
+  - Created `LaplacianExposureFusion.metal` (`spliceLinearHighlights`, `buildSyntheticExposuresAndWeights`, `downsampleGaussianR16F`, `buildLaplacianLevelR16F`, `blendPyramidLevelR16F`, `reconstructPyramidLevelR16F`, `applyFusedLuminanceToSDR`) operating strictly in `.rgba16Float` / `.r16Float` Extended Linear Display P3 with hue-preserving luminance ratio scaling, C1 filmic shoulder, true-black anchor, and 1-LSB triangular IGN dithering.
+  - Created `HybridHDREngine.swift` and upgraded `MetalContext.swift` (`makeLinearRGBA16FTexture` with explicit vertical flip for Metal top-left origin, `makeCGImageFromRGBA8SRGB`, `makeRG32FloatTexture`, `makeR16FloatTexture`).
+  - Wired **Dual-ProRAW Rescue** (`0 EV` + `-2.5 EV` `.speed` ProRAW in one 12 MP session with `0.45s` timeout guard, `.continuousAutoExposure` restore, EXIF + midtone-verified scaling, and Front HEIC `[-2.0, 0.0]` fallback), **Bayer HDR+** (16-bit linear float merge skipping redundant 8-bit Mertens/Wiener), **ProRAW Fusion**, and **Max HDR Adaptive** in `CameraCaptureEngine.swift` + compact `E:` pill in `CameraView.swift`.
+  - Fixed all 6 verified Run #22 bugs: (1) Anchor-aligned hybrid merge via tone-mapping-invariant Sobel `edgeMagnitudeProxy` + bilinear tile warp in `HDRMergeEngine.swift`; (2) `IntegrationContractTests.swift` counts (`8`, `8`, `5`); (3) centralized `resolveEffectiveMode` topology resolution in `CameraCaptureEngine.swift` + `CameraView.swift`; (4) replaced `try?` on TileSwap with `do/catch` diagnostic logging + `!hasPendingBurstMerge` guard on `autoDeleteAfterExport` in `PhotoEditorView.swift`; (5) replaced `.r32Float` `access::sample` with portable manual bilinear `access::read` in `SkinTexture.metal`; (6) preserved `Flare` streak smoothly on sharp regions in `OpticalBokeh.metal` `compositeBokehFullRes`.
+
 ---
 
-## 3. Automated Verification Results (Build #22, Run `52671435893`)
+## 3. Automated Verification Results (Build #23, Run `52677443336`)
 
-- **`FinalCamCoreVerify`**: **14 passed, 0 failed** (adds `v8 AI HDR` sun/dark-BG/object-mask + natural bokeh defaults + v8 settings defaults test).
-- **Metal Shaders (`-Wall`, `iphoneos` & `iphonesimulator`)**: All **5** shaders (`Demosaic`, `HDRPlus`, `OpticalBokeh`, `SkinTexture`, `ToneMapping`) compiled with **0 errors and 0 warnings**.
+- **`FinalCamCoreVerify`**: **15 passed, 0 failed** (adds `v10 HDR Enhanced` ranking/migration/`BurstManifest`/Sobel edge proxy/6-level fusion test).
+- **`swift build --build-tests`**: **Build complete! (7.29 s)**.
+- **Metal Shaders (`-Wall`, `iphoneos` & `iphonesimulator`)**: All **6** shaders (`Demosaic`, `HDRPlus`, `LaplacianExposureFusion`, `OpticalBokeh`, `SkinTexture`, `ToneMapping`) compiled with **0 errors and 0 warnings** (`default.metallib` `166,892` B, all 11 checked kernels verified present).
 - **Compiler Warnings**: **0** FinalCam Swift/code warnings (`build.log` only contains benign iDroid host `Metal.xctoolchain` registration and 3 `appintentsmetadataprocessor` informational notices).
-- **Static Audit (`audit_v4.py`)**: **70 Swift + 5 Metal files — ZERO static audit issues**.
+- **Static Audit (`audit_v4.py`)**: **71 Swift + 6 Metal files — ZERO static audit issues**.
 - **Bundled Third-Party Models & Notices Verified in CI**:
   - `StylePortCore.framework/LICENSE` (`MITNC-1.0` verbatim)
   - `StylePortCore.framework/StylePortCore` (linked `MPPFaceLandmarker` & `MPPImageSegmenter`)
@@ -95,9 +103,9 @@
 | Category | Max | Earned | Notes |
 |---|---|---|---|
 | Source quality, static audit & zero warnings | 15 | **15** | 0 errors, 0 Swift warnings, 0 Metal `-Wall` warnings. |
-| Compile success & IPA integrity | 20 | **20** | Build `#19` green on `ubuntu-24.04-arm`, MediaPipe + Depth Anything V2 verified. |
-| Unit & core math tests | 15 | **14** | `FinalCamCoreVerify` **14/14** (incl. AI HDR, natural bokeh, migration, `faceBoxes`). |
-| Architecture, preservation & licensing | 15 | **15** | `MITNC-1.0` verbatim, Apache-2.0 notices added, honest depth/SDR labels. |
+| Compile success & IPA integrity | 20 | **20** | Build `#23` green on `ubuntu-24.04-arm`, 11 Metal kernels + MediaPipe + Depth Anything V2 verified. |
+| Unit & core math tests | 15 | **14** | `FinalCamCoreVerify` **15/15** (incl. HDR Enhanced ranking, migration, Sobel edge, 6-level fusion). |
+| Architecture, preservation & licensing | 15 | **15** | `MITNC-1.0` verbatim, Apache-2.0 notices added, honest ProRAW/Bayer/SDR labels. |
 | CI reproducibility & deliverables | 10 | **10** | All 3 external models & 3 XCFrameworks SHA-256-verified in CI. |
-| Physical iPhone 17 Pro Max runtime verification | 25 | **0** | **`NOT VERIFIED`** — waiting on sideload retest of Build `#22`. |
+| Physical iPhone 17 Pro Max runtime verification | 25 | **0** | **`NOT VERIFIED`** — waiting on sideload retest of Build `#23`. |
 | **Total (Evidence-Based)** | **100** | **74 / 100** | **74 / 75 (98.7%) of everything verifiable without physical device access.** |
