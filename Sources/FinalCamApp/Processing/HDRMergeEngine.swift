@@ -55,7 +55,17 @@ public final class HDRMergeEngine: Sendable {
         let rawLongEdge = Int(sqrt(max(1.0, maxPixels) * (4.0 / 3.0)))
         // Allow up to exact 12 MP Anchor size (4032 px) when available RAM safely fits streaming merge,
         // so Hybrid Tile Swap preserves 100% of Apple's Depth/Portrait/Semantic mattes without downscaling!
-        let defaultCap = frameCount >= 8 ? 2400 : (frameCount >= 5 ? 2800 : 3200)
+        // Keep full 12 MP (4032 px) whenever RAM safely allows streaming merge (never throw away half the sensor!).
+        let defaultCap: Int
+        if !isMultiExposure && availMB >= 950 {
+            defaultCap = 4032
+        } else if frameCount >= 8 {
+            defaultCap = availMB >= 1400 ? 3200 : 2400
+        } else if frameCount >= 5 {
+            defaultCap = availMB >= 1200 ? 3600 : 2800
+        } else {
+            defaultCap = availMB >= 1050 ? 4032 : 3200
+        }
         let ceiling = (anchorLongEdge.map { $0 <= 4096 } ?? false) && availMB >= 950 ? max(defaultCap, anchorLongEdge!) : defaultCap
         return max(1280, min(ceiling, rawLongEdge))
     }
@@ -70,6 +80,16 @@ public final class HDRMergeEngine: Sendable {
             filter.boostAmount = 0.0
             filter.localToneMapAmount = 0.0
             filter.extendedDynamicRangeAmount = 0.0
+            // Eliminate Apple's default watercolor NR & outline sharpening halos on linear multi-frame merges!
+            if filter.isLuminanceNoiseReductionSupported {
+                filter.luminanceNoiseReductionAmount = 0.05
+            }
+            if filter.isColorNoiseReductionSupported {
+                filter.colorNoiseReductionAmount = 0.15
+            }
+            if filter.isSharpnessSupported {
+                filter.sharpnessAmount = 0.0
+            }
         }
         filter.isGamutMappingEnabled = true
         filter.isLensCorrectionEnabled = true

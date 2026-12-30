@@ -26,6 +26,9 @@ public final class SettingsManager: ObservableObject {
     @Published public var sessionHDRLabEnabled: Bool
     @Published public var sessionHDRLabAIRouter: Bool
     @Published public var sessionHDRLabAIFinishing: Bool
+    @Published public var sessionHDRLabOpticalDeconv: Bool
+    @Published public var sessionHDRLabSupersample48To24: Bool
+    @Published public var sessionRawZeroSharpen: Bool
     @Published public var sessionHDRLabEngine: HDREngineProfile
     @Published public var sessionHDRToneMapper: HDRToneMapperChoice
     @Published public var sessionProRAWLocalToneMap: Double
@@ -76,6 +79,9 @@ public final class SettingsManager: ObservableObject {
         self.sessionHDRLabEnabled = loaded.hdrLabEnabled
         self.sessionHDRLabAIRouter = loaded.hdrLabAIRouterEnabled
         self.sessionHDRLabAIFinishing = loaded.hdrLabAIFinishingEnabled
+        self.sessionHDRLabOpticalDeconv = loaded.hdrLabOpticalDeconv
+        self.sessionHDRLabSupersample48To24 = loaded.hdrLabSupersample48To24
+        self.sessionRawZeroSharpen = loaded.rawZeroArtificialSharpening
         self.sessionHDRLabEngine = loaded.hdrLabEngine
         self.sessionHDRToneMapper = loaded.hdrToneMapper
         self.sessionProRAWLocalToneMap = loaded.proRAWLocalToneMap
@@ -118,6 +124,9 @@ public final class SettingsManager: ObservableObject {
         next.hdrLabEnabled = sessionHDRLabEnabled
         next.hdrLabAIRouterEnabled = sessionHDRLabAIRouter
         next.hdrLabAIFinishingEnabled = sessionHDRLabAIFinishing
+        next.hdrLabOpticalDeconv = sessionHDRLabOpticalDeconv
+        next.hdrLabSupersample48To24 = sessionHDRLabSupersample48To24
+        next.rawZeroArtificialSharpening = sessionRawZeroSharpen
         next.hdrLabEngine = sessionHDRLabEngine
         next.hdrToneMapper = sessionHDRToneMapper
         next.proRAWLocalToneMap = sessionProRAWLocalToneMap
@@ -169,6 +178,9 @@ public final class SettingsManager: ObservableObject {
         sessionHDRLabEnabled = defaults.hdrLabEnabled
         sessionHDRLabAIRouter = defaults.hdrLabAIRouterEnabled
         sessionHDRLabAIFinishing = defaults.hdrLabAIFinishingEnabled
+        sessionHDRLabOpticalDeconv = defaults.hdrLabOpticalDeconv
+        sessionHDRLabSupersample48To24 = defaults.hdrLabSupersample48To24
+        sessionRawZeroSharpen = defaults.rawZeroArtificialSharpening
         sessionHDRLabEngine = defaults.hdrLabEngine
         sessionHDRToneMapper = defaults.hdrToneMapper
         sessionProRAWLocalToneMap = defaults.proRAWLocalToneMap

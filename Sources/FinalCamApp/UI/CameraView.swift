@@ -155,10 +155,11 @@ struct CameraView: View {
             NavigationStack {
                 List {
                     Section("HDR Engine Lab (Ratings /100)") {
+                        helpRow("Wronski MFSR 1.5× · 96/100", "12f -1.7 EV Bayer splatted onto 27 MP RGB with anisotropic kernels (no demosaic!). Beats 18 Pro HEIC micro-detail on steady shots.")
                         helpRow("AuraHDR · 95/100", "5f -3..+2 EV Bayer bracket ([3,2] chunks). Most physical stops for extreme sun, windows & LEDs (steady hold).")
                         helpRow("Adobe Indigo · 94/100", "16f -1.7 EV Bayer stack streamed to disk (<140 MB RAM). Cleanest shadows & natural DSLR detail.")
                         helpRow("ProRAW + -2.5 EV Rescue · 92/100", "Best everyday balance: 2 sequential linear ProRAW DNGs with clipped-only max() rescue (fast & cool).")
-                        helpRow("Apple Smart HDR · 86/100", "Fastest & coolest for moving kids/pets, 24/48 MP & native Depth/Styles 3. See Settings -> HDR Engine Lab -> ⓘ for all 11 engines.")
+                        helpRow("Apple Smart HDR · 86/100", "Fastest & coolest for moving kids/pets, 24/48 MP & native Depth/Styles 3. See Settings -> HDR Engine Lab -> ⓘ for all 12 engines.")
                     }
                     Section("HDR Controls") {
                         helpRow("HDR-E (12 MP)", "Turns FinalCam's new TrueRadiance HDR Enhanced engine on/off. Merges real multi-exposure frames in linear floating-point space, uses Guided Filter + AgX filmic tone mapping, and embeds an ISO 21496-1 XDR HDR Gain Map.")

@@ -107,6 +107,11 @@ public final class TrueRadianceHDREngine: Sendable {
                 filter.localToneMapAmount = useAppleToneMapForSingleShot ? 0.90 : 0.0
             }
             filter.extendedDynamicRangeAmount = useAppleToneMapForSingleShot ? 1.0 : 0.0
+            if !useAppleToneMapForSingleShot {
+                if filter.isLuminanceNoiseReductionSupported { filter.luminanceNoiseReductionAmount = 0.05 }
+                if filter.isColorNoiseReductionSupported { filter.colorNoiseReductionAmount = 0.15 }
+                if filter.isSharpnessSupported { filter.sharpnessAmount = 0.0 }
+            }
             filter.isGamutMappingEnabled = true
             filter.isLensCorrectionEnabled = true
 

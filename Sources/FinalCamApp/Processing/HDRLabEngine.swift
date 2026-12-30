@@ -92,6 +92,14 @@ public final class HDRLabEngine: Sendable {
     private struct QuadPoissonParams { var exposureTime: Float; var shiftDX: Float; var shiftDY: Float; var satCeiling: Float; var readFloor: Float; var isReference: UInt32; var useStrictMaxUnclipped: UInt32 }
     private struct DemosaicParams { var width: UInt32; var height: UInt32; var pattern: UInt32; var wbR: Float; var wbG: Float; var wbB: Float }
     private struct ProRAWRescueParams { var rescueExposureRatio: Float; var shiftDX: Float; var shiftDY: Float; var rampStart: Float; var rampEnd: Float }
+    private struct MFSRSplatParams {
+        var scaleFactor: Float; var shiftDX: Float; var shiftDY: Float
+        var wbR: Float; var wbG: Float; var wbB: Float
+        var blackLevel: Float; var invRange: Float
+        var pattern: UInt32; var isReference: UInt32
+    }
+    private struct RLDeconvParams { var sigmaPX: Float; var minRatio: Float; var maxRatio: Float; var dampingBlend: Float }
+    private struct LanczosDownParams { var scaleX: Float; var scaleY: Float }
     private struct HDRLabRenderParams {
         var exposureGain: Float; var blackFloor: Float; var shadowLift: Float
         var sigmoidContrast: Float; var sigmoidSkew: Float
@@ -119,7 +127,10 @@ public final class HDRLabEngine: Sendable {
         orientation: CGImagePropertyOrientation = .up,
         pinnedReferenceIndex: Int? = nil,
         useAISemanticFinishing: Bool = true,
-        aiRouteReason: String? = nil
+        aiRouteReason: String? = nil,
+        enableOpticalDeconv: Bool = false,
+        supersample48To24: Bool = true,
+        zeroArtificialSharpening: Bool = true
     ) -> LabResult? {
         guard !frames.isEmpty, MetalContext.shared != nil else { return nil }
         let resolvedTone = toneMapperChoice.resolved(for: engine)
@@ -128,7 +139,7 @@ public final class HDRLabEngine: Sendable {
             stages.append("ai_route(\(ar))")
         }
 
-        // === Path A: Single-frame Apple ProRAW Pure (adjustable localToneMapAmount + EDR 1.5!) ===
+        // === Path A: Single-frame Apple ProRAW Pure (adjustable localToneMapAmount + 48->24 MP Supersample + RL!) ===
         if engine == .appleProRAWPure, let rawData = frames.first?.loadData() {
             return processSingleProRAWPure(
                 dngData: rawData,
@@ -137,6 +148,9 @@ public final class HDRLabEngine: Sendable {
                 faceBoxes: faceBoxes,
                 targetPortraitAspectRatio: targetPortraitAspectRatio,
                 useAISemanticFinishing: useAISemanticFinishing,
+                enableOpticalDeconv: enableOpticalDeconv,
+                supersample48To24: supersample48To24,
+                zeroArtificialSharpening: zeroArtificialSharpening,
                 stages: &stages
             )
         }
@@ -165,10 +179,31 @@ public final class HDRLabEngine: Sendable {
             }
         }
 
+        // === Path B0: Wronski et al. (SIGGRAPH 2019) Handheld MFSR 1.5× Real Super-Resolution (NO demosaic!) ===
+        if engine == .mfsrSuperRes15 {
+            let bayerSources = frames.filter { $0.hasBayerSource }
+            let availMB = Int64(os_proc_available_memory()) / (1024 * 1024)
+            if bayerSources.count >= 2 && (availMB == 0 || availMB >= 950),
+               let res = processMFSRSuperRes(
+                   toneMapper: resolvedTone,
+                   bayerSources: bayerSources,
+                   isNightMode: isNightMode,
+                   faceBoxes: faceBoxes,
+                   orientation: orientation,
+                   targetPortraitAspectRatio: targetPortraitAspectRatio,
+                   pinnedReferenceIndex: pinnedReferenceIndex,
+                   useAISemanticFinishing: useAISemanticFinishing,
+                   stages: &stages
+               ) {
+                return res
+            }
+            stages.append("mfsr_fallback_to_indigo_quad")
+        }
+
         // === Path B: True Pre-Demosaic Bayer Quad Pipeline (14-bit/16-bit sensor samples, streamed 1-by-1!) ===
         let bayerSources = frames.filter { $0.hasBayerSource }
         let useBayerDomain = (bayerSources.count >= 2)
-            && (engine == .indigoUltraStack || engine == .auraHDRBracket || engine == .googleHDRPlus || engine == .googleHDRPlusEnhanced || engine == .photonQuadMerge || engine == .hdrMergePoisson || engine == .ntireTierFusion || engine == .oppoXiaomiHybrid)
+            && (engine == .mfsrSuperRes15 || engine == .indigoUltraStack || engine == .auraHDRBracket || engine == .googleHDRPlus || engine == .googleHDRPlusEnhanced || engine == .photonQuadMerge || engine == .hdrMergePoisson || engine == .ntireTierFusion || engine == .oppoXiaomiHybrid)
 
         if useBayerDomain,
            let res = processBayerQuadPipeline(
@@ -217,43 +252,254 @@ public final class HDRLabEngine: Sendable {
         faceBoxes: [FinalCamCore.NormalizedRect],
         targetPortraitAspectRatio: Double?,
         useAISemanticFinishing: Bool,
+        enableOpticalDeconv: Bool,
+        supersample48To24: Bool,
+        zeroArtificialSharpening: Bool,
         stages: inout [String]
     ) -> LabResult? {
         guard let metal = MetalContext.shared,
               let filter = CIRAWFilter(imageData: dngData, identifierHint: nil) else { return nil }
         filter.isDraftModeEnabled = false
-        filter.boostAmount = min(1.0, max(0.0, localToneMapAmount + 0.25))
+        let useCustomLinear = zeroArtificialSharpening && localToneMapAmount <= 0.15
+        filter.boostAmount = useCustomLinear ? 0.0 : min(1.0, max(0.0, localToneMapAmount + 0.25))
         if filter.isLocalToneMapSupported {
-            filter.localToneMapAmount = localToneMapAmount
+            filter.localToneMapAmount = useCustomLinear ? 0.0 : localToneMapAmount
         }
-        filter.extendedDynamicRangeAmount = 1.5
+        if zeroArtificialSharpening {
+            if filter.isLuminanceNoiseReductionSupported { filter.luminanceNoiseReductionAmount = 0.05 }
+            if filter.isColorNoiseReductionSupported { filter.colorNoiseReductionAmount = 0.15 }
+            if filter.isSharpnessSupported { filter.sharpnessAmount = 0.0 }
+            stages.append("zero_sharpen_nr")
+        }
+        filter.extendedDynamicRangeAmount = useCustomLinear ? 0.0 : 1.5
         filter.isGamutMappingEnabled = true
         filter.isLensCorrectionEnabled = true
         guard let ciOut = filter.outputImage else { return nil }
 
         let ext = ciOut.extent.integral
         let w = max(1, Int(ext.width)), h = max(1, Int(ext.height))
-        guard let tex = metal.makeTexture(width: w, height: h, pixelFormat: .rgba16Float, usage: [.shaderRead, .shaderWrite, .renderTarget]) else { return nil }
+        guard var tex = metal.makeTexture(width: w, height: h, pixelFormat: .rgba16Float, usage: [.shaderRead, .shaderWrite, .renderTarget]) else { return nil }
         let extP3 = CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3) ?? CGColorSpaceCreateDeviceRGB()
         let upright = ciOut
             .transformed(by: CGAffineTransform(translationX: -ext.minX, y: -ext.minY))
             .transformed(by: CGAffineTransform(scaleX: 1, y: -1).translatedBy(x: 0, y: -CGFloat(h)))
         metal.ciContext.render(upright, to: tex, commandBuffer: nil, bounds: CGRect(x: 0, y: 0, width: w, height: h), colorSpace: extP3)
 
-        stages.append(String(format: "proraw_ltm(%.2f,edr=1.5)", localToneMapAmount))
+        // Optional damped 2-iteration Richardson-Lucy optical deconvolution (guarded by RAM >= 1.4 GB at 48 MP!).
+        let availMB = Int64(os_proc_available_memory()) / (1024 * 1024)
+        let is48MP = max(w, h) >= 7000
+        if enableOpticalDeconv && (!is48MP || availMB == 0 || availMB >= 1400),
+           let pRL = try? metal.pipeline(named: "richardsonLucyStep"),
+           let estA = metal.makeTexture(width: w, height: h, pixelFormat: .rgba16Float, usage: [.shaderRead, .shaderWrite]),
+           let estB = metal.makeTexture(width: w, height: h, pixelFormat: .rgba16Float, usage: [.shaderRead, .shaderWrite]) {
+            var rlParams = RLDeconvParams(sigmaPX: 0.65, minRatio: 0.65, maxRatio: 1.55, dampingBlend: 0.72)
+            for iter in 0..<2 {
+                let srcEst = (iter == 0) ? tex : estA
+                let dstEst = (iter == 0) ? estA : estB
+                if let cmd = metal.commandQueue.makeCommandBuffer(), let e = cmd.makeComputeCommandEncoder() {
+                    e.setComputePipelineState(pRL)
+                    e.setTexture(tex, index: 0); e.setTexture(srcEst, index: 1); e.setTexture(dstEst, index: 2)
+                    e.setBytes(&rlParams, length: MemoryLayout<RLDeconvParams>.stride, index: 0)
+                    metal.dispatch(e, pipeline: pRL, width: w, height: h); e.endEncoding()
+                    cmd.commit(); cmd.waitUntilCompleted()
+                }
+            }
+            tex = estB
+            stages.append("rl_deconv_2x")
+        }
+
+        // Clean 48 MP -> 24 MP Lanczos-2 supersampling when captured at 48 MP!
+        if supersample48To24 && is48MP,
+           let pLan = try? metal.pipeline(named: "downsampleLanczos2") {
+            let dw = Int((Double(w) * 5712.0 / Double(max(w, h))).rounded())
+            let dh = Int((Double(h) * 5712.0 / Double(max(w, h))).rounded())
+            if dw >= 2000, dh >= 2000,
+               let out24 = metal.makeTexture(width: dw, height: dh, pixelFormat: .rgba16Float, usage: [.shaderRead, .shaderWrite]),
+               let cmd = metal.commandQueue.makeCommandBuffer(),
+               let e = cmd.makeComputeCommandEncoder() {
+                var lp = LanczosDownParams(scaleX: Float(w) / Float(dw), scaleY: Float(h) / Float(dh))
+                e.setComputePipelineState(pLan)
+                e.setTexture(tex, index: 0); e.setTexture(out24, index: 1)
+                e.setBytes(&lp, length: MemoryLayout<LanczosDownParams>.stride, index: 0)
+                metal.dispatch(e, pipeline: pLan, width: dw, height: dh); e.endEncoding()
+                cmd.commit(); cmd.waitUntilCompleted()
+                tex = out24
+                stages.append("supersample_48to24")
+            }
+        }
+
+        stages.append(String(format: "proraw_ltm(%.2f,%@)", localToneMapAmount, useCustomLinear ? "linear" : "edr=1.5"))
         return finalizeRenderAndEncode(
             linearHDRTex: tex,
             toneMapper: toneMapper,
-            isAppleBoosted: true,
+            isAppleBoosted: !useCustomLinear,
             isNightMode: false,
             faceBoxes: faceBoxes,
             targetPortraitAspectRatio: targetPortraitAspectRatio,
-            xdrCapHint: 4.5,
+            xdrCapHint: 5.5,
             framesMerged: 1,
             framesRejected: 0,
             meanResidual: 0.0,
             usedTrueBayerDomain: false,
             useAISemanticFinishing: useAISemanticFinishing,
+            stages: &stages
+        )
+    }
+
+    // MARK: - Path B0: Wronski et al. (SIGGRAPH 2019) Handheld MFSR 1.5× (Direct Bayer Splat, Zero Demosaic!)
+
+    private func processMFSRSuperRes(
+        toneMapper: HDRToneMapperChoice,
+        bayerSources: [LabFrame],
+        isNightMode: Bool,
+        faceBoxes: [FinalCamCore.NormalizedRect],
+        orientation: CGImagePropertyOrientation,
+        targetPortraitAspectRatio: Double?,
+        pinnedReferenceIndex: Int?,
+        useAISemanticFinishing: Bool,
+        stages: inout [String]
+    ) -> LabResult? {
+        guard let metal = MetalContext.shared,
+              let pPack = try? metal.pipeline(named: "packBayerToQuadRGBA16F"),
+              let pTensor = try? metal.pipeline(named: "computeStructureTensorQuad"),
+              let pSplat = try? metal.pipeline(named: "mfsrAnisotropicSplatAccum") else { return nil }
+
+        let refIdx: Int = {
+            if let pin = pinnedReferenceIndex, pin >= 0, pin < bayerSources.count { return pin }
+            return bayerSources.count / 2
+        }()
+        guard let refLoaded = bayerSources[refIdx].loadBayer() else { return nil }
+        let bw = refLoaded.width, bh = refLoaded.height
+        let qw = bw / 2, qh = bh / 2
+        let scaleF: Float = 1.5
+        let ow = Int((Float(bw) * scaleF).rounded())
+        let oh = Int((Float(bh) * scaleF).rounded())
+        guard qw >= 32, qh >= 32, ow <= 6400, oh <= 6400 else { return nil }
+
+        let patID: UInt32 = {
+            switch refLoaded.pattern {
+            case .rggb: return 0; case .bggr: return 1; case .grbg: return 2; case .gbrg: return 3
+            }
+        }()
+        let refCamToP3 = refLoaded.camToDisplayP3
+        let refBaselineEV = refLoaded.baselineExposureEV
+        let refEVBias = bayerSources[refIdx].requestedEV
+        let wbR = refLoaded.wbGainR, wbG = refLoaded.wbGainG, wbB = refLoaded.wbGainB
+
+        func makeQuad(_ bf: BayerDNGReader.RawBayerFrame) -> MTLTexture? {
+            guard bf.width == bw, bf.height == bh,
+                  let rawTex = metal.makeR32FloatTexture(values: bf.floatPixels, width: bw, height: bh),
+                  let quad = metal.makeTexture(width: qw, height: qh, pixelFormat: .rgba16Float, usage: [.shaderRead, .shaderWrite]),
+                  let cmd = metal.commandQueue.makeCommandBuffer(),
+                  let e = cmd.makeComputeCommandEncoder() else { return nil }
+            var pp = QuadPackParams(blackLevel: bf.blackLevel, invRange: 1.0 / max(1.0, bf.whiteLevel - bf.blackLevel), pattern: patID)
+            e.setComputePipelineState(pPack)
+            e.setTexture(rawTex, index: 0); e.setTexture(quad, index: 1)
+            e.setBytes(&pp, length: MemoryLayout<QuadPackParams>.stride, index: 0)
+            metal.dispatch(e, pipeline: pPack, width: qw, height: qh); e.endEncoding()
+            cmd.commit(); cmd.waitUntilCompleted()
+            return quad
+        }
+
+        func grayProxy(_ tex: MTLTexture, dstW: Int, dstH: Int) -> [Float] {
+            var row = [Float16](repeating: 0, count: qw * 4)
+            var out = [Float](repeating: 0, count: dstW * dstH)
+            for y in 0..<dstH {
+                let sy = min(qh - 1, Int((Float(y) + 0.5) * Float(qh) / Float(max(1, dstH))))
+                row.withUnsafeMutableBytes { if let b = $0.baseAddress { tex.getBytes(b, bytesPerRow: qw * 8, from: MTLRegionMake2D(0, sy, qw, 1), mipmapLevel: 0) } }
+                for x in 0..<dstW {
+                    let sx = min(qw - 1, Int((Float(x) + 0.5) * Float(qw) / Float(max(1, dstW))))
+                    let b = sx * 4
+                    let l = 0.25 * (Float(row[b]) + Float(row[b + 1]) + Float(row[b + 2]) + Float(row[b + 3]))
+                    out[y * dstW + x] = l.isFinite ? min(1.0, max(0.0, l)) : 0
+                }
+            }
+            return out
+        }
+
+        guard let refQuad = makeQuad(refLoaded),
+              let tensorTex = metal.makeTexture(width: qw, height: qh, pixelFormat: .rgba16Float, usage: [.shaderRead, .shaderWrite]),
+              let accumRGB = metal.makeTexture(width: ow, height: oh, pixelFormat: .rgba16Float, usage: [.shaderRead, .shaderWrite]),
+              let accumW = metal.makeTexture(width: ow, height: oh, pixelFormat: .rgba16Float, usage: [.shaderRead, .shaderWrite]) else { return nil }
+
+        // Zero-initialize 27 MP RGBA16F running accumulators (`bytesPerRow: ow * 8`!).
+        let zeroHalfRow = [UInt16](repeating: 0, count: ow * 4)
+        for y in 0..<oh {
+            zeroHalfRow.withUnsafeBytes { ptr in
+                if let b = ptr.baseAddress {
+                    accumRGB.replace(region: MTLRegionMake2D(0, y, ow, 1), mipmapLevel: 0, withBytes: b, bytesPerRow: ow * 8)
+                    accumW.replace(region: MTLRegionMake2D(0, y, ow, 1), mipmapLevel: 0, withBytes: b, bytesPerRow: ow * 8)
+                }
+            }
+        }
+
+        if let cmd = metal.commandQueue.makeCommandBuffer(), let e = cmd.makeComputeCommandEncoder() {
+            e.setComputePipelineState(pTensor)
+            e.setTexture(refQuad, index: 0); e.setTexture(tensorTex, index: 1)
+            metal.dispatch(e, pipeline: pTensor, width: qw, height: qh); e.endEncoding()
+            cmd.commit(); cmd.waitUntilCompleted()
+        }
+
+        let pw = 200, ph = max(24, Int((Float(pw) * Float(qh) / Float(max(1, qw))).rounded()))
+        let scaleBX = Float(bw) / Float(max(1, pw))
+        let scaleBY = Float(bh) / Float(max(1, ph))
+        let rProxy = grayProxy(refQuad, dstW: pw, dstH: ph)
+
+        func splatFrame(_ bf: BayerDNGReader.RawBayerFrame, dx: Float, dy: Float, isRef: Bool) {
+            guard bf.width == bw, bf.height == bh,
+                  let rawTex = metal.makeR32FloatTexture(values: bf.floatPixels, width: bw, height: bh),
+                  let cmd = metal.commandQueue.makeCommandBuffer(),
+                  let e = cmd.makeComputeCommandEncoder() else { return }
+            var sp = MFSRSplatParams(
+                scaleFactor: scaleF, shiftDX: dx, shiftDY: dy,
+                wbR: wbR, wbG: wbG, wbB: wbB,
+                blackLevel: bf.blackLevel, invRange: 1.0 / max(1.0, bf.whiteLevel - bf.blackLevel),
+                pattern: patID, isReference: isRef ? 1 : 0
+            )
+            e.setComputePipelineState(pSplat)
+            e.setTexture(rawTex, index: 0); e.setTexture(refQuad, index: 1); e.setTexture(tensorTex, index: 2)
+            e.setTexture(accumRGB, index: 3); e.setTexture(accumW, index: 4)
+            e.setBytes(&sp, length: MemoryLayout<MFSRSplatParams>.stride, index: 0)
+            metal.dispatch(e, pipeline: pSplat, width: ow, height: oh); e.endEncoding()
+            cmd.commit(); cmd.waitUntilCompleted()
+        }
+
+        splatFrame(refLoaded, dx: 0, dy: 0, isRef: true)
+        var merged = 1, rejected = 0
+        var residuals: [Double] = []
+        for idx in bayerSources.indices where idx != refIdx {
+            autoreleasepool {
+                guard let loaded = bayerSources[idx].loadBayer(),
+                      let altQ = makeQuad(loaded) else { rejected += 1; return }
+                let aProxy = grayProxy(altQ, dstW: pw, dstH: ph)
+                let sh = TrueRadianceMath.estimateRigidShift(referenceGray: rProxy, targetGray: aProxy, width: pw, height: ph, maxShiftFraction: 0.03)
+                residuals.append(Double(sh.residual))
+                guard sh.accepted else { rejected += 1; return }
+                splatFrame(loaded, dx: sh.dx * scaleBX, dy: sh.dy * scaleBY, isRef: false)
+                merged += 1
+            }
+        }
+
+        let meanRes = residuals.isEmpty ? 0.0 : residuals.reduce(0, +) / Double(residuals.count)
+        let sensorFaceBoxes = Self.unorientFaceBoxes(faceBoxes, for: orientation)
+        stages.append("mfsr_1.5x_splat(\(merged)f,\(ow)x\(oh))")
+        return finalizeRenderAndEncode(
+            linearHDRTex: accumRGB,
+            toneMapper: toneMapper,
+            isAppleBoosted: false,
+            isNightMode: isNightMode,
+            faceBoxes: sensorFaceBoxes,
+            targetPortraitAspectRatio: targetPortraitAspectRatio,
+            xdrCapHint: 6.0,
+            framesMerged: merged,
+            framesRejected: rejected,
+            meanResidual: meanRes,
+            usedTrueBayerDomain: true,
+            orientation: orientation,
+            useAISemanticFinishing: useAISemanticFinishing,
+            refFrameEVBias: refEVBias,
+            dngBaselineEV: refBaselineEV,
+            camToDisplayP3: refCamToP3,
             stages: &stages
         )
     }

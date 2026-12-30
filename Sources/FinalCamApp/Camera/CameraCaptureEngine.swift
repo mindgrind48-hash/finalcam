@@ -891,6 +891,9 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
         let hdrLabAIRouterOn = settings.sessionHDRLabAIRouter
             && (effectiveMode == .photo || effectiveMode == .hdrPlus || effectiveMode == .nightSight || effectiveMode == .portrait || effectiveMode == .proRAW)
         let hdrLabAIFinishing = settings.sessionHDRLabAIFinishing
+        let hdrLabDeconv = settings.sessionHDRLabOpticalDeconv
+        let hdrLabSupersample = settings.sessionHDRLabSupersample48To24
+        let hdrLabZeroSharpen = settings.sessionRawZeroSharpen
         let hdrLabOn = (settings.sessionHDRLabEnabled || hdrLabAIRouterOn)
             && (effectiveMode == .photo || effectiveMode == .hdrPlus || effectiveMode == .nightSight || effectiveMode == .portrait || effectiveMode == .proRAW)
         let hdrLabEngine = settings.sessionHDRLabEngine
@@ -1226,6 +1229,9 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                 captureOrientationRaw: captureOriRaw,
                 useAISemanticFinishing: hdrLabAIFinishing,
                 aiRouteReason: resolvedAIRouteReason,
+                enableOpticalDeconv: hdrLabDeconv,
+                supersample48To24: hdrLabSupersample,
+                zeroArtificialSharpening: hdrLabZeroSharpen,
                 captureBayerSamples: captureBayerSamples,
                 pendingProRAWRescueEV: pendingProRAWRescueEV,
                 preallocatedAssetID: streamAssetID,
@@ -1614,6 +1620,9 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                     captureOrientationRaw: st.captureOrientationRaw,
                     useAISemanticFinishing: st.useAISemanticFinishing,
                     aiRouteReason: st.aiRouteReason,
+                    enableOpticalDeconv: st.enableOpticalDeconv,
+                    supersample48To24: st.supersample48To24,
+                    zeroArtificialSharpening: st.zeroArtificialSharpening,
                     isMerged: false
                 )
                 let enc = JSONEncoder()
@@ -1640,6 +1649,9 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                     captureOrientationRaw: st.captureOrientationRaw,
                     useAISemanticFinishing: st.useAISemanticFinishing,
                     aiRouteReason: st.aiRouteReason,
+                    enableOpticalDeconv: st.enableOpticalDeconv,
+                    supersample48To24: st.supersample48To24,
+                    zeroArtificialSharpening: st.zeroArtificialSharpening,
                     isMerged: false
                 )
                 stages.append(st.autoMergeAfterCapture ? "queued_proraw_rescue" : "deferred_proraw_rescue")
@@ -1673,6 +1685,9 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                     captureOrientationRaw: st.captureOrientationRaw,
                     useAISemanticFinishing: st.useAISemanticFinishing,
                     aiRouteReason: st.aiRouteReason,
+                    enableOpticalDeconv: st.enableOpticalDeconv,
+                    supersample48To24: st.supersample48To24,
+                    zeroArtificialSharpening: st.zeroArtificialSharpening,
                     isMerged: false
                 )
                 stages.append(st.autoMergeAfterCapture ? "queued_bg_merge" : "deferred_merge_battery_saver")
@@ -2096,6 +2111,9 @@ private struct MultiPhaseCaptureState {
     let captureOrientationRaw: UInt32
     let useAISemanticFinishing: Bool
     let aiRouteReason: String?
+    let enableOpticalDeconv: Bool
+    let supersample48To24: Bool
+    let zeroArtificialSharpening: Bool
     let captureBayerSamples: Bool
     var pendingProRAWRescueEV: Float?
     let preallocatedAssetID: UUID?

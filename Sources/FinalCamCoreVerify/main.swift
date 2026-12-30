@@ -421,10 +421,22 @@ runTest("v13 independent skin controls, ZEISS display names & rawValues") {
     check(OpticalBokehProfile.allCases.allSatisfy { $0.displayName.hasPrefix("ZEISS ") }, "all 8 bokeh names must use ZEISS display names")
 }
 
-runTest("v14.2 HDR Engine Lab (11 engines, Indigo 16f, AuraHDR 5f, ProRAW Rescue, ratings)") {
-    check(HDREngineProfile.allCases.count == 11, "expected 11 HDR Lab engines")
+runTest("v15 HDR Engine Lab (12 engines, Wronski MFSR 1.5x, Indigo 16f, AuraHDR 5f, ProRAW Rescue)") {
+    check(HDREngineProfile.allCases.count == 12, "expected 12 HDR Lab engines")
     check(HDREngineProfile.allCases.allSatisfy { (80...100).contains($0.scoreOutOf100) }, "ratings must be 80..100")
-    check(HDREngineProfile.rankedAll.first == .auraHDRBracket, "top DR engine should rank first")
+    check(HDREngineProfile.rankedAll.first == .mfsrSuperRes15, "Wronski MFSR 1.5x should rank first overall")
+    check(HDREngineProfile.mfsrSuperRes15.streamsToDiskDuringCapture, "MFSR 1.5x must stream to disk")
+    let mfsr = HDREngineProfile.mfsrSuperRes15.plannedEVBiases(isLowLight: false, hasBrightEmitter: true, maxBracket: 4)
+    check(mfsr.count == 12 && Set(mfsr).count == 1, "MFSR 1.5x must plan 12 same-EV underexposed frames: \(mfsr)")
+    // Anisotropic structure tensor: flat area is isotropic, strong vertical gradient compresses Y (across) vs X (tangent)!
+    let flatCov = HDRLabMath.anisotropicInverseCovariance(jxx: 0.0, jxy: 0.0, jyy: 0.0)
+    check(abs(flatCov.inv00 - flatCov.inv11) < 1e-4 && flatCov.anisotropy < 0.01, "flat region must be isotropic: \(flatCov)")
+    let edgeCov = HDRLabMath.anisotropicInverseCovariance(jxx: 0.04, jxy: 0.0, jyy: 0.0001)
+    check(edgeCov.inv00 > edgeCov.inv11 * 2.5 && edgeCov.anisotropy > 0.9, "edge kernel must narrow across gradient (X) & elongate along tangent (Y): \(edgeCov)")
+    // Damped RL ratio must stay bounded [0.65, 1.55] preventing white ringing halos.
+    check(abs(HDRLabMath.dampedRLRatio(observed: 0.5, blurredEstimate: 0.5) - 1.0) < 1e-6, "RL flat invariant failed")
+    check(HDRLabMath.dampedRLRatio(observed: 1.0, blurredEstimate: 0.05) <= 1.55, "RL high clamp failed")
+    check(HDRLabMath.dampedRLRatio(observed: 0.05, blurredEstimate: 1.0) >= 0.65, "RL low clamp failed")
     check(!HDREngineProfile.appleSmartHDR.requires12MP && !HDREngineProfile.appleProRAWPure.requires12MP, "Apple native engines must allow 48MP")
     check(HDREngineProfile.proRAWRescue.requires12MP && HDREngineProfile.proRAWRescue.usesSequentialProRAWRescue, "ProRAW Rescue must lock 12MP & use sequential shots")
     check(HDREngineProfile.indigoUltraStack.streamsToDiskDuringCapture, "Indigo 16f stack must stream to disk")

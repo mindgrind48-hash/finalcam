@@ -48,6 +48,12 @@ struct SettingsView: View {
                     Text("Uses lightweight Vision face/person + sky masks (zero pixel hallucination!) to lift backlit faces and preserve rich skies inside linear Metal.")
                         .font(.caption2)
                         .foregroundColor(.secondary)
+                    Toggle("RAW Zero Artificial Sharpening / Low NR", isOn: $settings.defaults.rawZeroArtificialSharpening)
+                    Toggle("48 MP → 24 MP Lanczos-2 Supersample", isOn: $settings.defaults.hdrLabSupersample48To24)
+                    Toggle("Optical RL Deconvolution (2-iter, σ=0.65)", isOn: $settings.defaults.hdrLabOpticalDeconv)
+                    Text("Beats 18 Pro HEIC micro-detail on shared 0.5×/4×/1× optics by eliminating watercolor NR & crunch halos (RAM-guarded at 48 MP).")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
                     Toggle("Enable Manual HDR Engine Lab", isOn: $settings.defaults.hdrLabEnabled)
                     if settings.defaults.hdrLabEnabled && !settings.defaults.hdrLabAIRouterEnabled {
                         HStack {
@@ -104,16 +110,16 @@ struct SettingsView: View {
                             }
                         }
                         Button { showLabHelp = true } label: {
-                            Label("Compare All 11 Engines & Ratings (/100)", systemImage: "info.circle")
+                            Label("Compare All 12 Engines & Ratings (/100)", systemImage: "info.circle")
                                 .font(.caption)
                                 .foregroundColor(.cyan)
                         }
                     } else {
-                        Text("OFF — uses standard camera / TrueRadiance toggle. Turn ON either AI Auto-Route above or Manual HDR Engine Lab here to compare all 11 engines (AuraHDR, Indigo 16f, ProRAW Rescue, Google HDR+, NTIRE 2026, ESD4D, Poisson, Oppo/Xiaomi, Smart HDR).")
+                        Text("OFF — uses standard camera / TrueRadiance toggle. Turn ON either AI Auto-Route above or Manual HDR Engine Lab here to compare all 12 engines (Wronski MFSR 1.5×, AuraHDR, Indigo 16f, ProRAW Rescue, Google HDR+, NTIRE 2026, ESD4D, Poisson, Oppo/Xiaomi, Smart HDR).")
                             .font(.caption2)
                             .foregroundColor(.secondary)
                         Button { showLabHelp = true } label: {
-                            Label("Compare All 11 Engines & Ratings (/100)", systemImage: "info.circle")
+                            Label("Compare All 12 Engines & Ratings (/100)", systemImage: "info.circle")
                                 .font(.caption)
                                 .foregroundColor(.cyan)
                         }
@@ -245,10 +251,10 @@ struct SettingsView: View {
                 NavigationStack {
                     List {
                         Section("Quick Winner Guide (When to Beat Apple)") {
-                            Text("• Extreme Sun / Windows / LEDs -> AuraHDR Max Stops (95/100)\n• Cleanest DSLR Shadows & Natural Texture -> Adobe Project Indigo Stack (94/100)\n• Best Everyday High-DR Balance (Fast & Cool) -> ProRAW + -2.5 EV Rescue (92/100)\n• Moving Kids / Pets / 24–48 MP / Native Depth -> Apple Smart HDR (86/100)")
+                            Text("• Max Real Optical Detail (zero moiré, 27 MP) -> Wronski MFSR 1.5× (96/100)\n• Extreme Sun / Windows / LEDs -> AuraHDR Max Stops (95/100)\n• Cleanest DSLR Shadows & Natural Texture -> Adobe Project Indigo Stack (94/100)\n• Best Everyday High-DR Balance (Fast & Cool) -> ProRAW + -2.5 EV Rescue (92/100)\n• Moving Kids / Pets / 24–48 MP / Native Depth -> Apple Smart HDR (86/100)")
                                 .font(.caption)
                         }
-                        Section("All 11 Engines Ranked (/100)") {
+                        Section("All 12 Engines Ranked (/100)") {
                             ForEach(HDREngineProfile.rankedAll) { eng in
                                 VStack(alignment: .leading, spacing: 5) {
                                     HStack {

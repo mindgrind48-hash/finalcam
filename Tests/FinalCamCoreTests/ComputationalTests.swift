@@ -242,8 +242,12 @@ final class ComputationalTests: XCTestCase {
     }
 
     func testV14HDRLabEnginesAndMath() throws {
-        XCTAssertEqual(HDREngineProfile.allCases.count, 11)
-        XCTAssertEqual(HDREngineProfile.rankedAll.first, .auraHDRBracket)
+        XCTAssertEqual(HDREngineProfile.allCases.count, 12)
+        XCTAssertEqual(HDREngineProfile.rankedAll.first, .mfsrSuperRes15)
+        XCTAssertTrue(HDREngineProfile.mfsrSuperRes15.streamsToDiskDuringCapture)
+        let edgeCov = HDRLabMath.anisotropicInverseCovariance(jxx: 0.04, jxy: 0.0, jyy: 0.0001)
+        XCTAssertGreaterThan(edgeCov.inv00, edgeCov.inv11 * 2.5)
+        XCTAssertLessThanOrEqual(HDRLabMath.dampedRLRatio(observed: 1.0, blurredEstimate: 0.05), 1.55)
         XCTAssertTrue(HDREngineProfile.indigoUltraStack.streamsToDiskDuringCapture)
         XCTAssertTrue(HDREngineProfile.proRAWRescue.usesSequentialProRAWRescue)
         XCTAssertEqual(HDRLabMath.chunkBalanced([-3, -1.5, 0, 1, 2], maxChunk: 4).map(\.count), [3, 2])

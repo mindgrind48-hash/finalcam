@@ -168,6 +168,9 @@ public struct CameraSettingsProfile: Codable, Equatable, Sendable {
     public var hdrLabEnabled: Bool
     public var hdrLabAIRouterEnabled: Bool
     public var hdrLabAIFinishingEnabled: Bool
+    public var hdrLabOpticalDeconv: Bool
+    public var hdrLabSupersample48To24: Bool
+    public var rawZeroArtificialSharpening: Bool
     public var hdrLabEngine: HDREngineProfile
     public var hdrToneMapper: HDRToneMapperChoice
     public var proRAWLocalToneMap: Double
@@ -229,6 +232,9 @@ public struct CameraSettingsProfile: Codable, Equatable, Sendable {
         hdrLabEnabled: Bool = false,
         hdrLabAIRouterEnabled: Bool = false,
         hdrLabAIFinishingEnabled: Bool = true,
+        hdrLabOpticalDeconv: Bool = false,
+        hdrLabSupersample48To24: Bool = true,
+        rawZeroArtificialSharpening: Bool = true,
         hdrLabEngine: HDREngineProfile = .googleHDRPlus,
         hdrToneMapper: HDRToneMapperChoice = .auto,
         proRAWLocalToneMap: Double = 0.55,
@@ -283,6 +289,9 @@ public struct CameraSettingsProfile: Codable, Equatable, Sendable {
         self.hdrLabEnabled = hdrLabEnabled
         self.hdrLabAIRouterEnabled = hdrLabAIRouterEnabled
         self.hdrLabAIFinishingEnabled = hdrLabAIFinishingEnabled
+        self.hdrLabOpticalDeconv = hdrLabOpticalDeconv
+        self.hdrLabSupersample48To24 = hdrLabSupersample48To24
+        self.rawZeroArtificialSharpening = rawZeroArtificialSharpening
         self.hdrLabEngine = hdrLabEngine
         self.hdrToneMapper = hdrToneMapper
         self.proRAWLocalToneMap = proRAWLocalToneMap
@@ -341,6 +350,9 @@ public struct CameraSettingsProfile: Codable, Equatable, Sendable {
         hdrLabEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .hdrLabEnabled)) ?? d.hdrLabEnabled
         hdrLabAIRouterEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .hdrLabAIRouterEnabled)) ?? d.hdrLabAIRouterEnabled
         hdrLabAIFinishingEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .hdrLabAIFinishingEnabled)) ?? d.hdrLabAIFinishingEnabled
+        hdrLabOpticalDeconv = (try? c.decodeIfPresent(Bool.self, forKey: .hdrLabOpticalDeconv)) ?? d.hdrLabOpticalDeconv
+        hdrLabSupersample48To24 = (try? c.decodeIfPresent(Bool.self, forKey: .hdrLabSupersample48To24)) ?? d.hdrLabSupersample48To24
+        rawZeroArtificialSharpening = (try? c.decodeIfPresent(Bool.self, forKey: .rawZeroArtificialSharpening)) ?? d.rawZeroArtificialSharpening
         hdrLabEngine = (try? c.decodeIfPresent(HDREngineProfile.self, forKey: .hdrLabEngine)) ?? d.hdrLabEngine
         hdrToneMapper = (try? c.decodeIfPresent(HDRToneMapperChoice.self, forKey: .hdrToneMapper)) ?? d.hdrToneMapper
         proRAWLocalToneMap = (try? c.decodeIfPresent(Double.self, forKey: .proRAWLocalToneMap)) ?? d.proRAWLocalToneMap

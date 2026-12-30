@@ -111,6 +111,9 @@ public struct BurstManifest: Codable, Equatable, Sendable {
     public let captureOrientationRaw: UInt32?
     public let useAISemanticFinishing: Bool?
     public let aiRouteReason: String?
+    public let enableOpticalDeconv: Bool?
+    public let supersample48To24: Bool?
+    public let zeroArtificialSharpening: Bool?
     public var isMerged: Bool
 
     public init(
@@ -129,6 +132,9 @@ public struct BurstManifest: Codable, Equatable, Sendable {
         captureOrientationRaw: UInt32? = nil,
         useAISemanticFinishing: Bool? = nil,
         aiRouteReason: String? = nil,
+        enableOpticalDeconv: Bool? = nil,
+        supersample48To24: Bool? = nil,
+        zeroArtificialSharpening: Bool? = nil,
         isMerged: Bool = false
     ) {
         self.frames = frames
@@ -146,6 +152,9 @@ public struct BurstManifest: Codable, Equatable, Sendable {
         self.captureOrientationRaw = captureOrientationRaw
         self.useAISemanticFinishing = useAISemanticFinishing
         self.aiRouteReason = aiRouteReason
+        self.enableOpticalDeconv = enableOpticalDeconv
+        self.supersample48To24 = supersample48To24
+        self.zeroArtificialSharpening = zeroArtificialSharpening
         self.isMerged = isMerged
     }
 
@@ -166,6 +175,9 @@ public struct BurstManifest: Codable, Equatable, Sendable {
         captureOrientationRaw = try? c.decodeIfPresent(UInt32.self, forKey: .captureOrientationRaw)
         useAISemanticFinishing = try? c.decodeIfPresent(Bool.self, forKey: .useAISemanticFinishing)
         aiRouteReason = try? c.decodeIfPresent(String.self, forKey: .aiRouteReason)
+        enableOpticalDeconv = try? c.decodeIfPresent(Bool.self, forKey: .enableOpticalDeconv)
+        supersample48To24 = try? c.decodeIfPresent(Bool.self, forKey: .supersample48To24)
+        zeroArtificialSharpening = try? c.decodeIfPresent(Bool.self, forKey: .zeroArtificialSharpening)
         isMerged = (try? c.decodeIfPresent(Bool.self, forKey: .isMerged)) ?? false
     }
 }

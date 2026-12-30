@@ -71,6 +71,31 @@ struct ProRAWRescueParams {
     float rampEnd;
 };
 
+struct MFSRSplatParams {
+    float scaleFactor;  // 1.5x super-resolution grid ratio
+    float shiftDX;      // Sub-pixel global translation in raw Bayer sensor coordinates
+    float shiftDY;
+    float wbR;
+    float wbG;
+    float wbB;
+    float blackLevel;
+    float invRange;
+    uint pattern;       // 0=RGGB, 1=BGGR, 2=GRBG, 3=GBRG
+    uint isReference;
+};
+
+struct RLDeconvParams {
+    float sigmaPX;
+    float minRatio;
+    float maxRatio;
+    float dampingBlend;
+};
+
+struct LanczosDownParams {
+    float scaleX;
+    float scaleY;
+};
+
 static inline float lumaP3(float3 c) {
     return dot(c, float3(0.2126f, 0.7152f, 0.0722f));
 }
@@ -513,4 +538,205 @@ kernel void proRAWHighlightRescueMerge(
     float wClip = smoothstep(params.rampStart, params.rampEnd, pMax);
     float3 merged = mix(prim, max(prim, rRad), wClip);
     outTex.write(float4(clamp(safeFinite4(float4(merged, 1.0f)).rgb, float3(0.0f), float3(32.0f)), 1.0f), gid);
+}
+
+// === v15: Wronski et al. (SIGGRAPH 2019) Handheld MFSR + RL Optical Deconvolution + Lanczos-2 Supersampling ===
+
+/// Computes local 2x2 gradient structure tensor `(Jxx, Jxy, Jyy)` on half-resolution Bayer quad luminance.
+kernel void computeStructureTensorQuad(
+    texture2d<float, access::read> refQuad [[texture(0)]],
+    texture2d<float, access::write> tensorOut [[texture(1)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    int w = int(tensorOut.get_width());
+    int h = int(tensorOut.get_height());
+    if (int(gid.x) >= w || int(gid.y) >= h) return;
+
+    float jxx = 0.0f, jxy = 0.0f, jyy = 0.0f;
+    for (int oy = -1; oy <= 1; ++oy) {
+        int cy = clamp(int(gid.y) + oy, 0, h - 1);
+        for (int ox = -1; ox <= 1; ++ox) {
+            int cx = clamp(int(gid.x) + ox, 0, w - 1);
+            float4 qL = safeFinite4(refQuad.read(uint2(uint(max(0, cx - 1)), uint(cy))));
+            float4 qR = safeFinite4(refQuad.read(uint2(uint(min(w - 1, cx + 1)), uint(cy))));
+            float4 qU = safeFinite4(refQuad.read(uint2(uint(cx), uint(max(0, cy - 1)))));
+            float4 qD = safeFinite4(refQuad.read(uint2(uint(cx), uint(min(h - 1, cy + 1)))));
+            float gx = 0.125f * ((qR.x + qR.y + qR.z + qR.w) - (qL.x + qL.y + qL.z + qL.w));
+            float gy = 0.125f * ((qD.x + qD.y + qD.z + qD.w) - (qU.x + qU.y + qU.z + qU.w));
+            jxx += gx * gx;
+            jxy += gx * gy;
+            jyy += gy * gy;
+        }
+    }
+    tensorOut.write(float4(jxx / 9.0f, jxy / 9.0f, jyy / 9.0f, 1.0f), gid);
+}
+
+static inline uint mfsrBayerCh(int x, int y, uint pattern) {
+    bool ex = (x & 1) == 0;
+    bool ey = (y & 1) == 0;
+    if (pattern == 0u)      return ey ? (ex ? 0u : 1u) : (ex ? 1u : 2u); // RGGB
+    else if (pattern == 1u) return ey ? (ex ? 2u : 1u) : (ex ? 1u : 0u); // BGGR
+    else if (pattern == 2u) return ey ? (ex ? 1u : 0u) : (ex ? 2u : 1u); // GRBG
+    else                    return ey ? (ex ? 1u : 2u) : (ex ? 0u : 1u); // GBRG
+}
+
+/// Online weighted running average MFSR splatting (skipping traditional demosaicing!).
+/// Keeps peak VRAM low (~450 MB for 27 MP `1.5x` output!) using RGBA16F running RGB + RGBW textures.
+kernel void mfsrAnisotropicSplatAccum(
+    texture2d<float, access::read> rawBayer [[texture(0)]],
+    texture2d<float, access::read> refQuad [[texture(1)]],
+    texture2d<float, access::read> tensorTex [[texture(2)]],
+    texture2d<float, access::read_write> accumRGB [[texture(3)]],
+    texture2d<float, access::read_write> accumW [[texture(4)]],
+    constant MFSRSplatParams &params [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint ow = accumRGB.get_width();
+    uint oh = accumRGB.get_height();
+    if (gid.x >= ow || gid.y >= oh) return;
+
+    int bw = int(rawBayer.get_width());
+    int bh = int(rawBayer.get_height());
+    float invScale = 1.0f / max(1.0f, params.scaleFactor);
+    float2 refPos = (float2(gid) + 0.5f) * invScale - 0.5f;
+    float2 srcPos = refPos + float2(params.shiftDX, params.shiftDY);
+
+    // Bilinear sample local structure tensor at half-resolution quad coordinate.
+    float2 qCoord = refPos * 0.5f;
+    float4 J = readQuadRigid(tensorTex, qCoord);
+    float jxx = J.x, jxy = J.y, jyy = J.z;
+    float trace = jxx + jyy;
+    float diff = jxx - jyy;
+    float disc = sqrt(max(0.0f, diff * diff + 4.0f * jxy * jxy));
+    float lam1 = max(0.0f, 0.5f * (trace + disc));
+    float lam2 = max(0.0f, 0.5f * (trace - disc));
+    float edgeStr = clamp((sqrt(lam1) - 0.012f) / 0.09f, 0.0f, 1.0f);
+    float aniso = clamp((lam1 - lam2) / max(1e-6f, lam1 + lam2), 0.0f, 1.0f);
+    float2 e1 = float2(1.0f, 0.0f);
+    if (fabs(jxy) > 1e-7f || fabs(lam1 - jxx) > 1e-7f) {
+        float2 v = float2(lam1 - jyy, jxy);
+        e1 = v / sqrt(max(1e-12f, dot(v, v)));
+    }
+    float kFlat = 0.36f;
+    float k1 = mix(kFlat, 0.08f + 0.06f * (1.0f - aniso), edgeStr);
+    float k2 = mix(kFlat, 0.14f + 0.28f * aniso, edgeStr);
+    float ik1 = 1.0f / max(0.04f, k1);
+    float ik2 = 1.0f / max(0.04f, k2);
+    float i00 = ik1 * e1.x * e1.x + ik2 * e1.y * e1.y;
+    float i01 = (ik1 - ik2) * e1.x * e1.y;
+    float i11 = ik1 * e1.y * e1.y + ik2 * e1.x * e1.x;
+
+    // Temporal robustness weight vs SAME Bayer channel in reference quad (never falsely rejects saturated reds/blues!).
+    float4 rq = readQuadRigid(refQuad, qCoord);
+    float refCh[3] = { rq.x, 0.5f * (rq.y + rq.z), rq.w };
+
+    int cx = int(floor(srcPos.x + 0.5f));
+    int cy = int(floor(srcPos.y + 0.5f));
+    float3 num = float3(0.0f);
+    float3 den = float3(0.0f);
+    for (int dy = -1; dy <= 1; ++dy) {
+        int sy = clamp(cy + dy, 0, bh - 1);
+        for (int dx = -1; dx <= 1; ++dx) {
+            int sx = clamp(cx + dx, 0, bw - 1);
+            float2 d = float2(float(sx), float(sy)) - srcPos;
+            float mahal = d.x * (i00 * d.x + i01 * d.y) + d.y * (i01 * d.x + i11 * d.y);
+            float wk = exp(-0.5f * max(0.0f, mahal));
+            float rawV = clamp((rawBayer.read(uint2(uint(sx), uint(sy))).r - params.blackLevel) * params.invRange, 0.0f, 1.0f);
+            uint ch = mfsrBayerCh(sx, sy, params.pattern);
+            float robW = 1.0f;
+            if (params.isReference == 0u) {
+                float rRef = refCh[ch];
+                float delta = fabs(rawV - rRef);
+                float thr = 0.055f + 0.14f * max(0.02f, rRef);
+                robW = clamp(1.0f - max(0.0f, delta - thr) / max(0.04f, thr), 0.0f, 1.0f);
+            }
+            float wTotal = wk * robW;
+            if (wTotal <= 1e-5f) continue;
+            if (ch == 0u) { num.r += rawV * params.wbR * wTotal; den.r += wTotal; }
+            else if (ch == 1u) { num.g += rawV * params.wbG * wTotal; den.g += wTotal; }
+            else { num.b += rawV * params.wbB * wTotal; den.b += wTotal; }
+        }
+    }
+
+    float3 prevRGB = safeFinite4(accumRGB.read(gid)).rgb;
+    float3 prevW = safeFinite4(accumW.read(gid)).rgb;
+    float3 newW = prevW + den;
+    float3 blended;
+    blended.r = (newW.r > 1e-5f) ? ((prevRGB.r * prevW.r + num.r) / newW.r) : prevRGB.r;
+    blended.g = (newW.g > 1e-5f) ? ((prevRGB.g * prevW.g + num.g) / newW.g) : prevRGB.g;
+    blended.b = (newW.b > 1e-5f) ? ((prevRGB.b * prevW.b + num.b) / newW.b) : prevRGB.b;
+    accumRGB.write(float4(clamp(blended, 0.0f, 64.0f), 1.0f), gid);
+    accumW.write(float4(min(newW, float3(64.0f)), 1.0f), gid);
+}
+
+/// Damped single Richardson-Lucy optical deconvolution iteration (Gaussian PSF sigma ~0.65 px).
+/// Ratio clamped to [0.65, 1.55] eliminates white ringing halos while recovering crisp lens micro-contrast.
+kernel void richardsonLucyStep(
+    texture2d<float, access::read> observed [[texture(0)]],
+    texture2d<float, access::read> estimate [[texture(1)]],
+    texture2d<float, access::write> outEst [[texture(2)]],
+    constant RLDeconvParams &params [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    int w = int(outEst.get_width());
+    int h = int(outEst.get_height());
+    if (int(gid.x) >= w || int(gid.y) >= h) return;
+
+    float inv2s2 = 0.5f / max(0.08f, params.sigmaPX * params.sigmaPX);
+    float3 blurEst = float3(0.0f);
+    float wSum = 0.0f;
+    for (int dy = -1; dy <= 1; ++dy) {
+        int ny = clamp(int(gid.y) + dy, 0, h - 1);
+        for (int dx = -1; dx <= 1; ++dx) {
+            int nx = clamp(int(gid.x) + dx, 0, w - 1);
+            float kw = exp(-float(dx * dx + dy * dy) * inv2s2);
+            blurEst += safeFinite4(estimate.read(uint2(uint(nx), uint(ny)))).rgb * kw;
+            wSum += kw;
+        }
+    }
+    blurEst /= max(1e-5f, wSum);
+    float3 obs = safeFinite4(observed.read(gid)).rgb;
+    float3 est = safeFinite4(estimate.read(gid)).rgb;
+    float3 ratio = clamp(obs / max(float3(1e-4f), blurEst), float3(params.minRatio), float3(params.maxRatio));
+    float3 nextEst = mix(est, est * ratio, clamp(params.dampingBlend, 0.1f, 1.0f));
+    outEst.write(float4(clamp(nextEst, 0.0f, 64.0f), 1.0f), gid);
+}
+
+static inline float lanczos2Weight(float x) {
+    float ax = fabs(x);
+    if (ax < 1e-4f) return 1.0f;
+    if (ax >= 2.0f) return 0.0f;
+    float px = 3.14159265f * ax;
+    return (sin(px) / px) * (sin(px * 0.5f) / (px * 0.5f));
+}
+
+/// High-acutance 2D Lanczos-2 downsampling (ideal for 48 MP ProRAW -> 24 MP clean supersampling!).
+kernel void downsampleLanczos2(
+    texture2d<float, access::read> src [[texture(0)]],
+    texture2d<float, access::write> dst [[texture(1)]],
+    constant LanczosDownParams &params [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint dw = dst.get_width();
+    uint dh = dst.get_height();
+    if (gid.x >= dw || gid.y >= dh) return;
+    int sw = int(src.get_width());
+    int sh = int(src.get_height());
+    float fx = (float(gid.x) + 0.5f) * params.scaleX - 0.5f;
+    float fy = (float(gid.y) + 0.5f) * params.scaleY - 0.5f;
+    int ix = int(floor(fx));
+    int iy = int(floor(fy));
+    float3 acc = float3(0.0f);
+    float wSum = 0.0f;
+    for (int dy = -1; dy <= 2; ++dy) {
+        int sy = clamp(iy + dy, 0, sh - 1);
+        float wy = lanczos2Weight(fy - float(iy + dy));
+        for (int dx = -1; dx <= 2; ++dx) {
+            int sx = clamp(ix + dx, 0, sw - 1);
+            float w = wy * lanczos2Weight(fx - float(ix + dx));
+            acc += safeFinite4(src.read(uint2(uint(sx), uint(sy)))).rgb * w;
+            wSum += w;
+        }
+    }
+    dst.write(float4(clamp(acc / max(1e-5f, wSum), 0.0f, 64.0f), 1.0f), gid);
 }

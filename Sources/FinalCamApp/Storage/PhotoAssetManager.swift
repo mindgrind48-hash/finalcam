@@ -184,6 +184,9 @@ public final class PhotoAssetManager: ObservableObject {
         captureOrientationRaw: UInt32? = nil,
         useAISemanticFinishing: Bool? = nil,
         aiRouteReason: String? = nil,
+        enableOpticalDeconv: Bool? = nil,
+        supersample48To24: Bool? = nil,
+        zeroArtificialSharpening: Bool? = nil,
         isMerged: Bool = false
     ) throws -> BurstManifest {
         let fileMgr = FileManager.default
@@ -219,6 +222,9 @@ public final class PhotoAssetManager: ObservableObject {
             captureOrientationRaw: captureOrientationRaw,
             useAISemanticFinishing: useAISemanticFinishing,
             aiRouteReason: aiRouteReason,
+            enableOpticalDeconv: enableOpticalDeconv,
+            supersample48To24: supersample48To24,
+            zeroArtificialSharpening: zeroArtificialSharpening,
             isMerged: isMerged
         )
         let enc = JSONEncoder()
@@ -320,7 +326,10 @@ public final class PhotoAssetManager: ObservableObject {
                     orientation: ori,
                     pinnedReferenceIndex: manifest.pinnedReferenceIndex,
                     useAISemanticFinishing: manifest.useAISemanticFinishing ?? true,
-                    aiRouteReason: manifest.aiRouteReason
+                    aiRouteReason: manifest.aiRouteReason,
+                    enableOpticalDeconv: manifest.enableOpticalDeconv ?? false,
+                    supersample48To24: manifest.supersample48To24 ?? true,
+                    zeroArtificialSharpening: manifest.zeroArtificialSharpening ?? true
                 ) {
                     encodedData = res.encodedHEIC
                     thumbCG = res.sdrImage
