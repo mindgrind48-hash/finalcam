@@ -34,7 +34,7 @@ jobs:
           raw = subprocess.check_output(["git", "ls-tree", "-r", "-l", sha], text=True)
           entries = []
           for line in raw.splitlines():
-              meta, path = line.split("\\t", 1)
+              meta, path = line.split(chr(9), 1)
               mode, obj_type, blob_sha, size = meta.split()
               entries.append((path, blob_sha, int(size)))
 
@@ -44,7 +44,7 @@ jobs:
           for path, blob_sha, size in sorted(entries):
               data = subprocess.check_output(["git", "show", f"{sha}:{path}"])
               suffix = pathlib.PurePosixPath(path).suffix.lower()
-              is_binary = suffix in binary_suffixes or b"\\x00" in data
+              is_binary = suffix in binary_suffixes or bytes([0]) in data
               content = None
               if not is_binary:
                   try:
@@ -78,16 +78,16 @@ jobs:
               lines.append(f"FILE_START: {item['path']}")
               lines.append(f"GIT_BLOB_SHA: {item['git_blob_sha']}  SIZE_BYTES: {item['size']}")
               lines.append("=" * 76)
-              lines.append(item["content"].rstrip("\\n"))
+              lines.append(item["content"].rstrip(chr(10)))
               lines.append(f"FILE_END: {item['path']}")
               lines.append("")
 
-          lines.extend(["BINARY ASSET MANIFEST", "PATH\\tSIZE_BYTES\\tGIT_BLOB_SHA"])
+          lines.extend(["BINARY ASSET MANIFEST", "PATH<TAB>SIZE_BYTES<TAB>GIT_BLOB_SHA"])
           for item in binary_files:
-              lines.append(f"{item['path']}\\t{item['size']}\\t{item['git_blob_sha']}")
+              lines.append(f"{item['path']}<TAB>{item['size']}<TAB>{item['git_blob_sha']}")
           lines.extend(["", "END OF RUN #25 SOURCE EXPORT", ""])
 
-          output = "\\n".join(lines)
+          output = chr(10).join(lines)
           pathlib.Path("FinalCam_Run25_Complete_Source_FULL.txt").write_text(output, encoding="utf-8")
           manifest = {
               "repository": repo,
