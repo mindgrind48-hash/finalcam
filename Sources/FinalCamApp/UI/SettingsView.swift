@@ -94,14 +94,29 @@ struct SettingsView: View {
                                 Slider(value: $settings.defaults.proRAWLocalToneMap, in: 0.0...1.0).tint(.yellow)
                             }
                         }
-                    } else {
-                        Text("OFF — uses standard camera / TrueRadiance toggle. Turn ON either AI Auto-Route above or Manual HDR Engine Lab here to compare all 11 engines (AuraHDR, Indigo 16f, ProRAW Rescue, Google HDR+, NTIRE 2026, ESD4D, Poisson, Oppo/Xiaomi, Smart HDR).")
-                            .font(.caption2)
-                            .foregroundColor(.secondary)
                     } else if settings.defaults.hdrLabAIRouterEnabled {
                         Text("AI Auto-Route is overriding manual engine pick. Turn AI Auto-Route OFF above to lock a specific engine manually.")
                             .font(.caption2)
                             .foregroundColor(.orange)
+                        Picker("Tone Mapper (ToneLM)", selection: $settings.defaults.hdrToneMapper) {
+                            ForEach(HDRToneMapperChoice.allCases) { tm in
+                                Text(tm.displayName).tag(tm)
+                            }
+                        }
+                        Button { showLabHelp = true } label: {
+                            Label("Compare All 11 Engines & Ratings (/100)", systemImage: "info.circle")
+                                .font(.caption)
+                                .foregroundColor(.cyan)
+                        }
+                    } else {
+                        Text("OFF — uses standard camera / TrueRadiance toggle. Turn ON either AI Auto-Route above or Manual HDR Engine Lab here to compare all 11 engines (AuraHDR, Indigo 16f, ProRAW Rescue, Google HDR+, NTIRE 2026, ESD4D, Poisson, Oppo/Xiaomi, Smart HDR).")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                        Button { showLabHelp = true } label: {
+                            Label("Compare All 11 Engines & Ratings (/100)", systemImage: "info.circle")
+                                .font(.caption)
+                                .foregroundColor(.cyan)
+                        }
                     }
                     Toggle("Night Sight in Portrait (AI Depth)", isOn: $settings.defaults.enableNightInPortrait)
                     Text("Apple blocks Night long-exposure brackets on the virtual Portrait lens. When ON in low light, shoots a multi-frame denoised burst on the physical lens and applies Depth Anything V2 ZEISS bokeh.")
