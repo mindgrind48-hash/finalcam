@@ -507,6 +507,13 @@ struct PhotoEditorView: View {
                 .font(.caption)
             Toggle("Find Faces for Soft Skin (MediaPipe / Vision)", isOn: $allowExperimentalShalieliePeople)
                 .font(.caption)
+            Toggle("Include Gallery Edits (Tone/Skin/Bokeh) in Merged + Styles 3", isOn: $settings.defaults.exportEditedWithMetadata)
+                .font(.caption)
+            if settings.defaults.exportEditedWithMetadata && editor.draftRecipe.bokehEnabled {
+                Text("Tip: Gallery Bokeh is baked into pixels. Turn off Bokeh above if you only want Apple Photos' adjustable blur.")
+                    .font(.caption2)
+                    .foregroundColor(.yellow)
+            }
             if m.depthSource == .none {
                 Text("Note: \(m.mode.displayName) on \(m.lens.displayLabel) has no Apple hardware depth/face mattes (RAW or single-lens API limit). FinalCam uses Vision masks locally; Styles 3 export uses MediaPipe Find Faces.")
                     .font(.caption2)
@@ -747,14 +754,74 @@ struct PhotoEditorView: View {
         Task {
             do {
                 let outcome: ShalielieBridge.ExportOutcome
-                if !textureOnly && editor.record.hasProcessedBase,
-                   let grafted = try? await shalielieBridge.exportMergedWithAnchorMetadata(
-                       anchorURL: layout.originalImageURL,
-                       mergedURL: layout.processedBaseURL,
-                       to: dst,
-                       allowExperimentalPeopleEstimation: allowEst
-                   ) {
-                    outcome = grafted
+                let wantEditedGraft = settings.defaults.exportEditedWithMetadata && editor.draftRecipe.hasVisualEdits
+                var usedEditedPixels = false
+                if !textureOnly && (editor.record.hasProcessedBase || wantEditedGraft) {
+                    if wantEditedGraft {
+                        let baseSrc = editor.record.hasProcessedBase ? layout.processedBaseURL : layout.originalImageURL
+                        let recipeSnapshot = editor.draftRecipe
+                        let laySnapshot = layout
+                        let focal = editor.record.metadata.focalLengthMM ?? 24.0
+                        let depthSrc = editor.record.metadata.depthSource
+                        let renderedCG = await Task.detached(priority: .userInitiated) { () -> CGImage? in
+                            guard let cg = ProcessingPipeline.loadDisplayCGImage(from: baseSrc, maxDimension: 4032) else { return nil }
+                            return pipeline.render(baseCGImage: cg, assetLayout: laySnapshot, recipe: recipeSnapshot, focalLengthMM: focal, existingDepthSource: depthSrc).image
+                        }.value
+                        if let editedCG = renderedCG,
+                           let grafted = try? await shalielieBridge.exportMergedWithAnchorCG(
+                               anchorURL: layout.originalImageURL,
+                               mergedCGImage: editedCG,
+                               to: dst,
+                               allowExperimentalPeopleEstimation: allowEst
+                           ) {
+                            outcome = grafted
+                            usedEditedPixels = true
+                        } else if editor.record.hasProcessedBase,
+                                  let graftedRaw = try? await shalielieBridge.exportMergedWithAnchorMetadata(
+                                      anchorURL: layout.originalImageURL,
+                                      mergedURL: layout.processedBaseURL,
+                                      to: dst,
+                                      allowExperimentalPeopleEstimation: allowEst
+                                  ) {
+                            outcome = graftedRaw
+                        } else {
+                            // Fall back to RasterImport wrapping the edited pixels if anchor isn't a native HEIC grid.
+                            var patchURL = baseSrc
+                            var tmpEdited: URL? = nil
+                            if let editedCG = renderedCG,
+                               let enc = MetadataPreservationManager.encodeHEIC(cgImage: editedCG, quality: 0.95, stripSpatialAux: true) {
+                                let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("FinalCam_Edited_\(assetID.uuidString).heic")
+                                try enc.write(to: tmp, options: [.atomic])
+                                patchURL = tmp
+                                tmpEdited = tmp
+                                usedEditedPixels = true
+                            }
+                            outcome = try await shalielieBridge.exportCompatibleCopy(
+                                from: patchURL,
+                                to: dst,
+                                allowSDR: true,
+                                allowContainerConversion: true,
+                                allowExperimentalPeopleEstimation: allowEst
+                            )
+                            if let tmp = tmpEdited { try? FileManager.default.removeItem(at: tmp) }
+                        }
+                    } else if editor.record.hasProcessedBase,
+                              let grafted = try? await shalielieBridge.exportMergedWithAnchorMetadata(
+                                  anchorURL: layout.originalImageURL,
+                                  mergedURL: layout.processedBaseURL,
+                                  to: dst,
+                                  allowExperimentalPeopleEstimation: allowEst
+                              ) {
+                        outcome = grafted
+                    } else {
+                        outcome = try await shalielieBridge.exportCompatibleCopy(
+                            from: src,
+                            to: dst,
+                            allowSDR: true,
+                            allowContainerConversion: allowConv,
+                            allowExperimentalPeopleEstimation: allowEst
+                        )
+                    }
                 } else {
                     var patchURL = src
                     var tempURL: URL? = nil
@@ -775,6 +842,7 @@ struct PhotoEditorView: View {
                     if let tmp = tempURL { try? FileManager.default.removeItem(at: tmp) }
                 }
                 editor.record.hasShalielieCompatCopy = true
+                let editedTag = usedEditedPixels ? " [Edited]" : ""
                 let m = editor.record.metadata
                 editor.record.metadata = CaptureMetadataRecord(
                     assetID: m.assetID,
@@ -816,8 +884,8 @@ struct PhotoEditorView: View {
                     return
                 }
                 statusMessage = outcome.usedContainerConversion
-                    ? "Saved Styles 3 copy (SDR wrapped — no HDR/depth in Photos)\n\(outcome.textureSummary)"
-                    : "Saved Styles 3 copy\n\(outcome.textureSummary)"
+                    ? "Saved Styles 3 copy\(editedTag) (SDR wrapped — no HDR/depth in Photos)\n\(outcome.textureSummary)"
+                    : "Saved Styles 3 copy\(editedTag)\n\(outcome.textureSummary)"
             } catch {
                 statusMessage = error.localizedDescription
             }

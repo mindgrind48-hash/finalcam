@@ -202,6 +202,7 @@ public struct CameraSettingsProfile: Codable, Equatable, Sendable {
     public var preferThermalSafeBursts: Bool
     public var enableShalielieCompatibilityExport: Bool
     public var allowExperimentalEstimatedPeopleForShalielie: Bool
+    public var exportEditedWithMetadata: Bool
     public var enableDiagnosticsLogging: Bool
     public var stripLocationFromDiagnosticReports: Bool
 
@@ -247,6 +248,7 @@ public struct CameraSettingsProfile: Codable, Equatable, Sendable {
         preferThermalSafeBursts: Bool = true,
         enableShalielieCompatibilityExport: Bool = true,
         allowExperimentalEstimatedPeopleForShalielie: Bool = true,
+        exportEditedWithMetadata: Bool = true,
         enableDiagnosticsLogging: Bool = true,
         stripLocationFromDiagnosticReports: Bool = true
     ) {
@@ -291,6 +293,7 @@ public struct CameraSettingsProfile: Codable, Equatable, Sendable {
         self.preferThermalSafeBursts = preferThermalSafeBursts
         self.enableShalielieCompatibilityExport = enableShalielieCompatibilityExport
         self.allowExperimentalEstimatedPeopleForShalielie = allowExperimentalEstimatedPeopleForShalielie
+        self.exportEditedWithMetadata = exportEditedWithMetadata
         self.enableDiagnosticsLogging = enableDiagnosticsLogging
         self.stripLocationFromDiagnosticReports = stripLocationFromDiagnosticReports
     }
@@ -339,6 +342,7 @@ public struct CameraSettingsProfile: Codable, Equatable, Sendable {
         preferThermalSafeBursts = (try? c.decodeIfPresent(Bool.self, forKey: .preferThermalSafeBursts)) ?? d.preferThermalSafeBursts
         enableShalielieCompatibilityExport = (try? c.decodeIfPresent(Bool.self, forKey: .enableShalielieCompatibilityExport)) ?? d.enableShalielieCompatibilityExport
         allowExperimentalEstimatedPeopleForShalielie = (try? c.decodeIfPresent(Bool.self, forKey: .allowExperimentalEstimatedPeopleForShalielie)) ?? d.allowExperimentalEstimatedPeopleForShalielie
+        exportEditedWithMetadata = (try? c.decodeIfPresent(Bool.self, forKey: .exportEditedWithMetadata)) ?? d.exportEditedWithMetadata
         enableDiagnosticsLogging = (try? c.decodeIfPresent(Bool.self, forKey: .enableDiagnosticsLogging)) ?? d.enableDiagnosticsLogging
         stripLocationFromDiagnosticReports = (try? c.decodeIfPresent(Bool.self, forKey: .stripLocationFromDiagnosticReports)) ?? d.stripLocationFromDiagnosticReports
     }

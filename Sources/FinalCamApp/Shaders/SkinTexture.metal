@@ -39,7 +39,7 @@ static inline float perceptualToLinear(float p) {
 }
 
 kernel void extractLumaAndSquare(
-    texture2d<float, access::sample> inputRGB [[texture(0)]],
+    texture2d<float, access::read> inputRGB [[texture(0)]],
     texture2d<float, access::write> outLuma [[texture(1)]],
     texture2d<float, access::write> outLumaSq [[texture(2)]],
     uint2 gid [[thread_position_in_grid]]
@@ -49,9 +49,22 @@ kernel void extractLumaAndSquare(
     if (gid.x >= w || gid.y >= h) {
         return;
     }
-    constexpr sampler s(coord::normalized, filter::linear, address::clamp_to_edge);
-    float2 uv = (float2(gid) + 0.5f) / float2(max(1u, w), max(1u, h));
-    float l = linearToPerceptual(luminance(inputRGB.sample(s, uv).rgb));
+    // Manual bilinear read avoids relying on hardware 32-bit float linear filtering.
+    uint iw = inputRGB.get_width();
+    uint ih = inputRGB.get_height();
+    float fx = ((float(gid.x) + 0.5f) / float(max(1u, w))) * float(max(1u, iw)) - 0.5f;
+    float fy = ((float(gid.y) + 0.5f) / float(max(1u, h))) * float(max(1u, ih)) - 0.5f;
+    fx = clamp(fx, 0.0f, float(max(1u, iw - 1u)));
+    fy = clamp(fy, 0.0f, float(max(1u, ih - 1u)));
+    uint x0 = uint(floor(fx)), y0 = uint(floor(fy));
+    uint x1 = min(iw - 1u, x0 + 1u), y1 = min(ih - 1u, y0 + 1u);
+    float wx = fx - float(x0), wy = fy - float(y0);
+    float3 c00 = inputRGB.read(uint2(x0, y0)).rgb;
+    float3 c10 = inputRGB.read(uint2(x1, y0)).rgb;
+    float3 c01 = inputRGB.read(uint2(x0, y1)).rgb;
+    float3 c11 = inputRGB.read(uint2(x1, y1)).rgb;
+    float3 rgb = mix(mix(c00, c10, wx), mix(c01, c11, wx), wy);
+    float l = linearToPerceptual(luminance(rgb));
     outLuma.write(float4(l, 0.0f, 0.0f, 1.0f), gid);
     outLumaSq.write(float4(l * l, 0.0f, 0.0f, 1.0f), gid);
 }

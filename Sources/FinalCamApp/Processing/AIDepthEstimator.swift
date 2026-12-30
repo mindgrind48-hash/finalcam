@@ -44,7 +44,8 @@ final class AIDepthEstimator: @unchecked Sendable {
 
     func depth(for image: CGImage, key: String) -> Depth? {
         lock.lock(); defer { lock.unlock() }
-        if let hit = cache[key] { return hit }
+        let cacheKey = "\(key)_\(image.width)x\(image.height)"
+        if let hit = cache[cacheKey] { return hit }
         guard let model = loadModel() else { return nil }
         let request = VNCoreMLRequest(model: model)
         request.imageCropAndScaleOption = .scaleFill
@@ -53,12 +54,53 @@ final class AIDepthEstimator: @unchecked Sendable {
         else { return nil }
         let w = CVPixelBufferGetWidth(buffer), h = CVPixelBufferGetHeight(buffer)
         guard w * h >= 100 else { return nil }
+
+        // Read CVPixelBuffer directly in top-down order (avoids CIContext bottom-up vertical flip!).
+        CVPixelBufferLockBaseAddress(buffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(buffer) else { return nil }
+        let bytesPerRow = CVPixelBufferGetBytesPerRow(buffer)
+        let fmt = CVPixelBufferGetPixelFormatType(buffer)
         var raw = [Float](repeating: 0, count: w * h)
-        let ci = CIImage(cvPixelBuffer: buffer, options: [.colorSpace: NSNull()])
-        raw.withUnsafeMutableBytes { p in
-            ciContext.render(ci, toBitmap: p.baseAddress!, rowBytes: w * 4,
-                             bounds: CGRect(x: 0, y: 0, width: w, height: h),
-                             format: .Rf, colorSpace: nil)
+        if fmt == kCVPixelFormatType_OneComponent16Half {
+            let halfStride = bytesPerRow / MemoryLayout<Float16>.stride
+            let ptr = base.assumingMemoryBound(to: Float16.self)
+            for y in 0..<h {
+                let rowOff = y * halfStride
+                let dstOff = y * w
+                for x in 0..<w {
+                    let v = Float(ptr[rowOff + x])
+                    raw[dstOff + x] = v.isFinite ? v : 0
+                }
+            }
+        } else if fmt == kCVPixelFormatType_OneComponent32Float {
+            let floatStride = bytesPerRow / MemoryLayout<Float>.stride
+            let ptr = base.assumingMemoryBound(to: Float.self)
+            for y in 0..<h {
+                let rowOff = y * floatStride
+                let dstOff = y * w
+                for x in 0..<w {
+                    let v = ptr[rowOff + x]
+                    raw[dstOff + x] = v.isFinite ? v : 0
+                }
+            }
+        } else {
+            // Rare fallback for non-standard pixel buffer formats (still flipped top-down via row copy).
+            let ci = CIImage(cvPixelBuffer: buffer, options: [.colorSpace: NSNull()])
+            var bottomUp = [Float](repeating: 0, count: w * h)
+            bottomUp.withUnsafeMutableBytes { p in
+                ciContext.render(ci, toBitmap: p.baseAddress!, rowBytes: w * 4,
+                                 bounds: CGRect(x: 0, y: 0, width: w, height: h),
+                                 format: .Rf, colorSpace: nil)
+            }
+            for y in 0..<h {
+                let srcRow = (h - 1 - y) * w
+                let dstRow = y * w
+                for x in 0..<w {
+                    let v = bottomUp[srcRow + x]
+                    raw[dstRow + x] = v.isFinite ? v : 0
+                }
+            }
         }
         let s = raw.sorted()
         let lo = s[s.count / 50], hi = s[s.count - 1 - s.count / 50]
@@ -69,7 +111,7 @@ final class AIDepthEstimator: @unchecked Sendable {
             return 1 / (0.15 + t * 1.35)
         }
         let result: Depth = (values, w, h)
-        cache = [key: result]
+        cache = [cacheKey: result]
         return result
     }
 }

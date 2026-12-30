@@ -98,6 +98,7 @@ struct SettingsView: View {
                     Toggle("Thermal-Safe Burst Limits", isOn: $settings.defaults.preferThermalSafeBursts)
                     Toggle("Auto-Export Shalielie Styles 3 Copy", isOn: $settings.defaults.enableShalielieCompatibilityExport)
                     Toggle("Allow MediaPipe/Vision People Data", isOn: $settings.defaults.allowExperimentalEstimatedPeopleForShalielie)
+                    Toggle("Include Gallery Edits in Merged + Styles 3 Export", isOn: $settings.defaults.exportEditedWithMetadata)
                     Text("Shalielie/StylePortCore v0.7.5 (MITNC-1.0) patches untouched native HEIC copies only; originals are never overwritten. iPhone 17 Pro Max has fixed physical apertures; f-stop sliders are computational.")
                         .font(.caption2)
                         .foregroundColor(.secondary)

@@ -108,13 +108,28 @@ public final class ShalielieBridge: Sendable {
         to outputURL: URL,
         allowExperimentalPeopleEstimation: Bool = true
     ) async throws -> ExportOutcome {
-        let anchorData = try Data(contentsOf: anchorURL)
         guard let mergedCG = ProcessingPipeline.loadDisplayCGImage(from: mergedURL, maxDimension: 8064) else {
             throw BridgeError.decodeValidationFailed
         }
+        return try await exportMergedWithAnchorCG(
+            anchorURL: anchorURL,
+            mergedCGImage: mergedCG,
+            to: outputURL,
+            allowExperimentalPeopleEstimation: allowExperimentalPeopleEstimation
+        )
+    }
+
+    /// Hybrid Tile Swap entry point accepting an already-rendered `CGImage` (e.g., **Merged + Gallery Edits**).
+    public func exportMergedWithAnchorCG(
+        anchorURL: URL,
+        mergedCGImage: CGImage,
+        to outputURL: URL,
+        allowExperimentalPeopleEstimation: Bool = true
+    ) async throws -> ExportOutcome {
+        let anchorData = try Data(contentsOf: anchorURL)
         let swappedData = try StylePorter.replacePrimaryPixels(
             in: anchorData,
-            with: mergedCG,
+            with: mergedCGImage,
             dropHDRGainMap: true
         )
         return try await patchAndWrite(

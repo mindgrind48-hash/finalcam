@@ -27,6 +27,58 @@ struct OpticalBokehParams {
     float flare;
 };
 
+static inline float4 sampleBilinearRead(texture2d<float, access::read> tex, float2 uv) {
+    uint w = tex.get_width();
+    uint h = tex.get_height();
+    float fx = clamp(uv.x, 0.0f, 1.0f) * float(max(1u, w - 1u));
+    float fy = clamp(uv.y, 0.0f, 1.0f) * float(max(1u, h - 1u));
+    uint x0 = uint(floor(fx)), y0 = uint(floor(fy));
+    uint x1 = min(w - 1u, x0 + 1u), y1 = min(h - 1u, y0 + 1u);
+    float wx = fx - float(x0), wy = fy - float(y0);
+    return mix(
+        mix(tex.read(uint2(x0, y0)), tex.read(uint2(x1, y0)), wx),
+        mix(tex.read(uint2(x0, y1)), tex.read(uint2(x1, y1)), wx),
+        wy
+    );
+}
+
+kernel void downsampleHalfLinear(
+    texture2d<float, access::read> src [[texture(0)]],
+    texture2d<float, access::write> dst [[texture(1)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint dw = dst.get_width(), dh = dst.get_height();
+    if (gid.x >= dw || gid.y >= dh) return;
+    uint sw = src.get_width(), sh = src.get_height();
+    uint x0 = min(sw - 1u, gid.x * 2u), y0 = min(sh - 1u, gid.y * 2u);
+    uint x1 = min(sw - 1u, x0 + 1u), y1 = min(sh - 1u, y0 + 1u);
+    float4 avg = 0.25f * (src.read(uint2(x0, y0)) + src.read(uint2(x1, y0))
+                        + src.read(uint2(x0, y1)) + src.read(uint2(x1, y1)));
+    dst.write(avg, gid);
+}
+
+kernel void compositeBokehFullRes(
+    texture2d<float, access::read> fullRGB [[texture(0)]],
+    texture2d<float, access::read> halfBokeh [[texture(1)]],
+    texture2d<float, access::read> fullDepth [[texture(2)]],
+    texture2d<float, access::read> fullMatte [[texture(3)]],
+    texture2d<float, access::write> outRGB [[texture(4)]],
+    constant OpticalBokehParams &params [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint w = outRGB.get_width(), h = outRGB.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+    float4 orig = fullRGB.read(gid);
+    float z = fullDepth.read(gid).r;
+    float nearFocus = 1.0f - smoothstep(0.35f, 0.8f, fabs(z - params.focusDepth));
+    float protect = clamp(fullMatte.read(gid).r, 0.0f, 1.0f) * clamp(params.subjectEdgeRefinement, 0.0f, 1.0f) * nearFocus;
+    float coc = computeCoC(z, params) * (1.0f - protect);
+    float blend = smoothstep(0.45f, 2.2f, coc);
+    float2 uv = float2(gid) / float2(float(max(1u, w - 1u)), float(max(1u, h - 1u)));
+    float4 blurred = sampleBilinearRead(halfBokeh, uv);
+    outRGB.write(float4(mix(orig.rgb, blurred.rgb, blend), orig.a), gid);
+}
+
 static inline float rgbLuma(float3 c) {
     return dot(c, float3(0.2126f, 0.7152f, 0.0722f));
 }
@@ -129,20 +181,25 @@ kernel void applyOpticalBokeh(
     float centerDepth = depthTex.read(gid).r;
     float noise = interleavedGradientNoise(gid);
 
-    float3 streak = float3(0.0f);
-    if (params.profile == 6u && params.flare > 0.0f) {
-        float spacing = float(w) * 0.006f;
-        for (int i = -24; i <= 24; ++i) {
-            int sx = clamp(int(gid.x) + int(rint((float(i) + noise - 0.5f) * spacing)), 0, w - 1);
-            float hot = max(0.0f, rgbLuma(inputRGB.read(uint2(uint(sx), gid.y)).rgb) - 0.75f) * 4.0f;
-            streak += hot * (1.0f - float(abs(i)) / 25.0f) * float3(0.25f, 0.5f, 1.0f);
-        }
-        streak *= params.flare * 0.08f;
-    }
-
     float nearFocus = 1.0f - smoothstep(0.35f, 0.8f, fabs(centerDepth - params.focusDepth));
     float protect = clamp(subjectMatte.read(gid).r, 0.0f, 1.0f) * clamp(params.subjectEdgeRefinement, 0.0f, 1.0f) * nearFocus;
     float coc = computeCoC(centerDepth, params) * (1.0f - protect);
+
+    float3 streak = float3(0.0f);
+    if (params.profile == 6u && params.flare > 0.0f && protect < 0.7f) {
+        // Smooth horizontal blue anamorphic streak gated by subject protection so sharp faces stay clean.
+        float spacing = max(1.5f, float(w) * 0.008f);
+        float wSum = 0.0f;
+        for (int i = -20; i <= 20; ++i) {
+            int sx = clamp(int(gid.x) + int(rint(float(i) * spacing)), 0, w - 1);
+            float wt = 1.0f - float(abs(i)) / 21.0f;
+            float hot = max(0.0f, rgbLuma(inputRGB.read(uint2(uint(sx), gid.y)).rgb) - 0.78f) * 3.8f;
+            streak += hot * wt * float3(0.25f, 0.52f, 1.0f);
+            wSum += wt;
+        }
+        streak *= (params.flare * (1.0f - protect) * 0.9f) / max(1.0f, wSum);
+    }
+
     if (coc < 0.75f) {
         outputRGB.write(float4(clamp(orig.rgb + streak, 0.0f, 1.0f), orig.a), gid);
         return;
@@ -153,7 +210,7 @@ kernel void applyOpticalBokeh(
     float2 axis = length(edge) > 0.001f ? normalize(edge) : float2(1.0f, 0.0f);
     float squeeze = 1.0f + radial * (params.catEye + params.swirl * 1.35f);
 
-    int taps = clamp(int(coc * 6.0f), 48, 200);
+    int taps = clamp(int(coc * 5.0f), 48, 112);
     float3 sum = orig.rgb * 0.12f;
     float total = 0.12f;
     for (int i = 0; i < taps; ++i) {

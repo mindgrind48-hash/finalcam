@@ -111,6 +111,8 @@ struct CameraPreviewView: UIViewRepresentable {
         @objc private func handleTap(_ gesture: UITapGestureRecognizer) {
             let point = gesture.location(in: self)
             let devicePoint = previewLayer.captureDevicePointConverted(fromLayerPoint: point)
+            // Ignore taps on the black `.resizeAspect` letterbox bars outside normalized 0...1 sensor bounds.
+            guard devicePoint.x >= 0, devicePoint.x <= 1, devicePoint.y >= 0, devicePoint.y <= 1 else { return }
             onFocus?(devicePoint, point)
         }
 

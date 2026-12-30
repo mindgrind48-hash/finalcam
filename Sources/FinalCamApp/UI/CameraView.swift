@@ -252,16 +252,26 @@ struct CameraView: View {
     private var quickToggleBar: some View {
         HStack(spacing: 5) {
             cyclePill(title: "HDR+", value: settings.sessionHDRToggle.displayLabel, activeColor: .orange, isOn: settings.sessionHDRToggle != .off) {
+                let wasOff = (settings.sessionHDRToggle == .off)
                 let all = ComputationalToggle.allCases
                 if let i = all.firstIndex(of: settings.sessionHDRToggle) {
                     settings.sessionHDRToggle = all[(i + 1) % all.count]
+                    let isNowOff = (settings.sessionHDRToggle == .off)
+                    if settings.sessionMode == .photo && wasOff != isNowOff {
+                        engine.reconfigure(mode: isNowOff ? .photo : .hdrPlus, lens: settings.sessionLens, resolution: settings.sessionResolution)
+                    }
                     engine.syncLiveFXParams()
                 }
             }
             cyclePill(title: "Night", value: settings.sessionNightToggle.displayLabel, activeColor: .indigo, isOn: settings.sessionNightToggle != .off) {
+                let wasOff = (settings.sessionNightToggle == .off)
                 let all = ComputationalToggle.allCases
                 if let i = all.firstIndex(of: settings.sessionNightToggle) {
                     settings.sessionNightToggle = all[(i + 1) % all.count]
+                    let isNowOff = (settings.sessionNightToggle == .off)
+                    if settings.sessionMode == .photo && wasOff != isNowOff {
+                        engine.reconfigure(mode: isNowOff ? .photo : .nightSight, lens: settings.sessionLens, resolution: settings.sessionResolution)
+                    }
                     engine.syncLiveFXParams()
                 }
             }
@@ -789,7 +799,10 @@ struct CameraView: View {
 
     private var resolutionShortLabel: String {
         if engine.isZoomLockedToOneX { return "12MP" }
-        switch settings.sessionResolution {
+        let clamped: ResolutionPreset = engine.activeSupportedMPs.contains(settings.sessionResolution)
+            ? settings.sessionResolution
+            : (engine.activeSupportedMPs.first ?? .mp12)
+        switch clamped {
         case .auto: return "AUTO"
         case .mp12: return "12MP"
         case .mp24: return "24MP"

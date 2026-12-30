@@ -110,6 +110,10 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
         super.init()
     }
 
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+    }
+
     public var isCaptureBusy: Bool {
         if activeMultiPhase != nil { return true }
         if case .capturing = state { return true }
@@ -177,6 +181,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
         hudTimer?.invalidate()
         hudTimer = nil
         motionMeter.stopGyro()
+        NotificationCenter.default.removeObserver(self, name: AVCaptureDevice.subjectAreaDidChangeNotification, object: nil)
         liveFXOverlayImage = nil
         sessionQueue.async { [weak self] in
             guard let self else { return }
@@ -289,9 +294,9 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                 device.isSubjectAreaChangeMonitoringEnabled = true
                 if device.isFocusModeSupported(.continuousAutoFocus) { device.focusMode = .continuousAutoFocus }
                 if device.isExposureModeSupported(.continuousAutoExposure) { device.exposureMode = .continuousAutoExposure }
-                // Under `.inputPriority`, relax max frame duration so Auto AE drops below 1/30s (to 1/15s-1/10s)!
-                if effectiveMode != .photo && effectiveMode != .portrait,
-                   let slowestRange = bestFmt.videoSupportedFrameRateRanges.min(by: { $0.minFrameRate < $1.minFrameRate }) {
+                // Setting `device.activeFormat` implicitly uses `.inputPriority`, so relax max frame duration
+                // on ALL modes (including Photo & Portrait) so Auto AE can drop to 1/15s–1/10s in low light!
+                if let slowestRange = bestFmt.videoSupportedFrameRateRanges.min(by: { $0.minFrameRate < $1.minFrameRate }) {
                     let targetMaxDur = min(slowestRange.maxFrameDuration, CMTime(value: 1, timescale: 10))
                     if CMTimeCompare(targetMaxDur, slowestRange.minFrameDuration) >= 0 {
                         device.activeVideoMaxFrameDuration = targetMaxDur
@@ -334,54 +339,33 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                 }
             }
 
-            let wantProRAW = (effectiveMode == .proRAW) && self.photoOutput.isAppleProRAWSupported
-            let wantDepth = !wantProRAW && !lockZoom1x && (effectiveMode == .portrait || effectiveMode == .photo || effectiveMode == .pro || effectiveMode == .hdrPlus || effectiveMode == .nightSight)
+            // ProRAW reconfigure order: clear mutually-exclusive depth/mattes/responsive/fast flags FIRST,
+            // set maxPhotoDimensions SECOND, and ONLY THEN query isAppleProRAWSupported & enable ProRAW!
+            let wantProRAWRequest = (effectiveMode == .proRAW)
             self.photoOutput.maxPhotoQualityPrioritization = .quality
-
-            // Always turn off mutually-exclusive delivery modes FIRST so switching between
-            // Portrait (depth) and ProRAW never throws an AVFoundation configuration exception!
-            if !wantDepth {
-                if self.photoOutput.isPortraitEffectsMatteDeliverySupported {
-                    self.photoOutput.isPortraitEffectsMatteDeliveryEnabled = false
-                }
-                if self.photoOutput.isDepthDataDeliverySupported {
-                    self.photoOutput.isDepthDataDeliveryEnabled = false
-                }
-                self.photoOutput.enabledSemanticSegmentationMatteTypes = []
+            if self.photoOutput.isPortraitEffectsMatteDeliverySupported {
+                self.photoOutput.isPortraitEffectsMatteDeliveryEnabled = false
             }
-            if !wantProRAW && self.photoOutput.isAppleProRAWEnabled {
+            if self.photoOutput.isDepthDataDeliverySupported {
+                self.photoOutput.isDepthDataDeliveryEnabled = false
+            }
+            self.photoOutput.enabledSemanticSegmentationMatteTypes = []
+            if !wantProRAWRequest && self.photoOutput.isAppleProRAWEnabled {
                 self.photoOutput.isAppleProRAWEnabled = false
             }
-
             if self.photoOutput.isResponsiveCaptureSupported {
-                self.photoOutput.isResponsiveCaptureEnabled = !wantProRAW
+                self.photoOutput.isResponsiveCaptureEnabled = !wantProRAWRequest
             }
             if self.photoOutput.isFastCapturePrioritizationSupported {
-                self.photoOutput.isFastCapturePrioritizationEnabled = (!wantProRAW && effectiveMode == .photo)
+                self.photoOutput.isFastCapturePrioritizationEnabled = (!wantProRAWRequest && effectiveMode == .photo)
             }
 
-        // Set maxPhotoDimensions FIRST, then enable ProRAW (Apple updates availableRawPhotoPixelFormatTypes accordingly).
-        let supportedCM = bestFmt.supportedMaxPhotoDimensions
+            let supportedCM = bestFmt.supportedMaxPhotoDimensions
             let supportedPD = supportedCM.map { PhotoDimension(width: Int($0.width), height: Int($0.height)) }
-            let mpOptions: [ResolutionPreset] = {
-                if wantProRAW {
-                    var list: [ResolutionPreset] = [.mp12]
-                    if supportedPD.contains(where: { $0.megapixels >= 40.0 }) { list.append(.mp48) }
-                    return list
-                }
-                if lockZoom1x {
-                    return [.mp12]
-                }
-                var list: [ResolutionPreset] = [.mp12]
-                if supportedPD.contains(where: { $0.megapixels >= 20.0 }) { list.append(.mp24) }
-                if supportedPD.contains(where: { $0.megapixels >= 40.0 }) { list.append(.mp48) }
-                return list
-            }()
-
-            let requireBayerCap = lockZoom1x || ((effectiveMode == .hdrPlus || effectiveMode == .nightSight) && (resolution == .auto || resolution == .mp12))
-            let effectiveResPreset: ResolutionPreset = (wantProRAW && resolution == .mp24)
+            let effectiveResPreset: ResolutionPreset = (wantProRAWRequest && resolution == .mp24)
                 ? (supportedPD.contains(where: { $0.megapixels >= 40.0 }) ? .mp48 : .mp12)
                 : resolution
+            let requireBayerCap = lockZoom1x || ((effectiveMode == .hdrPlus || effectiveMode == .nightSight) && (resolution == .auto || resolution == .mp12))
             let chosenPD = HardwareCapabilityMatrix.resolveDimension(
                 preset: effectiveResPreset,
                 supported: supportedPD,
@@ -396,9 +380,25 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                 self.activeMaxDimensions = cm
             }
 
-            if wantProRAW && self.photoOutput.isAppleProRAWSupported {
+            let wantProRAW = wantProRAWRequest && self.photoOutput.isAppleProRAWSupported
+            if wantProRAW {
                 self.photoOutput.isAppleProRAWEnabled = true
             }
+            let wantDepth = !wantProRAW && !lockZoom1x && (effectiveMode == .portrait || effectiveMode == .photo || effectiveMode == .pro || effectiveMode == .hdrPlus || effectiveMode == .nightSight)
+            let mpOptions: [ResolutionPreset] = {
+                if wantProRAW {
+                    var list: [ResolutionPreset] = [.mp12]
+                    if supportedPD.contains(where: { $0.megapixels >= 40.0 }) { list.append(.mp48) }
+                    return list
+                }
+                if lockZoom1x {
+                    return [.mp12]
+                }
+                var list: [ResolutionPreset] = [.mp12]
+                if supportedPD.contains(where: { $0.megapixels >= 20.0 }) { list.append(.mp24) }
+                if supportedPD.contains(where: { $0.megapixels >= 40.0 }) { list.append(.mp48) }
+                return list
+            }()
 
             if wantDepth && self.photoOutput.isDepthDataDeliverySupported {
                 self.photoOutput.isDepthDataDeliveryEnabled = true
@@ -477,7 +477,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                 self.maxSupportedExposureSeconds = fmtMaxDur
                 self.supportsCustomExposure = customOK
                 self.hasTorch = deviceHasTorch
-                if !deviceHasTorch { self.isTorchActive = false }
+                self.isTorchActive = false
                 self.liveISO = curISO
                 self.liveExposureSeconds = curDur
                 if effectiveMode == .pro {
@@ -891,6 +891,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
             var plannedEVChunks: [[Float]] = []
             var nightManualSpec: (duration: Double, iso: Float, chunks: [Int], evOffsets: [Float])? = nil
             var stageTags: [String] = [effectiveMode.rawValue]
+            var aiPin: Int? = nil
 
             let bayerDimSafe = (resChoice == .auto || resChoice == .mp12)
             let isZoomAtOne = abs(device.videoZoomFactor - 1.0) < 0.01
@@ -929,7 +930,6 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                 } else if wantsHDR {
                     let aiOn = aiHDREnabled && !manualEVMode && !captureIsManual
                     let plan: HDRCapturePlan
-                    var aiPin: Int? = nil
                     if aiOn {
                         let ai = motionSnap.aiHDR
                         let biases = ai.evBiases.map {
@@ -986,7 +986,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                 useBayerForBracket: useBayerForBracket,
                 isManualExposure: captureIsManual,
                 autoMergeAfterCapture: autoMerge,
-                pinnedReferenceIndex: pinnedRefIdx,
+                pinnedReferenceIndex: pinnedRefIdx ?? aiPin,
                 applyPresetToGallery: applyPreset,
                 needAnchorPhase: needAnchor,
                 anchorDone: !needAnchor,
@@ -1257,13 +1257,15 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                 }
             }
 
-            // Persist burst frames to disk so shutter unlocks IMMEDIATELY!
+            // Save burst frames with global cross-chunk EV calibration anchored to the nominal 0 EV frame!
             var savedManifest: BurstManifest?
             if hasMultiBurst {
+                let calDNGs = Self.calibrateFramesAcrossChunks(st.dngFrames)
+                let calHEICs = Self.calibrateFramesAcrossChunks(st.heicFrames)
                 savedManifest = try? PhotoAssetManager.saveBurstFrames(
                     bundle: bundle,
-                    dngFrames: st.dngFrames,
-                    heicFrames: st.heicFrames,
+                    dngFrames: calDNGs,
+                    heicFrames: calHEICs,
                     isNightMode: st.wantsNight,
                     isoEstimate: st.isoHint,
                     hdrStrength: hdrStrength,
@@ -1401,30 +1403,46 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
         rawData: Data?,
         isMergedNow: Bool
     ) {
-        let wantStyles3 = st.defaults.enableShalielieCompatibilityExport
-            || st.exportMode == .styles3Native
-            || st.exportMode == .styles3TextureOnly
-            || st.exportMode == .styles3ExperimentalMerged
+        let isPureRAWCapture = (st.effectiveMode == .proRAW || st.effectiveMode == .bayerRAW || st.effectiveMode == .processZero)
+        let wantStyles3 = !isPureRAWCapture && (
+            st.defaults.enableShalielieCompatibilityExport
+                || st.exportMode == .styles3Native
+                || st.exportMode == .styles3TextureOnly
+                || st.exportMode == .styles3ExperimentalMerged
+        )
         guard wantStyles3 || st.defaults.saveCopyToPhotosLibrary else { return }
 
         Task { @MainActor [weak self] in
             guard let self else { return }
             var compatReady = false
+            var usedHybridGraft = false
             // Always fetch the live asset record so completed background merges are NEVER overwritten back to UNMERGED!
             var currentRecord = self.assetManager.assets.first(where: { $0.id == saved.id }) ?? saved
 
             if wantStyles3 {
                 do {
                     let hasMergedBase = isMergedNow && FileManager.default.fileExists(atPath: bundle.processedBaseURL.path)
+                    var graftedOutcome: ShalielieBridge.ExportOutcome? = nil
+                    if hasMergedBase && st.exportMode != .styles3TextureOnly {
+                        do {
+                            graftedOutcome = try await self.shalielieBridge.exportMergedWithAnchorMetadata(
+                                anchorURL: bundle.originalImageURL,
+                                mergedURL: bundle.processedBaseURL,
+                                to: bundle.photosCompatExportURL,
+                                allowExperimentalPeopleEstimation: st.defaults.allowExperimentalEstimatedPeopleForShalielie
+                            )
+                            usedHybridGraft = true
+                        } catch {
+                            self.diagnostics.log(
+                                category: .shalielie,
+                                severity: .warning,
+                                message: "Hybrid Tile Swap skipped, falling back: \(error.localizedDescription)"
+                            )
+                        }
+                    }
                     let compat: ShalielieBridge.ExportOutcome
-                    if hasMergedBase && st.exportMode != .styles3TextureOnly,
-                       let grafted = try? await self.shalielieBridge.exportMergedWithAnchorMetadata(
-                           anchorURL: bundle.originalImageURL,
-                           mergedURL: bundle.processedBaseURL,
-                           to: bundle.photosCompatExportURL,
-                           allowExperimentalPeopleEstimation: st.defaults.allowExperimentalEstimatedPeopleForShalielie
-                       ) {
-                        compat = grafted
+                    if let g = graftedOutcome {
+                        compat = g
                     } else {
                         let isMergedExport = (st.exportMode == .styles3ExperimentalMerged && hasMergedBase)
                         var sourceForPatch = isMergedExport ? bundle.processedBaseURL : bundle.originalImageURL
@@ -1484,7 +1502,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                 var exportRAW: URL? = nil
                 switch st.exportMode {
                 case .styles3Native, .styles3TextureOnly, .styles3ExperimentalMerged:
-                    let compatMatches = compatReady && (!isMergedNow || st.exportMode == .styles3ExperimentalMerged)
+                    let compatMatches = compatReady && (usedHybridGraft || !isMergedNow || st.exportMode == .styles3ExperimentalMerged)
                     exportURL = compatMatches ? bundle.photosCompatExportURL : (hasMerged ? bundle.processedBaseURL : bundle.originalImageURL)
                 case .mergedHDR:
                     exportURL = hasMerged ? bundle.processedBaseURL : bundle.originalImageURL
@@ -1499,7 +1517,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                 do {
                     try await self.assetManager.exportToPhotosLibrary(fileURL: exportURL, rawURL: exportRAW)
                     var banner = (self.lastCaptureBanner ?? "Saved") + " · Photos ✓"
-                    if st.defaults.autoDeleteAfterExport {
+                    if st.defaults.autoDeleteAfterExport && !currentRecord.hasPendingBurstMerge && (!wantStyles3 || compatReady) {
                         self.assetManager.deleteAsset(saved.id)
                         banner += " (Removed from Vault)"
                     }
@@ -1512,12 +1530,32 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
         }
     }
 
+    nonisolated private static func calibrateFramesAcrossChunks(
+        _ frames: [(data: Data, evBias: Float, exposureProduct: Double?)]
+    ) -> [(data: Data, evBias: Float)] {
+        let valid = frames.enumerated().compactMap { idx, f -> (Int, Float, Double)? in
+            guard let p = f.exposureProduct, p > 0 else { return nil }
+            return (idx, f.evBias, p)
+        }
+        guard let ref = valid.min(by: { abs($0.1) < abs($1.1) }) else {
+            return frames.map { ($0.data, $0.evBias) }
+        }
+        return frames.map { f in
+            if let p = f.exposureProduct, p > 0 {
+                return (f.data, ref.1 + Float(log2(p / ref.2)))
+            }
+            return (f.data, f.evBias)
+        }
+    }
+
     nonisolated private func resolveDevice(for effectiveMode: CaptureMode, lens: CameraLens) -> AVCaptureDevice? {
         if lens.isFront {
             let td = CameraCapabilityDetector.findDevice(type: .builtInTrueDepthCamera, position: .front)
             let wide = CameraCapabilityDetector.findDevice(type: .builtInWideAngleCamera, position: .front)
-            if effectiveMode == .pro, let t = td, !t.isExposureModeSupported(.custom), let w = wide, w.isExposureModeSupported(.custom) {
-                return w
+            // On iOS 27, `.builtInTrueDepthCamera` can be virtual or silently ignore custom Shutter/ISO;
+            // route non-depth modes (`Pro`, `Night`, `RAW`, `Zero`) to `.builtInWideAngleCamera` first.
+            if effectiveMode == .pro || effectiveMode == .nightSight || effectiveMode == .bayerRAW || effectiveMode == .processZero {
+                return wide ?? td
             }
             return td ?? wide
         }
@@ -1660,16 +1698,16 @@ private struct MultiPhaseCaptureState {
     var anchorHEIC: Data?
     var anchorRAW: Data?
     var anchorPhoto: AVCapturePhoto?
-    var dngFrames: [(data: Data, evBias: Float)] = []
-    var heicFrames: [(data: Data, evBias: Float)] = []
+    var dngFrames: [(data: Data, evBias: Float, exposureProduct: Double?)] = []
+    var heicFrames: [(data: Data, evBias: Float, exposureProduct: Double?)] = []
     var rawKind: RawKind = .none
     var firstError: Error?
 }
 
 private struct CoordinatorBatchResult: @unchecked Sendable {
     let rawKind: RawKind
-    let dngFrames: [(data: Data, evBias: Float)]
-    let heicFrames: [(data: Data, evBias: Float)]
+    let dngFrames: [(data: Data, evBias: Float, exposureProduct: Double?)]
+    let heicFrames: [(data: Data, evBias: Float, exposureProduct: Double?)]
     let referencePhoto: AVCapturePhoto?
     let error: Error?
 }
@@ -1725,23 +1763,12 @@ private final class PhotoCaptureCoordinator: NSObject, AVCapturePhotoCaptureDele
     }
 
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings, error: Error?) {
-        func calibrate(_ list: [(data: Data, evBias: Float, exposureProduct: Double?)]) -> [(data: Data, evBias: Float)] {
-            guard let refProd = list.compactMap({ $0.exposureProduct }).first, refProd > 0 else {
-                return list.map { ($0.data, $0.evBias) }
-            }
-            let baseEV = list.first?.evBias ?? 0.0
-            return list.map { entry in
-                if let p = entry.exposureProduct, p > 0 {
-                    let measuredDelta = Float(log2(p / refProd))
-                    return (entry.data, baseEV + measuredDelta)
-                }
-                return (entry.data, entry.evBias)
-            }
-        }
+        // Return raw EXIF exposureProduct values so `finalizeCaptureFast` calibrates ALL chunks
+        // together against a single nominal 0 EV reference frame!
         completion(CoordinatorBatchResult(
             rawKind: rawKind,
-            dngFrames: calibrate(dngFrames),
-            heicFrames: calibrate(heicFrames),
+            dngFrames: dngFrames,
+            heicFrames: heicFrames,
             referencePhoto: referencePhoto,
             error: error ?? firstError
         ))

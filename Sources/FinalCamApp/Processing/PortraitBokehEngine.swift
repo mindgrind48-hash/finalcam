@@ -77,9 +77,30 @@ public final class PortraitBokehEngine: Sendable {
         fSamples.sort()
         let focusDepth = fSamples.isEmpty ? 1.5 : fSamples[fSamples.count / 2]
 
+        // Pass 1 & 2: Full-res for <= 1600 px previews; 2-pass half-res + full-res composite for > 1600 px
+        // exports so 48 MP photos avoid GPU watchdog timeouts & stippling while keeping hair/eyes razor sharp!
+        let useHalfRes = (input.width > 1600 || input.height > 1600)
+        let bw = useHalfRes ? max(2, input.width / 2) : input.width
+        let bh = useHalfRes ? max(2, input.height / 2) : input.height
+
+        let profileIdx: UInt32
+        switch recipe.bokehProfile {
+        case .neutralRound: profileIdx = 0
+        case .creamyClassic: profileIdx = 1
+        case .swirlyVintage: profileIdx = 2
+        case .hexSpatial: profileIdx = 3
+        case .cineTriangle: profileIdx = 4
+        case .cineOval: profileIdx = 5
+        case .anamorphicFlare: profileIdx = 6
+        case .mirrorRing: profileIdx = 7
+        }
+
+        let resScaleFull = max(0.35, Float(input.width) / 1200.0)
+        let resScaleBokeh = max(0.35, Float(bw) / 1200.0)
+
         guard let cmd = metal.commandQueue.makeCommandBuffer() else { return nil }
 
-        // Pass 1: Joint-bilateral depth edge refinement guided by RGB image.
+        // Pass 1: Joint-bilateral depth edge refinement guided by full-res RGB image.
         if let rEnc = cmd.makeComputeCommandEncoder() {
             var rParams = RefineParams(radius: 2, rangeSigma: 0.08)
             rEnc.setComputePipelineState(refinePipe)
@@ -91,42 +112,71 @@ public final class PortraitBokehEngine: Sendable {
             rEnc.endEncoding()
         }
 
-        // Pass 2: Optical bokeh rendering using selected original PSF profile.
-        if let bEnc = cmd.makeComputeCommandEncoder() {
-            let profileIdx: UInt32
-            switch recipe.bokehProfile {
-            case .neutralRound: profileIdx = 0
-            case .creamyClassic: profileIdx = 1
-            case .swirlyVintage: profileIdx = 2
-            case .hexSpatial: profileIdx = 3
-            case .cineTriangle: profileIdx = 4
-            case .cineOval: profileIdx = 5
-            case .anamorphicFlare: profileIdx = 6
-            case .mirrorRing: profileIdx = 7
+        var bParams = BokehParams(
+            focusDepth: focusDepth,
+            focalLengthMM: Float(recipe.virtualFocalLengthMM),
+            simulatedApertureFStop: Float(recipe.simulatedApertureFStop),
+            bokehIntensity: Float(recipe.bokehIntensity),
+            foregroundBlur: Float(recipe.foregroundBlur),
+            blurFalloff: Float(recipe.blurFalloff),
+            depthStrength: Float(recipe.depthStrength),
+            subjectEdgeRefinement: Float(recipe.subjectEdgeRefinement),
+            profile: profileIdx,
+            maxRadiusPX: useHalfRes ? min(72.0, 36.0 * resScaleBokeh) : min(140.0, 36.0 * resScaleFull),
+            scaleFactor: useHalfRes ? resScaleBokeh : resScaleFull,
+            focusRange: Float(recipe.focusRange),
+            highlightBoost: Float(recipe.highlightBoost),
+            rim: Float(recipe.bokehRim),
+            swirl: Float(recipe.bokehSwirl),
+            catEye: Float(recipe.catEye),
+            fringe: Float(recipe.colorFringe),
+            flare: Float(recipe.flareStrength)
+        )
+
+        if useHalfRes,
+           let downPipe = try? metal.pipeline(named: "downsampleHalfLinear"),
+           let compPipe = try? metal.pipeline(named: "compositeBokehFullRes"),
+           let halfRGB = metal.makeTexture(width: bw, height: bh, pixelFormat: .rgba32Float),
+           let halfDepth = metal.makeTexture(width: bw, height: bh, pixelFormat: .r32Float),
+           let halfMatte = metal.makeTexture(width: bw, height: bh, pixelFormat: .r32Float),
+           let halfOut = metal.makeTexture(width: bw, height: bh, pixelFormat: .rgba32Float) {
+            func down(_ src: MTLTexture, _ dst: MTLTexture) {
+                if let e = cmd.makeComputeCommandEncoder() {
+                    e.setComputePipelineState(downPipe)
+                    e.setTexture(src, index: 0)
+                    e.setTexture(dst, index: 1)
+                    metal.dispatch(e, pipeline: downPipe, width: bw, height: bh)
+                    e.endEncoding()
+                }
             }
-            // Scale both `maxRadiusPX` and optical CoC factor proportionally to image width
-            // (normalized against 1200 px preview) so high-res exports match preview blur identically!
-            let resScale = max(0.35, Float(input.width) / 1200.0)
-            var bParams = BokehParams(
-                focusDepth: focusDepth,
-                focalLengthMM: Float(recipe.virtualFocalLengthMM),
-                simulatedApertureFStop: Float(recipe.simulatedApertureFStop),
-                bokehIntensity: Float(recipe.bokehIntensity),
-                foregroundBlur: Float(recipe.foregroundBlur),
-                blurFalloff: Float(recipe.blurFalloff),
-                depthStrength: Float(recipe.depthStrength),
-                subjectEdgeRefinement: Float(recipe.subjectEdgeRefinement),
-                profile: profileIdx,
-                maxRadiusPX: min(140.0, 36.0 * resScale),
-                scaleFactor: resScale,
-                focusRange: Float(recipe.focusRange),
-                highlightBoost: Float(recipe.highlightBoost),
-                rim: Float(recipe.bokehRim),
-                swirl: Float(recipe.bokehSwirl),
-                catEye: Float(recipe.catEye),
-                fringe: Float(recipe.colorFringe),
-                flare: Float(recipe.flareStrength)
-            )
+            down(input, halfRGB)
+            down(refinedDepthTex, halfDepth)
+            down(matteTex, halfMatte)
+            if let bEnc = cmd.makeComputeCommandEncoder() {
+                bEnc.setComputePipelineState(bokehPipe)
+                bEnc.setTexture(halfRGB, index: 0)
+                bEnc.setTexture(halfDepth, index: 1)
+                bEnc.setTexture(halfMatte, index: 2)
+                bEnc.setTexture(halfOut, index: 3)
+                bEnc.setBytes(&bParams, length: MemoryLayout<BokehParams>.stride, index: 0)
+                metal.dispatch(bEnc, pipeline: bokehPipe, width: bw, height: bh)
+                bEnc.endEncoding()
+            }
+            var fullParams = bParams
+            fullParams.scaleFactor = resScaleFull
+            fullParams.maxRadiusPX = min(140.0, 36.0 * resScaleFull)
+            if let cEnc = cmd.makeComputeCommandEncoder() {
+                cEnc.setComputePipelineState(compPipe)
+                cEnc.setTexture(input, index: 0)
+                cEnc.setTexture(halfOut, index: 1)
+                cEnc.setTexture(refinedDepthTex, index: 2)
+                cEnc.setTexture(matteTex, index: 3)
+                cEnc.setTexture(outTex, index: 4)
+                cEnc.setBytes(&fullParams, length: MemoryLayout<BokehParams>.stride, index: 0)
+                metal.dispatch(cEnc, pipeline: compPipe, width: input.width, height: input.height)
+                cEnc.endEncoding()
+            }
+        } else if let bEnc = cmd.makeComputeCommandEncoder() {
             bEnc.setComputePipelineState(bokehPipe)
             bEnc.setTexture(input, index: 0)
             bEnc.setTexture(refinedDepthTex, index: 1)
@@ -143,12 +193,12 @@ public final class PortraitBokehEngine: Sendable {
     }
 
     /// Dilates valid neighbor depths into `<= 0` missing/NaN holes (dark hair, glasses, reflections)
-    /// so `OpticalBokeh.metal` never turns holes into fake 0.15 m foreground blur or 20 m halos!
+    /// across up to 8 passes, then fills any isolated hole with the valid median depth!
     private func inpaintDepthHoles(_ src: [Float], width: Int, height: Int) -> [Float] {
         guard width > 0, height > 0, src.count >= width * height else { return src }
         var cur = src
         var next = src
-        let maxPasses = 4
+        let maxPasses = 8
         for _ in 0..<maxPasses {
             var holesLeft = 0
             for y in 0..<height {
@@ -183,6 +233,11 @@ public final class PortraitBokehEngine: Sendable {
             }
             cur = next
             if holesLeft == 0 { break }
+        }
+        let valid = cur.filter { $0 > 0.05 && $0.isFinite }.sorted()
+        let fallback = valid.isEmpty ? Float(2.0) : valid[valid.count / 2]
+        for i in cur.indices where !(cur[i] > 0.05 && cur[i].isFinite) {
+            cur[i] = fallback
         }
         return cur
     }

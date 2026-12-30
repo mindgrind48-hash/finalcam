@@ -196,10 +196,19 @@ public enum MetadataPreservationManager {
               let snap = inspectAuxiliaryData(in: heicData) else {
             return nil
         }
+        let baseOri = (snap.properties[kCGImagePropertyOrientation] as? Int) ?? 1
         let filtered = snap.auxiliaryItems.filter { type, _ in
             type != kCGImageAuxiliaryDataTypeDepth && type != kCGImageAuxiliaryDataTypeDisparity
         }
-        return encodeHEIC(cgImage: cg, quality: 0.95, baseProperties: snap.properties, auxiliaryItems: filtered)
+        // When `cg` was rotated upright (Orientation = 1) from a landscape sensor capture (baseOri != 1),
+        // strip unrotated spatial aux so Apple Photos never receives 90°-sideways gain maps or mattes!
+        return encodeHEIC(
+            cgImage: cg,
+            quality: 0.95,
+            baseProperties: snap.properties,
+            auxiliaryItems: filtered,
+            stripSpatialAux: (baseOri != 1)
+        )
     }
 
     /// Centered crop of a float32 depth/disparity plane matching `cropToAspectRatio` pixel-for-pixel.

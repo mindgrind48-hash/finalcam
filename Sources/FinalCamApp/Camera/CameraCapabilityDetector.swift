@@ -32,8 +32,27 @@ public enum CameraCapabilityDetector {
                 }
             }
         }
+        let frontManualOK = findDevice(type: .builtInWideAngleCamera, position: .front)?.isExposureModeSupported(.custom) ?? false
         if let frontTrueDepth = findDevice(type: .builtInTrueDepthCamera, position: .front) {
-            physical[.front] = probeDevice(frontTrueDepth, lens: .front)
+            var cap = probeDevice(frontTrueDepth, lens: .front)
+            if !cap.supportsManualExposure && frontManualOK {
+                cap = LensCapability(
+                    lens: cap.lens, deviceName: cap.deviceName, deviceUniqueID: cap.deviceUniqueID,
+                    isVirtualDevice: cap.isVirtualDevice, maxPhotoDimension: cap.maxPhotoDimension,
+                    supportedDimensions: cap.supportedDimensions, supportsBayerRAW: cap.supportsBayerRAW,
+                    bayerPixelFormats: cap.bayerPixelFormats, supportsAppleProRAW: cap.supportsAppleProRAW,
+                    proRAWPixelFormats: cap.proRAWPixelFormats, supportsDepth: cap.supportsDepth,
+                    supportsPortraitEffectsMatte: cap.supportsPortraitEffectsMatte,
+                    supportedSemanticMattes: cap.supportedSemanticMattes,
+                    maxBracketedPhotoCount: cap.maxBracketedPhotoCount,
+                    supportsManualExposure: true, minISO: cap.minISO, maxISO: cap.maxISO,
+                    minExposureSeconds: cap.minExposureSeconds, maxExposureSeconds: cap.maxExposureSeconds,
+                    supportedDynamicAspectRatios: cap.supportedDynamicAspectRatios,
+                    supportsSmartFraming: cap.supportsSmartFraming,
+                    switchOverZoomFactors: cap.switchOverZoomFactors
+                )
+            }
+            physical[.front] = cap
         } else if let frontWide = findDevice(type: .builtInWideAngleCamera, position: .front) {
             physical[.front] = probeDevice(frontWide, lens: .front)
         }
@@ -212,10 +231,10 @@ public enum CameraCapabilityDetector {
 
         return pool.max { a, b in
             if preferHighISO12MP {
-                if abs(a.maxISO - b.maxISO) > 50 { return a.maxISO < b.maxISO }
                 if a.isHighestPhotoQualitySupported != b.isHighestPhotoQualitySupported {
                     return !a.isHighestPhotoQualitySupported && b.isHighestPhotoQualitySupported
                 }
+                if abs(a.maxISO - b.maxISO) > 50 { return a.maxISO < b.maxISO }
             }
             let aMax = a.supportedMaxPhotoDimensions.map { Int($0.width) * Int($0.height) }.max() ?? 0
             let bMax = b.supportedMaxPhotoDimensions.map { Int($0.width) * Int($0.height) }.max() ?? 0
@@ -235,7 +254,15 @@ public enum CameraCapabilityDetector {
             f.supportedMaxPhotoDimensions.map { Int($0.width) * Int($0.height) }.max() ?? 0
         }
         return device.formats.filter { !$0.supportedDepthDataFormats.isEmpty }
-            .max { pixels($0) < pixels($1) }
+            .max { a, b in
+                let pa = pixels(a), pb = pixels(b)
+                if pa != pb { return pa < pb }
+                if a.isHighestPhotoQualitySupported != b.isHighestPhotoQualitySupported {
+                    return !a.isHighestPhotoQualitySupported && b.isHighestPhotoQualitySupported
+                }
+                if abs(a.maxISO - b.maxISO) > 50 { return a.maxISO < b.maxISO }
+                return CMTimeGetSeconds(a.maxExposureDuration) < CMTimeGetSeconds(b.maxExposureDuration)
+            }
     }
 
     public static func bestDepthDataFormat(for format: AVCaptureDevice.Format) -> AVCaptureDevice.Format? {

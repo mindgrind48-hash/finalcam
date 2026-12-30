@@ -104,10 +104,11 @@ public final class ProcessingPipeline: Sendable {
             }
             if let ld = loadedDepth {
                 depthUsed = ld.header.source
-                // Convert relative disparity (1/z) into metric-order depth if sidecar stored disparity.
+                // Convert relative disparity (1/z) into metric-order depth; leave invalid/0.0 pixels as 0.0
+                // so `PortraitBokehEngine.inpaintDepthHoles` fills dark-hair/glasses holes accurately!
                 let metricDepth: [Float] = ld.header.isDisparity
-                    ? ld.values.map { $0 > 0.01 ? min(20.0, 1.0 / $0) : 20.0 }
-                    : ld.values
+                    ? ld.values.map { ($0.isFinite && $0 > 0.01) ? min(20.0, 1.0 / $0) : 0.0 }
+                    : ld.values.map { ($0.isFinite && $0 > 0.05) ? $0 : 0.0 }
                 let matte = cachedSeg?.personMask ?? []
                 if let boked = bokehEngine.apply(
                     to: currentTex,

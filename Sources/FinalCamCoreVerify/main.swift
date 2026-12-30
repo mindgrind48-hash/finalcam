@@ -344,11 +344,14 @@ runTest("v8 AI HDR subject-priority exposure (sun vs dark BG vs object mask) & n
 
     // 3. Natural bokeh defaults + v8 settings defaults (AI HDR ON, auto-delete OFF, remember bokeh ON).
     let d = CameraSettingsProfile.factoryDefault
-    check(d.aiHDREnabled && !d.autoDeleteAfterExport && d.rememberLastBokehSettings, "v8 settings defaults mismatch")
+    check(d.aiHDREnabled && !d.autoDeleteAfterExport && d.rememberLastBokehSettings && d.exportEditedWithMetadata, "v8/v9 settings defaults mismatch")
     var natural = EditRecipe.naturalBokehDefault(profile: .swirlyVintage)
     check(natural.bokehEnabled && natural.bokehIntensity <= 0.5 && natural.bokehSwirl <= 0.55, "natural swirl default too strong")
     natural.applyBokehStyle(.creamyClassic)
     check(natural.bokehRim == 0.0 && natural.bokehIntensity == 0.45, "natural creamy default mismatch")
+    // Verify legacy v3 JSON without `exportEditedWithMetadata` migrates cleanly to true.
+    let v3NoEdited = try JSONDecoder().decode(CameraSettingsProfile.self, from: "{\"version\":3}".data(using: .utf8)!)
+    check(v3NoEdited.exportEditedWithMetadata, "exportEditedWithMetadata migration failed")
 }
 
 print("SUMMARY: \(passed) passed, \(failed) failed")

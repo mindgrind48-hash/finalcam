@@ -105,7 +105,8 @@ public final class HDRMergeEngine: Sendable {
         faceBoxes: [FinalCamCore.NormalizedRect] = [],
         targetPortraitAspectRatio: Double? = nil,
         pinnedReferenceIndex: Int? = nil,
-        anchorLongEdge: Int? = nil
+        anchorLongEdge: Int? = nil,
+        nativeSizeHint: (Int, Int)? = nil
     ) -> MergeResult? {
         guard !dngFrames.isEmpty else { return nil }
         let evList = dngFrames.map { $0.evBias }
@@ -122,6 +123,7 @@ public final class HDRMergeEngine: Sendable {
             targetPortraitAspectRatio: targetPortraitAspectRatio,
             pinnedReferenceIndex: pinnedReferenceIndex,
             workingEdge: workingEdge,
+            nativeSizeHint: nativeSizeHint,
             sourceTag: "ciraw_stream_dng(\(workingEdge)px)",
             decodeFrame: { [self] idx, maxEdge in
                 self.decodeLinearRAW(dngData: dngFrames[idx].data, draftMode: false, maxLongEdge: maxEdge)
@@ -139,6 +141,7 @@ public final class HDRMergeEngine: Sendable {
         targetPortraitAspectRatio: Double? = nil,
         pinnedReferenceIndex: Int? = nil,
         anchorLongEdge: Int? = nil,
+        nativeSizeHint: (Int, Int)? = nil,
         sourceTag: String = "heic_stream"
     ) -> MergeResult? {
         guard !heicFrames.isEmpty else { return nil }
@@ -156,6 +159,7 @@ public final class HDRMergeEngine: Sendable {
             targetPortraitAspectRatio: targetPortraitAspectRatio,
             pinnedReferenceIndex: pinnedReferenceIndex,
             workingEdge: workingEdge,
+            nativeSizeHint: nativeSizeHint,
             sourceTag: "\(sourceTag)(\(workingEdge)px)",
             decodeFrame: { idx, maxEdge in
                 Self.decodeUprightData(heicFrames[idx].data, maxLongEdge: maxEdge)
@@ -197,11 +201,17 @@ public final class HDRMergeEngine: Sendable {
     /// Merges a saved `burst/` directory on disk (used by Capture-First / Battery Saver "Merge Now").
     public func mergeBurstFromDisk(bundle: AssetBundleLayout, manifest: BurstManifest, anchorHEICURL: URL? = nil) -> MergeResult? {
         var anchorLongEdge: Int? = nil
+        var nativeW: Int? = nil
+        var nativeH: Int? = nil
         if let aURL = anchorHEICURL,
            let src = CGImageSourceCreateWithURL(aURL as CFURL, nil),
            let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
            let w = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
-           let h = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue {
+           let h = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue, w > 0, h > 0 {
+            let ori = (props[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
+            let swapped = (ori >= 5 && ori <= 8)
+            nativeW = swapped ? h : w
+            nativeH = swapped ? w : h
             anchorLongEdge = max(w, h)
         }
         var dngs: [(data: Data, evBias: Float)] = []
@@ -220,7 +230,8 @@ public final class HDRMergeEngine: Sendable {
                 faceBoxes: manifest.faceBoxes ?? [],
                 targetPortraitAspectRatio: manifest.targetPortraitAspectRatio,
                 pinnedReferenceIndex: manifest.pinnedReferenceIndex,
-                anchorLongEdge: anchorLongEdge
+                anchorLongEdge: anchorLongEdge,
+                nativeSizeHint: (nativeW != nil && nativeH != nil) ? (nativeW!, nativeH!) : nil
             )
         }
         if !heics.isEmpty {
@@ -233,6 +244,7 @@ public final class HDRMergeEngine: Sendable {
                 targetPortraitAspectRatio: manifest.targetPortraitAspectRatio,
                 pinnedReferenceIndex: manifest.pinnedReferenceIndex,
                 anchorLongEdge: anchorLongEdge,
+                nativeSizeHint: (nativeW != nil && nativeH != nil) ? (nativeW!, nativeH!) : nil,
                 sourceTag: "disk_burst_heic"
             )
         }
@@ -276,6 +288,7 @@ public final class HDRMergeEngine: Sendable {
         targetPortraitAspectRatio: Double?,
         pinnedReferenceIndex: Int?,
         workingEdge: Int,
+        nativeSizeHint: (Int, Int)? = nil,
         sourceTag: String,
         decodeFrame: (Int, Int) -> CGImage?
     ) -> MergeResult? {
@@ -299,10 +312,17 @@ public final class HDRMergeEngine: Sendable {
                 // Pass 1 only builds a 240 px grayscale alignment proxy -> decode at 480 px (2x+ faster & cooler!).
                 guard let img = decodeFrame(k, min(workingEdge, 480)) else { return }
                 if targetW == 0 {
-                    // Use Pass 1 aspect ratio; exact targetW/H is set to workingEdge ceiling (refined on Pass 2 ref).
-                    let longRef = max(1, max(img.width, img.height))
-                    targetW = max(64, Int((Double(img.width) * Double(workingEdge) / Double(longRef)).rounded()))
-                    targetH = max(64, Int((Double(img.height) * Double(workingEdge) / Double(longRef)).rounded()))
+                    // Use exact native Anchor dimensions (never upscaling & avoiding 1-4px proxy rounding drift!).
+                    if let (nw, nh) = nativeSizeHint, nw > 0, nh > 0 {
+                        let nativeLong = max(nw, nh)
+                        let clampedScale = min(1.0, Double(workingEdge) / Double(nativeLong))
+                        targetW = max(64, Int((Double(nw) * clampedScale).rounded()))
+                        targetH = max(64, Int((Double(nh) * clampedScale).rounded()))
+                    } else {
+                        let longRef = max(1, max(img.width, img.height))
+                        targetW = max(64, Int((Double(img.width) * Double(workingEdge) / Double(longRef)).rounded()))
+                        targetH = max(64, Int((Double(img.height) * Double(workingEdge) / Double(longRef)).rounded()))
+                    }
                     let pScale = Double(proxyLongEdge) / Double(max(1, max(targetW, targetH)))
                     pw = max(24, Int((Double(targetW) * pScale).rounded()))
                     ph = max(24, Int((Double(targetH) * pScale).rounded()))
