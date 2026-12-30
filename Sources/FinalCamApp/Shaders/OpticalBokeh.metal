@@ -27,6 +27,37 @@ struct OpticalBokehParams {
     float flare;
 };
 
+static inline float rgbLuma(float3 c) {
+    return dot(c, float3(0.2126f, 0.7152f, 0.0722f));
+}
+
+/// Interleaved Gradient Noise (Jimenez 2014) for ring-free per-pixel spiral rotation jitter.
+static inline float interleavedGradientNoise(uint2 p) {
+    float f = 0.06711056f * float(p.x) + 0.00583715f * float(p.y);
+    return fract(52.9829189f * fract(f));
+}
+
+static inline float polygonRadius(float2 p, float sides, float rounding) {
+    float angle = atan2(p.y, p.x) + 1.5707963f;
+    float sector = 6.2831853f / sides;
+    float a = angle - sector * floor(angle / sector) - sector * 0.5f;
+    float polyR = length(p) * cos(a) / cos(sector * 0.5f);
+    return mix(polyR, length(p), rounding);
+}
+
+static inline float computeCoC(float z, constant OpticalBokehParams &p) {
+    float depth = max(0.15f, z);
+    float focus = max(0.20f, p.focusDepth);
+    float f = max(0.004f, p.focalLengthMM * 0.001f);
+    float denom = max(0.02f, max(1.0f, p.simulatedApertureFStop) * max(0.05f, focus - f));
+    float delta = max(0.0f, fabs(depth - focus) - p.focusRange);
+    float radius = (f * f / denom) * delta / depth * 145000.0f * p.depthStrength * p.bokehIntensity;
+    // Apply blurFalloff BEFORE scaleFactor so 48 MP exports match 1200 px preview identically.
+    radius = pow(max(0.0f, radius), clamp(p.blurFalloff, 0.2f, 2.0f)) * max(0.35f, p.scaleFactor);
+    if (depth < focus) radius *= p.foregroundBlur;
+    return clamp(radius, 0.0f, p.maxRadiusPX);
+}
+
 static inline float4 sampleBilinearRead(texture2d<float, access::read> tex, float2 uv) {
     uint w = tex.get_width();
     uint h = tex.get_height();
@@ -77,37 +108,6 @@ kernel void compositeBokehFullRes(
     float2 uv = float2(gid) / float2(float(max(1u, w - 1u)), float(max(1u, h - 1u)));
     float4 blurred = sampleBilinearRead(halfBokeh, uv);
     outRGB.write(float4(mix(orig.rgb, blurred.rgb, blend), orig.a), gid);
-}
-
-static inline float rgbLuma(float3 c) {
-    return dot(c, float3(0.2126f, 0.7152f, 0.0722f));
-}
-
-/// Interleaved Gradient Noise (Jimenez 2014) for ring-free per-pixel spiral rotation jitter.
-static inline float interleavedGradientNoise(uint2 p) {
-    float f = 0.06711056f * float(p.x) + 0.00583715f * float(p.y);
-    return fract(52.9829189f * fract(f));
-}
-
-static inline float polygonRadius(float2 p, float sides, float rounding) {
-    float angle = atan2(p.y, p.x) + 1.5707963f;
-    float sector = 6.2831853f / sides;
-    float a = angle - sector * floor(angle / sector) - sector * 0.5f;
-    float polyR = length(p) * cos(a) / cos(sector * 0.5f);
-    return mix(polyR, length(p), rounding);
-}
-
-static inline float computeCoC(float z, constant OpticalBokehParams &p) {
-    float depth = max(0.15f, z);
-    float focus = max(0.20f, p.focusDepth);
-    float f = max(0.004f, p.focalLengthMM * 0.001f);
-    float denom = max(0.02f, max(1.0f, p.simulatedApertureFStop) * max(0.05f, focus - f));
-    float delta = max(0.0f, fabs(depth - focus) - p.focusRange);
-    float radius = (f * f / denom) * delta / depth * 145000.0f * p.depthStrength * p.bokehIntensity;
-    // Apply blurFalloff BEFORE scaleFactor so 48 MP exports match 1200 px preview identically.
-    radius = pow(max(0.0f, radius), clamp(p.blurFalloff, 0.2f, 2.0f)) * max(0.35f, p.scaleFactor);
-    if (depth < focus) radius *= p.foregroundBlur;
-    return clamp(radius, 0.0f, p.maxRadiusPX);
 }
 
 static inline float apertureWeight(float2 v, uint profile, float rim) {
