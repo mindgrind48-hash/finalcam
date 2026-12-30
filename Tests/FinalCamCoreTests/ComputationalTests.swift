@@ -292,5 +292,7 @@ final class ComputationalTests: XCTestCase {
         XCTAssertEqual(indigo.engine, .indigoUltraStack)
         XCTAssertGreaterThan(AISceneRouter.skyLikelihood(r: 0.3, g: 0.55, b: 0.95, normalizedY: 0.1), 0.7)
         XCTAssertEqual(AISceneRouter.skyLikelihood(r: 0.3, g: 0.55, b: 0.95, normalizedY: 0.9), 0.0)
+        XCTAssertGreaterThanOrEqual(HDRLabMath.computeLabExposureGain(p50: 0.055, refFrameEVBias: -1.7), 3.1)
+        XCTAssertEqual(HDRLabMath.computeLabExposureGain(p50: 0.015, refFrameEVBias: 0.0, isNightMode: true), 1.0, accuracy: 0.01)
     }
 }

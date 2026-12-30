@@ -518,6 +518,45 @@ runTest("v14.3 AI Scene Router & sky likelihood masks") {
 
     check(AISceneRouter.skyLikelihood(r: 0.3, g: 0.55, b: 0.95, normalizedY: 0.1) > 0.7, "upper blue sky missed")
     check(AISceneRouter.skyLikelihood(r: 0.3, g: 0.55, b: 0.95, normalizedY: 0.9) == 0.0, "lower frame must never classify as sky")
+
+    // Verify v14.4 Bradford XYZ D50 -> Display P3 white-point preservation & Indigo/Night exposure gain math!
+    let d50: [Float] = [0.96422, 1.0, 0.82521]
+    let m = HDRLabMath.xyzD50ToDisplayP3
+    let wr = m[0] * d50[0] + m[1] * d50[1] + m[2] * d50[2]
+    let wg = m[3] * d50[0] + m[4] * d50[1] + m[5] * d50[2]
+    let wb = m[6] * d50[0] + m[7] * d50[1] + m[8] * d50[2]
+    check(abs(wr - 1.0) < 0.002 && abs(wg - 1.0) < 0.002 && abs(wb - 1.0) < 0.002, "Bradford D50->P3 white mismatch: \(wr),\(wg),\(wb)")
+
+    let fmTest: [Float] = [0.65, 0.20, 0.11422, 0.25, 0.68, 0.07, 0.05, 0.02, 0.75521]
+    let camP3 = HDRLabMath.dngCamWBToDisplayP3(forwardMatrix1: fmTest, forwardMatrix2: nil, colorMatrix1: nil, colorMatrix2: nil, asShotNeutral: [0.55, 1.0, 0.65])
+    let rSum = camP3[0] + camP3[1] + camP3[2]
+    let gSum = camP3[3] + camP3[4] + camP3[5]
+    let bSum = camP3[6] + camP3[7] + camP3[8]
+    check(abs(rSum - 1.0) < 1e-4 && abs(gSum - 1.0) < 1e-4 && abs(bSum - 1.0) < 1e-4, "ForwardMatrix camToP3 row sums must equal 1")
+
+    let singular = HDRLabMath.dngCamWBToDisplayP3(forwardMatrix1: nil, forwardMatrix2: nil, colorMatrix1: [1, 2, 3, 2, 4, 6, 3, 6, 9], colorMatrix2: nil, asShotNeutral: nil)
+    check(singular == [1, 0, 0, 0, 1, 0, 0, 0, 1], "singular ColorMatrix must fall back to identity")
+
+    // Indigo -1.7 EV (p50 = 0.055) MUST restore full +1.7 EV (~3.25x -> 0.18), never clipped at 2.2x!
+    let indigoGain = HDRLabMath.computeLabExposureGain(p50: 0.055, refFrameEVBias: -1.7, dngBaselineEV: 0.0, isAppleBoosted: false, isNightMode: false)
+    check(indigoGain >= 3.1 && indigoGain <= 3.4, "Indigo -1.7EV exposure gain underexposed: \(indigoGain)")
+
+    // Pitch-black night sky (p50 = 0.015 at 0 EV) must stay moody (gain == 1.0), never blown out gray at 3.5x!
+    let nightSkyGain = HDRLabMath.computeLabExposureGain(p50: 0.015, refFrameEVBias: 0.0, dngBaselineEV: 0.0, isAppleBoosted: false, isNightMode: true)
+    check(abs(nightSkyGain - 1.0) < 0.01, "pitch-black night sky must not lift hazy: \(nightSkyGain)")
+
+    // High-key bright white wall (p50 = 0.55 at 0 EV) gently pulls back to avoid clipping!
+    let highKeyGain = HDRLabMath.computeLabExposureGain(p50: 0.55, refFrameEVBias: 0.0, dngBaselineEV: 0.0, isAppleBoosted: false, isNightMode: false)
+    check(highKeyGain < 0.80 && highKeyGain >= 0.65, "high-key white wall gain mismatch: \(highKeyGain)")
+
+    // Hardware-clamped Indigo -1.7 EV (scene stayed 0 EV, p50 = 0.18) must NOT overexpose to 0.40+!
+    let clampedIndigoGain = HDRLabMath.computeLabExposureGain(p50: 0.18, refFrameEVBias: -1.7, dngBaselineEV: 0.0, isAppleBoosted: false, isNightMode: false)
+    check(clampedIndigoGain * 0.18 <= 0.24, "clamped Indigo overexposed: \(clampedIndigoGain * 0.18)")
+
+    // Night Sight mode on moderate light still routes to Indigo/NTIRE (not daylight GCam+).
+    let midScene = SceneAnalyzer.analyzeLuma(luma: [Float](repeating: 0.30, count: w * h), width: w, height: h)
+    let nightModeRoute = AISceneRouter.route(mode: .nightSight, lens: .main, isZoomAtOne: true, isVirtualDevice: false, isProRAWActive: false, hasBayerRAW: true, supportsProRAW: true, scene: midScene, motion: staticM, thermal: .nominal)
+    check(nightModeRoute.engine == .indigoUltraStack, "Night Sight mode should pick Indigo 16f: \(nightModeRoute)")
 }
 
 print("SUMMARY: \(passed) passed, \(failed) failed")

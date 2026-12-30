@@ -99,6 +99,10 @@ public final class HDRLabEngine: Sendable {
         var xdrHeadroom: Float; var ditherStrength: Float
         var toneMapper: UInt32; var hasFaceMask: UInt32; var faceLiftEV: Float
         var hasSkyMask: UInt32; var skyPullEV: Float
+        var hasColorMatrix: UInt32
+        var m00: Float; var m01: Float; var m02: Float
+        var m10: Float; var m11: Float; var m12: Float
+        var m20: Float; var m21: Float; var m22: Float
     }
 
     public init() {}
@@ -389,6 +393,9 @@ public final class HDRLabEngine: Sendable {
         guard qw >= 32, qh >= 32 else { return nil }
         let refPattern = refFrame.pattern
         let wbR = refFrame.wbGainR, wbG = refFrame.wbGainG, wbB = refFrame.wbGainB
+        let refCamToP3 = refFrame.camToDisplayP3
+        let refBaselineEV = refFrame.baselineExposureEV
+        let refEVBias = bayerSources[refIdx].requestedEV
 
         let patID: UInt32 = {
             switch refPattern {
@@ -527,6 +534,7 @@ public final class HDRLabEngine: Sendable {
         var totalMerged = 0
         var totalRejected = 0
         var allResiduals: [Double] = []
+        var effectiveRefEVBias: Float = refEVBias
         let strictSelector: UInt32 = (engine == .hdrMergePoisson || engine == .auraHDRBracket) ? 1 : 0
 
         if engine == .ntireTierFusion {
@@ -540,8 +548,12 @@ public final class HDRLabEngine: Sendable {
                 totalMerged += tRes.merged; totalRejected += tRes.rejected; allResiduals.append(contentsOf: tRes.residuals)
             }
             stages.append("bayer_ntire_tiers(\(tierOutputs.count))")
+            let nomIdx = tierOutputs.indices.min(by: { abs(log2(tierOutputs[$0].relExp)) < abs(log2(tierOutputs[$1].relExp)) }) ?? 0
+            if !tierOutputs.isEmpty {
+                effectiveRefEVBias = refEVBias + log2(max(1e-4, tierOutputs[nomIdx].relExp))
+            }
             guard let fused = runPoissonAcrossQuads(
-                items: tierOutputs, refItemIdx: tierOutputs.indices.min(by: { abs(log2(tierOutputs[$0].relExp)) < abs(log2(tierOutputs[$1].relExp)) }) ?? 0,
+                items: tierOutputs, refItemIdx: nomIdx,
                 strictMaxUnclipped: strictSelector,
                 pPoisAcc: pPoisAcc, pPoisRes: pPoisRes, qw: qw, qh: qh, pw: pw, ph: ph,
                 scaleX: scaleX, scaleY: scaleY, zeroTex: zeroTex, quadGrayProxy: quadGrayProxy,
@@ -572,6 +584,9 @@ public final class HDRLabEngine: Sendable {
                 }
                 stages.append("bayer_quad_poisson(\(tierOutputs.count)t)")
                 let nominalTierIdx = tierOutputs.indices.min(by: { abs(log2(tierOutputs[$0].relExp)) < abs(log2(tierOutputs[$1].relExp)) }) ?? 0
+                if !tierOutputs.isEmpty {
+                    effectiveRefEVBias = refEVBias + log2(max(1e-4, tierOutputs[nominalTierIdx].relExp))
+                }
                 guard let fused = runPoissonAcrossQuads(
                     items: tierOutputs, refItemIdx: nominalTierIdx, strictMaxUnclipped: 0,
                     pPoisAcc: pPoisAcc, pPoisRes: pPoisRes, qw: qw, qh: qh, pw: pw, ph: ph,
@@ -591,9 +606,13 @@ public final class HDRLabEngine: Sendable {
                     }
                 }
             }
+            let safeRefItemIdx = min(refIdx, max(0, items.count - 1))
+            if !items.isEmpty {
+                effectiveRefEVBias = refEVBias + log2(max(1e-4, items[safeRefItemIdx].relExp))
+            }
             guard let fused = runPoissonAcrossQuads(
                 items: items,
-                refItemIdx: min(refIdx, max(0, items.count - 1)),
+                refItemIdx: safeRefItemIdx,
                 strictMaxUnclipped: strictSelector,
                 pPoisAcc: pPoisAcc, pPoisRes: pPoisRes, qw: qw, qh: qh, pw: pw, ph: ph,
                 scaleX: scaleX, scaleY: scaleY, zeroTex: zeroTex, quadGrayProxy: quadGrayProxy,
@@ -655,6 +674,9 @@ public final class HDRLabEngine: Sendable {
             usedTrueBayerDomain: true,
             orientation: orientation,
             useAISemanticFinishing: useAISemanticFinishing,
+            refFrameEVBias: effectiveRefEVBias,
+            dngBaselineEV: refBaselineEV,
+            camToDisplayP3: refCamToP3,
             stages: &stages
         )
     }
@@ -682,12 +704,14 @@ public final class HDRLabEngine: Sendable {
 
         let refIdx = max(0, min(items.count - 1, refItemIdx))
         let refQ = items[refIdx].tex
+        // Re-normalize strictly to refIdx so `ref` always represents exposureTime == 1.0 inside de-ghosting!
+        let refItemRelE = max(1e-4, items[refIdx].relExp)
         let rProxy = quadGrayProxy(refQ, pw, ph)
 
         func runAcc(_ cur: MTLTexture, _ relExp: Float, _ dx: Float, _ dy: Float, _ isRef: Bool) {
             guard let cmd = metal.commandQueue.makeCommandBuffer(), let e = cmd.makeComputeCommandEncoder() else { return }
             var qp = QuadPoissonParams(
-                exposureTime: max(1e-4, relExp), shiftDX: dx, shiftDY: dy,
+                exposureTime: max(1e-4, relExp / refItemRelE), shiftDX: dx, shiftDY: dy,
                 satCeiling: 0.94, readFloor: 0.015, isReference: isRef ? 1 : 0,
                 useStrictMaxUnclipped: strictMaxUnclipped
             )
@@ -733,17 +757,26 @@ public final class HDRLabEngine: Sendable {
               let pPoisAcc = try? metal.pipeline(named: "quadPoissonRadianceMerge"),
               let pPoisRes = try? metal.pipeline(named: "quadPoissonResolve") else { return nil }
         let tr = TrueRadianceHDREngine()
-        var items: [(tex: MTLTexture, relExp: Float)] = []
-        var refExp: Double = 1.0
-        for (i, f) in frames.enumerated() {
-            // Disable expandToHDR on multi-EV HEIC saturation checks so highlights >1.0 aren't falsely rejected at satCeiling=0.94!
+        // 2-pass decode: lock ONE consistent reference exposure product FIRST so early -3 EV frames never corrupt refExp!
+        var decoded: [(tex: MTLTexture, exp: Double?, ev: Float)] = []
+        for f in frames {
             let inp = TrueRadianceHDREngine.InputFrame(data: f.data, isDNG: f.isDNG, requestedEV: f.ev, exifExposureProduct: f.exp)
             guard let dec = tr.decodeLinearFrame(inp, maxLongEdge: 4032, useAppleToneMapForSingleShot: false, allowExpandToHDR: false) else { continue }
-            if i == 0 || abs(f.ev) < 0.05 { refExp = max(1e-6, dec.exposureProduct ?? 1.0) }
-            let e = Float(max(0.05, min(16.0, (dec.exposureProduct ?? Double(pow(2.0, Double(f.ev)) * refExp)) / refExp)))
-            items.append((dec.texture, e))
+            decoded.append((dec.texture, dec.exposureProduct, f.ev))
         }
-        guard let firstTex = items.first?.tex else { return nil }
+        guard !decoded.isEmpty else { return nil }
+        let refIdx: Int = {
+            if let pin = pinnedReferenceIndex, pin >= 0, pin < decoded.count { return pin }
+            return decoded.indices.min { abs(decoded[$0].ev) < abs(decoded[$1].ev) } ?? 0
+        }()
+        let refEVBias = decoded[refIdx].ev
+        let refExp = max(1e-6, decoded[refIdx].exp ?? 1.0)
+        let items: [(tex: MTLTexture, relExp: Float)] = decoded.map { d in
+            let fallbackExp = Double(pow(2.0, Double(d.ev - refEVBias))) * refExp
+            let e = Float(max(0.03, min(32.0, (d.exp ?? fallbackExp) / refExp)))
+            return (d.tex, e)
+        }
+        let firstTex = items[0].tex
         let qw = firstTex.width, qh = firstTex.height
         let pw = 200, ph = max(24, Int((Float(pw) * Float(qh) / Float(max(1, qw))).rounded()))
         let zeroTex: (MTLTexture) -> Void = { tex in
@@ -768,8 +801,8 @@ public final class HDRLabEngine: Sendable {
         var resList: [Double] = [], rej = 0
         guard let merged = runPoissonAcrossQuads(
             items: items,
-            refItemIdx: min(pinnedReferenceIndex ?? 0, max(0, items.count - 1)),
-            strictMaxUnclipped: engine == .hdrMergePoisson ? 1 : 0,
+            refItemIdx: refIdx,
+            strictMaxUnclipped: (engine == .hdrMergePoisson || engine == .auraHDRBracket) ? 1 : 0,
             pPoisAcc: pPoisAcc, pPoisRes: pPoisRes, qw: qw, qh: qh, pw: pw, ph: ph,
             scaleX: Float(qw) / Float(max(1, pw)), scaleY: Float(qh) / Float(max(1, ph)),
             zeroTex: zeroTex, quadGrayProxy: gProxy, residuals: &resList, rejected: &rej
@@ -781,12 +814,13 @@ public final class HDRLabEngine: Sendable {
             isNightMode: isNightMode,
             faceBoxes: faceBoxes,
             targetPortraitAspectRatio: targetPortraitAspectRatio,
-            xdrCapHint: engine == .oppoXiaomiHybrid ? 8.0 : 5.5,
+            xdrCapHint: (engine == .oppoXiaomiHybrid || engine == .auraHDRBracket) ? 8.0 : 5.5,
             framesMerged: max(1, items.count - rej),
             framesRejected: rej,
             meanResidual: resList.isEmpty ? 0.0 : resList.reduce(0, +) / Double(resList.count),
             usedTrueBayerDomain: false,
             useAISemanticFinishing: useAISemanticFinishing,
+            refFrameEVBias: refEVBias,
             stages: &stages
         )
     }
@@ -807,6 +841,9 @@ public final class HDRLabEngine: Sendable {
         usedTrueBayerDomain: Bool,
         orientation: CGImagePropertyOrientation = .up,
         useAISemanticFinishing: Bool = true,
+        refFrameEVBias: Float = 0.0,
+        dngBaselineEV: Float = 0.0,
+        camToDisplayP3: [Float]? = nil,
         stages: inout [String]
     ) -> LabResult? {
         guard let metal = MetalContext.shared,
@@ -814,13 +851,16 @@ public final class HDRLabEngine: Sendable {
         let w = linearHDRTex.width, h = linearHDRTex.height
         let stats = Self.measureStats(from: linearHDRTex)
 
-        let targetP50: Float = isNightMode ? 0.14 : 0.18
-        let exposureGain: Float = {
-            if isAppleBoosted { return 1.0 }
-            guard stats.p50 > 0.004 && stats.p50 < targetP50 else { return 1.0 }
-            return min(isNightMode ? 3.5 : 2.2, max(1.0, targetP50 / stats.p50))
-        }()
+        let exposureGain = HDRLabMath.computeLabExposureGain(
+            p50: stats.p50,
+            refFrameEVBias: refFrameEVBias,
+            dngBaselineEV: dngBaselineEV,
+            isAppleBoosted: isAppleBoosted,
+            isNightMode: isNightMode
+        )
         let blackFloor: Float = isAppleBoosted ? 0.0 : min(0.004, stats.p01 * 0.45)
+        let hasCM = (camToDisplayP3?.count == 9)
+        let cm = hasCM ? camToDisplayP3! : [1, 0, 0, 0, 1, 0, 0, 0, 1]
 
         // === Layer 3: Lightweight AI-Guided Semantic Masks (<= 256 px, < 2 MB RAM, zero hallucination!) ===
         var fmArr: [Float]? = nil
@@ -828,7 +868,7 @@ public final class HDRLabEngine: Sendable {
         var skyArr: [Float]? = nil
         var skyW = 256, skyH = fmH
         if useAISemanticFinishing && !isAppleBoosted,
-           let thumbCG = Self.makeTinyPreviewCGImage(fromLinearTex: linearHDRTex, exposureGain: exposureGain, orientation: orientation, maxLongEdge: 256) {
+           let thumbCG = Self.makeTinyPreviewCGImage(fromLinearTex: linearHDRTex, exposureGain: exposureGain, camToDisplayP3: hasCM ? cm : nil, orientation: orientation, maxLongEdge: 256) {
             let masks = SemanticSceneMaskBuilder.build(from: thumbCG, hintedFaceBoxes: [], targetWidth: 256)
             if let fm = masks.faceMask {
                 let mapped = Self.unorientMask(fm, width: masks.width, height: masks.height, for: orientation)
@@ -869,7 +909,11 @@ public final class HDRLabEngine: Sendable {
             toneMapper: tmIdx, hasFaceMask: fmArr != nil ? 1 : 0,
             faceLiftEV: (isAppleBoosted || fmArr == nil) ? 0.0 : 0.55,
             hasSkyMask: skyArr != nil ? 1 : 0,
-            skyPullEV: (isAppleBoosted || skyArr == nil) ? 0.0 : 0.35
+            skyPullEV: (isAppleBoosted || skyArr == nil) ? 0.0 : 0.35,
+            hasColorMatrix: hasCM ? 1 : 0,
+            m00: cm[0], m01: cm[1], m02: cm[2],
+            m10: cm[3], m11: cm[4], m12: cm[5],
+            m20: cm[6], m21: cm[7], m22: cm[8]
         )
         e.setComputePipelineState(pRender)
         e.setTexture(linearHDRTex, index: 0); e.setTexture(fmTex, index: 1)
@@ -944,7 +988,8 @@ public final class HDRLabEngine: Sendable {
             }
         }
         let gmTag = isoOK ? "isoGM=1" : (gmErrText != nil ? "isoGM=0(\(gmErrText!.prefix(40)))" : "isoGM=0")
-        stages.append(String(format: "hdrlab_out(w=%.1f,p50=%.2f,xdr=%.1fx,%@)", stats.whiteRef, stats.p50, xdrCap, gmTag))
+        let cmTag = hasCM ? ",cm=1" : ""
+        stages.append(String(format: "hdrlab_out(g=%.2f,w=%.1f,p50=%.2f,xdr=%.1fx,%@%@)", exposureGain, stats.whiteRef, stats.p50, xdrCap, gmTag, cmTag))
 
         return LabResult(
             sdrImage: sdrCG,
@@ -1037,6 +1082,7 @@ public final class HDRLabEngine: Sendable {
     private static func makeTinyPreviewCGImage(
         fromLinearTex tex: MTLTexture,
         exposureGain: Float,
+        camToDisplayP3: [Float]?,
         orientation: CGImagePropertyOrientation,
         maxLongEdge: Int
     ) -> CGImage? {
@@ -1053,9 +1099,18 @@ public final class HDRLabEngine: Sendable {
             for x in 0..<dw {
                 let sx = min(sw - 1, Int((Double(x) + 0.5) * Double(sw) / Double(dw)))
                 let i = sx * 4, o = (y * dw + x) * 4
-                let r = min(1.0, max(0.0, Float(row[i]) * exposureGain))
-                let g = min(1.0, max(0.0, Float(row[i + 1]) * exposureGain))
-                let b = min(1.0, max(0.0, Float(row[i + 2]) * exposureGain))
+                var lr = max(0.0, Float(row[i]))
+                var lg = max(0.0, Float(row[i + 1]))
+                var lb = max(0.0, Float(row[i + 2]))
+                if let m = camToDisplayP3, m.count == 9 {
+                    let mr = m[0] * lr + m[1] * lg + m[2] * lb
+                    let mg = m[3] * lr + m[4] * lg + m[5] * lb
+                    let mb = m[6] * lr + m[7] * lg + m[8] * lb
+                    lr = max(0.0, mr); lg = max(0.0, mg); lb = max(0.0, mb)
+                }
+                let r = min(1.0, max(0.0, lr * exposureGain))
+                let g = min(1.0, max(0.0, lg * exposureGain))
+                let b = min(1.0, max(0.0, lb * exposureGain))
                 bytes[o] = UInt8((pow(r.isFinite ? r : 0, 1.0 / 2.2) * 255.0).rounded())
                 bytes[o + 1] = UInt8((pow(g.isFinite ? g : 0, 1.0 / 2.2) * 255.0).rounded())
                 bytes[o + 2] = UInt8((pow(b.isFinite ? b : 0, 1.0 / 2.2) * 255.0).rounded())

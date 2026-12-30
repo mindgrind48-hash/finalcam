@@ -51,6 +51,16 @@ struct HDRLabRenderParams {
     float faceLiftEV;
     uint hasSkyMask;
     float skyPullEV;
+    uint hasColorMatrix;
+    float m00;
+    float m01;
+    float m02;
+    float m10;
+    float m11;
+    float m12;
+    float m20;
+    float m21;
+    float m22;
 };
 
 struct ProRAWRescueParams {
@@ -399,6 +409,14 @@ kernel void renderHDRLabDual(
     if (gid.x >= w || gid.y >= h) return;
 
     float3 rawLin = safeFinite4(hdrLinear.read(gid)).rgb;
+    if (params.hasColorMatrix != 0u) {
+        float3 mapped = float3(
+            params.m00 * rawLin.r + params.m01 * rawLin.g + params.m02 * rawLin.b,
+            params.m10 * rawLin.r + params.m11 * rawLin.g + params.m12 * rawLin.b,
+            params.m20 * rawLin.r + params.m21 * rawLin.g + params.m22 * rawLin.b
+        );
+        rawLin = max(float3(0.0f), mapped);
+    }
     float rawL = lumaP3(rawLin);
     float veil = max(0.0f, params.blackFloor);
     float anchoredL = max(0.0f, rawL - veil);

@@ -489,6 +489,134 @@ public enum HDRLabMath {
         )
     }
 
+    /// **Bradford-Adapted `XYZ D50 -> Linear Display P3 (D65)`** matrix (verified in Python:
+    /// maps D50 `[0.96422, 1.0, 0.82521]` -> `[1.0001, 1.0000, 0.9998]`).
+    public static let xyzD50ToDisplayP3: [Float] = [
+         2.4041232, -0.9898431, -0.3976367,
+        -0.8422147,  1.7988150,  0.0160545,
+         0.0481762, -0.0973555,  1.2732341
+    ]
+
+    /// Computes a normalized 3×3 row-major matrix mapping **white-balanced camera RGB**
+    /// (already multiplied by `[ng/nr, 1, ng/nb]`) into **Linear Display P3** per the Adobe DNG Spec.
+    /// Uses `ForwardMatrix1/2` when present (preferred), else `inv(ColorMatrix1/2) * diag(AsShotNeutral)`.
+    /// Always guarantees neutral `[1, 1, 1]` maps to `[1, 1, 1]` with zero tint, or identity on malformed inputs.
+    public static func dngCamWBToDisplayP3(
+        forwardMatrix1: [Float]?,
+        forwardMatrix2: [Float]?,
+        colorMatrix1: [Float]?,
+        colorMatrix2: [Float]?,
+        asShotNeutral: [Float]?
+    ) -> [Float] {
+        let identity: [Float] = [1, 0, 0, 0, 1, 0, 0, 0, 1]
+        let nr = (asShotNeutral?.count ?? 0) >= 3 ? max(1e-4, asShotNeutral![0]) : 0.54
+        let ng = (asShotNeutral?.count ?? 0) >= 3 ? max(1e-4, asShotNeutral![1]) : 1.0
+        let nb = (asShotNeutral?.count ?? 0) >= 3 ? max(1e-4, asShotNeutral![2]) : 0.65
+        // Rough tungsten->daylight blend using R gain (`ng/nr`).
+        let wbR = ng / nr
+        let tDay = min(1.0, max(0.0, (wbR - 1.40) / 0.55))
+
+        if let fm = blendMatrices(forwardMatrix1, forwardMatrix2, t: tDay) {
+            let m = mul3x3(xyzD50ToDisplayP3, fm)
+            return normalizeRowsToUnitWhite(m) ?? identity
+        }
+        if let cm = blendMatrices(colorMatrix1, colorMatrix2, t: tDay),
+           let cmInv = invert3x3(cm) {
+            // Demosaiced pixels were multiplied by [ng/nr, 1, ng/nb]; undo WB before inv(CM) so neutral hits D50.
+            let diag: [Float] = [
+                nr / ng, 0, 0,
+                0, 1, 0,
+                0, 0, nb / ng
+            ]
+            let m = mul3x3(xyzD50ToDisplayP3, mul3x3(cmInv, diag))
+            return normalizeRowsToUnitWhite(m) ?? identity
+        }
+        return identity
+    }
+
+    /// Computes physically grounded HDR Lab exposure gain:
+    /// 1. Undoes the known capture EV bias (`-refFrameEVBias`, so Indigo `-1.7 EV` lifts `~3.25×`, never capped at `2.2×`!),
+    /// 2. Optionally adds DNG `BaselineExposure` (clamped safely to `[-0.5, 1.0]`),
+    /// 3. Applies ONLY a gentle bounded scene trim (`[0.65, 1.85]`) so pitch-black night skies stay moody
+    ///    instead of blowing out gray at `3.5×`, and bright high-key white rooms stay crisp!
+    public static func computeLabExposureGain(
+        p50: Float,
+        refFrameEVBias: Float,
+        dngBaselineEV: Float = 0.0,
+        isAppleBoosted: Bool = false,
+        isNightMode: Bool = false
+    ) -> Float {
+        if isAppleBoosted { return 1.0 }
+        let baseEV = max(-1.5, min(2.5, -refFrameEVBias)) + max(-0.5, min(1.0, dngBaselineEV))
+        let baseGain = pow(2.0 as Float, baseEV)
+        let scaledP50 = max(0.0, p50) * baseGain
+        // Never blindly boost pitch-black night skies (scaledP50 < 0.025) into grey!
+        // If a requested -EV was clamped by hardware (so baseGain > 1.25 pushed scaledP50 > 0.32),
+        // allow trim to pull cleanly back down to ~0.22 so clamped shots never overexpose!
+        let targetP50: Float = isNightMode ? 0.11 : 0.18
+        var trim: Float = 1.0
+        if scaledP50 > 0.025 && scaledP50 < targetP50 {
+            trim = min(isNightMode ? 1.80 : 1.65, targetP50 / scaledP50)
+        } else if baseGain > 1.25 && scaledP50 > 0.32 {
+            trim = max(1.0 / baseGain, 0.22 / scaledP50)
+        } else if scaledP50 > 0.36 {
+            trim = max(0.68, 0.32 / scaledP50)
+        }
+        let total = baseGain * trim
+        return total.isFinite ? min(8.0, max(0.35, total)) : 1.0
+    }
+
+    private static func blendMatrices(_ m1: [Float]?, _ m2: [Float]?, t: Float) -> [Float]? {
+        let ok1 = (m1?.count == 9) && m1!.allSatisfy(\.isFinite)
+        let ok2 = (m2?.count == 9) && m2!.allSatisfy(\.isFinite)
+        if ok1 && ok2 {
+            return (0..<9).map { m1![$0] * (1.0 - t) + m2![$0] * t }
+        }
+        if ok1 { return m1 }
+        if ok2 { return m2 }
+        return nil
+    }
+
+    private static func mul3x3(_ a: [Float], _ b: [Float]) -> [Float] {
+        var out = [Float](repeating: 0, count: 9)
+        for r in 0..<3 {
+            for c in 0..<3 {
+                out[r * 3 + c] = a[r * 3] * b[c] + a[r * 3 + 1] * b[3 + c] + a[r * 3 + 2] * b[6 + c]
+            }
+        }
+        return out
+    }
+
+    private static func invert3x3(_ m: [Float]) -> [Float]? {
+        let a = m[0], b = m[1], c = m[2]
+        let d = m[3], e = m[4], f = m[5]
+        let g = m[6], h = m[7], i = m[8]
+        let c00 = e * i - f * h
+        let c01 = -(d * i - f * g)
+        let c02 = d * h - e * g
+        let det = a * c00 + b * c01 + c * c02
+        guard det.isFinite && abs(det) > 1e-6 else { return nil }
+        let inv = 1.0 / det
+        return [
+            c00 * inv, (c * h - b * i) * inv, (b * f - c * e) * inv,
+            c01 * inv, (a * i - c * g) * inv, (c * d - a * f) * inv,
+            c02 * inv, (b * g - a * h) * inv, (a * e - b * d) * inv
+        ]
+    }
+
+    private static func normalizeRowsToUnitWhite(_ m: [Float]) -> [Float]? {
+        guard m.count == 9, m.allSatisfy(\.isFinite) else { return nil }
+        var out = m
+        for r in 0..<3 {
+            let sum = m[r * 3] + m[r * 3 + 1] + m[r * 3 + 2]
+            guard abs(sum) > 1e-4 else { return nil }
+            out[r * 3] /= sum
+            out[r * 3 + 1] /= sum
+            out[r * 3 + 2] /= sum
+        }
+        return out
+    }
+
     private static func clamp01(_ x: Float) -> Float {
         min(1.0, max(0.0, x.isFinite ? x : 0.0))
     }

@@ -17,6 +17,8 @@ public enum BayerDNGReader {
         public let wbGainR: Float
         public let wbGainG: Float
         public let wbGainB: Float
+        public let camToDisplayP3: [Float] // 9 elements row-major mapping WB camera RGB -> Linear Display P3!
+        public let baselineExposureEV: Float
         public let exposureProduct: Double?
         public let floatPixels: [Float] // Row-major normalized raw DN (before black-level subtraction!)
     }
@@ -30,6 +32,8 @@ public enum BayerDNGReader {
         public let wbGainR: Float
         public let wbGainG: Float
         public let wbGainB: Float
+        public let camToDisplayP3: [Float]?
+        public let baselineExposureEV: Float?
         public let exposureProduct: Double?
     }
 
@@ -73,25 +77,45 @@ public enum BayerDNGReader {
 
         let blackLevel: Float = {
             if let n = dngDict?[kCGImagePropertyDNGBlackLevel] as? NSNumber { return n.floatValue }
-            if let arr = dngDict?[kCGImagePropertyDNGBlackLevel] as? [NSNumber], let first = arr.first { return first.floatValue }
+            if let arr = dngDict?[kCGImagePropertyDNGBlackLevel] as? [NSNumber], !arr.isEmpty {
+                return arr.reduce(Float(0)) { $0 + $1.floatValue } / Float(arr.count)
+            }
             return 528.0
         }()
-        let whiteLevel: Float = {
+        let rawMaxSample = samples.max() ?? 4095.0
+        var whiteLevel: Float = {
             if let n = dngDict?[kCGImagePropertyDNGWhiteLevel] as? NSNumber { return n.floatValue }
-            if let arr = dngDict?[kCGImagePropertyDNGWhiteLevel] as? [NSNumber], let first = arr.first { return first.floatValue }
-            // Auto-detect 12-bit vs 14-bit vs 16-bit full scale cleanly if tag absent.
-            let mx = samples.max() ?? 4095.0
-            return mx > 16384 ? 65535.0 : (mx > 4095 ? 16383.0 : 4095.0)
+            if let arr = dngDict?[kCGImagePropertyDNGWhiteLevel] as? [NSNumber], let mn = arr.map(\.floatValue).min() { return mn }
+            return rawMaxSample > 16384 ? 65535.0 : (rawMaxSample > 4095 ? 16383.0 : 4095.0)
         }()
+        // Safety guard: if a 14/16-bit buffer ever arrives scaled past DNG WhiteLevel, keep scale finite.
+        if whiteLevel <= 4200 && rawMaxSample > 4200 {
+            let mult: Float = rawMaxSample > 16384 ? 16.0 : 4.0
+            whiteLevel = max(rawMaxSample, whiteLevel * mult)
+        }
         var wbR: Float = 1.85, wbG: Float = 1.0, wbB: Float = 1.55
+        var neutralArr: [Float]? = nil
         if let neutral = dngDict?[kCGImagePropertyDNGAsShotNeutral] as? [NSNumber], neutral.count >= 3 {
             let nr = max(1e-4, neutral[0].floatValue)
             let ng = max(1e-4, neutral[1].floatValue)
             let nb = max(1e-4, neutral[2].floatValue)
+            neutralArr = [nr, ng, nb]
             wbR = min(4.0, max(0.5, ng / nr))
             wbG = 1.0
             wbB = min(4.0, max(0.5, ng / nb))
         }
+        func matrix9(_ key: CFString) -> [Float]? {
+            guard let arr = dngDict?[key] as? [NSNumber], arr.count == 9 else { return nil }
+            return arr.map(\.floatValue)
+        }
+        let camToP3 = HDRLabMath.dngCamWBToDisplayP3(
+            forwardMatrix1: matrix9(kCGImagePropertyDNGForwardMatrix1),
+            forwardMatrix2: matrix9(kCGImagePropertyDNGForwardMatrix2),
+            colorMatrix1: matrix9(kCGImagePropertyDNGColorMatrix1),
+            colorMatrix2: matrix9(kCGImagePropertyDNGColorMatrix2),
+            asShotNeutral: neutralArr
+        )
+        let baselineEV = (dngDict?[kCGImagePropertyDNGBaselineExposure] as? NSNumber)?.floatValue ?? 0.0
         let expProd: Double? = {
             guard let t = (exif?[kCGImagePropertyExifExposureTime] as? NSNumber)?.doubleValue, t > 0 else { return nil }
             let iso: Double? = {
@@ -111,6 +135,8 @@ public enum BayerDNGReader {
             wbGainR: wbR,
             wbGainG: wbG,
             wbGainB: wbB,
+            camToDisplayP3: camToP3,
+            baselineExposureEV: baselineEV,
             exposureProduct: expProd,
             floatPixels: samples
         )
@@ -129,6 +155,8 @@ public enum BayerDNGReader {
             width: frame.width, height: frame.height, patternRaw: frame.pattern.rawValue,
             blackLevel: frame.blackLevel, whiteLevel: frame.whiteLevel,
             wbGainR: frame.wbGainR, wbGainG: frame.wbGainG, wbGainB: frame.wbGainB,
+            camToDisplayP3: frame.camToDisplayP3,
+            baselineExposureEV: frame.baselineExposureEV,
             exposureProduct: frame.exposureProduct
         )
         try JSONEncoder().encode(meta).write(to: metaURL, options: [.atomic])
@@ -149,10 +177,13 @@ public enum BayerDNGReader {
             for i in 0..<count { floats[i] = Float(ptr[i]) }
         }
         let pat = BayerPattern(rawValue: meta.patternRaw) ?? .rggb
+        let cm = (meta.camToDisplayP3?.count == 9) ? meta.camToDisplayP3! : [1, 0, 0, 0, 1, 0, 0, 0, 1]
         return RawBayerFrame(
             width: meta.width, height: meta.height, pattern: pat,
             blackLevel: meta.blackLevel, whiteLevel: meta.whiteLevel,
             wbGainR: meta.wbGainR, wbGainG: meta.wbGainG, wbGainB: meta.wbGainB,
+            camToDisplayP3: cm,
+            baselineExposureEV: meta.baselineExposureEV ?? 0.0,
             exposureProduct: meta.exposureProduct, floatPixels: floats
         )
     }

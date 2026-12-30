@@ -408,7 +408,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
             let supportedCM = bestFmt.supportedMaxPhotoDimensions
             let supportedPD = supportedCM.map { PhotoDimension(width: Int($0.width), height: Int($0.height)) }
             let hdrLabLock12 = (hdrLabPref && hdrLabEnginePref.requires12MP || hdrLabAIRouterPref)
-                && (effectiveMode == .photo || effectiveMode == .hdrPlus || effectiveMode == .nightSight || effectiveMode == .portrait)
+                && (effectiveMode == .photo || effectiveMode == .hdrPlus || effectiveMode == .nightSight || effectiveMode == .portrait || effectiveMode == .proRAW)
             let hdrEnhancedLock12 = !hdrLabPref && hdrEnhancedPref
                 && (effectiveMode == .photo || effectiveMode == .hdrPlus || effectiveMode == .nightSight || effectiveMode == .portrait)
             let effectiveResPreset: ResolutionPreset = (hdrLabLock12 || hdrEnhancedLock12)
@@ -906,7 +906,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
         let wantsNight: Bool = {
             if effectiveMode == .processZero || (effectiveMode == .pro && isManualExposureActive) { return false }
             if effectiveMode == .nightSight || nightInPortraitOn { return true }
-            if hdrLabOn && hdrLabEngine == .appleSmartHDR { return false }
+            if hdrLabOn && !hdrLabAIRouterOn && hdrLabEngine == .appleSmartHDR { return false }
             switch nightToggle {
             case .on: return true
             case .off: return false
@@ -915,7 +915,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
         }()
         let wantsHDR: Bool = {
             if effectiveMode == .processZero || wantsNight || (effectiveMode == .pro && isManualExposureActive) { return false }
-            if hdrLabOn { return hdrLabEngine != .appleSmartHDR }
+            if hdrLabOn { return hdrLabAIRouterOn ? true : (hdrLabEngine != .appleSmartHDR) }
             if hdrEnhancedOn || effectiveMode == .hdrPlus { return true }
             switch hdrToggle {
             case .on: return true
@@ -1030,6 +1030,10 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                     activeLabEngine = decision.engine
                     resolvedAIRouteReason = decision.reasonTag
                     stageTags.append("ai_route:\(decision.reasonTag)")
+                } else if isProRAWActive && activeLabEngine != .appleProRAWPure && activeLabEngine != .proRAWRescue {
+                    // Inside a ProRAW session, never leave a Bayer-only label on a single ProRAW capture.
+                    activeLabEngine = .appleProRAWPure
+                    stageTags.append("proraw_session_clamp")
                 }
                 resolvedHDRLabEngineRaw = activeLabEngine.rawValue
                 stageTags.append("hdr_lab:\(activeLabEngine.shortLabel)")
@@ -1334,8 +1338,8 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                     device.setExposureTargetBias(max(device.minExposureTargetBias, min(device.maxExposureTargetBias, rescueEV)), completionHandler: nil)
                     device.unlockForConfiguration()
                 } catch {}
-                // Wait ~0.25s for AE pipeline to settle at -2.5 EV (Apple blocks ProRAW inside AVCapturePhotoBracketSettings!).
-                self.sessionQueue.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                // Wait ~0.30s for AE pipeline to settle at -2.5 EV (Apple blocks ProRAW inside AVCapturePhotoBracketSettings!).
+                self.sessionQueue.asyncAfter(deadline: .now() + 0.30) { [weak self] in
                     guard let self else { return }
                     let req = RawCaptureEngine.makePhotoSettings(
                         mode: .proRAW,
@@ -1536,7 +1540,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
         let hdrStrength = st.defaults.hdrStrength.isAuto ? 0.80 : st.defaults.hdrStrength.manualValue
         let hasStreamedBurst = !st.streamedEntries.isEmpty
         let hasProRAWRescuePair = (st.hdrLabEngineRaw == HDREngineProfile.proRAWRescue.rawValue) && st.anchorRAW != nil
-        let hasMultiBurst = (hasStreamedBurst || (st.dngFrames.count + st.heicFrames.count) >= 2) && (st.wantsHDR || st.wantsNight)
+        let hasMultiBurst = (hasStreamedBurst || (st.dngFrames.count + st.heicFrames.count) >= 2) && (st.wantsHDR || st.wantsNight || st.hdrLabEngineRaw != nil)
         let hasSingleProRAWEnhanced = st.useTrueRadianceHDR && !hasMultiBurst && st.anchorRAW != nil
         let hasSingleLabProRAW = st.hdrLabEngineRaw == HDREngineProfile.appleProRAWPure.rawValue && st.anchorRAW != nil
 

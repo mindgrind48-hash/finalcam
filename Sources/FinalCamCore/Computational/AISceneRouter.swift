@@ -115,8 +115,8 @@ public enum AISceneRouter {
             )
         }
 
-        // 6. Low light / Night + steady at 1x physical lens -> NTIRE tiers (LEDs) or Indigo 16f (clean shadows)!
-        if scene.isLowLight && (canBayerNow || (allowTopologySwitch && hasBayerRAW && isZoomAtOne && !lens.isFront)) {
+        // 6. Low light / Night mode + steady at 1x physical lens -> NTIRE tiers (LEDs) or Indigo 16f (clean shadows)!
+        if (scene.isLowLight || mode == .nightSight) && (canBayerNow || (allowTopologySwitch && hasBayerRAW && isZoomAtOne && !lens.isFront)) {
             if hasEmitter {
                 return AIRouteDecision(
                     engine: .ntireTierFusion,
