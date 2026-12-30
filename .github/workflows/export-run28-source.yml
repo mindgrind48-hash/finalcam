@@ -17,7 +17,7 @@ jobs:
         with:
           ref: 378166076eff78a5f4ca1af5e20d19176c06f86c
           fetch-depth: 1
-          lfs: true
+          lfs: false
 
       - name: Create one complete UTF-8 source TXT
         shell: bash
@@ -31,46 +31,49 @@ jobs:
           RUN_URL = "https://github.com/mindgrind48-hash/finalcam/actions/runs/52690037185"
           REPOSITORY = "https://github.com/mindgrind48-hash/finalcam"
           OUTPUT = Path("FinalCam_Run28_Complete_Source.txt")
+          NL = chr(10)
+          NUL = bytes([0])
+          TAB = bytes([9])
 
           tree = subprocess.check_output(["git", "ls-tree", "-r", "-z", COMMIT])
           text_entries = []
           binary_entries = []
           seen_paths = set()
 
-          for record in tree.split(b"\\0"):
+          for record in tree.split(NUL):
               if not record:
                   continue
-              metadata, path_bytes = record.split(b"\\t", 1)
+              if TAB not in record:
+                  raise SystemExit("Malformed git tree record: missing path separator.")
+              metadata, path_bytes = record.split(TAB, 1)
               mode, object_type, expected_sha = metadata.decode("ascii").split()
               if object_type != "blob":
                   continue
+
               path = path_bytes.decode("utf-8")
               if path in seen_paths:
                   raise SystemExit(f"Duplicate repository path: {path}")
               seen_paths.add(path)
-              data = Path(path).read_bytes()
 
-              is_text = b"\\0" not in data
-              decoded = None
-              if is_text:
-                  try:
-                      decoded = data.decode("utf-8")
-                  except UnicodeDecodeError:
-                      is_text = False
-
-              if not is_text:
-                  binary_entries.append((path, len(data), expected_sha))
-                  continue
-
+              # Read the immutable Git object, not the checkout working-tree copy.
+              data = subprocess.check_output(["git", "cat-file", "blob", expected_sha])
               actual_sha = hashlib.sha1(
-                  b"blob " + str(len(data)).encode("ascii") + b"\\0" + data
+                  b"blob " + str(len(data)).encode("ascii") + NUL + data
               ).hexdigest()
               if actual_sha != expected_sha:
-                  raise SystemExit(
-                      f"Git blob verification failed for {path}: "
-                      f"expected {expected_sha}, got {actual_sha}"
-                  )
-              text_entries.append((path, expected_sha, data, decoded))
+                  raise SystemExit(f"Git blob verification failed for {path}")
+
+              try:
+                  decoded = data.decode("utf-8")
+                  is_text = NUL not in data
+              except UnicodeDecodeError:
+                  decoded = None
+                  is_text = False
+
+              if is_text:
+                  text_entries.append((path, expected_sha, data, decoded))
+              else:
+                  binary_entries.append((path, len(data), expected_sha))
 
           text_entries.sort(key=lambda item: item[0])
           binary_entries.sort(key=lambda item: item[0])
@@ -79,58 +82,54 @@ jobs:
               raise SystemExit("No UTF-8 text files found; refusing to create export.")
 
           chunks = [
-              "FINALCAM — RUN #28 COMPLETE TEXT SOURCE EXPORT\\n",
-              f"Repository: {REPOSITORY}\\n",
-              f"GitHub Actions build run: #28 — {RUN_URL}\\n",
-              f"Exact source commit: {COMMIT}\\n",
-              "Source branch at build time: audit/finalcam-run26-final-fixes\\n",
-              "Build result: SUCCESS\\n",
-              f"Complete UTF-8 text files: {len(text_entries)}\\n",
-              f"Binary/non-UTF-8 files listed in manifest: {len(binary_entries)}\\n",
-              "All text-file Git blob SHA-1 values were verified before export.\\n",
-              "Each FILE_START / FILE_END pair encloses one complete source file.\\n",
-              "The framing newline before FILE_END is added only when the original file has no final newline.\\n",
-              "Binary asset contents are not representable as readable source text; their paths, sizes, and blob hashes are listed at the end.\\n",
-              "\\n",
+              "FINALCAM — RUN #28 COMPLETE TEXT SOURCE EXPORT" + NL,
+              f"Repository: {REPOSITORY}" + NL,
+              f"GitHub Actions build run: #28 — {RUN_URL}" + NL,
+              f"Exact source commit: {COMMIT}" + NL,
+              "Source branch at build time: audit/finalcam-run26-final-fixes" + NL,
+              "Build result: SUCCESS" + NL,
+              f"Complete UTF-8 text files: {len(text_entries)}" + NL,
+              f"Binary/non-UTF-8 files listed in manifest: {len(binary_entries)}" + NL,
+              "Every included text file was read from its immutable Git blob and SHA-1 verified." + NL,
+              "Each FILE_START / FILE_END pair encloses one complete repository text file." + NL,
+              "The optional framing newline before FILE_END is not part of an original file that had no final newline." + NL,
+              "Binary asset contents are not embedded; their paths, sizes and Git blob hashes are listed at the end." + NL,
+              NL,
           ]
 
           for path, blob_sha, data, content in text_entries:
               chunks.extend([
-                  f"FILE_START: {path}\\n",
-                  f"GITHUB_BLOB_SHA: {blob_sha}\\n",
-                  "----- BEGIN FILE CONTENT -----\\n",
+                  f"FILE_START: {path}" + NL,
+                  f"GITHUB_BLOB_SHA: {blob_sha}" + NL,
+                  "----- BEGIN FILE CONTENT -----" + NL,
                   content,
-                  "" if content.endswith("\\n") else "\\n",
-                  "----- END FILE CONTENT -----\\n",
-                  f"FILE_END: {path}\\n",
-                  "\\n",
+                  "" if content.endswith(NL) else NL,
+                  "----- END FILE CONTENT -----" + NL,
+                  f"FILE_END: {path}" + NL,
+                  NL,
               ])
 
           chunks.extend([
-              "================ BINARY / NON-UTF8 ASSET MANIFEST ================\\n",
-              "Binary assets are listed here, not converted into text. Retrieve them from the exact source commit if needed.\\n",
+              "================ BINARY / NON-UTF8 ASSET MANIFEST ================" + NL,
+              "Binary assets are listed, not converted into source text. Retrieve them from the exact Run #28 commit if needed." + NL,
           ])
           for path, size, blob_sha in binary_entries:
-              chunks.append(f"{path}\\t{size} bytes\\tgit-blob:{blob_sha}\\n")
+              chunks.append(f"{path}{chr(9)}{size} bytes{chr(9)}git-blob:{blob_sha}" + NL)
 
-          output_text = "".join(chunks)
-          OUTPUT.write_text(output_text, encoding="utf-8", newline="")
-
-          # Re-open the export and verify every path has one balanced marker pair.
+          OUTPUT.write_text("".join(chunks), encoding="utf-8", newline="")
           exported = OUTPUT.read_text(encoding="utf-8")
-          starts = [line for line in exported.splitlines() if line.startswith("FILE_START: ")]
-          ends = [line for line in exported.splitlines() if line.startswith("FILE_END: ")]
-          start_paths = [line[len("FILE_START: "):] for line in starts]
-          end_paths = [line[len("FILE_END: "):] for line in ends]
+          starts = [line[len("FILE_START: "):] for line in exported.splitlines() if line.startswith("FILE_START: ")]
+          ends = [line[len("FILE_END: "):] for line in exported.splitlines() if line.startswith("FILE_END: ")]
           expected_paths = [item[0] for item in text_entries]
-          if start_paths != expected_paths or end_paths != expected_paths:
-              raise SystemExit("Export marker validation failed: missing, extra, or out-of-order source files.")
+          if starts != expected_paths or ends != expected_paths:
+              raise SystemExit("Export marker validation failed: missing, extra, or out-of-order files.")
 
+          digest = hashlib.sha256(OUTPUT.read_bytes()).hexdigest()
           print(f"OUTPUT={OUTPUT}")
           print(f"TEXT_FILES={len(text_entries)}")
           print(f"BINARY_FILES={len(binary_entries)}")
           print(f"BYTES={OUTPUT.stat().st_size}")
-          print(f"SHA256={hashlib.sha256(OUTPUT.read_bytes()).hexdigest()}")
+          print(f"SHA256={digest}")
           print("VALIDATION=PASS")
           PY
 
