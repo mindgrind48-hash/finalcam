@@ -236,9 +236,11 @@ public enum SkinTextureMath {
             let H = origL - midPlusBase[i]  // High-band: pores / fine texture
             let w = min(max(skinMask[i], 0), 1)
 
-            // Independent controls (never cancel each other via max!):
+            // Independent controls (never cancel each other via max!), strictly gated by skinMask
+            // so eyes, brows, lashes, lips, hair, and background (`w == 0`) stay 100% untouched!
             let midAtten = 1.0 - w * s * 0.80
-            let highSkinAtten = (1.0 - w * s * 0.45 * (1.0 - fKeep)) * (0.80 + 0.30 * fKeep)
+            let skinCrispFactor = 1.0 + w * ((0.80 + 0.30 * fKeep) - 1.0)
+            let highSkinAtten = (1.0 - w * s * 0.45 * (1.0 - fKeep)) * skinCrispFactor
             let recoveryBoost = w * poreRec * 0.55
 
             // Global/local texture slider adjusts micro-contrast without blowing out shadows.

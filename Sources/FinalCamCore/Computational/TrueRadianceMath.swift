@@ -199,7 +199,7 @@ public enum TrueRadianceMath {
             levels: 3,
             coarseRadius: maxR
         )
-        let maxAllowed = Float(max(width, height)) * maxShiftFraction
+        let maxAllowed = max(2.5, Float(max(width, height)) * maxShiftFraction)
         let ok = est.dx.isFinite && est.dy.isFinite && est.residual <= 0.28
             && abs(est.dx) <= maxAllowed && abs(est.dy) <= maxAllowed
         return (ok ? est.dx : 0, ok ? est.dy : 0, est.residual, ok)

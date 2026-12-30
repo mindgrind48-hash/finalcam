@@ -193,7 +193,8 @@ kernel void applyThreeBandSkinAndGrain(
     // - `fineDetailPreservation` directly scales high-band pore retention during smoothing AND subtle crispness.
     // - `skinDetailRecovery` independently re-injects micro-texture on skin even when smoothing == 0!
     float midAtten = 1.0f - maskW * sAmt * 0.84f;
-    float highAtten = (1.0f - maskW * sAmt * 0.45f * (1.0f - fKeep)) * (0.80f + 0.30f * fKeep);
+    float skinCrispFactor = mix(1.0f, 0.80f + 0.30f * fKeep, maskW);
+    float highAtten = (1.0f - maskW * sAmt * 0.45f * (1.0f - fKeep)) * skinCrispFactor;
     float recoveryBoost = maskW * recAmt * 0.55f;
 
     float shadowGuard = clamp(origL * 2.4f, 0.25f, 1.0f);
