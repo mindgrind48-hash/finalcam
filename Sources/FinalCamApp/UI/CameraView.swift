@@ -279,6 +279,11 @@ struct CameraView: View {
 
     private var quickToggleBar: some View {
         HStack(spacing: 5) {
+            cyclePill(title: "Lab", value: settings.sessionHDRLabEnabled ? settings.sessionHDRLabEngine.shortLabel : "OFF", activeColor: .green, isOn: settings.sessionHDRLabEnabled) {
+                settings.sessionHDRLabEnabled.toggle()
+                settings.defaults.hdrLabEnabled = settings.sessionHDRLabEnabled
+                engine.reconfigure(mode: settings.sessionMode, lens: settings.sessionLens, resolution: settings.sessionResolution)
+            }
             cyclePill(title: "HDR-E", value: settings.sessionHDREnhancedEnabled ? settings.sessionHDREnhancedMethod.shortLabel : "OFF", activeColor: .mint, isOn: settings.sessionHDREnhancedEnabled) {
                 settings.sessionHDREnhancedEnabled.toggle()
                 settings.defaults.hdrEnhancedEnabled = settings.sessionHDREnhancedEnabled

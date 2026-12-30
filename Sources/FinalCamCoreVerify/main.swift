@@ -421,6 +421,61 @@ runTest("v13 independent skin controls, ZEISS display names & rawValues") {
     check(OpticalBokehProfile.allCases.allSatisfy { $0.displayName.hasPrefix("ZEISS ") }, "all 8 bokeh names must use ZEISS display names")
 }
 
+runTest("v14 HDR Engine Lab (8 engines, Sigmoid, AgX 60% hue, Poisson, NTIRE tiers, hot-pixel)") {
+    check(HDREngineProfile.allCases.count == 8, "expected 8 HDR Lab engines")
+    check(!HDREngineProfile.appleSmartHDR.requires12MP && !HDREngineProfile.appleProRAWPure.requires12MP, "Apple native engines must allow 48MP")
+    check(HDREngineProfile.googleHDRPlus.requires12MP && HDREngineProfile.ntireTierFusion.requires12MP, "Bayer/multi-EV Lab engines must require 12MP")
+    let gPlus = HDREngineProfile.googleHDRPlus.plannedEVBiases(isLowLight: false, hasBrightEmitter: true, maxBracket: 4)
+    check(gPlus.count == 6 && Set(gPlus).count == 1, "Google HDR+ must shoot 6 same-EV underexposed frames: \(gPlus)")
+    let ntire = HDREngineProfile.ntireTierFusion.plannedEVBiases(isLowLight: false, hasBrightEmitter: true, maxBracket: 4)
+    check(ntire.count == 6 && Set(ntire).count == 3, "NTIRE tier fusion must plan 3 tiers x 2f = 6f: \(ntire)")
+
+    // 1. darktable Log-Logistic Sigmoid: pinned 0.18 middle grey, deep black, crisp monotonic highlights
+    let sMid = HDRLabMath.logLogisticSigmoid(0.18, contrast: 1.55, skew: -0.25)
+    let sBlk = HDRLabMath.logLogisticSigmoid(0.004, contrast: 1.55, skew: -0.25)
+    let s85 = HDRLabMath.logLogisticSigmoid(0.85, contrast: 1.55, skew: -0.25)
+    let s2 = HDRLabMath.logLogisticSigmoid(2.0, contrast: 1.55, skew: -0.25)
+    let s8 = HDRLabMath.logLogisticSigmoid(8.0, contrast: 1.55, skew: -0.25)
+    let s16 = HDRLabMath.logLogisticSigmoid(16.0, contrast: 1.55, skew: -0.25)
+    check(abs(sMid - 0.18) < 0.015, "sigmoid must pin 0.18 middle grey, got \(sMid)")
+    check(sBlk < 0.01, "sigmoid black must stay deep: \(sBlk)")
+    check(s85 > 0.72 && s85 < s2 && s2 < s8 && s8 <= s16, "sigmoid highlights invalid: \(s85),\(s2),\(s8),\(s16)")
+
+    // 2. AgX HDR 60% hue restoration: deep black, vivid sunset, monotonic bright core
+    let aBlk = HDRLabMath.agxHDRHueRestored(r: 0.004, g: 0.004, b: 0.004)
+    let a85 = HDRLabMath.agxHDRHueRestored(r: 0.85, g: 0.85, b: 0.85)
+    let a8 = HDRLabMath.agxHDRHueRestored(r: 8.0, g: 8.0, b: 8.0)
+    let aSun = HDRLabMath.agxHDRHueRestored(r: 3.0, g: 1.1, b: 0.20)
+    check(aBlk.r < 0.01, "AgX 60% black hazy: \(aBlk)")
+    check(a85.r < a8.r && a8.r > 0.82, "AgX 60% highlights invalid: \(a85) vs \(a8)")
+    check(aSun.r > aSun.g && aSun.g > aSun.b, "AgX 60% sunset hue broken: \(aSun)")
+
+    // 3. Poisson least-noisy unclipped radiance selector rejects >= 0.94 clipped samples strictly
+    let pSun = HDRLabMath.poissonLeastNoisyMerge(samples: [
+        (rawValue: 0.99, exposureTime: 1.0),
+        (rawValue: 0.55, exposureTime: 0.125)
+    ])
+    check(pSun > 4.2 && pSun < 4.6, "Poisson must pick unclipped -3EV sun radiance (~4.4), got \(pSun)")
+
+    // 4. NTIRE 2026 two-stage tier grouping & merge
+    let groups = HDRLabMath.groupExposureTiers(exposureProducts: [0.1, 0.105, 0.5, 0.51, 2.0, 2.05], toleranceEV: 0.35)
+    check(groups.count == 3 && groups.allSatisfy { $0.count == 2 }, "NTIRE grouping failed: \(groups)")
+    let nSun = HDRLabMath.ntireTwoStageTierMerge(samples: [
+        (0.50, 0.125), (0.54, 0.125), (0.98, 1.0), (0.99, 1.0)
+    ])
+    check(nSun > 4.0 && nSun < 4.4, "NTIRE two-stage merge invalid: \(nSun)")
+
+    // 5. Hot-pixel clamp suppresses isolated spike while preserving flat area
+    check(HDRLabMath.clampHotPixel(center: 0.95, neighbors: [0.10, 0.11, 0.10, 0.12, 0.11]) <= 0.31, "hot pixel not clamped")
+    check(abs(HDRLabMath.clampHotPixel(center: 0.20, neighbors: [0.18, 0.20, 0.22, 0.19, 0.21]) - 0.20) < 1e-6, "clean pixel altered")
+
+    // 6. Legacy JSON migration defaults hdrLabEnabled == false & enableNightInPortrait == false
+    let def = CameraSettingsProfile.factoryDefault
+    check(!def.hdrLabEnabled && def.hdrLabEngine == .googleHDRPlus && !def.enableNightInPortrait, "v14 factory defaults mismatch")
+    let legacy = try JSONDecoder().decode(CameraSettingsProfile.self, from: "{\"version\":3}".data(using: .utf8)!)
+    check(!legacy.hdrLabEnabled && legacy.proRAWLocalToneMap == 0.55 && !legacy.enableNightInPortrait, "v14 legacy migration mismatch")
+}
+
 print("SUMMARY: \(passed) passed, \(failed) failed")
 fflush(stdout)
 exit(failed == 0 ? 0 : 1)

@@ -169,6 +169,7 @@ public final class PhotoAssetManager: ObservableObject {
         bundle: AssetBundleLayout,
         dngFrames: [(data: Data, evBias: Float)],
         heicFrames: [(data: Data, evBias: Float)],
+        bayerFrames: [BayerDNGReader.RawBayerFrame] = [],
         isNightMode: Bool,
         isoEstimate: Double,
         hdrStrength: Double,
@@ -177,6 +178,10 @@ public final class PhotoAssetManager: ObservableObject {
         faceBoxes: [FinalCamCore.NormalizedRect]? = nil,
         useTrueRadianceHDR: Bool = false,
         hdrMethodRaw: String? = nil,
+        hdrLabEngineRaw: String? = nil,
+        hdrToneMapperRaw: String? = nil,
+        proRAWLocalToneMap: Double? = nil,
+        captureOrientationRaw: UInt32? = nil,
         isMerged: Bool = false
     ) throws -> BurstManifest {
         let fileMgr = FileManager.default
@@ -184,7 +189,11 @@ public final class PhotoAssetManager: ObservableObject {
         var entries: [BurstManifest.FrameEntry] = []
         for (idx, f) in dngFrames.enumerated() {
             let name = String(format: "frame_%02d.dng", idx)
-            try f.data.write(to: bundle.burstDirectory.appendingPathComponent(name), options: [.atomic])
+            let url = bundle.burstDirectory.appendingPathComponent(name)
+            try f.data.write(to: url, options: [.atomic])
+            if idx < bayerFrames.count {
+                try? BayerDNGReader.saveBayerSidecar(bayerFrames[idx], baseURL: url)
+            }
             entries.append(BurstManifest.FrameEntry(filename: name, evBias: f.evBias, isDNG: true))
         }
         for (idx, f) in heicFrames.enumerated() {
@@ -202,6 +211,10 @@ public final class PhotoAssetManager: ObservableObject {
             faceBoxes: faceBoxes,
             useTrueRadianceHDR: useTrueRadianceHDR,
             hdrMethodRaw: hdrMethodRaw,
+            hdrLabEngineRaw: hdrLabEngineRaw,
+            hdrToneMapperRaw: hdrToneMapperRaw,
+            proRAWLocalToneMap: proRAWLocalToneMap,
+            captureOrientationRaw: captureOrientationRaw,
             isMerged: isMerged
         )
         let enc = JSONEncoder()
@@ -272,7 +285,57 @@ public final class PhotoAssetManager: ObservableObject {
             let outStages: [String]
             let snrDB: Double?
 
-            if runTrueRadiance {
+            if let labRaw = manifest.hdrLabEngineRaw,
+               let labEngine = HDREngineProfile(rawValue: labRaw),
+               labEngine != .appleSmartHDR {
+                let labFrames: [HDRLabEngine.LabFrame] = manifest.frames.compactMap { entry in
+                    let url = bundle.burstDirectory.appendingPathComponent(entry.filename)
+                    let data = try? Data(contentsOf: url)
+                    let bayer = entry.isDNG ? BayerDNGReader.loadBayerSidecar(baseURL: url) : nil
+                    guard data != nil || bayer != nil else { return nil }
+                    return HDRLabEngine.LabFrame(
+                        bayer: bayer,
+                        data: data,
+                        isDNG: entry.isDNG,
+                        requestedEV: entry.evBias,
+                        exifExposureProduct: bayer?.exposureProduct
+                    )
+                }
+                let toneChoice = manifest.hdrToneMapperRaw.flatMap { HDRToneMapperChoice(rawValue: $0) } ?? .auto
+                let ori = CGImagePropertyOrientation(rawValue: manifest.captureOrientationRaw ?? 1) ?? .up
+                let lab = HDRLabEngine()
+                if let res = lab.process(
+                    engine: labEngine,
+                    toneMapperChoice: toneChoice,
+                    proRAWLocalToneMap: manifest.proRAWLocalToneMap ?? 0.55,
+                    frames: labFrames,
+                    isoEstimate: manifest.isoEstimate,
+                    isNightMode: manifest.isNightMode,
+                    faceBoxes: manifest.faceBoxes ?? [],
+                    targetPortraitAspectRatio: manifest.targetPortraitAspectRatio,
+                    orientation: ori,
+                    pinnedReferenceIndex: manifest.pinnedReferenceIndex
+                ) {
+                    encodedData = res.encodedHEIC
+                    thumbCG = res.sdrImage
+                    framesMerged = res.framesMerged
+                    framesRejected = res.framesRejected
+                    meanRes = res.meanResidual
+                    outW = res.sdrImage.width
+                    outH = res.sdrImage.height
+                    outHasGainMap = res.hasISOGainMap
+                    outStages = res.appliedStages
+                    snrDB = res.framesMerged > 1 ? 10.0 * log10(Double(res.framesMerged)) : 0.0
+                } else {
+                    Task { @MainActor [weak self] in
+                        self?.mergingAssetIDs.remove(assetID)
+                        let err = NSError(domain: "FinalCam.Merge", code: -4, userInfo: [NSLocalizedDescriptionKey: "HDR Lab (\(labEngine.shortLabel)) merge failed."])
+                        CameraDiagnostics.shared.log(category: .hdrMerge, severity: .error, message: err.localizedDescription)
+                        onComplete?(.failure(err))
+                    }
+                    return
+                }
+            } else if runTrueRadiance {
                 let inputs: [TrueRadianceHDREngine.InputFrame] = manifest.frames.compactMap { entry in
                     let url = bundle.burstDirectory.appendingPathComponent(entry.filename)
                     guard let data = try? Data(contentsOf: url) else { return nil }

@@ -105,6 +105,10 @@ public struct BurstManifest: Codable, Equatable, Sendable {
     public let faceBoxes: [NormalizedRect]?
     public let useTrueRadianceHDR: Bool
     public let hdrMethodRaw: String?
+    public let hdrLabEngineRaw: String?
+    public let hdrToneMapperRaw: String?
+    public let proRAWLocalToneMap: Double?
+    public let captureOrientationRaw: UInt32?
     public var isMerged: Bool
 
     public init(
@@ -117,6 +121,10 @@ public struct BurstManifest: Codable, Equatable, Sendable {
         faceBoxes: [NormalizedRect]? = nil,
         useTrueRadianceHDR: Bool = false,
         hdrMethodRaw: String? = nil,
+        hdrLabEngineRaw: String? = nil,
+        hdrToneMapperRaw: String? = nil,
+        proRAWLocalToneMap: Double? = nil,
+        captureOrientationRaw: UInt32? = nil,
         isMerged: Bool = false
     ) {
         self.frames = frames
@@ -128,6 +136,10 @@ public struct BurstManifest: Codable, Equatable, Sendable {
         self.faceBoxes = faceBoxes
         self.useTrueRadianceHDR = useTrueRadianceHDR
         self.hdrMethodRaw = hdrMethodRaw
+        self.hdrLabEngineRaw = hdrLabEngineRaw
+        self.hdrToneMapperRaw = hdrToneMapperRaw
+        self.proRAWLocalToneMap = proRAWLocalToneMap
+        self.captureOrientationRaw = captureOrientationRaw
         self.isMerged = isMerged
     }
 
@@ -142,6 +154,10 @@ public struct BurstManifest: Codable, Equatable, Sendable {
         faceBoxes = try c.decodeIfPresent([NormalizedRect].self, forKey: .faceBoxes)
         useTrueRadianceHDR = (try? c.decodeIfPresent(Bool.self, forKey: .useTrueRadianceHDR)) ?? false
         hdrMethodRaw = try? c.decodeIfPresent(String.self, forKey: .hdrMethodRaw)
+        hdrLabEngineRaw = try? c.decodeIfPresent(String.self, forKey: .hdrLabEngineRaw)
+        hdrToneMapperRaw = try? c.decodeIfPresent(String.self, forKey: .hdrToneMapperRaw)
+        proRAWLocalToneMap = try? c.decodeIfPresent(Double.self, forKey: .proRAWLocalToneMap)
+        captureOrientationRaw = try? c.decodeIfPresent(UInt32.self, forKey: .captureOrientationRaw)
         isMerged = (try? c.decodeIfPresent(Bool.self, forKey: .isMerged)) ?? false
     }
 }

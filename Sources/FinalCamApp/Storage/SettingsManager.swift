@@ -23,6 +23,11 @@ public final class SettingsManager: ObservableObject {
     @Published public var sessionHDRToggle: ComputationalToggle
     @Published public var sessionHDREnhancedEnabled: Bool
     @Published public var sessionHDREnhancedMethod: HDRMethod
+    @Published public var sessionHDRLabEnabled: Bool
+    @Published public var sessionHDRLabEngine: HDREngineProfile
+    @Published public var sessionHDRToneMapper: HDRToneMapperChoice
+    @Published public var sessionProRAWLocalToneMap: Double
+    @Published public var sessionNightInPortrait: Bool
     @Published public var sessionAIHDR: Bool
     @Published public var sessionNightToggle: ComputationalToggle
     @Published public var sessionTorchEnabled: Bool
@@ -66,6 +71,11 @@ public final class SettingsManager: ObservableObject {
         self.sessionHDRToggle = loaded.hdrToggle
         self.sessionHDREnhancedEnabled = loaded.hdrEnhancedEnabled
         self.sessionHDREnhancedMethod = loaded.hdrEnhancedMethod
+        self.sessionHDRLabEnabled = loaded.hdrLabEnabled
+        self.sessionHDRLabEngine = loaded.hdrLabEngine
+        self.sessionHDRToneMapper = loaded.hdrToneMapper
+        self.sessionProRAWLocalToneMap = loaded.proRAWLocalToneMap
+        self.sessionNightInPortrait = loaded.enableNightInPortrait
         self.sessionAIHDR = loaded.aiHDREnabled
         self.sessionNightToggle = loaded.nightToggle
         self.sessionTorchEnabled = loaded.torchEnabled
@@ -101,6 +111,11 @@ public final class SettingsManager: ObservableObject {
         next.hdrToggle = sessionHDRToggle
         next.hdrEnhancedEnabled = sessionHDREnhancedEnabled
         next.hdrEnhancedMethod = sessionHDREnhancedMethod
+        next.hdrLabEnabled = sessionHDRLabEnabled
+        next.hdrLabEngine = sessionHDRLabEngine
+        next.hdrToneMapper = sessionHDRToneMapper
+        next.proRAWLocalToneMap = sessionProRAWLocalToneMap
+        next.enableNightInPortrait = sessionNightInPortrait
         next.aiHDREnabled = sessionAIHDR
         next.nightToggle = sessionNightToggle
         next.torchEnabled = sessionTorchEnabled
@@ -145,6 +160,11 @@ public final class SettingsManager: ObservableObject {
         sessionHDRToggle = defaults.hdrToggle
         sessionHDREnhancedEnabled = defaults.hdrEnhancedEnabled
         sessionHDREnhancedMethod = defaults.hdrEnhancedMethod
+        sessionHDRLabEnabled = defaults.hdrLabEnabled
+        sessionHDRLabEngine = defaults.hdrLabEngine
+        sessionHDRToneMapper = defaults.hdrToneMapper
+        sessionProRAWLocalToneMap = defaults.proRAWLocalToneMap
+        sessionNightInPortrait = defaults.enableNightInPortrait
         sessionAIHDR = defaults.aiHDREnabled
         sessionNightToggle = defaults.nightToggle
         sessionTorchEnabled = defaults.torchEnabled

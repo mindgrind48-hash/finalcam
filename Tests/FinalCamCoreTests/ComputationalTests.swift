@@ -240,4 +240,34 @@ final class ComputationalTests: XCTestCase {
         XCTAssertTrue(rec.hasVisualEdits)
         XCTAssertTrue(OpticalBokehProfile.allCases.allSatisfy { $0.displayName.hasPrefix("ZEISS ") })
     }
+
+    func testV14HDRLabEnginesAndMath() throws {
+        XCTAssertEqual(HDREngineProfile.allCases.count, 8)
+        XCTAssertFalse(HDREngineProfile.appleSmartHDR.requires12MP)
+        XCTAssertTrue(HDREngineProfile.googleHDRPlus.requires12MP)
+        let gPlus = HDREngineProfile.googleHDRPlus.plannedEVBiases(isLowLight: false, hasBrightEmitter: true, maxBracket: 4)
+        XCTAssertEqual(gPlus.count, 6)
+        XCTAssertEqual(Set(gPlus).count, 1)
+
+        XCTAssertEqual(HDRLabMath.logLogisticSigmoid(0.18, contrast: 1.55, skew: -0.25), 0.18, accuracy: 0.015)
+        XCTAssertLessThan(HDRLabMath.logLogisticSigmoid(0.004), 0.01)
+        XCTAssertGreaterThan(HDRLabMath.logLogisticSigmoid(8.0), HDRLabMath.logLogisticSigmoid(0.85))
+
+        let aSun = HDRLabMath.agxHDRHueRestored(r: 3.0, g: 1.1, b: 0.20)
+        XCTAssertGreaterThan(aSun.r, aSun.g)
+        XCTAssertGreaterThan(aSun.g, aSun.b)
+
+        let pSun = HDRLabMath.poissonLeastNoisyMerge(samples: [(0.99, 1.0), (0.55, 0.125)])
+        XCTAssertGreaterThan(pSun, 4.2)
+        XCTAssertLessThan(pSun, 4.6)
+
+        let tiers = HDRLabMath.groupExposureTiers(exposureProducts: [0.1, 0.105, 0.5, 0.51, 2.0, 2.05])
+        XCTAssertEqual(tiers.count, 3)
+        XCTAssertLessThanOrEqual(HDRLabMath.clampHotPixel(center: 0.95, neighbors: [0.10, 0.11, 0.10, 0.12]), 0.31)
+
+        let legacy = try JSONDecoder().decode(CameraSettingsProfile.self, from: "{\"version\":3}".data(using: .utf8)!)
+        XCTAssertFalse(legacy.hdrLabEnabled)
+        XCTAssertEqual(legacy.proRAWLocalToneMap, 0.55, accuracy: 1e-6)
+        XCTAssertFalse(legacy.enableNightInPortrait)
+    }
 }

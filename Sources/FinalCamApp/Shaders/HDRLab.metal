@@ -1,0 +1,453 @@
+#include <metal_stdlib>
+using namespace metal;
+
+// FinalCam v14 — Clean-Room HDR Engine Lab Shaders (zero GPL code; pure published math).
+// Supports:
+//  - 2x2 Bayer Quad RGBA16F packing (R, Gr, Gb, B in a single texel -> zero copy overhead!)
+//  - Hot-pixel suppression in quad space
+//  - Google HDR+ / NTIRE Tier 1: rigid same-EV Wiener shrinkage merge on Bayer quads
+//  - HDRMerge / NTIRE Tier 2: Poisson least-noisy unclipped linear radiance merge
+//  - Unpack to Bayer mosaic for single-pass RCD Demosaic (`Demosaic.metal`)
+//  - Dual-Output HDRLab Renderer: AgX HDR (60% hue restore) OR darktable Log-Logistic Sigmoid
+//    + matched extended-linear XDR HDR output for native iOS 18+ ISO 21496-1 Gain Maps!
+
+struct QuadPackParams {
+    float blackLevel;
+    float invRange;
+    uint pattern; // 0=RGGB, 1=BGGR, 2=GRBG, 3=GBRG
+};
+
+struct QuadTierAccumParams {
+    float shiftDX;      // Rigid global translation in QUAD coordinates (1 quad = 2x2 sensor pixels -> exact CFA parity!)
+    float shiftDY;
+    float shotAlpha;    // Signal-dependent photon shot noise variance coefficient
+    float readBeta;     // Read noise variance coefficient
+    float shrinkageC;   // Wiener ghost shrinkage constant (Google HDR+ style)
+    uint isReference;
+};
+
+struct QuadPoissonParams {
+    float exposureTime; // Actual EXIF relative exposure ratio E_k for this tier/frame
+    float shiftDX;      // Rigid global translation in QUAD coordinates
+    float shiftDY;
+    float satCeiling;   // Hard saturation exclusion threshold (0.94 on pre-gain-map raw linear!)
+    float readFloor;    // Low-end noise taper
+    uint isReference;
+    uint useStrictMaxUnclipped; // 1 = HDRMerge-style least-noisy preference (stronger weight to longer unclipped E_k)
+};
+
+struct HDRLabRenderParams {
+    float exposureGain;
+    float blackFloor;
+    float shadowLift;
+    float sigmoidContrast;
+    float sigmoidSkew;
+    float agxPunch;
+    float agxHueRestore;
+    float xdrHeadroom;
+    float ditherStrength;
+    uint toneMapper;    // 0=AgX HDR 60%, 1=Log-Logistic Sigmoid, 2=Clean Linear/Apple Passthrough
+    uint hasFaceMask;
+    float faceLiftEV;
+};
+
+static inline float lumaP3(float3 c) {
+    return dot(c, float3(0.2126f, 0.7152f, 0.0722f));
+}
+
+static inline float ignNoise(uint2 p, float phase) {
+    float f = 0.06711056f * float(p.x) + 0.00583715f * float(p.y) + phase;
+    return fract(52.9829189f * fract(f));
+}
+
+static inline float4 safeFinite4(float4 v) {
+    return float4(
+        isfinite(v.x) ? max(0.0f, v.x) : 0.0f,
+        isfinite(v.y) ? max(0.0f, v.y) : 0.0f,
+        isfinite(v.z) ? max(0.0f, v.z) : 0.0f,
+        isfinite(v.w) ? max(0.0f, v.w) : 0.0f
+    );
+}
+
+static inline float4 readQuadRigid(texture2d<float, access::read> tex, float2 coord) {
+    uint w = tex.get_width();
+    uint h = tex.get_height();
+    float cx = clamp(coord.x, 0.0f, float(max(1u, w - 1u)));
+    float cy = clamp(coord.y, 0.0f, float(max(1u, h - 1u)));
+    uint x0 = uint(floor(cx));
+    uint y0 = uint(floor(cy));
+    uint x1 = min(w - 1u, x0 + 1u);
+    uint y1 = min(h - 1u, y0 + 1u);
+    float wx = cx - float(x0);
+    float wy = cy - float(y0);
+    float4 c00 = safeFinite4(tex.read(uint2(x0, y0)));
+    float4 c10 = safeFinite4(tex.read(uint2(x1, y0)));
+    float4 c01 = safeFinite4(tex.read(uint2(x0, y1)));
+    float4 c11 = safeFinite4(tex.read(uint2(x1, y1)));
+    return mix(mix(c00, c10, wx), mix(c01, c11, wx), wy);
+}
+
+static inline float readMaskBilinear(texture2d<float, access::read> tex, float2 uv) {
+    uint w = tex.get_width();
+    uint h = tex.get_height();
+    float fx = clamp(uv.x, 0.0f, 1.0f) * float(max(1u, w - 1u));
+    float fy = clamp(uv.y, 0.0f, 1.0f) * float(max(1u, h - 1u));
+    uint x0 = uint(floor(fx));
+    uint y0 = uint(floor(fy));
+    uint x1 = min(w - 1u, x0 + 1u);
+    uint y1 = min(h - 1u, y0 + 1u);
+    float wx = fx - float(x0);
+    float wy = fy - float(y0);
+    return mix(
+        mix(tex.read(uint2(x0, y0)).r, tex.read(uint2(x1, y0)).r, wx),
+        mix(tex.read(uint2(x0, y1)).r, tex.read(uint2(x1, y1)).r, wx),
+        wy
+    );
+}
+
+/// Packs a raw single-channel 2x2 Bayer mosaic block into one RGBA16F quad texel `(R, Gr, Gb, B)`.
+/// Eliminates CFA phase-parity errors during alignment and cuts memory bandwidth!
+kernel void packBayerToQuadRGBA16F(
+    texture2d<float, access::read> rawBayer [[texture(0)]],
+    texture2d<float, access::write> quadOut [[texture(1)]],
+    constant QuadPackParams &params [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint qw = quadOut.get_width();
+    uint qh = quadOut.get_height();
+    if (gid.x >= qw || gid.y >= qh) return;
+    uint bx = gid.x * 2u;
+    uint by = gid.y * 2u;
+    uint bw = rawBayer.get_width();
+    uint bh = rawBayer.get_height();
+    float p00 = clamp((rawBayer.read(uint2(min(bx, bw - 1u), min(by, bh - 1u))).r - params.blackLevel) * params.invRange, 0.0f, 1.0f);
+    float p10 = clamp((rawBayer.read(uint2(min(bx + 1u, bw - 1u), min(by, bh - 1u))).r - params.blackLevel) * params.invRange, 0.0f, 1.0f);
+    float p01 = clamp((rawBayer.read(uint2(min(bx, bw - 1u), min(by + 1u, bh - 1u))).r - params.blackLevel) * params.invRange, 0.0f, 1.0f);
+    float p11 = clamp((rawBayer.read(uint2(min(bx + 1u, bw - 1u), min(by + 1u, bh - 1u))).r - params.blackLevel) * params.invRange, 0.0f, 1.0f);
+
+    float4 quad;
+    if (params.pattern == 0u)      quad = float4(p00, p10, p01, p11); // RGGB
+    else if (params.pattern == 1u) quad = float4(p11, p01, p10, p00); // BGGR
+    else if (params.pattern == 2u) quad = float4(p10, p00, p11, p01); // GRBG
+    else                           quad = float4(p01, p11, p00, p10); // GBRG
+    quadOut.write(quad, gid);
+}
+
+/// Suppresses isolated hot/dead sensor pixels per CFA channel inside packed quad space.
+kernel void quadHotPixelSuppress(
+    texture2d<float, access::read> src [[texture(0)]],
+    texture2d<float, access::write> dst [[texture(1)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    int w = int(dst.get_width());
+    int h = int(dst.get_height());
+    if (int(gid.x) >= w || int(gid.y) >= h) return;
+
+    float4 c = src.read(gid);
+    float4 hi = float4(0.0f);
+    float4 lo = float4(100.0f);
+    for (int dy = -1; dy <= 1; ++dy) {
+        int ny = clamp(int(gid.y) + dy, 0, h - 1);
+        for (int dx = -1; dx <= 1; ++dx) {
+            if (dx == 0 && dy == 0) continue;
+            int nx = clamp(int(gid.x) + dx, 0, w - 1);
+            float4 nb = src.read(uint2(uint(nx), uint(ny)));
+            hi = max(hi, nb);
+            lo = min(lo, nb);
+        }
+    }
+    const float tol = 0.16f;
+    float4 out = clamp(c, lo - tol, hi + tol);
+    dst.write(out, gid);
+}
+
+/// Stage 1 same-EV Wiener shrinkage accumulator in packed RGBA16F quad space (Google HDR+ & NTIRE Tier 1).
+kernel void quadSameEVTierAccumulate(
+    texture2d<float, access::read> refQuad [[texture(0)]],
+    texture2d<float, access::read> curQuad [[texture(1)]],
+    texture2d<float, access::read_write> accumRGBW [[texture(2)]],
+    texture2d<float, access::read_write> accumW [[texture(3)]],
+    constant QuadTierAccumParams &params [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint w = accumRGBW.get_width();
+    uint h = accumRGBW.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+
+    float4 refC = safeFinite4(refQuad.read(gid));
+    float4 curC = (params.isReference != 0u)
+        ? refC
+        : readQuadRigid(curQuad, float2(gid) + float2(params.shiftDX, params.shiftDY));
+
+    float keepW = 1.0f;
+    if (params.isReference == 0u) {
+        // 3x3 same-channel patch residual vs Hasinoff signal-dependent shot+read noise model.
+        float diffSq = 0.0f;
+        float meanL = 0.0f;
+        for (int dy = -1; dy <= 1; ++dy) {
+            int ry = clamp(int(gid.y) + dy, 0, int(h) - 1);
+            for (int dx = -1; dx <= 1; ++dx) {
+                int rx = clamp(int(gid.x) + dx, 0, int(w) - 1);
+                float4 rv = safeFinite4(refQuad.read(uint2(uint(rx), uint(ry))));
+                float4 av = readQuadRigid(curQuad, float2(float(rx), float(ry)) + float2(params.shiftDX, params.shiftDY));
+                float4 d = av - rv;
+                diffSq += dot(d, d) * 0.25f;
+                meanL += (rv.x + rv.y + rv.z + rv.w) * 0.25f;
+            }
+        }
+        float m = meanL / 9.0f;
+        float mds = diffSq / 9.0f;
+        float sigma2 = max(1e-6f, params.shotAlpha * max(0.0f, m) + params.readBeta);
+        float ghost = mds / (mds + params.shrinkageC * sigma2);
+        keepW = clamp(1.0f - ghost, 0.0f, 1.0f);
+    }
+
+    float4 prevS = accumRGBW.read(gid);
+    float prevW = accumW.read(gid).r;
+    accumRGBW.write(prevS + curC * keepW, gid);
+    accumW.write(float4(prevW + keepW, 0.0f, 0.0f, 1.0f), gid);
+}
+
+kernel void quadSameEVTierResolve(
+    texture2d<float, access::read> accumSum [[texture(0)]],
+    texture2d<float, access::read> accumW [[texture(1)]],
+    texture2d<float, access::write> outQuad [[texture(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint w = outQuad.get_width();
+    uint h = outQuad.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+    float wt = max(1e-5f, accumW.read(gid).r);
+    outQuad.write(clamp(safeFinite4(accumSum.read(gid) / wt), 0.0f, 64.0f), gid);
+}
+
+/// Stage 2 Poisson least-noisy unclipped radiance merge across exposures/tiers (`wjakob`/`jcelaya` math).
+/// Hard-excludes clipped exposures (`>= satCeiling`) with weight 0 so bright LEDs/sun come 100% from -EV!
+kernel void quadPoissonRadianceMerge(
+    texture2d<float, access::read> refQuad [[texture(0)]],
+    texture2d<float, access::read> curQuad [[texture(1)]],
+    texture2d<float, access::read_write> accumRad [[texture(2)]],
+    texture2d<float, access::read_write> accumExpW [[texture(3)]],
+    texture2d<float, access::read_write> minFallback [[texture(4)]],
+    constant QuadPoissonParams &params [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint w = accumRad.get_width();
+    uint h = accumRad.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+
+    float e = max(1e-4f, params.exposureTime);
+    float4 cur = (params.isReference != 0u)
+        ? safeFinite4(curQuad.read(gid))
+        : readQuadRigid(curQuad, float2(gid) + float2(params.shiftDX, params.shiftDY));
+    float4 ref = safeFinite4(refQuad.read(gid));
+
+    float4 rad = cur / e;
+    float curMax = max(max(cur.x, cur.y), max(cur.z, cur.w));
+    float refMax = max(max(ref.x, ref.y), max(ref.z, ref.w));
+
+    // Track shortest exposure as fallback ONLY if every exposure clips.
+    float prevMinE = accumExpW.read(gid).g;
+    if (prevMinE <= 0.0f || e < prevMinE) {
+        minFallback.write(rad, gid);
+        float4 ew0 = accumExpW.read(gid);
+        accumExpW.write(float4(ew0.r, e, ew0.b, 1.0f), gid);
+    }
+
+    // Hard clip rejection: strictly zero weight at sensor saturation -> zero gray LED halos!
+    if (curMax >= params.satCeiling) return;
+
+    // Poisson photon-SNR weight proportional to exposure time `e` (squared when preferring least-noisy single tier).
+    float lowRamp = smoothstep(params.readFloor * 0.25f, params.readFloor * 2.5f, curMax);
+    float highRamp = smoothstep(params.satCeiling, params.satCeiling - 0.08f, curMax);
+    float baseW = (params.useStrictMaxUnclipped != 0u) ? (e * e) : e;
+    float wt = max(0.0f, baseW * max(0.05f, lowRamp) * highRamp);
+
+    // Exposure-normalized de-ghosting strictly between valid unclipped non-noisy frames.
+    if (params.isReference == 0u && refMax > 0.03f && refMax < 0.88f && curMax > 0.03f && curMax < 0.88f) {
+        float refL = max(1e-4f, (ref.x + ref.y + ref.z + ref.w) * 0.25f);
+        float radL = max(1e-4f, (rad.x + rad.y + rad.z + rad.w) * 0.25f);
+        float logDiff = fabs(log2(radL / refL));
+        if (logDiff > 0.85f) {
+            float fade = 1.0f - clamp((logDiff - 0.85f) / 0.65f, 0.0f, 1.0f);
+            wt *= fade * fade;
+        }
+    }
+    if (wt <= 1e-6f) return;
+
+    float4 accR = accumRad.read(gid);
+    float4 ew = accumExpW.read(gid);
+    accumRad.write(accR + rad * wt, gid);
+    accumExpW.write(float4(ew.r + wt, ew.g, 0.0f, 1.0f), gid);
+}
+
+kernel void quadPoissonResolve(
+    texture2d<float, access::read> accumRad [[texture(0)]],
+    texture2d<float, access::read> accumExpW [[texture(1)]],
+    texture2d<float, access::read> minFallback [[texture(2)]],
+    texture2d<float, access::write> outQuad [[texture(3)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint w = outQuad.get_width();
+    uint h = outQuad.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+    float wt = accumExpW.read(gid).r;
+    float4 res = (wt > 1e-6f) ? (accumRad.read(gid) / wt) : minFallback.read(gid);
+    outQuad.write(clamp(safeFinite4(res), 0.0f, 64.0f), gid);
+}
+
+/// Unpacks merged RGBA16F quad `(R, Gr, Gb, B)` back into single-plane Bayer mosaic for RCD demosaic!
+kernel void quadUnpackToBayerR32(
+    texture2d<float, access::read> quadTex [[texture(0)]],
+    texture2d<float, access::write> bayerOut [[texture(1)]],
+    constant QuadPackParams &params [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint bw = bayerOut.get_width();
+    uint bh = bayerOut.get_height();
+    if (gid.x >= bw || gid.y >= bh) return;
+    uint2 qCoord = uint2(min(quadTex.get_width() - 1u, gid.x / 2u), min(quadTex.get_height() - 1u, gid.y / 2u));
+    float4 q = safeFinite4(quadTex.read(qCoord)); // (R, Gr, Gb, B)
+    bool ex = (gid.x & 1u) == 0u;
+    bool ey = (gid.y & 1u) == 0u;
+    float val;
+    if (params.pattern == 0u)      val = ey ? (ex ? q.x : q.y) : (ex ? q.z : q.w); // RGGB
+    else if (params.pattern == 1u) val = ey ? (ex ? q.w : q.z) : (ex ? q.y : q.x); // BGGR
+    else if (params.pattern == 2u) val = ey ? (ex ? q.y : q.x) : (ex ? q.w : q.z); // GRBG
+    else                           val = ey ? (ex ? q.z : q.w) : (ex ? q.x : q.y); // GBRG
+    bayerOut.write(float4(val, 0.0f, 0.0f, 1.0f), gid);
+}
+
+static inline float dtLogLogisticSigmoid(float val, float contrast, float skew) {
+    const float mag = 1.0f;
+    const float grey = 0.18f;
+    float pp = pow(10.0f, -clamp(skew, -1.0f, 1.0f) * 0.45f);
+    float r = clamp(pow(grey / mag, 1.0f / pp), 1e-5f, 0.9999f);
+    float fp = clamp(contrast, 0.3f, 3.0f) / max(0.05f, pp * (1.0f - r));
+    float fg = pow(grey, fp);
+    float pe = fg * (1.0f - r) / r;
+    float x = max(0.0f, val);
+    float fr = pow(x, fp);
+    float out = mag * pow(fr / max(1e-12f, pe + fr), pp);
+    return isfinite(out) ? clamp(out, 0.0f, 1.0f) : mag;
+}
+
+static inline float3 agx60HueRestore(float3 lin, float punchPower, float restoreAmt) {
+    float3 inM = float3(
+        0.84247906f * lin.r + 0.07843360f * lin.g + 0.07922375f * lin.b,
+        0.04232824f * lin.r + 0.87846864f * lin.g + 0.07916613f * lin.b,
+        0.04237565f * lin.r + 0.07843360f * lin.g + 0.87914297f * lin.b
+    );
+    const float minEV = -12.47393f;
+    const float invSpan = 1.0f / (4.026069f - minEV);
+    float3 lv = clamp((log2(max(float3(1e-10f), inM)) - minEV) * invSpan, 0.0f, 1.0f);
+    float3 x2 = lv * lv;
+    float3 x4 = x2 * x2;
+    float3 sig = clamp(
+        15.5f * x4 * x2 - 40.14f * x4 * lv + 31.96f * x4 - 6.868f * x2 * lv + 0.4298f * x2 + 0.1191f * lv - 0.00232f,
+        0.0f,
+        1.0f
+    );
+    float pp = clamp(punchPower, 0.85f, 1.35f);
+    const float knot = 0.45f;
+    float knotP = pow(knot, pp);
+    float3 t = clamp((sig - knot) / (1.0f - knot), 0.0f, 1.0f);
+    float3 upper = knotP + (1.0f - knotP) * (t / (t + (1.0f - t) * 0.48f));
+    float3 sLin = pow(max(float3(0.0f), select(upper, pow(sig, float3(pp)), sig <= knot)), float3(2.2f));
+    float3 agxOut = clamp(float3(
+         1.19687900f * sLin.r - 0.09802088f * sLin.g - 0.09902974f * sLin.b,
+        -0.05289685f * sLin.r + 1.15190313f * sLin.g - 0.09896118f * sLin.b,
+        -0.05297164f * sLin.r - 0.09804345f * sLin.g + 1.15107368f * sLin.b
+    ), 0.0f, 1.0f);
+
+    // 60% hue restoration (krojew/AgXHDR math): blend chromaticity back toward original linear hue.
+    float luOut = lumaP3(agxOut);
+    float luIn = max(1e-6f, lumaP3(lin));
+    float3 origHue = clamp(lin * (luOut / luIn), 0.0f, 1.0f);
+    float restore = clamp(restoreAmt, 0.0f, 1.0f) * (1.0f - clamp((luOut - 0.85f) / 0.14f, 0.0f, 1.0f));
+    return clamp(mix(agxOut, origHue, restore), 0.0f, 1.0f);
+}
+
+static inline float linearToDisplayP3OETF(float x) {
+    float v = clamp(x, 0.0f, 1.0f);
+    return (v <= 0.0031308f) ? (v * 12.92f) : (1.055f * pow(v, 1.0f / 2.4f) - 0.055f);
+}
+
+/// Unified HDR Lab dual renderer: writes crisp SDR base (Display P3 OETF) AND matched extended-linear HDR
+/// headroom texture (`rgba16Float`) so iPhone 17 Pro Max renders true XDR lights via ISO 21496-1 Gain Map!
+kernel void renderHDRLabDual(
+    texture2d<float, access::read> hdrLinear [[texture(0)]],
+    texture2d<float, access::read> faceMask [[texture(1)]],
+    texture2d<float, access::write> sdrOut [[texture(2)]],
+    texture2d<float, access::write> hdrOut [[texture(3)]],
+    constant HDRLabRenderParams &params [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint w = sdrOut.get_width();
+    uint h = sdrOut.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+
+    float3 rawLin = safeFinite4(hdrLinear.read(gid)).rgb;
+    float rawL = lumaP3(rawLin);
+    float veil = max(0.0f, params.blackFloor);
+    float anchoredL = max(0.0f, rawL - veil);
+    float gain = max(0.20f, params.exposureGain);
+    float3 lin = (rawL > 1e-5f) ? (rawLin * (anchoredL * gain / rawL)) : float3(0.0f);
+    float origL = anchoredL * gain;
+
+    // Subtle backlit face-only lift + noise-floor-safe shadow lift (NEVER lifts pure blacks hazy!).
+    float logL = log2(max(1e-4f, origL));
+    float notNoiseFloor = smoothstep(-7.5f, -5.5f, logL);
+    float darkMask = 1.0f - smoothstep(-3.0f, -1.0f, logL);
+    float liftEV = clamp(params.shadowLift, 0.0f, 1.0f) * darkMask * notNoiseFloor * 0.70f;
+    if (params.hasFaceMask != 0u && params.faceLiftEV > 0.001f) {
+        float2 uv = (float2(gid) + 0.5f) / float2(float(max(1u, w)), float(max(1u, h)));
+        float fw = clamp(readMaskBilinear(faceMask, uv), 0.0f, 1.0f);
+        float faceDark = 1.0f - smoothstep(-2.4f, -0.6f, logL);
+        liftEV += fw * faceDark * notNoiseFloor * clamp(params.faceLiftEV, 0.0f, 1.50f);
+    }
+    float3 liftedLin = lin * exp2(min(1.8f, liftEV));
+
+    // Apply selected clean-room scene-referred tone mapper!
+    float3 sdrLin;
+    if (params.toneMapper == 0u) {
+        sdrLin = agx60HueRestore(liftedLin, params.agxPunch, params.agxHueRestore);
+    } else if (params.toneMapper == 1u) {
+        float3 perCh = float3(
+            dtLogLogisticSigmoid(liftedLin.r, params.sigmoidContrast, params.sigmoidSkew),
+            dtLogLogisticSigmoid(liftedLin.g, params.sigmoidContrast, params.sigmoidSkew),
+            dtLogLogisticSigmoid(liftedLin.b, params.sigmoidContrast, params.sigmoidSkew)
+        );
+        // Gentle 25% hue preservation keeps vivid orange sunsets & LED colors crisp.
+        float luOut = lumaP3(perCh);
+        float luIn = max(1e-6f, lumaP3(liftedLin));
+        float3 hueRef = clamp(liftedLin * (luOut / luIn), 0.0f, 1.0f);
+        sdrLin = clamp(mix(perCh, hueRef, 0.25f), 0.0f, 1.0f);
+    } else {
+        // Apple native / linear passthrough (only soft shoulder > 0.92).
+        float l = lumaP3(liftedLin);
+        float targetL = (l > 0.92f) ? (0.92f + 0.08f * tanh((l - 0.92f) / 0.08f)) : l;
+        sdrLin = (l > 1e-5f) ? clamp(liftedLin * (targetL / l), 0.0f, 1.0f) : float3(0.0f);
+    }
+
+    float dither = (ignNoise(gid, 0.0f) - ignNoise(gid, 17.31f)) * (clamp(params.ditherStrength, 0.0f, 1.5f) / 255.0f);
+    float3 sdrP3 = clamp(float3(
+        linearToDisplayP3OETF(sdrLin.r),
+        linearToDisplayP3OETF(sdrLin.g),
+        linearToDisplayP3OETF(sdrLin.b)
+    ) + dither, 0.0f, 1.0f);
+    sdrOut.write(float4(sdrP3, 1.0f), gid);
+
+    // Matched extended-linear XDR HDR output (up to 8x white headroom for ProXDR / UltraHDR OLEDs!).
+    float xdrCap = max(1.5f, params.xdrHeadroom);
+    float hL = lumaP3(liftedLin);
+    float3 hdrFinal = liftedLin;
+    if (hL > xdrCap * 0.72f) {
+        float knee = xdrCap * 0.72f;
+        float hr = xdrCap - knee;
+        float u = hL - knee;
+        float targetL = knee + hr * (u / (u + hr * 1.15f));
+        hdrFinal = liftedLin * (targetL / max(1e-5f, hL));
+    }
+    hdrOut.write(float4(clamp(safeFinite4(float4(hdrFinal, 1.0f)).rgb, float3(0.0f), float3(xdrCap)), 1.0f), gid);
+}

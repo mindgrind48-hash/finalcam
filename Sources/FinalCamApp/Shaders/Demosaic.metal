@@ -69,7 +69,7 @@ kernel void demosaicGreenPass(
     float gEstH = 0.5f * (gL + gR) + 0.25f * lapH;
     float gEstV = 0.5f * (gU + gD) + 0.25f * lapV;
 
-    float g = clamp((wH * gEstH + wV * gEstV) / (wH + wV), 0.0f, 1.0f);
+    float g = clamp((wH * gEstH + wV * gEstV) / (wH + wV), 0.0f, 64.0f);
     greenOut.write(float4(g, 0.0f, 0.0f, 1.0f), gid);
 }
 
@@ -130,8 +130,8 @@ kernel void demosaicColorPass(
         }
     }
 
-    r = clamp(r * params.wbR, 0.0f, 4.0f);
-    g = clamp(g * params.wbG, 0.0f, 4.0f);
-    b = clamp(b * params.wbB, 0.0f, 4.0f);
+    r = clamp(r * params.wbR, 0.0f, 64.0f);
+    g = clamp(g * params.wbG, 0.0f, 64.0f);
+    b = clamp(b * params.wbB, 0.0f, 64.0f);
     rgbOut.write(float4(r, g, b, 1.0f), gid);
 }

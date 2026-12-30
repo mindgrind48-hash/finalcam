@@ -5,6 +5,7 @@ struct SettingsView: View {
     @EnvironmentObject private var settings: SettingsManager
     @Environment(\.dismiss) private var dismiss
     @State private var showHDRHelp = false
+    @State private var showLabHelp = false
     let onApplyToSession: () -> Void
 
     var body: some View {
@@ -34,6 +35,53 @@ struct SettingsView: View {
                         settings.resetBokehToNaturalDefaults()
                     }
                     .font(.caption)
+                }
+
+                Section("HDR Engine Lab (Flagship & Open-Source Engines)") {
+                    Toggle("Enable HDR Engine Lab", isOn: $settings.defaults.hdrLabEnabled)
+                    if settings.defaults.hdrLabEnabled {
+                        HStack {
+                            Picker("HDR Engine", selection: $settings.defaults.hdrLabEngine) {
+                                ForEach(HDREngineProfile.allCases) { eng in
+                                    Text(eng.displayName).tag(eng)
+                                }
+                            }
+                            Button { showLabHelp = true } label: {
+                                Image(systemName: "info.circle").foregroundColor(.cyan)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        Text(settings.defaults.hdrLabEngine.appleConstraintNote)
+                            .font(.caption2)
+                            .foregroundColor(.orange)
+                        Text(settings.defaults.hdrLabEngine.plainEnglishSummary)
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                        Picker("Tone Mapper (ToneLM)", selection: $settings.defaults.hdrToneMapper) {
+                            ForEach(HDRToneMapperChoice.allCases) { tm in
+                                Text(tm.displayName).tag(tm)
+                            }
+                        }
+                        if settings.defaults.hdrLabEngine == .appleProRAWPure {
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack {
+                                    Text("ProRAW Local Tone Map").font(.caption)
+                                    Spacer()
+                                    Text(String(format: "%.2f", settings.defaults.proRAWLocalToneMap))
+                                        .font(.caption2.monospacedDigit()).foregroundColor(.yellow)
+                                }
+                                Slider(value: $settings.defaults.proRAWLocalToneMap, in: 0.0...1.0).tint(.yellow)
+                            }
+                        }
+                    } else {
+                        Text("OFF — uses standard camera / TrueRadiance toggle. Turn ON to switch directly between Apple Smart HDR, ProRAW Pure, Google HDR+ (Bayer), HDR+ Enhanced, Photon Quad ESD4D, HDRMerge Poisson, NTIRE 2026 Tier & Oppo/Xiaomi FusionLM+ToneLM+ProXDR.")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
+                    Toggle("Night Sight in Portrait (AI Depth)", isOn: $settings.defaults.enableNightInPortrait)
+                    Text("Apple blocks Night long-exposure brackets on the virtual Portrait lens. When ON in low light, shoots a multi-frame denoised burst on the physical lens and applies Depth Anything V2 ZEISS bokeh.")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
                 }
 
                 Section("HDR Enhanced (12 MP · TrueRadiance + XDR Gain Map)") {
@@ -153,6 +201,26 @@ struct SettingsView: View {
             }
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
+            .sheet(isPresented: $showLabHelp) {
+                NavigationStack {
+                    List {
+                        ForEach(HDREngineProfile.allCases) { eng in
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(eng.categoryGroup).font(.caption2.weight(.bold)).foregroundColor(.cyan)
+                                Text(eng.displayName).font(.subheadline.weight(.bold))
+                                Text(eng.plainEnglishSummary).font(.caption).foregroundColor(.secondary)
+                                Text("iOS Limit: \(eng.appleConstraintNote)").font(.caption2).foregroundColor(.orange)
+                            }
+                            .padding(.vertical, 4)
+                        }
+                        Text("All open-source engines are clean-room Swift/Metal implementations of published math (zero GPL code copied). On iOS 17–27, Apple blocks continuous ZSL RAW ring buffers, so Google HDR+ runs post-shutter (PSL).")
+                            .font(.caption2).foregroundColor(.secondary)
+                    }
+                    .navigationTitle("HDR Engine Lab Guide")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("Done") { showLabHelp = false } } }
+                }
+            }
             .sheet(isPresented: $showHDRHelp) {
                 NavigationStack {
                     List {

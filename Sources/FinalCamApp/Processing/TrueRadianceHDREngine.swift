@@ -87,7 +87,8 @@ public final class TrueRadianceHDREngine: Sendable {
     public func decodeLinearFrame(
         _ frame: InputFrame,
         maxLongEdge: Int,
-        useAppleToneMapForSingleShot: Bool = false
+        useAppleToneMapForSingleShot: Bool = false,
+        allowExpandToHDR: Bool = true
     ) -> (texture: MTLTexture, exposureProduct: Double?)? {
         guard let metal = MetalContext.shared else { return nil }
         let extP3 = CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3) ?? CGColorSpaceCreateDeviceRGB()
@@ -120,9 +121,10 @@ public final class TrueRadianceHDREngine: Sendable {
             guard let img = filter.outputImage else { return nil }
             ciOut = img
         } else {
-            // Expand HEIC/JPEG including embedded HDR gain map (iOS 18+) straight into linear EDR!
+            // Expand HEIC/JPEG including embedded HDR gain map (iOS 17+) only when requested.
+            // Multi-EV saturation-checked merges pass `allowExpandToHDR: false` so >0.94 detection stays accurate!
             var opts: [CIImageOption: Any] = [.applyOrientationProperty: true]
-            if #available(iOS 18.0, *) {
+            if allowExpandToHDR {
                 opts[.expandToHDR] = true
             }
             guard var img = CIImage(data: frame.data, options: opts) else { return nil }
@@ -192,7 +194,8 @@ public final class TrueRadianceHDREngine: Sendable {
         guard let refDecoded = decodeLinearFrame(
             frames[refIdx],
             maxLongEdge: maxEdge,
-            useAppleToneMapForSingleShot: isSingleShot && frames[refIdx].isDNG
+            useAppleToneMapForSingleShot: isSingleShot && frames[refIdx].isDNG,
+            allowExpandToHDR: isSingleShot
         ) else { return nil }
         let refTex = refDecoded.texture
         let w = refTex.width
@@ -265,7 +268,7 @@ public final class TrueRadianceHDREngine: Sendable {
 
             for idx in frames.indices where idx != refIdx {
                 autoreleasepool {
-                    guard let altDecoded = decodeLinearFrame(frames[idx], maxLongEdge: maxEdge, useAppleToneMapForSingleShot: false) else {
+                    guard let altDecoded = decodeLinearFrame(frames[idx], maxLongEdge: maxEdge, useAppleToneMapForSingleShot: false, allowExpandToHDR: false) else {
                         rejectedCount += 1
                         return
                     }
@@ -480,7 +483,10 @@ public final class TrueRadianceHDREngine: Sendable {
                     wroteISOGainMap = (MetadataPreservationManager.inspectAuxiliaryData(in: data)?.hasHDRGainMap ?? false)
                 }
             } catch {
-                // Fall through cleanly to crisp SDR HEIC encoding if encoder rejects gain-map options.
+                let errMsg = error.localizedDescription
+                Task { @MainActor in
+                    CameraDiagnostics.shared.log(category: .hdrMerge, severity: .warning, message: "TrueRadiance Gain Map write failed: \(errMsg)")
+                }
             }
         }
         if heicData == nil {

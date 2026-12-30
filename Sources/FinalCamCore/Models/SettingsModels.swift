@@ -165,6 +165,11 @@ public struct CameraSettingsProfile: Codable, Equatable, Sendable {
     public var hdrToggle: ComputationalToggle
     public var hdrEnhancedEnabled: Bool
     public var hdrEnhancedMethod: HDRMethod
+    public var hdrLabEnabled: Bool
+    public var hdrLabEngine: HDREngineProfile
+    public var hdrToneMapper: HDRToneMapperChoice
+    public var proRAWLocalToneMap: Double
+    public var enableNightInPortrait: Bool
     public var aiHDREnabled: Bool
     public var nightToggle: ComputationalToggle
     public var frameCountPreference: FrameCountPreference
@@ -219,6 +224,11 @@ public struct CameraSettingsProfile: Codable, Equatable, Sendable {
         hdrToggle: ComputationalToggle = .off,
         hdrEnhancedEnabled: Bool = false,
         hdrEnhancedMethod: HDRMethod = .adaptiveTrueHDR,
+        hdrLabEnabled: Bool = false,
+        hdrLabEngine: HDREngineProfile = .googleHDRPlus,
+        hdrToneMapper: HDRToneMapperChoice = .auto,
+        proRAWLocalToneMap: Double = 0.55,
+        enableNightInPortrait: Bool = false,
         aiHDREnabled: Bool = true,
         nightToggle: ComputationalToggle = .off,
         frameCountPreference: FrameCountPreference = .auto,
@@ -266,6 +276,11 @@ public struct CameraSettingsProfile: Codable, Equatable, Sendable {
         self.hdrToggle = hdrToggle
         self.hdrEnhancedEnabled = hdrEnhancedEnabled
         self.hdrEnhancedMethod = hdrEnhancedMethod
+        self.hdrLabEnabled = hdrLabEnabled
+        self.hdrLabEngine = hdrLabEngine
+        self.hdrToneMapper = hdrToneMapper
+        self.proRAWLocalToneMap = proRAWLocalToneMap
+        self.enableNightInPortrait = enableNightInPortrait
         self.aiHDREnabled = aiHDREnabled
         self.nightToggle = nightToggle
         self.frameCountPreference = frameCountPreference
@@ -317,6 +332,11 @@ public struct CameraSettingsProfile: Codable, Equatable, Sendable {
         hdrToggle = (try? c.decodeIfPresent(ComputationalToggle.self, forKey: .hdrToggle)) ?? d.hdrToggle
         hdrEnhancedEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .hdrEnhancedEnabled)) ?? d.hdrEnhancedEnabled
         hdrEnhancedMethod = (try? c.decodeIfPresent(HDRMethod.self, forKey: .hdrEnhancedMethod)) ?? d.hdrEnhancedMethod
+        hdrLabEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .hdrLabEnabled)) ?? d.hdrLabEnabled
+        hdrLabEngine = (try? c.decodeIfPresent(HDREngineProfile.self, forKey: .hdrLabEngine)) ?? d.hdrLabEngine
+        hdrToneMapper = (try? c.decodeIfPresent(HDRToneMapperChoice.self, forKey: .hdrToneMapper)) ?? d.hdrToneMapper
+        proRAWLocalToneMap = (try? c.decodeIfPresent(Double.self, forKey: .proRAWLocalToneMap)) ?? d.proRAWLocalToneMap
+        enableNightInPortrait = (try? c.decodeIfPresent(Bool.self, forKey: .enableNightInPortrait)) ?? d.enableNightInPortrait
         aiHDREnabled = (try? c.decodeIfPresent(Bool.self, forKey: .aiHDREnabled)) ?? d.aiHDREnabled
         nightToggle = (try? c.decodeIfPresent(ComputationalToggle.self, forKey: .nightToggle)) ?? d.nightToggle
         frameCountPreference = (try? c.decodeIfPresent(FrameCountPreference.self, forKey: .frameCountPreference)) ?? d.frameCountPreference
