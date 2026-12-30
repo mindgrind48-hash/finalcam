@@ -1,0 +1,2778 @@
+FILE_START: Sources/FinalCamApp/UI/CameraView.swift
+========================================================================
+import FinalCamCore
+import SwiftUI
+
+/// Remade specifically for **iPhone 17 Pro Max** (`440 × 956 pt`, `@3x`, `62 pt` Dynamic Island top safe area,
+/// `34 pt` bottom home indicator -> `440 × 860 pt` usable area).
+/// ALL Pro, FX, and Manual-EV controls sit in an **upper collapsible deck ABOVE the live preview**,
+/// so the center viewfinder stays **100% unobstructed** while adjusting Shutter Speed, ISO, Focus, WB, or FX!
+struct CameraView: View {
+    enum UpperDeckTab: String, CaseIterable, Identifiable {
+        case pro = "PRO"
+        case fx = "FX"
+        case ev = "EV"
+        var id: String { rawValue }
+    }
+
+    @StateObject private var engine = CameraCaptureEngine()
+    @EnvironmentObject private var settings: SettingsManager
+    @EnvironmentObject private var assetManager: PhotoAssetManager
+    @EnvironmentObject private var diagnostics: CameraDiagnostics
+
+    @State private var showGallery = false
+    @State private var showSettings = false
+    @State private var showDiagnostics = false
+    @State private var activeDeckTab: UpperDeckTab? = nil
+    @State private var unavailableReason: String?
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+
+            VStack(spacing: 4) {
+                // === UPPER CONTROL ZONE (strictly beneath 62 pt Dynamic Island safe area) ===
+                topStatusBar
+                    .padding(.horizontal, 12)
+                    .padding(.top, 2)
+
+                quickToggleBar
+                    .padding(.horizontal, 12)
+
+                if let tab = activeDeckTab {
+                    upperControlDeck(for: tab)
+                        .padding(.horizontal, 10)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                }
+
+                // === UNOBSTRUCTED LIVE VIEWFINDER (zero overlays blocking the subject!) ===
+                ZStack {
+                    GeometryReader { geo in
+                        ZStack {
+                            CameraPreviewView(
+                                session: engine.session,
+                                device: engine.activeCaptureDevice,
+                                currentZoom: engine.zoomFactor,
+                                isFrontMirrored: settings.sessionMirrorFront,
+                                liveFXOverlay: settings.sessionLiveFX ? engine.liveFXOverlayImage : nil,
+                                onFocus: { devPt, uiPt in
+                                    engine.focus(at: devPt, uiPoint: uiPt)
+                                },
+                                onZoom: { factor in
+                                    engine.setZoom(factor)
+                                }
+                            )
+
+                            if let ratio = settings.sessionFrontAspectRatio.portraitWidthOverHeight {
+                                AspectCropOverlay(
+                                    containerSize: geo.size,
+                                    widthOverHeight: ratio,
+                                    sensorRatio: engine.activeSensorAspectRatio
+                                )
+                                .allowsHitTesting(false)
+                            }
+                        }
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 18, style: .continuous)
+                            .stroke(Color.white.opacity(0.12), lineWidth: 1)
+                    )
+
+                    if let pt = engine.focusIndicatorPoint {
+                        RoundedRectangle(cornerRadius: 6)
+                            .stroke(Color.yellow, lineWidth: 1.5)
+                            .frame(width: 64, height: 64)
+                            .position(pt)
+                            .transition(.scale.combined(with: .opacity))
+                    }
+
+                    if case .unauthorized = engine.state {
+                        VStack(spacing: 10) {
+                            Image(systemName: "camera.fill").font(.largeTitle).foregroundColor(.white.opacity(0.8))
+                            Text("Camera Access Required").font(.headline).foregroundColor(.white)
+                            Text("Enable Camera permission in iOS Settings to capture RAW bursts and depth maps.")
+                                .font(.footnote).foregroundColor(.white.opacity(0.7)).multilineTextAlignment(.center)
+                        }
+                        .padding(22)
+                        .background(.black.opacity(0.85), in: RoundedRectangle(cornerRadius: 16))
+                        .padding()
+                    }
+
+                    if case .failed(let msg) = engine.state {
+                        Text(msg)
+                            .font(.footnote.weight(.medium))
+                            .foregroundColor(.red)
+                            .padding(12)
+                            .background(Color.black.opacity(0.85), in: RoundedRectangle(cornerRadius: 12))
+                            .padding()
+                    }
+                }
+                .padding(.horizontal, 6)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                // === COMPACT STATUS STRIP (below viewfinder — never covers faces!) ===
+                statusStripBelowViewfinder
+                    .padding(.horizontal, 12)
+                    .frame(height: 22)
+
+                // === BOTTOM DOCK (fits cleanly above 34 pt home indicator) ===
+                lensSelectorBar
+                    .padding(.top, 2)
+
+                modeStrip
+                    .padding(.top, 4)
+
+                shutterRow
+                    .padding(.horizontal, 28)
+                    .padding(.top, 6)
+                    .padding(.bottom, 8)
+            }
+        }
+        .onAppear { engine.start() }
+        .onDisappear { engine.stop() }
+        .sheet(isPresented: $showGallery) {
+            GalleryView()
+                .environmentObject(assetManager)
+                .environmentObject(settings)
+                .environmentObject(diagnostics)
+        }
+        .sheet(isPresented: $showSettings) {
+            SettingsView(onApplyToSession: {
+                settings.syncSessionFromDefaults()
+                engine.syncLiveFXParams()
+                engine.setWhiteBalance(settings.sessionWhiteBalance)
+                engine.reconfigure(mode: settings.sessionMode, lens: settings.sessionLens, resolution: settings.sessionResolution)
+            })
+            .environmentObject(settings)
+        }
+        .sheet(isPresented: $showDiagnostics) {
+            DiagnosticsView()
+                .environmentObject(diagnostics)
+                .environmentObject(settings)
+        }
+        .alert("Mode Unavailable", isPresented: Binding(get: { unavailableReason != nil }, set: { if !$0 { unavailableReason = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(unavailableReason ?? "")
+        }
+    }
+
+    // MARK: - Top Header Strip (Always Above Viewfinder)
+
+    private var topStatusBar: some View {
+        HStack(spacing: 7) {
+            Button {
+                let all = FlashPreference.allCases
+                if let idx = all.firstIndex(of: settings.sessionFlash) {
+                    settings.sessionFlash = all[(idx + 1) % all.count]
+                }
+            } label: {
+                Image(systemName: flashIcon)
+                    .font(.caption.weight(.semibold))
+                    .foregroundColor(settings.sessionFlash == .on ? .yellow : .white)
+                    .frame(width: 30, height: 30)
+                    .background(Color.white.opacity(0.12), in: Circle())
+            }
+
+            Menu {
+                ForEach(engine.activeSupportedMPs) { preset in
+                    Button {
+                        settings.sessionResolution = preset
+                        engine.reconfigure(mode: settings.sessionMode, lens: settings.sessionLens, resolution: preset)
+                    } label: {
+                        Label(preset.displayLabel, systemImage: settings.sessionResolution == preset ? "checkmark" : "")
+                    }
+                }
+            } label: {
+                Text(resolutionShortLabel)
+                    .font(.caption2.monospacedDigit().weight(.bold))
+                    .foregroundColor(settings.sessionResolution == .mp48 ? .yellow : .white)
+                    .padding(.horizontal, 8)
+                    .frame(height: 26)
+                    .background(Color.white.opacity(0.14), in: Capsule())
+            }
+            .disabled(isBusy)
+
+            Menu {
+                ForEach(FrontAspectRatioChoice.allCases) { ratio in
+                    Button {
+                        settings.sessionFrontAspectRatio = ratio
+                        engine.applyAspectRatio(ratio)
+                    } label: {
+                        Label(ratio.displayLabel, systemImage: settings.sessionFrontAspectRatio == ratio ? "checkmark" : "")
+                    }
+                }
+            } label: {
+                Text(settings.sessionFrontAspectRatio.displayLabel)
+                    .font(.caption2.weight(.bold))
+                    .foregroundColor(settings.sessionFrontAspectRatio == .ratio4x3 || settings.sessionFrontAspectRatio == .auto ? .white : .cyan)
+                    .padding(.horizontal, 8)
+                    .frame(height: 26)
+                    .background(Color.white.opacity(0.14), in: Capsule())
+            }
+
+            Spacer()
+
+            // Live Shutter & ISO telemetry pill (tap to open upper PRO controls!)
+            Button {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    activeDeckTab = (activeDeckTab == .pro) ? nil : .pro
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Text(formatShutter(engine.isManualExposureActive ? engine.manualShutterSeconds : engine.liveExposureSeconds))
+                    Text("·")
+                    Text("ISO \(Int((engine.isManualExposureActive ? engine.manualISOValue : engine.liveISO).rounded()))")
+                }
+                .font(.system(size: 10, weight: .bold).monospacedDigit())
+                .foregroundColor(engine.isManualExposureActive ? .yellow : .white.opacity(0.92))
+                .padding(.horizontal, 8)
+                .frame(height: 26)
+                .background(engine.isManualExposureActive ? Color.yellow.opacity(0.22) : Color.white.opacity(0.12), in: Capsule())
+                .overlay(Capsule().stroke(engine.isManualExposureActive ? Color.yellow.opacity(0.8) : Color.clear, lineWidth: 1))
+            }
+
+            Button { showDiagnostics = true } label: {
+                Image(systemName: "waveform.path.ecg")
+                    .font(.caption.weight(.semibold))
+                    .foregroundColor(.white.opacity(0.9))
+                    .frame(width: 30, height: 30)
+                    .background(Color.white.opacity(0.12), in: Circle())
+            }
+
+            Button { showSettings = true } label: {
+                Image(systemName: "gearshape.fill")
+                    .font(.caption.weight(.semibold))
+                    .foregroundColor(.white.opacity(0.9))
+                    .frame(width: 30, height: 30)
+                    .background(Color.white.opacity(0.12), in: Circle())
+            }
+        }
+    }
+
+    private var quickToggleBar: some View {
+        HStack(spacing: 5) {
+            cyclePill(title: "HDR+", value: settings.sessionHDRToggle.displayLabel, activeColor: .orange, isOn: settings.sessionHDRToggle != .off) {
+                let all = ComputationalToggle.allCases
+                if let i = all.firstIndex(of: settings.sessionHDRToggle) {
+                    settings.sessionHDRToggle = all[(i + 1) % all.count]
+                    engine.syncLiveFXParams()
+                }
+            }
+            cyclePill(title: "Night", value: settings.sessionNightToggle.displayLabel, activeColor: .indigo, isOn: settings.sessionNightToggle != .off) {
+                let all = ComputationalToggle.allCases
+                if let i = all.firstIndex(of: settings.sessionNightToggle) {
+                    settings.sessionNightToggle = all[(i + 1) % all.count]
+                    engine.syncLiveFXParams()
+                }
+            }
+            cyclePill(title: "AI", value: settings.sessionAIHDR ? "ON" : "OFF", activeColor: .mint, isOn: settings.sessionAIHDR) {
+                settings.sessionAIHDR.toggle()
+                settings.defaults.aiHDREnabled = settings.sessionAIHDR
+            }
+            cyclePill(title: "Frames", value: settings.sessionFrameCount.displayLabel, activeColor: .cyan, isOn: settings.sessionFrameCount != .auto) {
+                let all = FrameCountPreference.allCases
+                if let i = all.firstIndex(of: settings.sessionFrameCount) {
+                    settings.sessionFrameCount = all[(i + 1) % all.count]
+                }
+            }
+            Spacer()
+            ForEach(UpperDeckTab.allCases) { tab in
+                let isOpen = activeDeckTab == tab
+                Button {
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        activeDeckTab = isOpen ? nil : tab
+                    }
+                } label: {
+                    Text(tab.rawValue)
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundColor(isOpen ? .black : .yellow)
+                        .padding(.horizontal, 9)
+                        .frame(height: 25)
+                        .background(isOpen ? Color.yellow : Color.white.opacity(0.14), in: Capsule())
+                }
+            }
+        }
+    }
+
+    // MARK: - Upper Collapsible Control Deck (Sits ABOVE the Live Preview!)
+
+    private func upperControlDeck(for tab: UpperDeckTab) -> some View {
+        ScrollView {
+            VStack(spacing: 7) {
+                switch tab {
+                case .pro: proControlsDeck
+                case .fx: fxControlsDeck
+                case .ev: evControlsDeck
+                }
+            }
+            .padding(10)
+        }
+        .frame(maxHeight: activeDeckTab == .ev ? 245 : 195)
+        .background(Color(white: 0.10), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Color.white.opacity(0.14), lineWidth: 1))
+    }
+
+    private var proControlsDeck: some View {
+        VStack(spacing: 7) {
+            HStack {
+                Text("Exposure").font(.caption2.weight(.bold)).foregroundColor(.white)
+                Button {
+                    if engine.isManualExposureActive {
+                        engine.setAutoExposure()
+                    } else if engine.supportsCustomExposure {
+                        engine.setManualExposure(durationSeconds: engine.liveExposureSeconds, iso: engine.liveISO)
+                    } else {
+                        settings.sessionMode = .pro
+                        engine.reconfigure(mode: .pro, lens: settings.sessionLens, resolution: settings.sessionResolution)
+                    }
+                } label: {
+                    Text(engine.isManualExposureActive ? "MANUAL" : "AUTO AE")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundColor(.black)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(engine.isManualExposureActive ? Color.yellow : Color.green, in: Capsule())
+                }
+                Spacer()
+                Text("HW: \(formatShutter(engine.maxSupportedExposureSeconds)) · ISO \(Int(engine.maxSupportedISO))")
+                    .font(.system(size: 9, design: .monospaced))
+                    .foregroundColor(.white.opacity(0.65))
+            }
+            if !engine.supportsCustomExposure {
+                Text("Custom Shutter/ISO unavailable on this active device/format (see Diagnostics for Front probe).")
+                    .font(.system(size: 9))
+                    .foregroundColor(.orange)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
+            // Shutter Speed (logarithmic slider bounded strictly to activeFormat!)
+            if engine.supportsCustomExposure {
+                let minLog = log2(max(1e-6, engine.minSupportedExposureSeconds))
+                let maxLog = log2(max(engine.minSupportedExposureSeconds * 1.1, engine.maxSupportedExposureSeconds))
+                HStack(spacing: 6) {
+                    Text("SS").font(.caption2.weight(.bold)).foregroundColor(.yellow).frame(width: 28, alignment: .leading)
+                    Slider(
+                        value: Binding(
+                            get: { log2(max(engine.minSupportedExposureSeconds, engine.isManualExposureActive ? engine.manualShutterSeconds : engine.liveExposureSeconds)) },
+                            set: { engine.setManualExposure(durationSeconds: pow(2.0, $0), iso: engine.isManualExposureActive ? engine.manualISOValue : engine.liveISO) }
+                        ),
+                        in: minLog...maxLog
+                    )
+                    .tint(.yellow)
+                    Text(formatShutter(engine.isManualExposureActive ? engine.manualShutterSeconds : engine.liveExposureSeconds))
+                        .font(.caption2.monospacedDigit().weight(.semibold))
+                        .foregroundColor(.yellow)
+                        .frame(width: 48, alignment: .trailing)
+                }
+
+                // Quick shutter stops filtered dynamically to hardware range
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 5) {
+                        ForEach([1.0/4000.0, 1.0/1000.0, 1.0/250.0, 1.0/125.0, 1.0/60.0, 1.0/30.0, 1.0/15.0, 1.0/8.0, 1.0/4.0, 1.0/2.0, 1.0].filter {
+                            $0 >= engine.minSupportedExposureSeconds * 0.98 && $0 <= engine.maxSupportedExposureSeconds * 1.02
+                        }, id: \.self) { sec in
+                            let active = engine.isManualExposureActive && abs(engine.manualShutterSeconds - sec) / max(1e-6, sec) < 0.12
+                            Button(formatShutter(sec)) {
+                                engine.setManualExposure(durationSeconds: sec, iso: engine.isManualExposureActive ? engine.manualISOValue : engine.liveISO)
+                            }
+                            .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                            .foregroundColor(active ? .black : .white)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(active ? Color.yellow : Color.white.opacity(0.12), in: Capsule())
+                        }
+                    }
+                }
+
+                // ISO (logarithmic slider bounded strictly to activeFormat minISO...maxISO!)
+                let isoMinLog = log2(max(1.0, Double(engine.minSupportedISO)))
+                let isoMaxLog = log2(max(Double(engine.minSupportedISO) + 1.0, Double(engine.maxSupportedISO)))
+                HStack(spacing: 6) {
+                    Text("ISO").font(.caption2.weight(.bold)).foregroundColor(.cyan).frame(width: 28, alignment: .leading)
+                    Slider(
+                        value: Binding(
+                            get: { log2(max(1.0, Double(engine.isManualExposureActive ? engine.manualISOValue : engine.liveISO))) },
+                            set: { engine.setManualExposure(durationSeconds: engine.isManualExposureActive ? engine.manualShutterSeconds : engine.liveExposureSeconds, iso: Float(pow(2.0, $0))) }
+                        ),
+                        in: isoMinLog...isoMaxLog
+                    )
+                    .tint(.cyan)
+                    Text("\(Int((engine.isManualExposureActive ? engine.manualISOValue : engine.liveISO).rounded()))")
+                        .font(.caption2.monospacedDigit().weight(.semibold))
+                        .foregroundColor(.cyan)
+                        .frame(width: 48, alignment: .trailing)
+                }
+            } else {
+                Button("Switch to Physical Lens (Pro Mode) to Unlock Shutter & ISO") {
+                    settings.sessionMode = .pro
+                    engine.reconfigure(mode: .pro, lens: settings.sessionLens, resolution: settings.sessionResolution)
+                }
+                .font(.caption2.weight(.semibold))
+                .foregroundColor(.yellow)
+                .padding(.vertical, 4)
+            }
+
+            // EV bias (works in Auto AE)
+            HStack(spacing: 6) {
+                Text("EV").font(.caption2.weight(.bold)).foregroundColor(.white).frame(width: 28, alignment: .leading)
+                Slider(value: $settings.sessionExposureEV, in: -2.0...2.0, step: 0.1)
+                    .tint(.yellow)
+                    .onChange(of: settings.sessionExposureEV) { _, val in
+                        engine.setExposureBias(Float(val))
+                    }
+                Text(String(format: "%+.1f", settings.sessionExposureEV))
+                    .font(.caption2.monospacedDigit()).foregroundColor(.yellow).frame(width: 48, alignment: .trailing)
+            }
+
+            autoSliderRow("WB", binding: $settings.sessionWhiteBalance, range: 2800...7800, format: "%.0fK") {
+                engine.setWhiteBalance(settings.sessionWhiteBalance)
+            }
+
+            HStack(spacing: 6) {
+                Text("FOC").font(.caption2.weight(.bold)).foregroundColor(.white).frame(width: 28, alignment: .leading)
+                Button {
+                    if engine.isManualFocusActive { engine.setAutoFocus() } else { engine.setManualFocus(lensPosition: 0.5) }
+                } label: {
+                    Text(engine.isManualFocusActive ? "MAN" : "AF")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundColor(.black)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3)
+                        .background(engine.isManualFocusActive ? Color.yellow : Color.green, in: Capsule())
+                }
+                if engine.isManualFocusActive {
+                    Slider(
+                        value: Binding(get: { Double(engine.manualFocusPosition) }, set: { engine.setManualFocus(lensPosition: Float($0)) }),
+                        in: 0.0...1.0
+                    )
+                    .tint(.yellow)
+                    Text(String(format: "%.2f", engine.manualFocusPosition))
+                        .font(.caption2.monospacedDigit()).foregroundColor(.yellow).frame(width: 36, alignment: .trailing)
+                } else {
+                    Spacer()
+                    Text("Continuous AF").font(.caption2).foregroundColor(.green)
+                }
+            }
+        }
+    }
+
+    private var fxControlsDeck: some View {
+        VStack(spacing: 7) {
+            HStack {
+                Toggle("Live FX (Approx)", isOn: $settings.sessionLiveFX)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundColor(.white)
+                    .onChange(of: settings.sessionLiveFX) { _, _ in engine.syncLiveFXParams() }
+                Spacer()
+                Toggle("Auto-Merge", isOn: $settings.sessionAutoMerge)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundColor(.white)
+            }
+            HStack {
+                Toggle("Mirror Front", isOn: $settings.sessionMirrorFront)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundColor(.white)
+                    .onChange(of: settings.sessionMirrorFront) { _, enabled in
+                        engine.setLiveMirrorFront(enabled)
+                    }
+                Spacer()
+                Picker("Export", selection: $settings.sessionPhotosExportMode) {
+                    ForEach(PhotosExportMode.allCases) { m in Text(m.displayLabel).tag(m) }
+                }
+                .pickerStyle(.menu)
+                .tint(.yellow)
+            }
+            HStack {
+                Toggle("Continuous Torch", isOn: Binding(
+                    get: { engine.isTorchActive },
+                    set: { on in
+                        settings.sessionTorchEnabled = on
+                        engine.setTorch(enabled: on, level: settings.sessionTorchLevel)
+                    }
+                ))
+                .font(.caption2.weight(.semibold))
+                .foregroundColor(.white)
+                .disabled(!engine.hasTorch)
+                Spacer()
+                if engine.hasTorch {
+                    Slider(
+                        value: Binding(
+                            get: { Double(settings.sessionTorchLevel) },
+                            set: { val in
+                                settings.sessionTorchLevel = Float(val)
+                                if engine.isTorchActive {
+                                    engine.setTorch(enabled: true, level: Float(val))
+                                }
+                            }
+                        ),
+                        in: 0.05...1.0
+                    )
+                    .frame(width: 110)
+                    .tint(.yellow)
+                    Text("\(Int((settings.sessionTorchLevel * 100).rounded()))%")
+                        .font(.system(size: 9, weight: .bold).monospacedDigit())
+                        .foregroundColor(.yellow)
+                        .frame(width: 32, alignment: .trailing)
+                } else {
+                    Text("Rear LED only")
+                        .font(.system(size: 9))
+                        .foregroundColor(.gray)
+                }
+            }
+            autoSliderRow("Skin", binding: $settings.sessionSkinSmoothing, range: 0...1) { engine.syncLiveFXParams() }
+            autoSliderRow("Tex", binding: $settings.sessionTexture, range: -1...1) { engine.syncLiveFXParams() }
+            autoSliderRow("Grain", binding: $settings.sessionGrain, range: 0...1) { engine.syncLiveFXParams() }
+            autoSliderRow("Blur", binding: $settings.sessionBokehIntensity, range: 0...1) { engine.syncLiveFXParams() }
+        }
+    }
+
+    private var evControlsDeck: some View {
+        VStack(spacing: 6) {
+            HStack {
+                Picker("Strategy", selection: $settings.sessionExposureStrategy) {
+                    ForEach(ExposureStrategyPreference.allCases) { s in Text(s.displayLabel).tag(s) }
+                }
+                .pickerStyle(.segmented)
+            }
+            Toggle("Manual Per-Frame EV + Main Frame Pin", isOn: $settings.sessionManualEVMode)
+                .font(.caption2.weight(.semibold))
+                .foregroundColor(.cyan)
+            if settings.sessionManualEVMode {
+                HStack {
+                    Text("Frames: \(settings.sessionManualEVOffsets.count)").font(.caption2).foregroundColor(.white.opacity(0.85))
+                    Spacer()
+                    Button("-") {
+                        guard settings.sessionManualEVOffsets.count > 2 else { return }
+                        settings.sessionManualEVOffsets.removeLast()
+                        if settings.sessionPinnedRefIndex >= settings.sessionManualEVOffsets.count {
+                            settings.sessionPinnedRefIndex = settings.sessionManualEVOffsets.count - 1
+                        }
+                    }
+                    .buttonStyle(.bordered).font(.caption2)
+                    Button("+") {
+                        guard settings.sessionManualEVOffsets.count < 8 else { return }
+                        settings.sessionManualEVOffsets.append(0.0)
+                    }
+                    .buttonStyle(.bordered).font(.caption2)
+                }
+                ForEach(0..<settings.sessionManualEVOffsets.count, id: \.self) { idx in
+                    let isPinned = settings.sessionPinnedRefIndex == idx
+                    let safeVal = idx < settings.sessionManualEVOffsets.count ? settings.sessionManualEVOffsets[idx] : 0.0
+                    HStack(spacing: 6) {
+                        Button {
+                            settings.sessionPinnedRefIndex = isPinned ? -1 : idx
+                        } label: {
+                            Image(systemName: isPinned ? "star.fill" : "star")
+                                .font(.caption2)
+                                .foregroundColor(isPinned ? .yellow : .gray)
+                        }
+                        Text("F\(idx + 1)").font(.caption2.monospacedDigit()).foregroundColor(isPinned ? .yellow : .white).frame(width: 24, alignment: .leading)
+                        Slider(
+                            value: Binding(
+                                get: { idx < settings.sessionManualEVOffsets.count ? Double(settings.sessionManualEVOffsets[idx]) : 0.0 },
+                                set: { newVal in
+                                    guard idx < settings.sessionManualEVOffsets.count else { return }
+                                    settings.sessionManualEVOffsets[idx] = Float(newVal)
+                                }
+                            ),
+                            in: -3.0...3.0,
+                            step: 0.1
+                        )
+                        .tint(isPinned ? .yellow : .cyan)
+                        Text(String(format: "%+.1f", safeVal))
+                            .font(.caption2.monospacedDigit()).foregroundColor(isPinned ? .yellow : .cyan).frame(width: 36, alignment: .trailing)
+                    }
+                }
+                Text(settings.sessionPinnedRefIndex < 0 ? "Main frame: Auto sharpest near 0 EV" : "Main frame pinned: F\(settings.sessionPinnedRefIndex + 1)")
+                    .font(.system(size: 9)).foregroundColor(.white.opacity(0.7)).frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+
+    // MARK: - Below-Viewfinder Status Strip
+
+    private var statusStripBelowViewfinder: some View {
+        HStack(spacing: 6) {
+            if case .processing(let text) = engine.state {
+                ProgressView().scaleEffect(0.65).tint(.yellow)
+                Text(text).font(.caption2.weight(.semibold)).foregroundColor(.yellow)
+            } else if let banner = engine.lastCaptureBanner {
+                Text(banner)
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundColor(.white.opacity(0.9))
+                    .lineLimit(1)
+            } else {
+                Text(engine.activeDimensionLabel)
+                    .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                    .foregroundColor(.white.opacity(0.55))
+            }
+            Spacer()
+            if engine.isZoomLockedToOneX { badge("1× RAW", color: .yellow) }
+            if settings.sessionAIHDR && !engine.aiHDRSummaryTag.isEmpty { badge(engine.aiHDRSummaryTag, color: .mint) }
+            if engine.isThermalConstrained { badge("THERMAL", color: .red) }
+            if engine.isBacklitDetected && settings.sessionHDRToggle != .off { badge("HDR", color: .orange) }
+            if engine.isLowLightDetected && settings.sessionNightToggle != .off { badge("NGT:\(motionLabel)", color: .indigo) }
+            if engine.activeDeviceIsVirtual { badge("DEPTH", color: .cyan) }
+            if settings.sessionLiveFX && engine.liveFXOverlayImage != nil { badge("FX~", color: .green) }
+        }
+    }
+
+    // MARK: - Bottom Control Dock
+
+    private var lensSelectorBar: some View {
+        HStack(spacing: 8) {
+            ForEach([CameraLens.ultraWide, .main, .telephoto], id: \.self) { lens in
+                let isSelected = settings.sessionLens == lens
+                Button {
+                    settings.sessionLens = lens
+                    engine.reconfigure(mode: settings.sessionMode, lens: lens, resolution: settings.sessionResolution)
+                } label: {
+                    Text(lens.displayLabel)
+                        .font(.caption.weight(isSelected ? .bold : .medium))
+                        .foregroundColor(isSelected ? .yellow : .white)
+                        .frame(width: 40, height: 30)
+                        .background(isSelected ? Color.black.opacity(0.85) : Color.white.opacity(0.10), in: Circle())
+                        .overlay(Circle().stroke(isSelected ? Color.yellow.opacity(0.85) : Color.clear, lineWidth: 1))
+                }
+            }
+        }
+        .padding(3)
+        .background(Color.white.opacity(0.08), in: Capsule())
+        .disabled(isBusy)
+    }
+
+    private var modeStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 15) {
+                ForEach(CaptureMode.allCases) { mode in
+                    let check = engine.capabilityMatrix?.modeAvailability(mode: mode, lens: settings.sessionLens)
+                    let available = check?.available ?? true
+                    let selected = settings.sessionMode == mode
+                    Button {
+                        if available {
+                            settings.sessionMode = mode
+                            if mode == .pro && activeDeckTab == nil {
+                                withAnimation(.easeInOut(duration: 0.18)) { activeDeckTab = .pro }
+                            }
+                            engine.reconfigure(mode: mode, lens: settings.sessionLens, resolution: settings.sessionResolution)
+                        } else {
+                            unavailableReason = check?.reason ?? "\(mode.displayName) is unsupported on this camera."
+                        }
+                    } label: {
+                        Text(mode.displayName.uppercased())
+                            .font(.caption.weight(selected ? .bold : .medium))
+                            .tracking(0.8)
+                            .foregroundColor(selected ? .yellow : (available ? .white.opacity(0.78) : .gray.opacity(0.5)))
+                            .padding(.vertical, 3)
+                            .overlay(alignment: .bottom) {
+                                if selected {
+                                    Capsule().fill(Color.yellow).frame(width: 18, height: 2)
+                                }
+                            }
+                    }
+                }
+            }
+            .padding(.horizontal, 18)
+        }
+        .disabled(isBusy)
+    }
+
+    private var shutterRow: some View {
+        HStack {
+            Button { showGallery = true } label: {
+                Group {
+                    if let first = assetManager.assets.first,
+                       let uiImg = UIImage(contentsOfFile: assetManager.layout(for: first.id).thumbnailURL.path) {
+                        Image(uiImage: uiImg).resizable().scaledToFill()
+                    } else {
+                        Image(systemName: "photo.on.rectangle")
+                            .font(.title3)
+                            .foregroundColor(.white.opacity(0.85))
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .background(Color.white.opacity(0.12))
+                    }
+                }
+                .frame(width: 52, height: 52)
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color.white.opacity(0.35), lineWidth: 1))
+            }
+
+            Spacer()
+
+            Button {
+                engine.capturePhoto()
+            } label: {
+                ZStack {
+                    Circle().stroke(Color.white, lineWidth: 3.5).frame(width: 74, height: 74)
+                    Circle()
+                        .fill(isBusy ? Color.orange : Color.white)
+                        .frame(width: 62, height: 62)
+                        .scaleEffect(isBusy ? 0.86 : 1.0)
+                        .animation(.easeInOut(duration: 0.15), value: isBusy)
+                }
+            }
+            .disabled(isBusy)
+
+            Spacer()
+
+            Button {
+                let next: CameraLens = settings.sessionLens.isFront ? .main : .front
+                settings.sessionLens = next
+                engine.reconfigure(mode: settings.sessionMode, lens: next, resolution: settings.sessionResolution)
+            } label: {
+                Image(systemName: "arrow.triangle.2.circlepath.camera.fill")
+                    .font(.title3)
+                    .foregroundColor(.white)
+                    .frame(width: 52, height: 52)
+                    .background(Color.white.opacity(0.14), in: Circle())
+            }
+            .disabled(isBusy)
+        }
+    }
+
+    // MARK: - Helpers
+
+    private func autoSliderRow(
+        _ label: String,
+        binding: Binding<AutoOrManual<Double>>,
+        range: ClosedRange<Double>,
+        format: String = "%.2f",
+        onChanged: @escaping () -> Void
+    ) -> some View {
+        HStack(spacing: 6) {
+            Text(label).font(.caption2.weight(.bold)).foregroundColor(.white).frame(width: 32, alignment: .leading)
+            Button {
+                binding.wrappedValue.isAuto.toggle()
+                onChanged()
+            } label: {
+                Text(binding.wrappedValue.isAuto ? "AUTO" : "MAN")
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundColor(.black)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 3)
+                    .background(binding.wrappedValue.isAuto ? Color.green : Color.yellow, in: Capsule())
+            }
+            if binding.wrappedValue.isAuto {
+                Spacer()
+                Text("Scene-auto").font(.caption2).foregroundColor(.green)
+            } else {
+                Slider(value: binding.manualValue, in: range)
+                    .tint(.yellow)
+                    .onChange(of: binding.wrappedValue.manualValue) { _, _ in onChanged() }
+                Text(String(format: format, binding.wrappedValue.manualValue))
+                    .font(.caption2.monospacedDigit()).foregroundColor(.yellow).frame(width: 44, alignment: .trailing)
+            }
+        }
+    }
+
+    private func cyclePill(title: String, value: String, activeColor: Color, isOn: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 2) {
+                Text(title).font(.system(size: 9, weight: .semibold))
+                Text(value).font(.system(size: 9, weight: .bold))
+            }
+            .foregroundColor(isOn ? .black : .white.opacity(0.8))
+            .padding(.horizontal, 7)
+            .frame(height: 25)
+            .background(isOn ? activeColor : Color.white.opacity(0.14), in: Capsule())
+        }
+    }
+
+    private func formatShutter(_ sec: Double) -> String {
+        guard sec.isFinite && sec > 0 else { return "—" }
+        if sec >= 0.8 {
+            return String(format: "%.1fs", sec)
+        }
+        let denom = max(1, Int((1.0 / sec).rounded()))
+        return "1/\(denom)"
+    }
+
+    private var resolutionShortLabel: String {
+        if engine.isZoomLockedToOneX { return "12MP" }
+        switch settings.sessionResolution {
+        case .auto: return "AUTO"
+        case .mp12: return "12MP"
+        case .mp24: return "24MP"
+        case .mp48: return "48MP"
+        }
+    }
+
+    private var isBusy: Bool {
+        if case .configuring = engine.state { return true }
+        if case .capturing = engine.state { return true }
+        if case .processing = engine.state { return true }
+        return false
+    }
+
+    private var flashIcon: String {
+        switch settings.sessionFlash {
+        case .off: return "bolt.slash.fill"
+        case .auto: return "bolt.badge.a.fill"
+        case .on: return "bolt.fill"
+        }
+    }
+
+    private var motionLabel: String {
+        switch engine.currentMotionClass {
+        case .staticTripod: return "TRP"
+        case .handheldSteady: return "STD"
+        case .movingSubject: return "MOV"
+        case .fastAction: return "FST"
+        }
+    }
+
+    private func badge(_ text: String, color: Color) -> some View {
+        Text(text)
+            .font(.system(size: 8, weight: .bold))
+            .foregroundColor(.black)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 2)
+            .background(color, in: Capsule())
+    }
+}
+
+/// Visualizes the exact capture aspect-ratio crop relative to the active sensor frame
+/// (matching `AVCaptureVideoPreviewLayer.videoGravity = .resizeAspect` pixel-for-pixel).
+private struct AspectCropOverlay: View {
+    let containerSize: CGSize
+    let widthOverHeight: Double
+    let sensorRatio: Double
+
+    var body: some View {
+        let cw = containerSize.width
+        let ch = containerSize.height
+        if cw > 0 && ch > 0 {
+            let safeSensor = max(0.3, min(1.5, sensorRatio))
+            let containerRatio = Double(cw / ch)
+            let sensorW: CGFloat = containerRatio > safeSensor ? ch * CGFloat(safeSensor) : cw
+            let sensorH: CGFloat = containerRatio > safeSensor ? ch : cw / CGFloat(safeSensor)
+            let sensorX = (cw - sensorW) * 0.5
+            let sensorY = (ch - sensorH) * 0.5
+
+            let cropW: CGFloat = safeSensor > widthOverHeight ? sensorH * CGFloat(widthOverHeight) : sensorW
+            let cropH: CGFloat = safeSensor > widthOverHeight ? sensorH : sensorW / CGFloat(widthOverHeight)
+            ZStack {
+                Path { path in
+                    path.addRect(CGRect(x: sensorX, y: sensorY, width: sensorW, height: sensorH))
+                    let inner = CGRect(x: (cw - cropW) * 0.5, y: (ch - cropH) * 0.5, width: cropW, height: cropH)
+                    path.addRect(inner)
+                }
+                .fill(Color.black.opacity(0.58), style: FillStyle(eoFill: true))
+                Rectangle()
+                    .stroke(Color.white.opacity(0.65), lineWidth: 1)
+                    .frame(width: cropW, height: cropH)
+            }
+        }
+    }
+}
+
+FILE_END: Sources/FinalCamApp/UI/CameraView.swift
+
+FILE_START: Sources/FinalCamApp/UI/DiagnosticsView.swift
+========================================================================
+import FinalCamCore
+import SwiftUI
+import UIKit
+
+struct DiagnosticsView: View {
+    @EnvironmentObject private var diagnostics: CameraDiagnostics
+    @EnvironmentObject private var settings: SettingsManager
+    @Environment(\.dismiss) private var dismiss
+    @State private var shareURL: URL?
+    @State private var exportError: String?
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("Device Summary") {
+                    row("Hardware Model", CameraDiagnostics.hardwareIdentifier())
+                    row("iOS Version", UIDevice.current.systemVersion)
+                    row("Thermal State", CameraDiagnostics.thermalStateLabel())
+                    row("Bundle ID", Bundle.main.bundleIdentifier ?? "com.mindgrind.freshcam")
+                }
+
+                if let matrix = diagnostics.lastCapabilityMatrix {
+                    Section("Runtime Capability Matrix") {
+                        row("LiDAR ARKit Depth", matrix.hasLiDARSupport ? "Supported" : "Unavailable")
+                        if let v = matrix.virtualBackDepthCapability {
+                            row("Virtual Back Depth", "Depth:\(v.supportsDepth ? "Yes" : "No") Matte:\(v.supportsPortraitEffectsMatte ? "Yes" : "No")")
+                        }
+                        ForEach(CameraLens.allCases) { lens in
+                            if let cap = matrix.physicalCapabilities[lens] {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text("\(lens.displayLabel) — \(cap.deviceName)")
+                                        .font(.caption.weight(.bold))
+                                    Text("Max: \(cap.maxPhotoDimension?.formatted ?? "—") · Bayer:\(cap.supportsBayerRAW ? "Yes" : "No") · ProRAW:\(cap.supportsAppleProRAW ? "Yes" : "No") · Depth:\(cap.supportsDepth ? "Yes" : "No") · Bracket:\(cap.maxBracketedPhotoCount)")
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundColor(.secondary)
+                                    if !cap.supportedDynamicAspectRatios.isEmpty {
+                                        Text("Dynamic Aspect Ratios: \(cap.supportedDynamicAspectRatios.joined(separator: ", ")) · SmartFraming: \(cap.supportsSmartFraming ? "Yes" : "No")")
+                                            .font(.caption2)
+                                            .foregroundColor(.cyan)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Section("Structured Event Log (\(diagnostics.events.count))") {
+                    ForEach(diagnostics.events.reversed()) { ev in
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack {
+                                Text(ev.category.rawValue)
+                                    .font(.caption2.weight(.bold))
+                                    .foregroundColor(color(for: ev.severity))
+                                Spacer()
+                                Text(ev.timestamp, style: .time)
+                                    .font(.system(size: 10))
+                                    .foregroundColor(.secondary)
+                            }
+                            Text(ev.message).font(.caption2)
+                        }
+                    }
+                }
+
+                if let err = exportError {
+                    Section { Text(err).foregroundColor(.red).font(.caption) }
+                }
+            }
+            .navigationTitle("Diagnostics")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Clear") { diagnostics.clear() }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    HStack(spacing: 12) {
+                        Button {
+                            exportReport()
+                        } label: { Image(systemName: "square.and.arrow.up") }
+                        Button("Done") { dismiss() }
+                    }
+                }
+            }
+            .sheet(isPresented: Binding(get: { shareURL != nil }, set: { if !$0 { shareURL = nil } })) {
+                if let url = shareURL {
+                    ActivityShareSheet(items: [url])
+                }
+            }
+        }
+    }
+
+    private func row(_ key: String, _ val: String) -> some View {
+        HStack {
+            Text(key).font(.caption)
+            Spacer()
+            Text(val).font(.caption.monospacedDigit()).foregroundColor(.secondary)
+        }
+    }
+
+    private func color(for severity: DiagnosticSeverity) -> Color {
+        switch severity {
+        case .debug: return .gray
+        case .info: return .cyan
+        case .warning: return .orange
+        case .error: return .red
+        }
+    }
+
+    private func exportReport() {
+        do {
+            let data = try diagnostics.exportReportData(stripLocation: settings.defaults.stripLocationFromDiagnosticReports)
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent("FinalCam_Diagnostics.json")
+            try data.write(to: url, options: [.atomic])
+            shareURL = url
+        } catch {
+            exportError = error.localizedDescription
+        }
+    }
+}
+
+private struct ActivityShareSheet: UIViewControllerRepresentable {
+    let items: [Any]
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: items, applicationActivities: nil)
+    }
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}
+
+FILE_END: Sources/FinalCamApp/UI/DiagnosticsView.swift
+
+FILE_START: Sources/FinalCamApp/UI/GalleryView.swift
+========================================================================
+import FinalCamCore
+import SwiftUI
+import UIKit
+
+struct GalleryView: View {
+    @EnvironmentObject private var assetManager: PhotoAssetManager
+    @EnvironmentObject private var settings: SettingsManager
+    @EnvironmentObject private var diagnostics: CameraDiagnostics
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var selectedRecord: FinalCamAssetRecord?
+    @State private var showStylesImporter = false
+
+    private let columns = [
+        GridItem(.flexible(), spacing: 4),
+        GridItem(.flexible(), spacing: 4),
+        GridItem(.flexible(), spacing: 4)
+    ]
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if assetManager.assets.isEmpty {
+                    ContentUnavailableView(
+                        "No Captures Yet",
+                        systemImage: "camera.aperture",
+                        description: Text("Photographs captured with FinalCam are stored locally with their RAW, depth, mattes, and edit history.")
+                    )
+                } else {
+                    ScrollView {
+                        LazyVGrid(columns: columns, spacing: 4) {
+                            ForEach(assetManager.assets) { record in
+                                Button {
+                                    selectedRecord = record
+                                } label: {
+                                    GalleryCell(
+                                        record: record,
+                                        layout: assetManager.layout(for: record.id),
+                                        isMerging: assetManager.mergingAssetIDs.contains(record.id)
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(6)
+                    }
+                }
+            }
+            .background(Color.black)
+            .navigationTitle("FinalCam Vault")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        showStylesImporter = true
+                    } label: {
+                        Label("Import Styles 3", systemImage: "sparkles.rectangle.stack")
+                            .font(.caption.weight(.semibold))
+                    }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { dismiss() }
+                }
+            }
+            .sheet(isPresented: $showStylesImporter) {
+                PhotoStylesImporterView()
+            }
+            .sheet(item: $selectedRecord) { record in
+                PhotoEditorView(record: record)
+                    .environmentObject(assetManager)
+                    .environmentObject(settings)
+                    .environmentObject(diagnostics)
+            }
+        }
+    }
+}
+
+private struct GalleryCell: View {
+    let record: FinalCamAssetRecord
+    let layout: AssetBundleLayout
+    let isMerging: Bool
+
+    var body: some View {
+        GeometryReader { geo in
+            ZStack(alignment: .bottomLeading) {
+                if let img = UIImage(contentsOfFile: layout.thumbnailURL.path) {
+                    Image(uiImage: img)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: geo.size.width, height: geo.size.width)
+                        .clipped()
+                } else {
+                    Color.gray.opacity(0.25)
+                        .frame(width: geo.size.width, height: geo.size.width)
+                }
+
+                HStack(spacing: 3) {
+                    if record.hasOriginalRAW {
+                        tag("RAW", color: .yellow)
+                    }
+                    if record.metadata.mode == .hdrPlus {
+                        tag("HDR+", color: .orange)
+                    } else if record.metadata.mode == .nightSight {
+                        tag("NGT", color: .indigo)
+                    }
+                    if record.metadata.depthSource.isPhysicallyCaptured {
+                        tag("D", color: .cyan)
+                    }
+                    if isMerging {
+                        tag("MERGING", color: .green)
+                    } else if record.hasPendingBurstMerge {
+                        tag("UNMERGED", color: .orange)
+                    }
+                    if record.editHistory.currentRecipe.hasVisualEdits {
+                        Image(systemName: "slider.horizontal.3")
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundColor(.black)
+                            .padding(3)
+                            .background(Color.white.opacity(0.9), in: Circle())
+                    }
+                }
+                .padding(5)
+            }
+        }
+        .aspectRatio(1, contentMode: .fit)
+        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+    }
+
+    private func tag(_ text: String, color: Color) -> some View {
+        Text(text)
+            .font(.system(size: 8, weight: .bold))
+            .foregroundColor(.black)
+            .padding(.horizontal, 4)
+            .padding(.vertical, 2)
+            .background(color.opacity(0.92), in: Capsule())
+    }
+}
+
+FILE_END: Sources/FinalCamApp/UI/GalleryView.swift
+
+FILE_START: Sources/FinalCamApp/UI/PhotoEditorView.swift
+========================================================================
+import FinalCamCore
+import SwiftUI
+import UIKit
+
+struct PhotoEditorView: View {
+    enum EditorTab: String, CaseIterable, Identifiable {
+        case tone = "Tone"
+        case skin = "Skin & Tex"
+        case bokeh = "Bokeh"
+        case info = "Data"
+        var id: String { rawValue }
+    }
+
+    @StateObject private var editor: NonDestructiveEditManager
+    @EnvironmentObject private var assetManager: PhotoAssetManager
+    @EnvironmentObject private var settings: SettingsManager
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var selectedTab: EditorTab = .skin
+    @State private var originalImage: UIImage?
+    @State private var renderedImage: UIImage?
+    @State private var isRendering = false
+    @State private var comparingOriginal = false
+    @State private var statusMessage: String?
+    @State private var lastUsedEstimatedMasks = false
+    @State private var lastDepthUsed: DepthSourceType = .none
+    @State private var allowExperimentalShalieliePeople = true
+    @State private var allowExperimentalShalielieConversion = false
+    @State private var showDeleteConfirm = false
+    @State private var renderTask: Task<Void, Never>?
+    @State private var currentLoadedMaxDim: Int = 1200
+    @State private var zoomScale: CGFloat = 1.0
+    @State private var lastZoomScale: CGFloat = 1.0
+    @State private var panOffset: CGSize = .zero
+    @State private var lastPanOffset: CGSize = .zero
+
+    private let pipeline = ProcessingPipeline()
+    private let shalielieBridge = ShalielieBridge()
+
+    init(record: FinalCamAssetRecord) {
+        _editor = StateObject(wrappedValue: NonDestructiveEditManager(record: record))
+    }
+
+    private var layout: AssetBundleLayout {
+        assetManager.layout(for: editor.record.id)
+    }
+
+    private var baseURL: URL {
+        editor.record.hasProcessedBase ? layout.processedBaseURL : layout.originalImageURL
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                // Interactive image canvas (tap to set focus point in Bokeh mode; hold Compare button for original)
+                GeometryReader { geo in
+                    ZStack {
+                        Color.black
+                        if let display = (comparingOriginal ? originalImage : (renderedImage ?? originalImage)) {
+                            let fit = aspectFitRect(imageSize: display.size, in: geo.size)
+                            let zoomCanvas = ZStack {
+                                Image(uiImage: display)
+                                    .resizable()
+                                    .scaledToFit()
+                                    .frame(width: geo.size.width, height: geo.size.height)
+
+                                if selectedTab == .bokeh && editor.draftRecipe.bokehEnabled && !comparingOriginal {
+                                    Circle()
+                                        .stroke(Color.yellow, lineWidth: 2)
+                                        .frame(width: 44 / max(1.0, zoomScale), height: 44 / max(1.0, zoomScale))
+                                        .position(
+                                            x: fit.minX + fit.width * editor.draftRecipe.focusPoint.x,
+                                            y: fit.minY + fit.height * editor.draftRecipe.focusPoint.y
+                                        )
+                                        .allowsHitTesting(false)
+                                }
+                            }
+                            .scaleEffect(zoomScale)
+                            .offset(panOffset)
+                            .contentShape(Rectangle())
+                            .gesture(
+                                SimultaneousGesture(
+                                    MagnificationGesture()
+                                        .onChanged { value in
+                                            let next = min(8.0, max(1.0, lastZoomScale * value))
+                                            zoomScale = next
+                                            if next <= 1.01 { panOffset = .zero; lastPanOffset = .zero }
+                                        }
+                                        .onEnded { _ in
+                                            lastZoomScale = zoomScale
+                                            if zoomScale > 1.5 && currentLoadedMaxDim < 2400 {
+                                                renderPreview(maxDim: editor.draftRecipe.hasVisualEdits ? 2400 : 3072)
+                                            }
+                                        },
+                                    DragGesture(minimumDistance: 8)
+                                        .onChanged { value in
+                                            guard zoomScale > 1.02 else { return }
+                                            let maxX = geo.size.width * (zoomScale - 1.0) * 0.5
+                                            let maxY = geo.size.height * (zoomScale - 1.0) * 0.5
+                                            panOffset = CGSize(
+                                                width: min(maxX, max(-maxX, lastPanOffset.width + value.translation.width)),
+                                                height: min(maxY, max(-maxY, lastPanOffset.height + value.translation.height))
+                                            )
+                                        }
+                                        .onEnded { _ in
+                                            lastPanOffset = panOffset
+                                        }
+                                )
+                            )
+                            .onTapGesture(count: 2) {
+                                withAnimation(.easeInOut(duration: 0.22)) {
+                                    if zoomScale > 1.5 {
+                                        zoomScale = 1.0; lastZoomScale = 1.0
+                                        panOffset = .zero; lastPanOffset = .zero
+                                    } else {
+                                        zoomScale = 3.0; lastZoomScale = 3.0
+                                        if currentLoadedMaxDim < 2400 {
+                                            renderPreview(maxDim: editor.draftRecipe.hasVisualEdits ? 2400 : 3072)
+                                        }
+                                    }
+                                }
+                            }
+                            .onTapGesture(count: 1) { location in
+                                guard selectedTab == .bokeh, fit.width > 0, fit.height > 0 else { return }
+                                // Map tap through inverse zoom & pan transform into exact photo coordinates!
+                                let cx = geo.size.width * 0.5
+                                let cy = geo.size.height * 0.5
+                                let unpannedX = (location.x - panOffset.width - cx) / max(1.0, zoomScale) + cx
+                                let unpannedY = (location.y - panOffset.height - cy) / max(1.0, zoomScale) + cy
+                                let nx = (unpannedX - fit.minX) / fit.width
+                                let ny = (unpannedY - fit.minY) / fit.height
+                                guard nx >= 0, nx <= 1, ny >= 0, ny <= 1 else { return }
+                                editor.draftRecipe.focusPoint = NormalizedPoint(x: nx, y: ny)
+                                editor.draftRecipe.bokehEnabled = true
+                                renderPreview()
+                            }
+                            .clipped()
+
+                            zoomCanvas
+                        } else {
+                            ProgressView().tint(.white)
+                        }
+
+                        VStack {
+                            HStack {
+                                if comparingOriginal || !editor.draftRecipe.hasVisualEdits {
+                                    Text(editor.record.hasProcessedBase && !comparingOriginal ? "MERGED ORIGINAL" : "ORIGINAL")
+                                        .font(.caption2.weight(.bold))
+                                        .foregroundColor(.black)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 4)
+                                        .background(Color.white, in: Capsule())
+                                } else if lastUsedEstimatedMasks {
+                                    Text("ESTIMATED MASKS")
+                                        .font(.caption2.weight(.bold))
+                                        .foregroundColor(.black)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 4)
+                                        .background(Color.orange, in: Capsule())
+                                }
+                                if editor.record.hasPendingBurstMerge {
+                                    Button {
+                                        triggerMergeNow()
+                                    } label: {
+                                        HStack(spacing: 4) {
+                                            if assetManager.mergingAssetIDs.contains(editor.record.id) {
+                                                ProgressView().tint(.black).scaleEffect(0.7)
+                                                Text("MERGING…")
+                                            } else {
+                                                Image(systemName: "square.stack.3d.up.fill")
+                                                Text("MERGE BURST NOW")
+                                            }
+                                        }
+                                        .font(.caption2.weight(.bold))
+                                        .foregroundColor(.black)
+                                        .padding(.horizontal, 9)
+                                        .padding(.vertical, 4)
+                                        .background(Color.green, in: Capsule())
+                                    }
+                                    .disabled(assetManager.mergingAssetIDs.contains(editor.record.id))
+                                }
+                                Spacer()
+                                if zoomScale > 1.05 {
+                                    Button {
+                                        withAnimation(.easeInOut(duration: 0.2)) {
+                                            zoomScale = 1.0; lastZoomScale = 1.0
+                                            panOffset = .zero; lastPanOffset = .zero
+                                        }
+                                    } label: {
+                                        Text(String(format: "%.1f×", zoomScale))
+                                            .font(.caption2.monospacedDigit().weight(.bold))
+                                            .foregroundColor(.black)
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 4)
+                                            .background(Color.yellow, in: Capsule())
+                                    }
+                                }
+                                if isRendering {
+                                    ProgressView().tint(.white).scaleEffect(0.85)
+                                }
+                            }
+                            .padding(10)
+
+                            Spacer()
+
+                            if let status = statusMessage {
+                                Text(status)
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundColor(.white)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(Color.black.opacity(0.75), in: Capsule())
+                                    .padding(.bottom, 8)
+                            }
+                        }
+                    }
+                }
+                .frame(maxHeight: .infinity)
+
+                // Tab bar
+                Picker("Section", selection: $selectedTab) {
+                    ForEach(EditorTab.allCases) { tab in
+                        Text(tab.rawValue).tag(tab)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+
+                // Active tool controls
+                ScrollView {
+                    VStack(spacing: 12) {
+                        switch selectedTab {
+                        case .tone: toneControls
+                        case .skin: skinControls
+                        case .bokeh: bokehControls
+                        case .info: infoAndExportControls
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                }
+                .frame(height: 270)
+                .background(Color(white: 0.08))
+
+                // Bottom action strip: Undo / Redo / Compare / Reset / Save
+                HStack(spacing: 12) {
+                    Button {
+                        try? editor.undo()
+                        renderPreview()
+                    } label: { Image(systemName: "arrow.uturn.backward") }
+                    .disabled(!editor.canUndo)
+
+                    Button {
+                        try? editor.redo()
+                        renderPreview()
+                    } label: { Image(systemName: "arrow.uturn.forward") }
+                    .disabled(!editor.canRedo)
+
+                    Spacer()
+
+                    Text("Hold Compare")
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(Color.white.opacity(0.16), in: Capsule())
+                        .onLongPressGesture(minimumDuration: 0, maximumDistance: 40, pressing: { pressing in
+                            comparingOriginal = pressing
+                        }, perform: {})
+
+                    Spacer()
+
+                    Button("Reset") {
+                        try? editor.resetToOriginal()
+                        renderPreview()
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundColor(.orange)
+
+                    Button("Save") {
+                        saveEditedRecipe()
+                    }
+                    .font(.caption.weight(.bold))
+                    .foregroundColor(.black)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 7)
+                    .background(Color.yellow, in: Capsule())
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .background(Color.black)
+            }
+            .background(Color.black)
+            .navigationTitle("Edit Photo")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Close") { dismiss() }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(role: .destructive) {
+                        showDeleteConfirm = true
+                    } label: { Image(systemName: "trash").foregroundColor(.red) }
+                }
+            }
+            .confirmationDialog("Delete this capture and all sidecars?", isPresented: $showDeleteConfirm, titleVisibility: .visible) {
+                Button("Delete Permanently", role: .destructive) {
+                    assetManager.deleteAsset(editor.record.id)
+                    dismiss()
+                }
+            }
+            .onAppear {
+                allowExperimentalShalieliePeople = settings.defaults.allowExperimentalEstimatedPeopleForShalielie
+                loadInitialImages()
+            }
+            .onDisappear {
+                renderTask?.cancel()
+            }
+        }
+    }
+
+    private var toneControls: some View {
+        VStack(spacing: 10) {
+            Toggle(isOn: $editor.draftRecipe.toneEnabled) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Enable Tone Adjustments").font(.subheadline.weight(.semibold))
+                    Text(editor.draftRecipe.toneEnabled ? "Active — adjusts exposure, shadows, highlights & contrast." : "OFF — showing untouched original / merged tones.")
+                        .font(.caption2).foregroundColor(editor.draftRecipe.toneEnabled ? .yellow : .gray)
+                }
+            }
+            .onChange(of: editor.draftRecipe.toneEnabled) { _, _ in renderPreview() }
+
+            if editor.draftRecipe.toneEnabled {
+                sliderRow("Exposure", value: $editor.draftRecipe.exposureEV, range: -2.0...2.0, format: "%+.2f EV")
+                sliderRow("HDR Balance", value: $editor.draftRecipe.hdrBalance, range: 0.0...1.0)
+                sliderRow("Highlight Recovery", value: $editor.draftRecipe.highlightRecovery, range: 0.0...1.0)
+                sliderRow("Shadow Lift", value: $editor.draftRecipe.shadowLift, range: 0.0...1.0)
+                sliderRow("Contrast", value: $editor.draftRecipe.contrast, range: -1.0...1.0)
+                sliderRow("Vibrance", value: $editor.draftRecipe.vibrance, range: -1.0...1.0)
+            }
+        }
+    }
+
+    private var skinControls: some View {
+        VStack(spacing: 10) {
+            Toggle(isOn: $editor.draftRecipe.skinTextureEnabled) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Enable Skin & Texture").font(.subheadline.weight(.semibold))
+                    Text(editor.draftRecipe.skinTextureEnabled ? "3-band frequency separation (eyes, brows, lashes & hair protected)." : "OFF — showing untouched original / merged skin & texture.")
+                        .font(.caption2).foregroundColor(editor.draftRecipe.skinTextureEnabled ? .yellow : .gray)
+                }
+            }
+            .onChange(of: editor.draftRecipe.skinTextureEnabled) { _, _ in renderPreview() }
+
+            if editor.draftRecipe.skinTextureEnabled {
+                HStack {
+                    Spacer()
+                    Button("Apply Natural Portrait Preset") {
+                        let seed = editor.draftRecipe.filmGrainSeed
+                        editor.draftRecipe = .naturalPortrait(seed: seed, enableBokeh: editor.draftRecipe.bokehEnabled)
+                        renderPreview()
+                    }
+                    .font(.caption2.weight(.bold))
+                    .foregroundColor(.yellow)
+                }
+                sliderRow("Skin Smoothing", value: $editor.draftRecipe.skinSmoothing, range: 0.0...1.0)
+                sliderRow("Texture (-Soft / +Crisp)", value: $editor.draftRecipe.textureAdjust, range: -1.0...1.0)
+                sliderRow("Fine Detail Preserve", value: $editor.draftRecipe.fineDetailPreservation, range: 0.0...1.0)
+                sliderRow("Skin Detail Recovery", value: $editor.draftRecipe.skinDetailRecovery, range: 0.0...1.0)
+                sliderRow("Natural Skin Tone", value: $editor.draftRecipe.naturalSkinTone, range: 0.0...1.0)
+                sliderRow("Film Grain", value: $editor.draftRecipe.filmGrainIntensity, range: 0.0...1.0)
+            }
+        }
+    }
+
+    private var bokehControls: some View {
+        VStack(spacing: 10) {
+            Toggle(isOn: $editor.draftRecipe.bokehEnabled) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Computational Depth-of-Field").font(.subheadline.weight(.semibold))
+                    Text("Simulated effect — iPhone 17 Pro Max has fixed physical apertures.")
+                        .font(.caption2).foregroundColor(.orange)
+                }
+            }
+            .onChange(of: editor.draftRecipe.bokehEnabled) { _, on in
+                if on, settings.defaults.rememberLastBokehSettings, let last = settings.defaults.lastUsedBokehRecipe {
+                    editor.draftRecipe.bokehProfile = last.bokehProfile
+                    editor.draftRecipe.simulatedApertureFStop = last.simulatedApertureFStop
+                    editor.draftRecipe.bokehIntensity = last.bokehIntensity
+                    editor.draftRecipe.foregroundBlur = last.foregroundBlur
+                    editor.draftRecipe.blurFalloff = last.blurFalloff
+                    editor.draftRecipe.depthStrength = last.depthStrength
+                    editor.draftRecipe.subjectEdgeRefinement = last.subjectEdgeRefinement
+                    editor.draftRecipe.virtualFocalLengthMM = last.virtualFocalLengthMM
+                    editor.draftRecipe.focusRange = last.focusRange
+                    editor.draftRecipe.highlightBoost = last.highlightBoost
+                    editor.draftRecipe.bokehRim = last.bokehRim
+                    editor.draftRecipe.bokehSwirl = last.bokehSwirl
+                    editor.draftRecipe.catEye = last.catEye
+                    editor.draftRecipe.colorFringe = last.colorFringe
+                    editor.draftRecipe.flareStrength = last.flareStrength
+                } else if on {
+                    editor.draftRecipe.applyBokehStyle(settings.defaults.bokehProfile)
+                }
+                renderPreview()
+            }
+
+            if editor.draftRecipe.bokehEnabled {
+                HStack(spacing: 8) {
+                    Button("Save Bokeh Default") {
+                        settings.saveLastBokehSettings(from: editor.draftRecipe)
+                        statusMessage = "Saved current bokeh as default ✓"
+                    }
+                    .buttonStyle(.bordered).font(.caption2)
+                    Button("Reset Natural") {
+                        settings.resetBokehToNaturalDefaults()
+                        editor.draftRecipe.applyBokehStyle(.creamyClassic)
+                        renderPreview()
+                    }
+                    .buttonStyle(.bordered).tint(.orange).font(.caption2)
+                    Spacer()
+                }
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(OpticalBokehProfile.allCases) { profile in
+                            let selected = editor.draftRecipe.bokehProfile == profile
+                            Button {
+                                editor.draftRecipe.applyBokehStyle(profile)
+                                renderPreview()
+                            } label: {
+                                VStack(spacing: 2) {
+                                    Text(profile.displayName).font(.caption2.weight(.bold))
+                                    Text(profile.subtitle).font(.system(size: 9))
+                                }
+                                .foregroundColor(selected ? .black : .white)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(selected ? Color.yellow : Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
+                            }
+                        }
+                    }
+                }
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(SimulatedAperture.stops, id: \.self) { stop in
+                            let active = abs(editor.draftRecipe.simulatedApertureFStop - stop) < 0.05
+                            Button {
+                                editor.draftRecipe.simulatedApertureFStop = stop
+                                renderPreview()
+                            } label: {
+                                Text(SimulatedAperture.label(for: stop))
+                                    .font(.caption.monospacedDigit().weight(.semibold))
+                                    .foregroundColor(active ? .black : .white)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(active ? Color.cyan : Color.white.opacity(0.12), in: Capsule())
+                            }
+                        }
+                    }
+                }
+
+                sliderRow("Background Blur", value: $editor.draftRecipe.bokehIntensity, range: 0.0...1.0)
+                sliderRow("Foreground Blur", value: $editor.draftRecipe.foregroundBlur, range: 0.0...1.0)
+                sliderRow("Blur Falloff", value: $editor.draftRecipe.blurFalloff, range: 0.2...2.0)
+                sliderRow("Depth Strength", value: $editor.draftRecipe.depthStrength, range: 0.0...2.0)
+                sliderRow("Edge Refinement", value: $editor.draftRecipe.subjectEdgeRefinement, range: 0.0...1.0)
+                sliderRow("Virtual Lens (mm)", value: $editor.draftRecipe.virtualFocalLengthMM, range: 24...85, format: "%.0f")
+                sliderRow("Focus Range", value: $editor.draftRecipe.focusRange, range: 0...1)
+                sliderRow("Highlight Boost", value: $editor.draftRecipe.highlightBoost, range: 0...8)
+                sliderRow("Bokeh Rim", value: $editor.draftRecipe.bokehRim, range: 0...1)
+                sliderRow("Swirl", value: $editor.draftRecipe.bokehSwirl, range: 0...1)
+                sliderRow("Cat-eye", value: $editor.draftRecipe.catEye, range: 0...1)
+                sliderRow("Colour Fringe", value: $editor.draftRecipe.colorFringe, range: 0...1)
+                sliderRow("Flare (Flare style)", value: $editor.draftRecipe.flareStrength, range: 0...1)
+                Text("Active depth: \(lastDepthUsed.displayLabel)")
+                    .font(.caption2)
+                    .foregroundColor(lastDepthUsed.isPhysicallyCaptured ? .green : .orange)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+
+    private var infoAndExportControls: some View {
+        let m = editor.record.metadata
+        return VStack(alignment: .leading, spacing: 8) {
+            Group {
+                infoRow("Mode / Lens", "\(m.mode.displayName) · \(m.lens.displayLabel)")
+                infoRow("Resolution", m.pixelDimensions.formatted)
+                infoRow("RAW Format", m.rawKind.rawValue)
+                infoRow("HDR Gain Map", m.hasHDRGainMap ? "Preserved" : "Absent")
+                infoRow("Depth Provenance", m.depthSource.displayLabel)
+                infoRow("Portrait Matte", m.hasPortraitEffectsMatte ? "Captured" : "None")
+                infoRow("Semantic Mattes", m.capturedSemanticMattes.isEmpty ? "None" : m.capturedSemanticMattes.joined(separator: ", "))
+                infoRow("Burst Frames", "\(m.burstFramesMerged)/\(m.burstFramesCaptured) merged (\(m.burstFramesRejected) rejected)")
+                if let snr = m.estimatedSNRBoostDB {
+                    infoRow("Est. SNR Boost", String(format: "+%.2f dB", snr))
+                }
+                infoRow("Stages", m.appliedStages.joined(separator: " → "))
+                infoRow("Processing", String(format: "%.0f ms", m.processingDurationMS))
+            }
+
+            Divider().background(Color.white.opacity(0.2))
+
+            Toggle("Allow SDR Wrap for RAW / Cropped / Merged Photos", isOn: $allowExperimentalShalielieConversion)
+                .font(.caption)
+            Toggle("Find Faces for Soft Skin (MediaPipe / Vision)", isOn: $allowExperimentalShalieliePeople)
+                .font(.caption)
+            if m.depthSource == .none {
+                Text("Note: \(m.mode.displayName) on \(m.lens.displayLabel) has no Apple hardware depth/face mattes (RAW or single-lens API limit). FinalCam uses Vision masks locally; Styles 3 export uses MediaPipe Find Faces.")
+                    .font(.caption2)
+                    .foregroundColor(.orange)
+            }
+
+            VStack(spacing: 8) {
+                HStack(spacing: 8) {
+                    Button("Save to Photos") {
+                        exportToPhotos()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .font(.caption.weight(.semibold))
+
+                    Button("Styles 3 + Blur") {
+                        exportShalielieCopy(textureOnly: false)
+                    }
+                    .buttonStyle(.bordered)
+                    .font(.caption.weight(.semibold))
+                }
+                Button("Export Texture Only (No Depth/Blur)") {
+                    exportShalielieCopy(textureOnly: true)
+                }
+                .buttonStyle(.bordered)
+                .tint(.orange)
+                .font(.caption2.weight(.semibold))
+                if editor.record.hasProcessedBase {
+                    Button("Export Merged + Styles 3 (Exp SDR)") {
+                        exportShalielieCopy(textureOnly: false, fromMergedBase: true)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(.cyan)
+                    .font(.caption2.weight(.semibold))
+                }
+            }
+            if let compat = m.shalielieExportSummary {
+                Text("Styles 3 export: \(compat)").font(.caption2).foregroundColor(.green)
+            }
+        }
+    }
+
+    private func sliderRow(_ label: String, value: Binding<Double>, range: ClosedRange<Double>, format: String = "%.2f") -> some View {
+        VStack(spacing: 2) {
+            HStack {
+                Text(label).font(.caption).foregroundColor(.white.opacity(0.85))
+                Spacer()
+                Text(String(format: format, value.wrappedValue))
+                    .font(.caption2.monospacedDigit())
+                    .foregroundColor(.yellow)
+            }
+            Slider(value: value, in: range) { editing in
+                if !editing { renderPreview() }
+            }
+            .tint(.yellow)
+        }
+    }
+
+    private func infoRow(_ key: String, _ val: String) -> some View {
+        HStack(alignment: .top) {
+            Text(key).font(.caption2).foregroundColor(.gray).frame(width: 118, alignment: .leading)
+            Text(val).font(.caption2.weight(.medium)).foregroundColor(.white)
+            Spacer()
+        }
+    }
+
+    private func loadInitialImages() {
+        let origURL = layout.originalImageURL
+        let base = baseURL
+        Task.detached(priority: .userInitiated) {
+            let origCG = ProcessingPipeline.loadDisplayCGImage(from: origURL, maxDimension: 1400)
+            let baseCG = ProcessingPipeline.loadDisplayCGImage(from: base, maxDimension: 1400)
+            await MainActor.run {
+                self.originalImage = origCG.map { UIImage(cgImage: $0) }
+                self.renderedImage = baseCG.map { UIImage(cgImage: $0) }
+                self.renderPreview()
+            }
+        }
+    }
+
+    private func aspectFitRect(imageSize: CGSize, in containerSize: CGSize) -> CGRect {
+        guard imageSize.width > 0, imageSize.height > 0,
+              containerSize.width > 0, containerSize.height > 0 else {
+            return CGRect(origin: .zero, size: containerSize)
+        }
+        let scale = min(containerSize.width / imageSize.width, containerSize.height / imageSize.height)
+        let w = imageSize.width * scale
+        let h = imageSize.height * scale
+        return CGRect(x: (containerSize.width - w) * 0.5, y: (containerSize.height - h) * 0.5, width: w, height: h)
+    }
+
+    private func renderPreview(maxDim: Int = 1200) {
+        renderTask?.cancel()
+        let recipe = editor.draftRecipe
+        let url = baseURL
+        let lay = layout
+        let focal = editor.record.metadata.focalLengthMM ?? 24.0
+        let depthSrc = editor.record.metadata.depthSource
+        currentLoadedMaxDim = maxDim
+        isRendering = true
+
+        renderTask = Task.detached(priority: .userInitiated) {
+            guard !Task.isCancelled else { return }
+            guard let cg = ProcessingPipeline.loadDisplayCGImage(from: url, maxDimension: maxDim),
+                  !Task.isCancelled else {
+                await MainActor.run {
+                    if !Task.isCancelled { self.isRendering = false }
+                }
+                return
+            }
+            let result = pipeline.render(
+                baseCGImage: cg,
+                assetLayout: lay,
+                recipe: recipe,
+                focalLengthMM: focal,
+                existingDepthSource: depthSrc
+            )
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                self.renderedImage = UIImage(cgImage: result.image)
+                self.lastUsedEstimatedMasks = result.usedEstimatedSegmentation
+                self.lastDepthUsed = result.depthSourceUsed
+                self.isRendering = false
+            }
+        }
+    }
+
+    private func triggerMergeNow() {
+        statusMessage = "Merging saved burst frames…"
+        assetManager.mergePendingBurst(assetID: editor.record.id) { result in
+            switch result {
+            case .success(let updatedMeta):
+                editor.record.metadata = updatedMeta
+                editor.record.hasProcessedBase = true
+                editor.record.hasPendingBurstMerge = false
+                statusMessage = "Merged \(updatedMeta.burstFramesMerged)/\(updatedMeta.burstFramesCaptured) frames ✓"
+                loadInitialImages()
+            case .failure(let err):
+                statusMessage = "Merge failed: \(err.localizedDescription)"
+            }
+        }
+    }
+
+    private func saveEditedRecipe() {
+        let recipe = editor.draftRecipe
+        let url = baseURL
+        let lay = layout
+        let focal = editor.record.metadata.focalLengthMM ?? 24.0
+        let depthSrc = editor.record.metadata.depthSource
+        isRendering = true
+        statusMessage = "Saving non-destructive recipe…"
+
+        Task.detached(priority: .userInitiated) {
+            let baseAux = (try? Data(contentsOf: url)).flatMap { MetadataPreservationManager.inspectAuxiliaryData(in: $0) }
+            var previewData: Data?
+            if let cg = ProcessingPipeline.loadDisplayCGImage(from: url, maxDimension: 2048) {
+                let res = pipeline.render(baseCGImage: cg, assetLayout: lay, recipe: recipe, focalLengthMM: focal, existingDepthSource: depthSrc)
+                previewData = MetadataPreservationManager.encodeHEIC(
+                    cgImage: res.image,
+                    quality: 0.94,
+                    baseProperties: baseAux?.properties,
+                    auxiliaryItems: MetadataPreservationManager.removingGainMaps(baseAux?.auxiliaryItems ?? []),
+                    stripSpatialAux: recipe.hasVisualEdits
+                )
+            }
+            let finalPreviewData = previewData
+            await MainActor.run {
+                do {
+                    try editor.commit(label: selectedTab.rawValue, renderedPreviewData: finalPreviewData)
+                    if recipe.bokehEnabled { settings.saveLastBokehSettings(from: recipe) }
+                    statusMessage = "Saved (Original preserved)"
+                } catch {
+                    statusMessage = "Save failed: \(error.localizedDescription)"
+                }
+                isRendering = false
+            }
+        }
+    }
+
+    private func exportToPhotos() {
+        let recipe = editor.draftRecipe
+        let hasEdits = recipe.hasVisualEdits
+        let base = baseURL
+        let lay = layout
+        let focal = editor.record.metadata.focalLengthMM ?? 24.0
+        let depthSrc = editor.record.metadata.depthSource
+        let rawURL = editor.record.hasOriginalRAW ? layout.originalRAWURL : nil
+        statusMessage = hasEdits ? "Rendering high-res copy for Photos…" : "Exporting original to Apple Photos…"
+
+        Task {
+            do {
+                if hasEdits {
+                    // Render high-resolution export (capped at 3072 px to avoid jetsam in SkinTextureEngine)
+                    // rather than downscaling to the 2048 px gallery preview cache.
+                    let exportURL = FileManager.default.temporaryDirectory.appendingPathComponent("FinalCam_Export_\(editor.record.id.uuidString).heic")
+                    let wroteExport = await Task.detached(priority: .userInitiated) { () -> Bool in
+                        let baseAux = (try? Data(contentsOf: base)).flatMap { MetadataPreservationManager.inspectAuxiliaryData(in: $0) }
+                        guard let cg = ProcessingPipeline.loadDisplayCGImage(from: base, maxDimension: 3072) else { return false }
+                        let res = pipeline.render(baseCGImage: cg, assetLayout: lay, recipe: recipe, focalLengthMM: focal, existingDepthSource: depthSrc)
+                        guard let data = MetadataPreservationManager.encodeHEIC(
+                            cgImage: res.image,
+                            quality: 0.95,
+                            baseProperties: baseAux?.properties,
+                            auxiliaryItems: MetadataPreservationManager.removingGainMaps(baseAux?.auxiliaryItems ?? []),
+                            stripSpatialAux: true
+                        ) else { return false }
+                        return (try? data.write(to: exportURL, options: [.atomic])) != nil
+                    }.value
+                    guard wroteExport else {
+                        statusMessage = "Export render failed."
+                        return
+                    }
+                    try await assetManager.exportToPhotosLibrary(fileURL: exportURL, rawURL: rawURL)
+                    try? FileManager.default.removeItem(at: exportURL)
+                } else {
+                    try await assetManager.exportToPhotosLibrary(fileURL: base, rawURL: rawURL)
+                }
+                if settings.defaults.autoDeleteAfterExport {
+                    assetManager.deleteAsset(editor.record.id)
+                    dismiss()
+                    return
+                }
+                statusMessage = "Exported copy to Apple Photos"
+            } catch {
+                statusMessage = "Export failed: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func exportShalielieCopy(textureOnly: Bool = false, fromMergedBase: Bool = false) {
+        statusMessage = fromMergedBase
+            ? "Preparing Merged + Styles 3 (Exp SDR) copy…"
+            : (textureOnly ? "Preparing Texture-Only Styles 3 copy…" : "Preparing Styles 3 (Blur + Texture) copy…")
+        let src = fromMergedBase ? layout.processedBaseURL : layout.originalImageURL
+        let dst = layout.photosCompatExportURL
+        let allowEst = allowExperimentalShalieliePeople
+        let allowConv = allowExperimentalShalielieConversion || allowExperimentalShalieliePeople || textureOnly || fromMergedBase
+        let assetID = editor.record.id
+        Task {
+            do {
+                let outcome: ShalielieBridge.ExportOutcome
+                if !textureOnly && editor.record.hasProcessedBase,
+                   let grafted = try? await shalielieBridge.exportMergedWithAnchorMetadata(
+                       anchorURL: layout.originalImageURL,
+                       mergedURL: layout.processedBaseURL,
+                       to: dst,
+                       allowExperimentalPeopleEstimation: allowEst
+                   ) {
+                    outcome = grafted
+                } else {
+                    var patchURL = src
+                    var tempURL: URL? = nil
+                    if textureOnly, let rawData = try? Data(contentsOf: src),
+                       let stripped = MetadataPreservationManager.stripDepthAuxiliary(from: rawData) {
+                        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("FinalCam_TexOnly_\(assetID.uuidString).heic")
+                        try stripped.write(to: tmp, options: [.atomic])
+                        patchURL = tmp
+                        tempURL = tmp
+                    }
+                    outcome = try await shalielieBridge.exportCompatibleCopy(
+                        from: patchURL,
+                        to: dst,
+                        allowSDR: true,
+                        allowContainerConversion: allowConv,
+                        allowExperimentalPeopleEstimation: allowEst
+                    )
+                    if let tmp = tempURL { try? FileManager.default.removeItem(at: tmp) }
+                }
+                editor.record.hasShalielieCompatCopy = true
+                let m = editor.record.metadata
+                editor.record.metadata = CaptureMetadataRecord(
+                    assetID: m.assetID,
+                    capturedAt: m.capturedAt,
+                    mode: m.mode,
+                    lens: m.lens,
+                    deviceModel: m.deviceModel,
+                    focalLengthMM: m.focalLengthMM,
+                    equivalentFocalLength35mm: m.equivalentFocalLength35mm,
+                    physicalApertureFNumber: m.physicalApertureFNumber,
+                    exposureTimeSeconds: m.exposureTimeSeconds,
+                    iso: m.iso,
+                    exposureBiasEV: m.exposureBiasEV,
+                    focusPosition: m.focusPosition,
+                    orientation: m.orientation,
+                    colorSpaceName: m.colorSpaceName,
+                    pixelDimensions: m.pixelDimensions,
+                    rawKind: m.rawKind,
+                    hasHDRGainMap: m.hasHDRGainMap,
+                    depthSource: m.depthSource,
+                    hasPortraitEffectsMatte: m.hasPortraitEffectsMatte,
+                    capturedSemanticMattes: m.capturedSemanticMattes,
+                    estimatedMasksGenerated: m.estimatedMasksGenerated,
+                    burstFramesCaptured: m.burstFramesCaptured,
+                    burstFramesMerged: m.burstFramesMerged,
+                    burstFramesRejected: m.burstFramesRejected,
+                    appliedStages: m.appliedStages,
+                    alignmentMeanResidual: m.alignmentMeanResidual,
+                    estimatedSNRBoostDB: m.estimatedSNRBoostDB,
+                    captureDurationMS: m.captureDurationMS,
+                    processingDurationMS: m.processingDurationMS,
+                    shalielieExportSummary: "\(outcome.mode)\(outcome.usedContainerConversion ? " [SDR wrap]" : "") · skin:\(outcome.hasSkinMatte) portrait:\(outcome.hasPortraitMatte): \(outcome.textureSummary)"
+                )
+                try assetManager.updateRecord(editor.record)
+                try await assetManager.exportToPhotosLibrary(fileURL: dst)
+                if settings.defaults.autoDeleteAfterExport {
+                    assetManager.deleteAsset(editor.record.id)
+                    dismiss()
+                    return
+                }
+                statusMessage = outcome.usedContainerConversion
+                    ? "Saved Styles 3 copy (SDR wrapped — no HDR/depth in Photos)\n\(outcome.textureSummary)"
+                    : "Saved Styles 3 copy\n\(outcome.textureSummary)"
+            } catch {
+                statusMessage = error.localizedDescription
+            }
+        }
+    }
+}
+
+FILE_END: Sources/FinalCamApp/UI/PhotoEditorView.swift
+
+FILE_START: Sources/FinalCamApp/UI/PhotoStylesImporterView.swift
+========================================================================
+import FinalCamCore
+import Photos
+import SwiftUI
+import UIKit
+
+/// Native Apple Photos -> iOS 27 Styles 3 Importer (matching Shalielie/Palettify's workflow).
+/// Reads untouched original HEIC bytes via `PHAssetResourceManager`, patches via `StylePortCore`
+/// (with `detectPeople` forwarded so **Soft Skin + Glow + Grain** all work!), and saves a new
+/// `_PhotographicStyle.HEIC` preserving creation date, GPS location, favorite flag, and albums.
+struct PhotoStylesImporterView: View {
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var authStatus: PHAuthorizationStatus = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+    @State private var photoAssets: [PHAsset] = []
+    @State private var selectedAsset: PHAsset?
+    @State private var selectedEligibility: String = "—"
+    @State private var allowAnyImage = false
+    @State private var findFacesSoftSkin = true
+    @State private var textureOnlyNoDepth = false
+    @State private var isProcessing = false
+    @State private var statusMessage: String?
+    @State private var lastReportDetails: [String] = []
+    @State private var thumbnails: [String: UIImage] = [:]
+
+    private let bridge = ShalielieBridge()
+    private let imageManager = PHCachingImageManager()
+    private let columns = [GridItem(.flexible(), spacing: 3), GridItem(.flexible(), spacing: 3), GridItem(.flexible(), spacing: 3)]
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                if authStatus != .authorized && authStatus != .limited {
+                    ContentUnavailableView {
+                        Label("Photo Library Access Needed", systemImage: "photo.on.rectangle.angled")
+                    } description: {
+                        Text("Allow access so FinalCam can read the exact original HEIC bytes from your native iPhone photos and save a new Styles 3 copy with Soft Skin, Glow & Grain.")
+                    } actions: {
+                        Button("Grant Photo Access") {
+                            Task {
+                                let status = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
+                                authStatus = status
+                                if status == .authorized || status == .limited {
+                                    loadLibraryAssets()
+                                }
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                } else {
+                    VStack(spacing: 8) {
+                        Toggle("Find Faces for Soft Skin (MediaPipe)", isOn: $findFacesSoftSkin)
+                            .font(.caption.weight(.semibold))
+                        Toggle("Any Image (Experimental SDR Convert)", isOn: $allowAnyImage)
+                            .font(.caption.weight(.semibold))
+                            .onChange(of: allowAnyImage) { _, _ in
+                                if let a = selectedAsset { checkEligibility(a) }
+                            }
+                        Toggle("Texture Only (Strip Depth Copy)", isOn: $textureOnlyNoDepth)
+                            .font(.caption.weight(.semibold))
+
+                        if let selected = selectedAsset {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Selected: \(selected.pixelWidth)×\(selected.pixelHeight)")
+                                        .font(.caption2.weight(.bold)).foregroundColor(.white)
+                                    Text("Eligibility: \(selectedEligibility)")
+                                        .font(.caption2).foregroundColor(.cyan)
+                                }
+                                Spacer()
+                                Button {
+                                    convertSelected(selected)
+                                } label: {
+                                    if isProcessing {
+                                        ProgressView().tint(.black)
+                                    } else {
+                                        Text("Export Styles 3")
+                                            .font(.caption.weight(.bold))
+                                    }
+                                }
+                                .foregroundColor(.black)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 7)
+                                .background(Color.yellow, in: Capsule())
+                                .disabled(isProcessing)
+                            }
+                            .padding(.top, 4)
+                        }
+
+                        if let msg = statusMessage {
+                            Text(msg)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundColor(msg.lowercased().contains("failed") || msg.lowercased().contains("unavailable") ? .red : .green)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        ForEach(lastReportDetails, id: \.self) { line in
+                            Text(line)
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundColor(.white.opacity(0.75))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                    .padding(12)
+                    .background(Color(white: 0.1))
+
+                    ScrollView {
+                        LazyVGrid(columns: columns, spacing: 3) {
+                            ForEach(photoAssets, id: \.localIdentifier) { asset in
+                                let isSel = selectedAsset?.localIdentifier == asset.localIdentifier
+                                Button {
+                                    selectedAsset = asset
+                                    checkEligibility(asset)
+                                } label: {
+                                    ZStack(alignment: .topTrailing) {
+                                        if let img = thumbnails[asset.localIdentifier] {
+                                            Image(uiImage: img)
+                                                .resizable()
+                                                .scaledToFill()
+                                                .aspectRatio(1, contentMode: .fill)
+                                                .clipped()
+                                        } else {
+                                            Color.gray.opacity(0.25)
+                                                .aspectRatio(1, contentMode: .fill)
+                                                .onAppear { fetchThumb(asset) }
+                                        }
+                                        if isSel {
+                                            Image(systemName: "checkmark.circle.fill")
+                                                .foregroundColor(.yellow)
+                                                .background(Color.black.opacity(0.6), in: Circle())
+                                                .padding(4)
+                                        }
+                                    }
+                                    .overlay(
+                                        Rectangle()
+                                            .stroke(isSel ? Color.yellow : Color.clear, lineWidth: 2)
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(3)
+                    }
+                }
+            }
+            .background(Color.black)
+            .navigationTitle("Import to Styles 3")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { dismiss() }
+                }
+            }
+            .onAppear {
+                if authStatus == .authorized || authStatus == .limited {
+                    loadLibraryAssets()
+                }
+            }
+        }
+    }
+
+    private func loadLibraryAssets() {
+        let opts = PHFetchOptions()
+        opts.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
+        opts.fetchLimit = 180
+        let fetched = PHAsset.fetchAssets(with: .image, options: opts)
+        var list: [PHAsset] = []
+        list.reserveCapacity(fetched.count)
+        fetched.enumerateObjects { asset, _, _ in list.append(asset) }
+        photoAssets = list
+        if selectedAsset == nil, let first = list.first {
+            selectedAsset = first
+            checkEligibility(first)
+        }
+    }
+
+    private func fetchThumb(_ asset: PHAsset) {
+        let opts = PHImageRequestOptions()
+        opts.isNetworkAccessAllowed = true
+        opts.deliveryMode = .opportunistic
+        imageManager.requestImage(
+            for: asset,
+            targetSize: CGSize(width: 240, height: 240),
+            contentMode: .aspectFill,
+            options: opts
+        ) { img, _ in
+            if let img {
+                DispatchQueue.main.async {
+                    thumbnails[asset.localIdentifier] = img
+                }
+            }
+        }
+    }
+
+    private func checkEligibility(_ asset: PHAsset) {
+        selectedEligibility = "Checking…"
+        let allowAny = allowAnyImage
+        Task {
+            guard let res = PHAssetResource.assetResources(for: asset).first(where: { $0.type == .photo }),
+                  let data = try? await ShalielieBridge.readResourceData(res, allowNetwork: false) else {
+                selectedEligibility = "Not local (downloads on export)"
+                return
+            }
+            let e = bridge.checkEligibility(of: data, allowSDR: true, allowAnyImage: allowAny)
+            switch e {
+            case .port: selectedEligibility = "Ready (Full Styles 3 Port)"
+            case .addTexture: selectedEligibility = "Ready (Add Soft Skin + Glow/Grain)"
+            case .alreadyStyled: selectedEligibility = "Already has Styles 3 Texture"
+            case .unsupported: selectedEligibility = "Unsupported (enable Any Image)"
+            }
+        }
+    }
+
+    private func convertSelected(_ asset: PHAsset) {
+        isProcessing = true
+        statusMessage = "Patching original HEIC via StylePortCore…"
+        lastReportDetails = []
+        let allowAny = allowAnyImage
+        let detect = findFacesSoftSkin
+        let texOnly = textureOnlyNoDepth
+
+        Task {
+            do {
+                let res = try await bridge.importAndPatchPHAsset(
+                    asset,
+                    allowSDR: true,
+                    allowAnyImage: allowAny,
+                    detectPeople: detect,
+                    textureOnly: texOnly
+                )
+                statusMessage = "Saved new _PhotographicStyle.HEIC to Apple Photos!"
+                var lines = [
+                    "mode: \(res.mode) | converted: \(res.usedContainerConversion)",
+                    "texture: \(res.textureSummary)",
+                    "estimatedPeople: \(res.estimatedPeople) | skinMatte(IIO): \(res.hasSkinMatte) | portraitMatte(IIO): \(res.hasPortraitMatte)"
+                ]
+                if let skipped = res.findFacesSkipped {
+                    lines.append("findFacesSkipped: \(skipped)")
+                }
+                for w in res.warnings {
+                    lines.append("warn: \(w)")
+                }
+                lastReportDetails = lines
+            } catch {
+                statusMessage = "Failed: \(error.localizedDescription)"
+            }
+            isProcessing = false
+        }
+    }
+}
+
+FILE_END: Sources/FinalCamApp/UI/PhotoStylesImporterView.swift
+
+FILE_START: Sources/FinalCamApp/UI/SettingsView.swift
+========================================================================
+import FinalCamCore
+import SwiftUI
+
+struct SettingsView: View {
+    @EnvironmentObject private var settings: SettingsManager
+    @Environment(\.dismiss) private var dismiss
+    let onApplyToSession: () -> Void
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Capture Defaults") {
+                    Picker("Default Mode", selection: $settings.defaults.defaultMode) {
+                        ForEach(CaptureMode.allCases) { m in Text(m.displayName).tag(m) }
+                    }
+                    Picker("Default Lens", selection: $settings.defaults.defaultLens) {
+                        ForEach(CameraLens.allCases) { l in Text(l.displayLabel).tag(l) }
+                    }
+                    Picker("Resolution", selection: $settings.defaults.resolution) {
+                        ForEach(ResolutionPreset.allCases) { r in Text(r.displayLabel).tag(r) }
+                    }
+                    Picker("Aspect Ratio (Back & Front)", selection: $settings.defaults.frontAspectRatio) {
+                        ForEach(FrontAspectRatioChoice.allCases) { a in Text(a.displayLabel).tag(a) }
+                    }
+                    Picker("RAW Format", selection: $settings.defaults.rawFormat) {
+                        ForEach(RawCaptureFormatPreference.allCases) { f in Text(f.displayName).tag(f) }
+                    }
+                    Picker("Bokeh Profile", selection: $settings.defaults.bokehProfile) {
+                        ForEach(OpticalBokehProfile.allCases) { p in Text(p.displayName).tag(p) }
+                    }
+                    Toggle("Remember Last Used Bokeh Settings", isOn: $settings.defaults.rememberLastBokehSettings)
+                    Button("Reset Bokeh to Natural Default") {
+                        settings.resetBokehToNaturalDefaults()
+                    }
+                    .font(.caption)
+                }
+
+                Section("HDR+, AI HDR & Night Sight") {
+                    Toggle("AI HDR (Subject-Priority Exposure)", isOn: $settings.defaults.aiHDREnabled)
+                    Text("Exposes faces or the main foreground object cleanly, then drops EV (-2.4 to -3.2) for bright sun/sky or lifts EV (+1.7 to +2.4) for dark backgrounds.")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                    Picker("Fresh Launch HDR+ Mode", selection: $settings.defaults.hdrToggle) {
+                        ForEach(ComputationalToggle.allCases) { t in Text(t.displayLabel).tag(t) }
+                    }
+                    Picker("Fresh Launch Night Mode", selection: $settings.defaults.nightToggle) {
+                        ForEach(ComputationalToggle.allCases) { t in Text(t.displayLabel).tag(t) }
+                    }
+                    Picker("Burst Frame Count", selection: $settings.defaults.frameCountPreference) {
+                        ForEach(FrameCountPreference.allCases) { f in Text(f.displayLabel).tag(f) }
+                    }
+                    Picker("Exposure Strategy", selection: $settings.defaults.exposureStrategy) {
+                        ForEach(ExposureStrategyPreference.allCases) { e in Text(e.displayLabel).tag(e) }
+                    }
+                    Picker("Night Behavior", selection: $settings.defaults.nightBehavior) {
+                        ForEach(NightCaptureBehavior.allCases) { n in Text(n.displayName).tag(n) }
+                    }
+                    Toggle("Auto-Merge After Capture (Off = Battery Saver)", isOn: $settings.defaults.autoMergeAfterCapture)
+                    Toggle("Manual Per-Frame EV Mode", isOn: $settings.defaults.manualEVMode)
+                    Toggle("Mirror Front Camera Selfies", isOn: $settings.defaults.mirrorFrontCamera)
+                    Toggle("Apply Viewfinder Preset to Gallery (Off = Original)", isOn: $settings.defaults.applyViewfinderPresetToGallery)
+                    Toggle("Live Viewfinder FX Preview (Off = Full Res)", isOn: $settings.defaults.liveViewfinderFX)
+                }
+
+                Section("Auto vs Manual Processing") {
+                    autoManualSlider("HDR Strength", binding: $settings.defaults.hdrStrength, range: 0...1)
+                    autoManualSlider("Skin Smoothing", binding: $settings.defaults.skinSmoothingIntensity, range: 0...1)
+                    autoManualSlider("Texture", binding: $settings.defaults.textureIntensity, range: -1...1)
+                    autoManualSlider("Grain", binding: $settings.defaults.grainIntensity, range: 0...1)
+                    autoManualSlider("Bokeh Intensity", binding: $settings.defaults.bokehIntensity, range: 0...1)
+                    autoManualSlider("White Balance (K)", binding: $settings.defaults.whiteBalanceKelvin, range: 2800...7800, format: "%.0f K")
+                    Button("Reset Processing Auto/Manual to Factory") {
+                        let d = CameraSettingsProfile.factoryDefault
+                        settings.defaults.hdrStrength = d.hdrStrength
+                        settings.defaults.skinSmoothingIntensity = d.skinSmoothingIntensity
+                        settings.defaults.textureIntensity = d.textureIntensity
+                        settings.defaults.grainIntensity = d.grainIntensity
+                        settings.defaults.bokehIntensity = d.bokehIntensity
+                        settings.defaults.whiteBalanceKelvin = d.whiteBalanceKelvin
+                        settings.defaults.exposureCompensationEV = d.exposureCompensationEV
+                    }
+                    .font(.caption)
+                }
+
+                Section("Apple Photos Export & Preservation") {
+                    Picker("Photos Export Format", selection: $settings.defaults.photosExportMode) {
+                        ForEach(PhotosExportMode.allCases) { m in Text(m.displayLabel).tag(m) }
+                    }
+                    Text(settings.defaults.photosExportMode.subtitle)
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                    Toggle("Always Keep Immutable Original", isOn: $settings.defaults.alwaysKeepOriginalCopy)
+                    Toggle("Auto-Save Copy to Apple Photos", isOn: $settings.defaults.saveCopyToPhotosLibrary)
+                    Toggle("Auto-Delete from Vault After Export", isOn: $settings.defaults.autoDeleteAfterExport)
+                    Text("OFF = Keep all photos in FinalCam Gallery. When ON, deletes from FinalCam ONLY after Apple Photos save succeeds.")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                    Toggle("Thermal-Safe Burst Limits", isOn: $settings.defaults.preferThermalSafeBursts)
+                    Toggle("Auto-Export Shalielie Styles 3 Copy", isOn: $settings.defaults.enableShalielieCompatibilityExport)
+                    Toggle("Allow MediaPipe/Vision People Data", isOn: $settings.defaults.allowExperimentalEstimatedPeopleForShalielie)
+                    Text("Shalielie/StylePortCore v0.7.5 (MITNC-1.0) patches untouched native HEIC copies only; originals are never overwritten. iPhone 17 Pro Max has fixed physical apertures; f-stop sliders are computational.")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                }
+
+                Section("Diagnostics & Privacy") {
+                    Toggle("Enable Structured Logging", isOn: $settings.defaults.enableDiagnosticsLogging)
+                    Toggle("Strip GPS & Media from Reports", isOn: $settings.defaults.stripLocationFromDiagnosticReports)
+                }
+
+                Section("Session Actions") {
+                    Button("Save Current Session as Defaults") {
+                        settings.saveSessionAsDefault()
+                    }
+                    Button("Reset Current Session to Defaults") {
+                        settings.resetCurrentSessionToDefaults()
+                        onApplyToSession()
+                    }
+                    Button("Reset All Settings to Factory Defaults", role: .destructive) {
+                        settings.resetAllToFactoryDefaults()
+                        onApplyToSession()
+                    }
+                }
+            }
+            .navigationTitle("Settings")
+            .navigationBarTitleDisplayMode(.inline)
+            .onChange(of: settings.defaults) { _, _ in
+                settings.syncSessionFromDefaults()
+            }
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") {
+                        settings.syncSessionFromDefaults()
+                        onApplyToSession()
+                        dismiss()
+                    }
+                }
+            }
+        }
+    }
+
+    private func autoManualSlider(_ title: String, binding: Binding<AutoOrManual<Double>>, range: ClosedRange<Double>, format: String = "%.2f") -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(title)
+                Spacer()
+                Toggle("Auto", isOn: binding.isAuto)
+                    .labelsHidden()
+                Text(binding.wrappedValue.isAuto ? "Auto" : String(format: format, binding.wrappedValue.manualValue))
+                    .font(.caption.monospacedDigit())
+                    .foregroundColor(binding.wrappedValue.isAuto ? .green : .yellow)
+                    .frame(width: 58, alignment: .trailing)
+            }
+            if !binding.wrappedValue.isAuto {
+                Slider(value: binding.manualValue, in: range).tint(.yellow)
+            }
+        }
+    }
+}
+
+FILE_END: Sources/FinalCamApp/UI/SettingsView.swift
+
+FILE_START: Sources/FinalCamCore/Computational/DemosaicMath.swift
+========================================================================
+import Foundation
+
+public enum BayerPattern: String, Codable, CaseIterable, Sendable {
+    case rggb
+    case bggr
+    case grbg
+    case gbrg
+
+    /// Returns channel index: 0 = R, 1 = G, 2 = B.
+    public func channel(atX x: Int, y: Int) -> Int {
+        let evenX = (x & 1) == 0
+        let evenY = (y & 1) == 0
+        switch self {
+        case .rggb:
+            if evenY { return evenX ? 0 : 1 } else { return evenX ? 1 : 2 }
+        case .bggr:
+            if evenY { return evenX ? 2 : 1 } else { return evenX ? 1 : 0 }
+        case .grbg:
+            if evenY { return evenX ? 1 : 0 } else { return evenX ? 2 : 1 }
+        case .gbrg:
+            if evenY { return evenX ? 1 : 2 } else { return evenX ? 0 : 1 }
+        }
+    }
+}
+
+public struct LinearRGBImage: Sendable {
+    public let width: Int
+    public let height: Int
+    /// Interleaved RGB floats `[r, g, b, r, g, b, ...]`.
+    public var pixels: [Float]
+
+    public init(width: Int, height: Int, pixels: [Float]) {
+        self.width = width
+        self.height = height
+        self.pixels = pixels
+    }
+}
+
+/// Normalizes single-channel Bayer sensor arrays (subtracting black level, normalizing to white level)
+/// and applies gradient-directed RCD-inspired demosaicing with color-difference interpolation.
+public enum DemosaicMath {
+    public static func normalizeBayer(
+        raw: [Float],
+        blackLevel: Float,
+        whiteLevel: Float
+    ) -> [Float] {
+        let range = max(1e-5, whiteLevel - blackLevel)
+        return raw.map { min(max(($0 - blackLevel) / range, 0.0), 1.0) }
+    }
+
+    public static func demosaic(
+        bayer: [Float],
+        width: Int,
+        height: Int,
+        pattern: BayerPattern,
+        wbGains: (r: Float, g: Float, b: Float) = (1.0, 1.0, 1.0)
+    ) -> LinearRGBImage {
+        var rgb = [Float](repeating: 0, count: width * height * 3)
+        guard width >= 4, height >= 4, bayer.count >= width * height else {
+            return LinearRGBImage(width: width, height: height, pixels: rgb)
+        }
+
+        func at(_ x: Int, _ y: Int) -> Float {
+            let cx = min(max(x, 0), width - 1)
+            let cy = min(max(y, 0), height - 1)
+            return bayer[cy * width + cx]
+        }
+
+        // Pass 1: Gradient-directed green interpolation (RCD-inspired directional weighting).
+        var green = [Float](repeating: 0, count: width * height)
+        for y in 0..<height {
+            for x in 0..<width {
+                let idx = y * width + x
+                if pattern.channel(atX: x, y: y) == 1 {
+                    green[idx] = bayer[idx]
+                } else {
+                    let gH = 0.5 * (at(x - 1, y) + at(x + 1, y))
+                    let gV = 0.5 * (at(x, y - 1) + at(x, y + 1))
+                    let c = at(x, y)
+                    let lapH = 2.0 * c - at(x - 2, y) - at(x + 2, y)
+                    let lapV = 2.0 * c - at(x, y - 2) - at(x, y + 2)
+                    let gradH = abs(at(x - 1, y) - at(x + 1, y)) + abs(lapH)
+                    let gradV = abs(at(x, y - 1) - at(x, y + 1)) + abs(lapV)
+                    let eps: Float = 1e-5
+                    let wH = 1.0 / (gradH * gradH + eps)
+                    let wV = 1.0 / (gradV * gradV + eps)
+                    let gEstH = gH + 0.25 * lapH
+                    let gEstV = gV + 0.25 * lapV
+                    let g = (wH * gEstH + wV * gEstV) / (wH + wV)
+                    green[idx] = min(max(g, 0.0), 1.0)
+                }
+            }
+        }
+
+        // Pass 2: Color-difference (C - G) interpolation for Red & Blue to eliminate color fringing.
+        for y in 0..<height {
+            for x in 0..<width {
+                let idx = y * width + x
+                let ch = pattern.channel(atX: x, y: y)
+                let g = green[idx]
+                let r: Float
+                let b: Float
+
+                switch ch {
+                case 0: // Red site
+                    r = bayer[idx]
+                    let bd = 0.25 * (
+                        (at(x - 1, y - 1) - green[max(0, y - 1) * width + max(0, x - 1)]) +
+                        (at(x + 1, y - 1) - green[max(0, y - 1) * width + min(width - 1, x + 1)]) +
+                        (at(x - 1, y + 1) - green[min(height - 1, y + 1) * width + max(0, x - 1)]) +
+                        (at(x + 1, y + 1) - green[min(height - 1, y + 1) * width + min(width - 1, x + 1)])
+                    )
+                    b = g + bd
+
+                case 2: // Blue site
+                    b = bayer[idx]
+                    let rd = 0.25 * (
+                        (at(x - 1, y - 1) - green[max(0, y - 1) * width + max(0, x - 1)]) +
+                        (at(x + 1, y - 1) - green[max(0, y - 1) * width + min(width - 1, x + 1)]) +
+                        (at(x - 1, y + 1) - green[min(height - 1, y + 1) * width + max(0, x - 1)]) +
+                        (at(x + 1, y + 1) - green[min(height - 1, y + 1) * width + min(width - 1, x + 1)])
+                    )
+                    r = g + rd
+
+                default: // Green site
+                    let hIsRed = (pattern.channel(atX: max(0, x - 1), y: y) == 0 || pattern.channel(atX: min(width - 1, x + 1), y: y) == 0)
+                    if hIsRed {
+                        let rd = 0.5 * (
+                            (at(x - 1, y) - green[y * width + max(0, x - 1)]) +
+                            (at(x + 1, y) - green[y * width + min(width - 1, x + 1)])
+                        )
+                        let bd = 0.5 * (
+                            (at(x, y - 1) - green[max(0, y - 1) * width + x]) +
+                            (at(x, y + 1) - green[min(height - 1, y + 1) * width + x])
+                        )
+                        r = g + rd
+                        b = g + bd
+                    } else {
+                        let bd = 0.5 * (
+                            (at(x - 1, y) - green[y * width + max(0, x - 1)]) +
+                            (at(x + 1, y) - green[y * width + min(width - 1, x + 1)])
+                        )
+                        let rd = 0.5 * (
+                            (at(x, y - 1) - green[max(0, y - 1) * width + x]) +
+                            (at(x, y + 1) - green[min(height - 1, y + 1) * width + x])
+                        )
+                        r = g + rd
+                        b = g + bd
+                    }
+                }
+
+                let base = idx * 3
+                rgb[base] = min(max(r * wbGains.r, 0.0), 4.0)
+                rgb[base + 1] = min(max(g * wbGains.g, 0.0), 4.0)
+                rgb[base + 2] = min(max(b * wbGains.b, 0.0), 4.0)
+            }
+        }
+        return LinearRGBImage(width: width, height: height, pixels: rgb)
+    }
+}
+
+FILE_END: Sources/FinalCamCore/Computational/DemosaicMath.swift
+
+FILE_START: Sources/FinalCamCore/Computational/ExposureFusionMath.swift
+========================================================================
+import Foundation
+
+/// Mertens et al. (Pacific Graphics 2007) Multi-Scale Laplacian Pyramid Exposure Fusion.
+/// Combines multiple exposure frames (or synthetic EV brackets from a single linear HDR composite)
+/// using well-exposedness, local Laplacian contrast, and mild saturation weights — keeping
+/// sun/sky detail AND natural midtone contrast without flat HDR halos or nuclear brightness.
+public enum ExposureFusionMath {
+    /// Computes normalized per-pixel Mertens fusion weights across `frames` (interleaved RGB `[0...1]`).
+    public static func computeWeights(
+        frames: [LinearRGBImage],
+        contrastPower: Double = 1.0,
+        saturationPower: Double = 0.65,
+        exposednessPower: Double = 1.0,
+        exposednessSigma: Double = 0.22
+    ) -> [[Float]] {
+        guard let first = frames.first else { return [] }
+        let w = first.width
+        let h = first.height
+        let count = w * h
+        let nFrames = frames.count
+        guard nFrames > 0, count > 0 else { return [] }
+
+        var rawWeights = frames.map { _ in [Float](repeating: 0, count: count) }
+        let twoSigma2 = 2.0 * exposednessSigma * exposednessSigma
+
+        for f in 0..<nFrames {
+            let px = frames[f].pixels
+            guard px.count >= count * 3 else { continue }
+            var luma = [Float](repeating: 0, count: count)
+            for i in 0..<count {
+                let b = i * 3
+                luma[i] = 0.2126 * px[b] + 0.7152 * px[b + 1] + 0.0722 * px[b + 2]
+            }
+
+            for y in 0..<h {
+                for x in 0..<w {
+                    let i = y * w + x
+                    let b = i * 3
+                    let r = Double(min(max(px[b], 0), 1))
+                    let g = Double(min(max(px[b + 1], 0), 1))
+                    let bl = Double(min(max(px[b + 2], 0), 1))
+
+                    // 1) Local Laplacian contrast on luminance (additive floor prevents weight underflow on flat skies/walls)
+                    let cL = luma[y * w + max(0, x - 1)]
+                    let cR = luma[y * w + min(w - 1, x + 1)]
+                    let cU = luma[max(0, y - 1) * w + x]
+                    let cD = luma[min(h - 1, y + 1) * w + x]
+                    let lap = abs(Double(4.0 * luma[i] - cL - cR - cU - cD))
+                    let wC = pow(lap + 0.02, contrastPower)
+
+                    // 2) Saturation (standard deviation across RGB; additive floor preserves neutral-gray well-exposedness)
+                    let mean = (r + g + bl) / 3.0
+                    let sat = sqrt(max(0.0, ((r - mean) * (r - mean) + (g - mean) * (g - mean) + (bl - mean) * (bl - mean)) / 3.0))
+                    let wS = pow(sat + 0.02, saturationPower)
+
+                    // 3) Well-exposedness Gaussian centered at 0.5
+                    let eR = exp(-pow(r - 0.5, 2.0) / twoSigma2)
+                    let eG = exp(-pow(g - 0.5, 2.0) / twoSigma2)
+                    let eB = exp(-pow(bl - 0.5, 2.0) / twoSigma2)
+                    let wE = pow(max(1e-8, eR * eG * eB), exposednessPower)
+
+                    rawWeights[f][i] = Float(max(1e-12, wC * wS * wE))
+                }
+            }
+        }
+
+        // Normalize weights across all exposures per pixel so sum == 1.0.
+        for i in 0..<count {
+            var sum: Float = 0
+            for f in 0..<nFrames { sum += rawWeights[f][i] }
+            let inv = sum > 1e-12 ? 1.0 / sum : (1.0 / Float(nFrames))
+            for f in 0..<nFrames { rawWeights[f][i] *= inv }
+        }
+        return rawWeights
+    }
+
+    /// Generates 3 synthetic linear exposures (`-evSpread`, `0`, `+evSpread`) from a single linear HDR image.
+    public static func makeSyntheticBracket(from hdr: LinearRGBImage, evSpread: Double = 1.65) -> [LinearRGBImage] {
+        let gains = [pow(2.0, -evSpread), 1.0, pow(2.0, evSpread)]
+        return gains.map { g in
+            let gf = Float(g)
+            let pixels = hdr.pixels.map { Float(ToneMappingMath.highlightShoulder(Double($0 * gf), whitePoint: 6.0)) }
+            return LinearRGBImage(width: hdr.width, height: hdr.height, pixels: pixels)
+        }
+    }
+
+    /// Full multi-scale Laplacian pyramid exposure fusion (up to `levels` pyramid tiers).
+    public static func fuse(frames: [LinearRGBImage], levels: Int = 5) -> LinearRGBImage {
+        guard let first = frames.first else {
+            return LinearRGBImage(width: 0, height: 0, pixels: [])
+        }
+        if frames.count == 1 { return first }
+        let weights = computeWeights(frames: frames)
+        let w = first.width
+        let h = first.height
+        let maxLevels = max(1, min(levels, Int(floor(log2(Double(min(w, h))))) - 1))
+
+        // Build Gaussian pyramids for weights and Laplacian pyramids for RGB images.
+        var fusedLap: [LinearRGBImage] = []
+        let weightPyramids = weights.map { buildGaussianPyramidGray($0, width: w, height: h, levels: maxLevels) }
+        let imgLapPyramids = frames.map { buildLaplacianPyramidRGB($0, levels: maxLevels) }
+
+        for lvl in 0..<maxLevels {
+            let lw = imgLapPyramids[0][lvl].width
+            let lh = imgLapPyramids[0][lvl].height
+            var acc = [Float](repeating: 0, count: lw * lh * 3)
+            for i in 0..<(lw * lh) {
+                var wSum: Float = 0
+                for f in 0..<frames.count { wSum += weightPyramids[f][lvl].data[i] }
+                let invW = wSum > 1e-12 ? (1.0 / wSum) : (1.0 / Float(frames.count))
+                let b = i * 3
+                for f in 0..<frames.count {
+                    let wt = weightPyramids[f][lvl].data[i] * invW
+                    let lapLvl = imgLapPyramids[f][lvl].pixels
+                    acc[b] += lapLvl[b] * wt
+                    acc[b + 1] += lapLvl[b + 1] * wt
+                    acc[b + 2] += lapLvl[b + 2] * wt
+                }
+            }
+            fusedLap.append(LinearRGBImage(width: lw, height: lh, pixels: acc))
+        }
+
+        // Collapse Laplacian pyramid from coarsest back to full resolution.
+        var current = fusedLap[maxLevels - 1]
+        for lvl in stride(from: maxLevels - 2, through: 0, by: -1) {
+            let target = fusedLap[lvl]
+            let up = upsampleRGB(current, toWidth: target.width, toHeight: target.height)
+            var sum = [Float](repeating: 0, count: target.pixels.count)
+            for i in 0..<sum.count {
+                sum[i] = up.pixels[i] + target.pixels[i]
+            }
+            current = LinearRGBImage(width: target.width, height: target.height, pixels: sum)
+        }
+
+        let clamped = current.pixels.map { min(1.0, max(0.0, $0)) }
+        return LinearRGBImage(width: w, height: h, pixels: clamped)
+    }
+
+    private struct GrayPlane { let data: [Float]; let width: Int; let height: Int }
+
+    private static func buildGaussianPyramidGray(_ data: [Float], width: Int, height: Int, levels: Int) -> [GrayPlane] {
+        var pyr: [GrayPlane] = [GrayPlane(data: data, width: width, height: height)]
+        for _ in 1..<levels {
+            let prev = pyr.last!
+            let blurred = SkinTextureMath.boxFilter(prev.data, width: prev.width, height: prev.height, radius: 1)
+            let down = FrameAlignmentMath.downsample2x(blurred, width: prev.width, height: prev.height)
+            pyr.append(GrayPlane(data: down.data, width: down.width, height: down.height))
+        }
+        return pyr
+    }
+
+    private static func buildLaplacianPyramidRGB(_ img: LinearRGBImage, levels: Int) -> [LinearRGBImage] {
+        var gauss: [LinearRGBImage] = [img]
+        for _ in 1..<levels {
+            let prev = gauss.last!
+            gauss.append(blurAndDownsampleRGB(prev))
+        }
+        var lap: [LinearRGBImage] = []
+        for lvl in 0..<(levels - 1) {
+            let cur = gauss[lvl]
+            let up = upsampleRGB(gauss[lvl + 1], toWidth: cur.width, toHeight: cur.height)
+            var diff = [Float](repeating: 0, count: cur.pixels.count)
+            for i in 0..<diff.count { diff[i] = cur.pixels[i] - up.pixels[i] }
+            lap.append(LinearRGBImage(width: cur.width, height: cur.height, pixels: diff))
+        }
+        lap.append(gauss[levels - 1])
+        return lap
+    }
+
+    private static func blurAndDownsampleRGB(_ img: LinearRGBImage) -> LinearRGBImage {
+        let outW = max(1, img.width / 2)
+        let outH = max(1, img.height / 2)
+        var out = [Float](repeating: 0, count: outW * outH * 3)
+        for y in 0..<outH {
+            let r0 = (y * 2) * img.width
+            let r1 = min(img.height - 1, y * 2 + 1) * img.width
+            for x in 0..<outW {
+                let x0 = x * 2
+                let x1 = min(img.width - 1, x0 + 1)
+                let d = (y * outW + x) * 3
+                for c in 0..<3 {
+                    let s00 = img.pixels[(r0 + x0) * 3 + c]
+                    let s10 = img.pixels[(r0 + x1) * 3 + c]
+                    let s01 = img.pixels[(r1 + x0) * 3 + c]
+                    let s11 = img.pixels[(r1 + x1) * 3 + c]
+                    out[d + c] = 0.25 * (s00 + s10 + s01 + s11)
+                }
+            }
+        }
+        return LinearRGBImage(width: outW, height: outH, pixels: out)
+    }
+
+    private static func upsampleRGB(_ img: LinearRGBImage, toWidth dstW: Int, toHeight dstH: Int) -> LinearRGBImage {
+        var out = [Float](repeating: 0, count: dstW * dstH * 3)
+        for y in 0..<dstH {
+            let fy = (Float(y) + 0.5) * Float(img.height) / Float(max(1, dstH)) - 0.5
+            let y0 = max(0, min(img.height - 1, Int(floor(fy))))
+            let y1 = max(0, min(img.height - 1, y0 + 1))
+            let wy = max(0, min(1, fy - Float(y0)))
+            for x in 0..<dstW {
+                let fx = (Float(x) + 0.5) * Float(img.width) / Float(max(1, dstW)) - 0.5
+                let x0 = max(0, min(img.width - 1, Int(floor(fx))))
+                let x1 = max(0, min(img.width - 1, x0 + 1))
+                let wx = max(0, min(1, fx - Float(x0)))
+                let d = (y * dstW + x) * 3
+                for c in 0..<3 {
+                    let top = img.pixels[(y0 * img.width + x0) * 3 + c] * (1 - wx) + img.pixels[(y0 * img.width + x1) * 3 + c] * wx
+                    let bot = img.pixels[(y1 * img.width + x0) * 3 + c] * (1 - wx) + img.pixels[(y1 * img.width + x1) * 3 + c] * wx
+                    out[d + c] = top * (1 - wy) + bot * wy
+                }
+            }
+        }
+        return LinearRGBImage(width: dstW, height: dstH, pixels: out)
+    }
+}
+
+FILE_END: Sources/FinalCamCore/Computational/ExposureFusionMath.swift
+
