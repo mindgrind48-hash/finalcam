@@ -21,17 +21,30 @@ public final class SubjectSegmentationEngine: Sendable {
 
     public init() {}
 
-    /// Generates a person silhouette mask using Vision when no native `AVPortraitEffectsMatte` exists.
+    /// Generates a person silhouette mask using Vision, falling back to iOS 17 salient
+    /// foreground instance masking (pets, flowers, cars, products on 8× telephoto!) when no person is found.
     public func estimatePersonMask(from cgImage: CGImage, width: Int, height: Int) -> [Float]? {
+        let handler = VNImageRequestHandler(cgImage: cgImage, orientation: .up, options: [:])
         let req = VNGeneratePersonSegmentationRequest()
         req.qualityLevel = .accurate
         req.outputPixelFormat = kCVPixelFormatType_OneComponent8
-        let handler = VNImageRequestHandler(cgImage: cgImage, orientation: .up, options: [:])
-        guard (try? handler.perform([req])) != nil,
-              let pb = req.results?.first?.pixelBuffer else {
+        if (try? handler.perform([req])) != nil,
+           let pb = req.results?.first?.pixelBuffer,
+           let person = loadResizedGrayFloats(from: pb, width: width, height: height) {
+            let active = person.reduce(0) { $0 + ($1 > 0.35 ? 1 : 0) }
+            if active >= max(16, (width * height) / 120) {
+                return person
+            }
+        }
+        // Fallback: salient foreground object mask (handles pets, flowers, objects, and distant 8× subjects!).
+        let fgReq = VNGenerateForegroundInstanceMaskRequest()
+        guard (try? handler.perform([fgReq])) != nil,
+              let obs = fgReq.results?.first,
+              !obs.allInstances.isEmpty,
+              let scaled = try? obs.generateScaledMaskForImage(forInstances: obs.allInstances, from: handler) else {
             return nil
         }
-        return loadResizedGrayFloats(from: pb, width: width, height: height)
+        return loadResizedGrayFloats(from: scaled, width: width, height: height)
     }
 
     public func loadMattePNG(from url: URL, width: Int, height: Int) -> [Float]? {
@@ -117,17 +130,34 @@ public final class SubjectSegmentationEngine: Sendable {
     private func loadResizedGrayFloats(from pb: CVPixelBuffer, width: Int, height: Int) -> [Float]? {
         CVPixelBufferLockBaseAddress(pb, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
-        guard let base = CVPixelBufferGetBaseAddress(pb),
-              let ctx = CGContext(
-                data: base,
-                width: CVPixelBufferGetWidth(pb),
-                height: CVPixelBufferGetHeight(pb),
-                bitsPerComponent: 8,
-                bytesPerRow: CVPixelBufferGetBytesPerRow(pb),
-                space: CGColorSpaceCreateDeviceGray(),
-                bitmapInfo: CGImageAlphaInfo.none.rawValue
-              ),
-              let cg = ctx.makeImage() else {
+        guard let base = CVPixelBufferGetBaseAddress(pb) else { return nil }
+        let srcW = CVPixelBufferGetWidth(pb)
+        let srcH = CVPixelBufferGetHeight(pb)
+        let bpr = CVPixelBufferGetBytesPerRow(pb)
+        let fmt = CVPixelBufferGetPixelFormatType(pb)
+        if fmt == kCVPixelFormatType_OneComponent32Float {
+            let ptr = base.assumingMemoryBound(to: Float.self)
+            let stride = bpr / MemoryLayout<Float>.stride
+            var out = [Float](repeating: 0, count: width * height)
+            for y in 0..<height {
+                let sy = min(srcH - 1, (y * srcH) / max(1, height))
+                for x in 0..<width {
+                    let sx = min(srcW - 1, (x * srcW) / max(1, width))
+                    let v = ptr[sy * stride + sx]
+                    out[y * width + x] = v.isFinite ? min(1, max(0, v)) : 0
+                }
+            }
+            return out
+        }
+        guard let ctx = CGContext(
+            data: base,
+            width: srcW,
+            height: srcH,
+            bitsPerComponent: 8,
+            bytesPerRow: bpr,
+            space: CGColorSpaceCreateDeviceGray(),
+            bitmapInfo: CGImageAlphaInfo.none.rawValue
+        ), let cg = ctx.makeImage() else {
             return nil
         }
         return loadResizedGrayFloats(from: cg, width: width, height: height)

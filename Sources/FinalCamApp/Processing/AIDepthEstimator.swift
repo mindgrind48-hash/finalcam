@@ -105,10 +105,11 @@ final class AIDepthEstimator: @unchecked Sendable {
         let s = raw.sorted()
         let lo = s[s.count / 50], hi = s[s.count - 1 - s.count / 50]
         guard hi > lo else { return nil }
-        // Model gives relative inverse depth (bigger = nearer). Map to pseudo-metres.
+        // Model gives relative inverse depth (bigger = nearer). Map to calibrated pseudo-metres
+        // (1.0 m near subject to 8.0 m far background) matching Apple stereo depth CoC strength!
         let values = raw.map { v -> Float in
             let t = min(1, max(0, (v - lo) / (hi - lo)))
-            return 1 / (0.15 + t * 1.35)
+            return 1 / (0.125 + t * 0.875)
         }
         let result: Depth = (values, w, h)
         cache = [cacheKey: result]

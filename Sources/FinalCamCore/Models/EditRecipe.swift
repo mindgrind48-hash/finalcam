@@ -49,6 +49,101 @@ public enum OpticalBokehProfile: String, Codable, CaseIterable, Identifiable, Se
     }
 }
 
+/// Calibrated optical bokeh defaults inspired by classic multifocal portrait optics
+/// (trademark-free names; never extreme f/0.95–f/1.4 defaults).
+public struct OpticalBokehPreset: Equatable, Sendable {
+    public let virtualFocalLengthMM: Double
+    public let simulatedApertureFStop: Double
+    public let bokehIntensity: Double
+    public let depthStrength: Double
+    public let blurFalloff: Double
+    public let focusRange: Double
+    public let foregroundBlur: Double
+    public let subjectEdgeRefinement: Double
+    public let highlightBoost: Double
+    public let bokehRim: Double
+    public let bokehSwirl: Double
+    public let catEye: Double
+    public let colorFringe: Double
+    public let flareStrength: Double
+
+    public init(
+        virtualFocalLengthMM: Double,
+        simulatedApertureFStop: Double,
+        bokehIntensity: Double,
+        depthStrength: Double,
+        blurFalloff: Double,
+        focusRange: Double,
+        foregroundBlur: Double,
+        subjectEdgeRefinement: Double,
+        highlightBoost: Double,
+        bokehRim: Double,
+        bokehSwirl: Double,
+        catEye: Double,
+        colorFringe: Double,
+        flareStrength: Double
+    ) {
+        self.virtualFocalLengthMM = virtualFocalLengthMM
+        self.simulatedApertureFStop = simulatedApertureFStop
+        self.bokehIntensity = bokehIntensity
+        self.depthStrength = depthStrength
+        self.blurFalloff = blurFalloff
+        self.focusRange = focusRange
+        self.foregroundBlur = foregroundBlur
+        self.subjectEdgeRefinement = subjectEdgeRefinement
+        self.highlightBoost = highlightBoost
+        self.bokehRim = bokehRim
+        self.bokehSwirl = bokehSwirl
+        self.catEye = catEye
+        self.colorFringe = colorFringe
+        self.flareStrength = flareStrength
+    }
+}
+
+public extension OpticalBokehProfile {
+    var defaultOpticalPreset: OpticalBokehPreset {
+        switch self {
+        case .neutralRound:
+            return OpticalBokehPreset(virtualFocalLengthMM: 50, simulatedApertureFStop: 2.4, bokehIntensity: 0.65, depthStrength: 1.0, blurFalloff: 1.0, focusRange: 0.18, foregroundBlur: 0.40, subjectEdgeRefinement: 0.85, highlightBoost: 1.4, bokehRim: 0.0, bokehSwirl: 0.0, catEye: 0.10, colorFringe: 0.0, flareStrength: 0.0)
+        case .creamyClassic:
+            return OpticalBokehPreset(virtualFocalLengthMM: 85, simulatedApertureFStop: 2.2, bokehIntensity: 0.70, depthStrength: 1.0, blurFalloff: 1.05, focusRange: 0.18, foregroundBlur: 0.45, subjectEdgeRefinement: 0.85, highlightBoost: 1.2, bokehRim: 0.0, bokehSwirl: 0.0, catEye: 0.08, colorFringe: 0.0, flareStrength: 0.0)
+        case .swirlyVintage:
+            return OpticalBokehPreset(virtualFocalLengthMM: 75, simulatedApertureFStop: 2.0, bokehIntensity: 0.72, depthStrength: 1.0, blurFalloff: 1.0, focusRange: 0.16, foregroundBlur: 0.40, subjectEdgeRefinement: 0.85, highlightBoost: 2.2, bokehRim: 0.35, bokehSwirl: 0.65, catEye: 0.45, colorFringe: 0.20, flareStrength: 0.0)
+        case .hexSpatial:
+            return OpticalBokehPreset(virtualFocalLengthMM: 35, simulatedApertureFStop: 2.8, bokehIntensity: 0.62, depthStrength: 1.0, blurFalloff: 0.95, focusRange: 0.22, foregroundBlur: 0.35, subjectEdgeRefinement: 0.85, highlightBoost: 1.8, bokehRim: 0.22, bokehSwirl: 0.0, catEye: 0.15, colorFringe: 0.05, flareStrength: 0.0)
+        case .cineTriangle:
+            return OpticalBokehPreset(virtualFocalLengthMM: 50, simulatedApertureFStop: 2.0, bokehIntensity: 0.72, depthStrength: 1.0, blurFalloff: 1.0, focusRange: 0.16, foregroundBlur: 0.40, subjectEdgeRefinement: 0.85, highlightBoost: 2.5, bokehRim: 0.42, bokehSwirl: 0.0, catEye: 0.20, colorFringe: 0.30, flareStrength: 0.0)
+        case .cineOval:
+            return OpticalBokehPreset(virtualFocalLengthMM: 50, simulatedApertureFStop: 2.2, bokehIntensity: 0.68, depthStrength: 1.0, blurFalloff: 1.0, focusRange: 0.18, foregroundBlur: 0.40, subjectEdgeRefinement: 0.85, highlightBoost: 2.0, bokehRim: 0.20, bokehSwirl: 0.0, catEye: 0.25, colorFringe: 0.15, flareStrength: 0.0)
+        case .anamorphicFlare:
+            return OpticalBokehPreset(virtualFocalLengthMM: 50, simulatedApertureFStop: 2.2, bokehIntensity: 0.68, depthStrength: 1.0, blurFalloff: 1.0, focusRange: 0.18, foregroundBlur: 0.40, subjectEdgeRefinement: 0.85, highlightBoost: 2.2, bokehRim: 0.18, bokehSwirl: 0.0, catEye: 0.20, colorFringe: 0.20, flareStrength: 0.45)
+        case .mirrorRing:
+            return OpticalBokehPreset(virtualFocalLengthMM: 100, simulatedApertureFStop: 2.8, bokehIntensity: 0.70, depthStrength: 1.0, blurFalloff: 1.0, focusRange: 0.20, foregroundBlur: 0.35, subjectEdgeRefinement: 0.85, highlightBoost: 2.8, bokehRim: 0.45, bokehSwirl: 0.0, catEye: 0.05, colorFringe: 0.0, flareStrength: 0.0)
+        }
+    }
+
+    var plainEnglishHelp: (title: String, body: String, tip: String) {
+        switch self {
+        case .neutralRound:
+            return ("Classic Round", "Clean, neutral circular background blur with balanced subject separation and zero weird distortion.", "Best default for everyday portraits, indoor shots, and natural-looking backgrounds.")
+        case .creamyClassic:
+            return ("Creamy Portrait", "Ultra-soft feathered circles that melt busy trees, crowds, and walls smoothly away.", "Best for close-up headshots and flattering skin separation at 85 mm.")
+        case .swirlyVintage:
+            return ("Vintage Swirl", "Gently stretches outer background highlights around the center for a dreamy retro-lens look.", "Best with leafy trees, fairy lights, or sunlit foliage behind your subject.")
+        case .hexSpatial:
+            return ("Wide 6-Blade", "Crisp 6-sided geometric out-of-focus highlights modeled after classic wide-angle lenses.", "Best for 35 mm environmental portraits, streets, and architecture.")
+        case .cineTriangle:
+            return ("Triangle Iris", "Subtle rounded 3-blade cinema triangle highlights with a hint of optical color fringe.", "Best for creative night portraits with city lamps or neon dots.")
+        case .cineOval:
+            return ("Cinema Oval", "Tall anamorphic-style oval blur discs without horizontal flare streaks.", "Best for moody film-like portraits and golden-hour backlighting.")
+        case .anamorphicFlare:
+            return ("Oval + Blue Flare", "Anamorphic oval discs plus a soft horizontal blue streak radiating from bright lights.", "Best for night streetlights, headlights, and dramatic backlit scenes.")
+        case .mirrorRing:
+            return ("Mirror Ring", "Hollow donut-shaped highlight rings modeled after compact telephoto mirror lenses.", "Best for distant sparkling backgrounds, water reflections, and 100 mm+ portraits.")
+        }
+    }
+}
+
 /// Available computational (simulated) depth-of-field f-stops.
 /// IMPORTANT: iPhone 17 Pro Max has FIXED physical apertures; these never actuate a physical iris.
 public enum SimulatedAperture {
@@ -108,6 +203,7 @@ public struct EditRecipe: Codable, Equatable, Sendable {
     // Computational Depth & Optical Bokeh
     public var bokehEnabled: Bool
     public var focusPoint: NormalizedPoint
+    public var hasCustomFocusPoint: Bool
     public var simulatedApertureFStop: Double  // Computational DoF: 1.4 ... 16.0
     public var bokehIntensity: Double          // 0.0 ... 1.0
     public var foregroundBlur: Double          // 0.0 ... 1.0
@@ -115,7 +211,7 @@ public struct EditRecipe: Codable, Equatable, Sendable {
     public var depthStrength: Double           // 0.0 ... 2.0
     public var subjectEdgeRefinement: Double   // 0.0 ... 1.0
     public var bokehProfile: OpticalBokehProfile
-    public var virtualFocalLengthMM: Double    // 24 ... 85
+    public var virtualFocalLengthMM: Double    // 24 ... 200
     public var focusRange: Double              // 0 ... 1
     public var highlightBoost: Double          // 0 ... 8
     public var bokehRim: Double                // 0 ... 1
@@ -146,21 +242,22 @@ public struct EditRecipe: Codable, Equatable, Sendable {
         filmGrainSeed: UInt64 = 1,
         bokehEnabled: Bool = false,
         focusPoint: NormalizedPoint = .center,
-        simulatedApertureFStop: Double = 2.8,
-        bokehIntensity: Double = 0.65,
-        foregroundBlur: Double = 0.45,
-        blurFalloff: Double = 1.0,
-        depthStrength: Double = 1.0,
-        subjectEdgeRefinement: Double = 0.75,
+        hasCustomFocusPoint: Bool = false,
+        simulatedApertureFStop: Double = OpticalBokehProfile.neutralRound.defaultOpticalPreset.simulatedApertureFStop,
+        bokehIntensity: Double = OpticalBokehProfile.neutralRound.defaultOpticalPreset.bokehIntensity,
+        foregroundBlur: Double = OpticalBokehProfile.neutralRound.defaultOpticalPreset.foregroundBlur,
+        blurFalloff: Double = OpticalBokehProfile.neutralRound.defaultOpticalPreset.blurFalloff,
+        depthStrength: Double = OpticalBokehProfile.neutralRound.defaultOpticalPreset.depthStrength,
+        subjectEdgeRefinement: Double = OpticalBokehProfile.neutralRound.defaultOpticalPreset.subjectEdgeRefinement,
         bokehProfile: OpticalBokehProfile = .neutralRound,
-        virtualFocalLengthMM: Double = 35,
-        focusRange: Double = 0,
-        highlightBoost: Double = 3.4,
-        bokehRim: Double = 0.3,
-        bokehSwirl: Double = 0,
-        catEye: Double = 0,
-        colorFringe: Double = 0,
-        flareStrength: Double = 0
+        virtualFocalLengthMM: Double = OpticalBokehProfile.neutralRound.defaultOpticalPreset.virtualFocalLengthMM,
+        focusRange: Double = OpticalBokehProfile.neutralRound.defaultOpticalPreset.focusRange,
+        highlightBoost: Double = OpticalBokehProfile.neutralRound.defaultOpticalPreset.highlightBoost,
+        bokehRim: Double = OpticalBokehProfile.neutralRound.defaultOpticalPreset.bokehRim,
+        bokehSwirl: Double = OpticalBokehProfile.neutralRound.defaultOpticalPreset.bokehSwirl,
+        catEye: Double = OpticalBokehProfile.neutralRound.defaultOpticalPreset.catEye,
+        colorFringe: Double = OpticalBokehProfile.neutralRound.defaultOpticalPreset.colorFringe,
+        flareStrength: Double = OpticalBokehProfile.neutralRound.defaultOpticalPreset.flareStrength
     ) {
         self.schemaVersion = schemaVersion
         self.updatedAt = updatedAt
@@ -183,6 +280,7 @@ public struct EditRecipe: Codable, Equatable, Sendable {
         self.filmGrainSeed = filmGrainSeed
         self.bokehEnabled = bokehEnabled
         self.focusPoint = focusPoint
+        self.hasCustomFocusPoint = hasCustomFocusPoint
         self.simulatedApertureFStop = simulatedApertureFStop
         self.bokehIntensity = bokehIntensity
         self.foregroundBlur = foregroundBlur
@@ -222,6 +320,7 @@ public struct EditRecipe: Codable, Equatable, Sendable {
         filmGrainSeed = (try? c.decodeIfPresent(UInt64.self, forKey: .filmGrainSeed)) ?? d.filmGrainSeed
         bokehEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .bokehEnabled)) ?? d.bokehEnabled
         focusPoint = (try? c.decodeIfPresent(NormalizedPoint.self, forKey: .focusPoint)) ?? d.focusPoint
+        hasCustomFocusPoint = (try? c.decodeIfPresent(Bool.self, forKey: .hasCustomFocusPoint)) ?? false
         simulatedApertureFStop = (try? c.decodeIfPresent(Double.self, forKey: .simulatedApertureFStop)) ?? d.simulatedApertureFStop
         bokehIntensity = (try? c.decodeIfPresent(Double.self, forKey: .bokehIntensity)) ?? d.bokehIntensity
         foregroundBlur = (try? c.decodeIfPresent(Double.self, forKey: .foregroundBlur)) ?? d.foregroundBlur
@@ -231,14 +330,15 @@ public struct EditRecipe: Codable, Equatable, Sendable {
         bokehProfile = (try? c.decodeIfPresent(OpticalBokehProfile.self, forKey: .bokehProfile)) ?? d.bokehProfile
         toneEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .toneEnabled)) ?? (abs(exposureEV) > 0.001 || hdrBalance > 0.001 || highlightRecovery > 0.001 || shadowLift > 0.001 || abs(contrast) > 0.001 || abs(vibrance) > 0.001)
         skinTextureEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .skinTextureEnabled)) ?? (skinSmoothing > 0.001 || abs(textureAdjust) > 0.001 || filmGrainIntensity > 0.001)
-        virtualFocalLengthMM = (try? c.decodeIfPresent(Double.self, forKey: .virtualFocalLengthMM)) ?? 35
-        focusRange = (try? c.decodeIfPresent(Double.self, forKey: .focusRange)) ?? 0
-        highlightBoost = (try? c.decodeIfPresent(Double.self, forKey: .highlightBoost)) ?? 3.4
-        bokehRim = (try? c.decodeIfPresent(Double.self, forKey: .bokehRim)) ?? 0.3
-        bokehSwirl = (try? c.decodeIfPresent(Double.self, forKey: .bokehSwirl)) ?? (bokehProfile == .swirlyVintage ? 0.8 : 0)
-        catEye = (try? c.decodeIfPresent(Double.self, forKey: .catEye)) ?? 0
-        colorFringe = (try? c.decodeIfPresent(Double.self, forKey: .colorFringe)) ?? 0
-        flareStrength = (try? c.decodeIfPresent(Double.self, forKey: .flareStrength)) ?? 0
+        let dp = bokehProfile.defaultOpticalPreset
+        virtualFocalLengthMM = (try? c.decodeIfPresent(Double.self, forKey: .virtualFocalLengthMM)) ?? dp.virtualFocalLengthMM
+        focusRange = (try? c.decodeIfPresent(Double.self, forKey: .focusRange)) ?? dp.focusRange
+        highlightBoost = (try? c.decodeIfPresent(Double.self, forKey: .highlightBoost)) ?? dp.highlightBoost
+        bokehRim = (try? c.decodeIfPresent(Double.self, forKey: .bokehRim)) ?? dp.bokehRim
+        bokehSwirl = (try? c.decodeIfPresent(Double.self, forKey: .bokehSwirl)) ?? (bokehProfile == .swirlyVintage ? 0.65 : dp.bokehSwirl)
+        catEye = (try? c.decodeIfPresent(Double.self, forKey: .catEye)) ?? dp.catEye
+        colorFringe = (try? c.decodeIfPresent(Double.self, forKey: .colorFringe)) ?? dp.colorFringe
+        flareStrength = (try? c.decodeIfPresent(Double.self, forKey: .flareStrength)) ?? dp.flareStrength
     }
 
     /// True neutral baseline matching the untouched original image.
@@ -312,7 +412,7 @@ public struct EditRecipe: Codable, Equatable, Sendable {
         blurFalloff = min(max(blurFalloff, 0.2), 2.0)
         depthStrength = min(max(depthStrength, 0.0), 2.0)
         subjectEdgeRefinement = min(max(subjectEdgeRefinement, 0.0), 1.0)
-        virtualFocalLengthMM = min(max(virtualFocalLengthMM, 24.0), 85.0)
+        virtualFocalLengthMM = min(max(virtualFocalLengthMM, 24.0), 200.0)
         focusRange = min(max(focusRange, 0.0), 1.0)
         highlightBoost = min(max(highlightBoost, 0.0), 8.0)
         bokehRim = min(max(bokehRim, 0.0), 1.0)
@@ -325,42 +425,34 @@ public struct EditRecipe: Codable, Equatable, Sendable {
 }
 
 public extension EditRecipe {
-    mutating func applyBokehStyle(_ style: OpticalBokehProfile) {
+    mutating func applyBokehStylePreset(_ style: OpticalBokehProfile) {
+        let p = style.defaultOpticalPreset
         bokehProfile = style
-        simulatedApertureFStop = 2.8
-        bokehIntensity = 0.48
-        foregroundBlur = 0.25
-        blurFalloff = 1.0
-        depthStrength = 1.0
-        subjectEdgeRefinement = 0.80
-        focusRange = 0.0
-        bokehRim = 0.20; bokehSwirl = 0; catEye = 0; colorFringe = 0
-        flareStrength = 0; highlightBoost = 2.6
-        switch style {
-        case .neutralRound:
-            bokehRim = 0.12; highlightBoost = 2.2
-        case .creamyClassic:
-            bokehRim = 0.0; bokehIntensity = 0.45; highlightBoost = 2.0
-        case .swirlyVintage:
-            bokehSwirl = 0.48; catEye = 0.22; bokehIntensity = 0.48; highlightBoost = 2.6
-        case .hexSpatial:
-            bokehRim = 0.22; highlightBoost = 2.6
-        case .cineTriangle:
-            bokehRim = 0.40; colorFringe = 0.35; highlightBoost = 3.2
-        case .cineOval:
-            catEye = 0.18; highlightBoost = 2.8
-        case .anamorphicFlare:
-            flareStrength = 0.48; highlightBoost = 3.8
-        case .mirrorRing:
-            bokehRim = 0.85; highlightBoost = 3.8
-        }
+        virtualFocalLengthMM = p.virtualFocalLengthMM
+        simulatedApertureFStop = p.simulatedApertureFStop
+        bokehIntensity = p.bokehIntensity
+        depthStrength = p.depthStrength
+        blurFalloff = p.blurFalloff
+        focusRange = p.focusRange
+        foregroundBlur = p.foregroundBlur
+        subjectEdgeRefinement = p.subjectEdgeRefinement
+        highlightBoost = p.highlightBoost
+        bokehRim = p.bokehRim
+        bokehSwirl = p.bokehSwirl
+        catEye = p.catEye
+        colorFringe = p.colorFringe
+        flareStrength = p.flareStrength
     }
 
-    /// Natural default bokeh configuration matching classic portrait & vintage swirl glass.
-    static func naturalBokehDefault(profile: OpticalBokehProfile = .creamyClassic) -> EditRecipe {
+    mutating func applyBokehStyle(_ style: OpticalBokehProfile) {
+        applyBokehStylePreset(style)
+    }
+
+    /// Natural default bokeh configuration grounded in `OpticalBokehProfile.defaultOpticalPreset`.
+    static func naturalBokehDefault(profile: OpticalBokehProfile = .neutralRound) -> EditRecipe {
         var r = EditRecipe.original()
         r.bokehEnabled = true
-        r.applyBokehStyle(profile)
+        r.applyBokehStylePreset(profile)
         return r
     }
 }

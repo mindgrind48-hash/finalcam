@@ -289,6 +289,12 @@ struct CameraView: View {
                 }
             }
             Spacer()
+            InfoHelpButton(
+                "Quick Camera Toggles",
+                "HDR+ combines multiple exposures to protect bright skies and lift dark shadows. Night stacks low-light shots for brighter, cleaner night photos. AI adjusts exposure around your face/object automatically. E: switches the 12 MP HDR Enhanced engine. Frames sets how many shots to merge.",
+                tip: "Tap PRO, FX, or EV on the right to open sliders above the viewfinder without blocking your subject.",
+                size: 12
+            )
             ForEach(UpperDeckTab.allCases) { tab in
                 let isOpen = activeDeckTab == tab
                 Button {
@@ -329,6 +335,7 @@ struct CameraView: View {
         VStack(spacing: 7) {
             HStack {
                 Text("Exposure").font(.caption2.weight(.bold)).foregroundColor(.white)
+                InfoHelpButton("Exposure Mode", "AUTO AE matches the native iPhone camera's automatic brightness. MANUAL locks your exact shutter speed and ISO for full creative control.", tip: "Use Manual in dim scenes or when shooting moving subjects.")
                 Button {
                     if engine.isManualExposureActive {
                         engine.setAutoExposure()
@@ -364,6 +371,7 @@ struct CameraView: View {
                 let maxLog = log2(max(engine.minSupportedExposureSeconds * 1.1, engine.maxSupportedExposureSeconds))
                 HStack(spacing: 6) {
                     Text("SS").font(.caption2.weight(.bold)).foregroundColor(.yellow).frame(width: 28, alignment: .leading)
+                    InfoHelpButton("Shutter Speed (SS)", "Controls how long the camera collects light. Faster (1/1000) freezes motion; slower (1/15) gathers more light in the dark but can blur shaky hands.", size: 11)
                     Slider(
                         value: Binding(
                             get: { log2(max(engine.minSupportedExposureSeconds, engine.isManualExposureActive ? engine.manualShutterSeconds : engine.liveExposureSeconds)) },
@@ -402,6 +410,7 @@ struct CameraView: View {
                 let isoMaxLog = log2(max(Double(engine.minSupportedISO) + 1.0, Double(engine.maxSupportedISO)))
                 HStack(spacing: 6) {
                     Text("ISO").font(.caption2.weight(.bold)).foregroundColor(.cyan).frame(width: 28, alignment: .leading)
+                    InfoHelpButton("ISO Sensitivity", "Boosts sensor brightness electronically. Lower ISO gives the cleanest image; higher ISO brightens dark rooms but adds grain/noise.", size: 11)
                     Slider(
                         value: Binding(
                             get: { log2(max(1.0, Double(engine.isManualExposureActive ? engine.manualISOValue : engine.liveISO))) },
@@ -428,6 +437,7 @@ struct CameraView: View {
             // EV bias (works in Auto AE)
             HStack(spacing: 6) {
                 Text("EV").font(.caption2.weight(.bold)).foregroundColor(.white).frame(width: 28, alignment: .leading)
+                InfoHelpButton("Exposure Bias (EV)", "Quick brightness adjustment in Auto mode. Negative EV protects bright skies/sun; positive EV brightens dark faces.", size: 11)
                 Slider(value: $settings.sessionExposureEV, in: -2.0...2.0, step: 0.1)
                     .tint(.yellow)
                     .onChange(of: settings.sessionExposureEV) { _, val in
@@ -443,6 +453,7 @@ struct CameraView: View {
 
             HStack(spacing: 6) {
                 Text("FOC").font(.caption2.weight(.bold)).foregroundColor(.white).frame(width: 28, alignment: .leading)
+                InfoHelpButton("Focus (AF / MAN)", "AF continuously tracks your subject. MAN locks focus distance manually from close macro (0.0) to far horizon (1.0).", size: 11)
                 Button {
                     if engine.isManualFocusActive { engine.setAutoFocus() } else { engine.setManualFocus(lensPosition: 0.5) }
                 } label: {
@@ -476,10 +487,12 @@ struct CameraView: View {
                     .font(.caption2.weight(.semibold))
                     .foregroundColor(.white)
                     .onChange(of: settings.sessionLiveFX) { _, _ in engine.syncLiveFXParams() }
+                InfoHelpButton("Live FX Preview", "Shows a fast approximate preview of blur, HDR, Night, skin, and grain right in the viewfinder. Turn off for crispest full-res preview.", size: 11)
                 Spacer()
                 Toggle("Auto-Merge", isOn: $settings.sessionAutoMerge)
                     .font(.caption2.weight(.semibold))
                     .foregroundColor(.white)
+                InfoHelpButton("Auto-Merge Bursts", "Merges multi-frame HDR+/Night shots right after capture. Turn off to save battery and merge later inside the Gallery.", size: 11)
             }
             HStack {
                 Toggle("Mirror Front", isOn: $settings.sessionMirrorFront)
@@ -488,7 +501,9 @@ struct CameraView: View {
                     .onChange(of: settings.sessionMirrorFront) { _, enabled in
                         engine.setLiveMirrorFront(enabled)
                     }
+                InfoHelpButton("Mirror Front Selfies", "Saves front-camera selfies flipped horizontally so they match what you saw in the preview mirror.", size: 11)
                 Spacer()
+                InfoHelpButton("Auto-Export Mode", "Controls which copy automatically saves to Apple Photos if auto-save is enabled in Settings.", size: 11)
                 Picker("Export", selection: $settings.sessionPhotosExportMode) {
                     ForEach(PhotosExportMode.allCases) { m in Text(m.displayLabel).tag(m) }
                 }
@@ -542,14 +557,18 @@ struct CameraView: View {
     private var evControlsDeck: some View {
         VStack(spacing: 6) {
             HStack {
+                InfoHelpButton("Exposure Strategy", "Auto picks the best frame spacing. Bracket EV shoots dark+bright frames for high-contrast scenes. Fast Burst shoots matching exposures to freeze moving subjects.", size: 11)
                 Picker("Strategy", selection: $settings.sessionExposureStrategy) {
                     ForEach(ExposureStrategyPreference.allCases) { s in Text(s.displayLabel).tag(s) }
                 }
                 .pickerStyle(.segmented)
             }
-            Toggle("Manual Per-Frame EV + Main Frame Pin", isOn: $settings.sessionManualEVMode)
-                .font(.caption2.weight(.semibold))
-                .foregroundColor(.cyan)
+            HStack {
+                Toggle("Manual Per-Frame EV + Main Frame Pin", isOn: $settings.sessionManualEVMode)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundColor(.cyan)
+                InfoHelpButton("Manual EV & Main Frame Pin", "Choose the exact brightness offset (EV) of each burst frame from 2 to 8 shots. Tap the star icon next to a frame to pin it as the main reference frame others align around.", size: 11)
+            }
             if settings.sessionManualEVMode {
                 HStack {
                     Text("Frames: \(settings.sessionManualEVOffsets.count)").font(.caption2).foregroundColor(.white.opacity(0.85))
@@ -621,6 +640,7 @@ struct CameraView: View {
             }
             Spacer()
             if engine.isZoomLockedToOneX { badge("1× RAW", color: .yellow) }
+            if engine.isEightXUsingAIDepth { badge("8× AI DEPTH", color: .purple) }
             if engine.isHDREnhancedActive { badge("HDR-E 12MP", color: .yellow) }
             if settings.sessionAIHDR && !engine.aiHDRSummaryTag.isEmpty { badge(engine.aiHDRSummaryTag, color: .mint) }
             if engine.isThermalConstrained { badge("THERMAL", color: .red) }
@@ -634,21 +654,28 @@ struct CameraView: View {
     // MARK: - Bottom Control Dock
 
     private var lensSelectorBar: some View {
-        HStack(spacing: 8) {
-            ForEach([CameraLens.ultraWide, .main, .telephoto], id: \.self) { lens in
-                let isSelected = settings.sessionLens == lens
+        HStack(spacing: 6) {
+            ForEach(RearZoomPreset.allCases) { preset in
+                let isSelected = !settings.sessionLens.isFront && engine.activeRearZoomPreset == preset
+                let disabled8x = (preset == .x8 && engine.isZoomLockedToOneX)
                 Button {
-                    settings.sessionLens = lens
-                    engine.reconfigure(mode: settings.sessionMode, lens: lens, resolution: settings.sessionResolution)
+                    engine.selectRearZoomPreset(preset)
                 } label: {
-                    Text(lens.displayLabel)
+                    Text(preset.displayLabel)
                         .font(.caption.weight(isSelected ? .bold : .medium))
-                        .foregroundColor(isSelected ? .yellow : .white)
+                        .foregroundColor(isSelected ? .yellow : (disabled8x ? .gray : .white))
                         .frame(width: 40, height: 30)
                         .background(isSelected ? Color.black.opacity(0.85) : Color.white.opacity(0.10), in: Circle())
                         .overlay(Circle().stroke(isSelected ? Color.yellow.opacity(0.85) : Color.clear, lineWidth: 1))
                 }
             }
+            InfoHelpButton(
+                "8× Optical-Quality Portrait (200mm)",
+                "Uses a 2× center crop of the 48 MP telephoto sensor for a tight 200 mm portrait look. If 8× is outside Apple's hardware depth range, FinalCam automatically switches to Depth Anything V2 + Vision foreground masks without crashing.",
+                tip: "8× is disabled in Bayer RAW / Process Zero because Apple locks Bayer RAW to 1× zoom.",
+                size: 12
+            )
+            .padding(.horizontal, 4)
         }
         .padding(3)
         .background(Color.white.opacity(0.08), in: Capsule())
@@ -687,6 +714,16 @@ struct CameraView: View {
                 }
             }
             .padding(.horizontal, 18)
+        }
+        .overlay(alignment: .trailing) {
+            InfoHelpButton(
+                "Capture Mode: \(settings.sessionMode.displayName)",
+                settings.sessionMode.shortDescription,
+                tip: "PRO unlocks Shutter/ISO. HDR+ & Night merge bursts. PORTRAIT captures depth. PRORAW/RAW/ZERO save untouched DNG sensor files.",
+                size: 12
+            )
+            .padding(.trailing, 8)
+            .background(Color.black.opacity(0.75), in: Circle())
         }
         .disabled(isBusy)
     }
@@ -755,6 +792,11 @@ struct CameraView: View {
     ) -> some View {
         HStack(spacing: 6) {
             Text(label).font(.caption2.weight(.bold)).foregroundColor(.white).frame(width: 32, alignment: .leading)
+            InfoHelpButton(
+                label,
+                autoSliderHelp(for: label),
+                size: 10
+            )
             Button {
                 binding.wrappedValue.isAuto.toggle()
                 onChanged()
@@ -789,6 +831,17 @@ struct CameraView: View {
             .padding(.horizontal, 7)
             .frame(height: 25)
             .background(isOn ? activeColor : Color.white.opacity(0.14), in: Capsule())
+        }
+    }
+
+    private func autoSliderHelp(for label: String) -> String {
+        switch label {
+        case "WB": return "White Balance shifts colors warmer (higher K) or cooler (lower K). Auto matches natural lighting."
+        case "Skin": return "Gently evens skin blotches while keeping eyes, eyebrows, lashes, and pores crisp."
+        case "Tex": return "Negative softens image texture for a smooth glow; positive sharpens fine detail."
+        case "Grain": return "Adds subtle film-style luminance grain."
+        case "Blur": return "Adjusts background depth-of-field strength in Portrait mode."
+        default: return "Toggle AUTO to let the camera adapt, or MAN to dial your own level."
         }
     }
 

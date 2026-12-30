@@ -113,4 +113,31 @@ final class SkinAndBokehTests: XCTestCase {
         XCTAssertLessThan(refined[8 * w + 7], 1.6)
         XCTAssertGreaterThan(refined[8 * w + 8], 5.6)
     }
+
+    func testCalibratedMultifocalPresetsAndEightXGuard() throws {
+        XCTAssertEqual(OpticalBokehProfile.allCases.count, 8)
+        for profile in OpticalBokehProfile.allCases {
+            let p = profile.defaultOpticalPreset
+            XCTAssertGreaterThanOrEqual(p.simulatedApertureFStop, 2.0)
+            XCTAssertLessThanOrEqual(p.simulatedApertureFStop, 2.8)
+            XCTAssertGreaterThanOrEqual(p.bokehIntensity, 0.60)
+            XCTAssertLessThanOrEqual(p.bokehIntensity, 0.75)
+            XCTAssertGreaterThanOrEqual(p.focusRange, 0.15)
+        }
+        XCTAssertEqual(OpticalBokehProfile.neutralRound.defaultOpticalPreset.bokehSwirl, 0.0)
+        XCTAssertEqual(OpticalBokehProfile.creamyClassic.defaultOpticalPreset.flareStrength, 0.0)
+        XCTAssertGreaterThan(OpticalBokehProfile.swirlyVintage.defaultOpticalPreset.bokehSwirl, 0.0)
+        XCTAssertGreaterThan(OpticalBokehProfile.anamorphicFlare.defaultOpticalPreset.flareStrength, 0.0)
+        var rec = EditRecipe.original()
+        rec.focusPoint = NormalizedPoint(x: 0.3, y: 0.4)
+        rec.hasCustomFocusPoint = true
+        rec.toneEnabled = true
+        rec.applyBokehStylePreset(.cineOval)
+        XCTAssertEqual(rec.focusPoint, NormalizedPoint(x: 0.3, y: 0.4))
+        XCTAssertTrue(rec.toneEnabled)
+        let decoded = try JSONDecoder().decode(EditRecipe.self, from: "{\"bokehEnabled\":true}".data(using: .utf8)!)
+        XCTAssertFalse(decoded.hasCustomFocusPoint)
+        XCTAssertEqual(RearZoomPreset.x8.equivalentFocalLength35mm, 200.0)
+        XCTAssertFalse(RearZoomPreset.isZoomFactor(8.0, withinDepthRanges: [(min: 1.0, max: 4.5)]))
+    }
 }

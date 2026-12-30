@@ -39,6 +39,8 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
     @Published public private(set) var activeDimensionLabel: String = "—"
     @Published public private(set) var activeSupportedMPs: [ResolutionPreset] = [.mp12, .mp24, .mp48]
     @Published public private(set) var zoomFactor: CGFloat = 1.0
+    @Published public private(set) var activeRearZoomPreset: RearZoomPreset = .x1
+    @Published public private(set) var isEightXUsingAIDepth: Bool = false
     @Published public private(set) var isZoomLockedToOneX: Bool = false
     @Published public private(set) var isHDREnhancedActive: Bool = false
     @Published public private(set) var activeSensorAspectRatio: Double = 3.0 / 4.0
@@ -248,11 +250,44 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
         return (mode, false)
     }
 
-    public func reconfigure(mode: CaptureMode, lens: CameraLens, resolution: ResolutionPreset) {
+    public func selectRearZoomPreset(_ preset: RearZoomPreset) {
         guard !isCaptureBusy else {
             lastCaptureBanner = "Wait for current capture to finish before switching."
             return
         }
+        let resolved = Self.resolveEffectiveMode(
+            mode: settings.sessionMode,
+            rawPref: settings.sessionRawFormat,
+            hdrToggle: settings.sessionHDRToggle,
+            nightToggle: settings.sessionNightToggle,
+            hdrEnhancedEnabled: settings.sessionHDREnhancedEnabled,
+            hdrMethod: settings.sessionHDRMethod
+        )
+        let locked = (resolved.effectiveMode == .bayerRAW || resolved.effectiveMode == .processZero || (resolved.hdrEnhancedActive && settings.sessionHDRMethod == .bayerHDRPlus))
+        if preset == .x8 && locked {
+            lastCaptureBanner = "8× unavailable in Bayer RAW / Process Zero (locked to 1×)."
+            return
+        }
+        activeRearZoomPreset = preset
+        settings.sessionLens = preset.backingLens
+        reconfigure(mode: settings.sessionMode, lens: preset.backingLens, resolution: settings.sessionResolution, zoomPreset: preset)
+    }
+
+    public func reconfigure(mode: CaptureMode, lens: CameraLens, resolution: ResolutionPreset, zoomPreset: RearZoomPreset? = nil) {
+        guard !isCaptureBusy else {
+            lastCaptureBanner = "Wait for current capture to finish before switching."
+            return
+        }
+        let requestedPreset: RearZoomPreset? = {
+            if lens.isFront { return nil }
+            if let zp = zoomPreset { return zp }
+            switch lens {
+            case .ultraWide: return .x05
+            case .main: return .x1
+            case .telephoto: return activeRearZoomPreset == .x8 ? .x8 : .x4
+            case .front: return nil
+            }
+        }()
         let rawPref = settings.sessionRawFormat
         let aspectPref = settings.sessionFrontAspectRatio
         let evPref = Float(settings.sessionExposureEV)
@@ -273,11 +308,15 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
         let effectiveMode = resolved.effectiveMode
         let enhancedActive = resolved.hdrEnhancedActive
         let lockZoom1x = (effectiveMode == .bayerRAW || effectiveMode == .processZero || (enhancedActive && hdrMethod == .bayerHDRPlus))
+        let wantEightX = (requestedPreset == .x8) && !lens.isFront && !lockZoom1x
 
         diagnostics.isLoggingEnabled = settings.defaults.enableDiagnosticsLogging
         state = .configuring
         isZoomLockedToOneX = lockZoom1x
         isHDREnhancedActive = enhancedActive
+        if let rp = requestedPreset {
+            activeRearZoomPreset = (wantEightX ? .x8 : (rp == .x8 ? .x4 : rp))
+        }
 
         sessionQueue.async { [weak self] in
             guard let self else { return }
@@ -422,7 +461,40 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
             if wantProRAW {
                 self.photoOutput.isAppleProRAWEnabled = true
             }
+            // Compute planned zoom factor BEFORE enabling depth delivery so we never violate
+            // Apple's `supportedVideoZoomRangesForDepthDataDelivery` (prevents 8× 200mm exceptions!).
+            let plannedTargetZoom: CGFloat = {
+                if lockZoom1x { return max(device.minAvailableVideoZoomFactor, 1.0) }
+                if device.isVirtualDevice && !lens.isFront {
+                    let switches = device.virtualDeviceSwitchOverVideoZoomFactors.map { CGFloat($0.doubleValue) }
+                    let teleSwitch = switches.count >= 2 ? switches[1] : (switches.last ?? 4.0)
+                    let rawTarget: CGFloat
+                    switch lens {
+                    case .ultraWide: rawTarget = device.minAvailableVideoZoomFactor
+                    case .main: rawTarget = switches.first ?? 2.0
+                    case .telephoto: rawTarget = wantEightX ? (teleSwitch * 2.0) : teleSwitch
+                    case .front: rawTarget = 1.0
+                    }
+                    return max(device.minAvailableVideoZoomFactor, min(device.maxAvailableVideoZoomFactor, rawTarget))
+                }
+                if wantEightX && !device.isVirtualDevice && lens == .telephoto {
+                    return max(device.minAvailableVideoZoomFactor, min(device.maxAvailableVideoZoomFactor, 2.0))
+                }
+                return device.videoZoomFactor
+            }()
+            let depthZoomSupported: Bool = {
+                if #available(iOS 17.2, *) {
+                    let ranges = bestFmt.supportedVideoZoomRangesForDepthDataDelivery.map {
+                        (min: Double($0.minZoomFactor), max: Double($0.maxZoomFactor))
+                    }
+                    if ranges.isEmpty { return true }
+                    return RearZoomPreset.isZoomFactor(Double(plannedTargetZoom), withinDepthRanges: ranges)
+                }
+                return true
+            }()
             let wantDepth = !wantProRAW && !lockZoom1x && (effectiveMode == .portrait || effectiveMode == .photo || effectiveMode == .pro || effectiveMode == .hdrPlus || effectiveMode == .nightSight)
+            let enableHWDepth = wantDepth && self.photoOutput.isDepthDataDeliverySupported && depthZoomSupported
+            let eightXFallbackAI = wantEightX && !enableHWDepth
             let mpOptions: [ResolutionPreset] = {
                 if enhancedActive || lockZoom1x {
                     return [.mp12]
@@ -438,7 +510,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                 return list
             }()
 
-            if wantDepth && self.photoOutput.isDepthDataDeliverySupported {
+            if enableHWDepth {
                 self.photoOutput.isDepthDataDeliveryEnabled = true
                 if self.photoOutput.isPortraitEffectsMatteDeliverySupported {
                     self.photoOutput.isPortraitEffectsMatteDeliveryEnabled = true
@@ -448,15 +520,8 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
 
             self.session.commitConfiguration()
 
-            if device.isVirtualDevice && !lens.isFront {
-                let switches = device.virtualDeviceSwitchOverVideoZoomFactors.map { CGFloat($0.doubleValue) }
-                let targetZoom: CGFloat
-                switch lens {
-                case .ultraWide: targetZoom = device.minAvailableVideoZoomFactor
-                case .main: targetZoom = switches.first ?? 2.0
-                case .telephoto: targetZoom = switches.count >= 2 ? switches[1] : (switches.last ?? 4.0)
-                case .front: targetZoom = 1.0
-                }
+            if (device.isVirtualDevice && !lens.isFront) || (wantEightX && !device.isVirtualDevice && lens == .telephoto) || (!wantEightX && !device.isVirtualDevice && lens == .telephoto && device.videoZoomFactor > 1.05) {
+                let targetZoom = (wantEightX || (device.isVirtualDevice && !lens.isFront)) ? plannedTargetZoom : 1.0
                 let clampedZoom = max(device.minAvailableVideoZoomFactor, min(device.maxAvailableVideoZoomFactor, targetZoom))
                 do {
                     try device.lockForConfiguration()
@@ -509,6 +574,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                 self.activeSupportedMPs = mpOptions
                 self.activeSensorAspectRatio = sensorRatio
                 self.zoomFactor = currentZoom
+                self.isEightXUsingAIDepth = eightXFallbackAI
                 self.minSupportedISO = fmtMinISO
                 self.maxSupportedISO = fmtMaxISO
                 self.minSupportedExposureSeconds = fmtMinDur
@@ -883,6 +949,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                     || motionSnap.scene.clippedHighlightFraction > 0.02
             }
         }()
+        let isEightXCapture = !lens.isFront && activeRearZoomPreset == .x8
         let captureIsManual = isManualExposureActive && supportsCustomExposure
 
         // Resolve adaptive **HDR Enhanced #1 Max HDR** method dynamically using live motion + scene DR + lens.
@@ -1108,7 +1175,8 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                 hdrEnhancedMethod: resolvedHDRMethod,
                 dualRescuePending: wantDualProRAWRescue,
                 dualHEICRescue: dualHEICRescue,
-                isLowLightScene: motionSnap.scene.isLowLight
+                isLowLightScene: motionSnap.scene.isLowLight,
+                isEightXCapture: isEightXCapture
             )
 
             Task { @MainActor [weak self] in
@@ -1128,7 +1196,18 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
 
             sessionQueue.async { [weak self] in
                 guard let self else { return }
+                let depthZoomOKNow: Bool = {
+                    if #available(iOS 17.2, *), let dev = self.activeDevice {
+                        let ranges = dev.activeFormat.supportedVideoZoomRangesForDepthDataDelivery.map {
+                            (min: Double($0.minZoomFactor), max: Double($0.maxZoomFactor))
+                        }
+                        if ranges.isEmpty { return true }
+                        return RearZoomPreset.isZoomFactor(Double(dev.videoZoomFactor), withinDepthRanges: ranges)
+                    }
+                    return true
+                }()
                 let includeDepth = self.photoOutput.isDepthDataDeliveryEnabled
+                    && depthZoomOKNow
                     && st.effectiveMode != .proRAW
                     && st.effectiveMode != .bayerRAW
                     && st.effectiveMode != .processZero
@@ -1434,6 +1513,9 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                     bundle: bundle
                 )
             }
+            if st.isEightXCapture && !auxSummary.depthSource.isPhysicallyCaptured {
+                stages.append("8x_optical_ai_depth")
+            }
 
             let auxInspect = MetadataPreservationManager.inspectAuxiliaryData(in: finalOriginalHEIC)
             var croppedBase: Data?
@@ -1573,7 +1655,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                 lens: st.lens,
                 deviceModel: CameraDiagnostics.hardwareIdentifier(),
                 focalLengthMM: st.lens.nominalFocalLengthMM,
-                equivalentFocalLength35mm: st.lens.nominalFocalLengthMM,
+                equivalentFocalLength35mm: st.isEightXCapture ? 200.0 : st.lens.nominalFocalLengthMM,
                 physicalApertureFNumber: st.lens.nominalPhysicalAperture,
                 exposureTimeSeconds: st.exposureHint,
                 iso: st.isoHint,
@@ -1963,6 +2045,7 @@ private struct MultiPhaseCaptureState {
     var dualRescuePending: Bool = false
     var dualHEICRescue: Bool = false
     var isLowLightScene: Bool = false
+    var isEightXCapture: Bool = false
 
     var anchorHEIC: Data?
     var anchorRAW: Data?

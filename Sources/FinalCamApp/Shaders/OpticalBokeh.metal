@@ -51,7 +51,9 @@ static inline float computeCoC(float z, constant OpticalBokehParams &p) {
     float f = max(0.004f, p.focalLengthMM * 0.001f);
     float denom = max(0.02f, max(1.0f, p.simulatedApertureFStop) * max(0.05f, focus - f));
     float delta = max(0.0f, fabs(depth - focus) - p.focusRange);
-    float radius = (f * f / denom) * delta / depth * 145000.0f * p.depthStrength * p.bokehIntensity;
+    // 35mm-equivalent virtual focal length (24–200 mm) at 1200 px baseline: 33.33 px/mm * 0.5 ≈ 16667;
+    // 20000 gives calibrated optical gradation without the old 8.7x explosion.
+    float radius = (f * f / denom) * delta / depth * 20000.0f * p.depthStrength * p.bokehIntensity;
     // Apply blurFalloff BEFORE scaleFactor so 48 MP exports match 1200 px preview identically.
     radius = pow(max(0.0f, radius), clamp(p.blurFalloff, 0.2f, 2.0f)) * max(0.35f, p.scaleFactor);
     if (depth < focus) radius *= p.foregroundBlur;
@@ -136,9 +138,9 @@ static inline float apertureWeight(float2 v, uint profile, float rim) {
     if (profile == 1u) {
         wt *= exp(-1.95f * d * d);
     } else if (profile == 7u) {
-        // Hollow annular catadioptric mirror-lens bokeh ring.
-        float inner = smoothstep(0.42f, 0.62f, d);
-        wt *= (0.08f + 0.92f * inner);
+        // Hollow annular catadioptric mirror-lens bokeh ring (clean dark core).
+        float inner = smoothstep(0.45f, 0.65f, d);
+        wt = (1.0f - smoothstep(0.84f, 1.0f, d)) * (0.06f + 0.94f * inner);
     }
     return wt * (1.0f + rim * smoothstep(0.60f, 0.86f, d) * (1.0f - smoothstep(0.86f, 1.0f, d)));
 }
@@ -227,8 +229,10 @@ kernel void applyOpticalBokeh(
     float squeeze = 1.0f + radial * (params.catEye + params.swirl * 1.35f);
 
     int taps = clamp(int(coc * 5.0f), 48, 112);
-    float3 sum = orig.rgb * 0.12f;
-    float total = 0.12f;
+    // Fade center weight smoothly to zero above 4.5 px CoC (eliminates double-image ghosting & keeps mirror rings hollow!).
+    float centerW = mix(0.12f, 0.0f, smoothstep(1.0f, 4.5f, coc));
+    float3 sum = orig.rgb * centerW;
+    float total = centerW;
     for (int i = 0; i < taps; ++i) {
         float r = sqrt((float(i) + 0.5f) / float(taps));
         float theta = float(i) * 2.39996323f + noise * 6.2831853f;
@@ -247,7 +251,9 @@ kernel void applyOpticalBokeh(
         }
         float3 col = inputRGB.read(sc).rgb;
         float luma = rgbLuma(col);
-        float boost = 1.0f + pow(clamp(luma, 0.0f, 1.0f), 2.5f) * params.highlightBoost;
+        // Specular orb boost applies strictly to bright highlights above 0.55 (avoiding pow(0,2) NaN risk!).
+        float hNorm = max(0.0f, luma - 0.55f) / 0.45f;
+        float boost = 1.0f + (hNorm * hNorm) * params.highlightBoost;
         if (params.fringe > 0.0f && luma > 0.65f && r > 0.72f) {
             float k = 0.12f * params.fringe * smoothstep(0.72f, 0.96f, r);
             col.g *= 1.0f + k;

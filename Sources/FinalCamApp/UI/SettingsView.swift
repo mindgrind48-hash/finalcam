@@ -29,7 +29,10 @@ struct SettingsView: View {
                     Picker("Bokeh Profile", selection: $settings.defaults.bokehProfile) {
                         ForEach(OpticalBokehProfile.allCases) { p in Text(p.displayName).tag(p) }
                     }
-                    Toggle("Remember Last Used Bokeh Settings", isOn: $settings.defaults.rememberLastBokehSettings)
+                    HStack {
+                        Toggle("Remember Last Used Bokeh Settings", isOn: $settings.defaults.rememberLastBokehSettings)
+                        InfoHelpButton("Remember Last Bokeh", "Automatically reloads your last chosen style, f-stop, focal length, and optical sliders whenever you enable Bokeh on another photo.")
+                    }
                     Button("Reset Bokeh to Natural Default") {
                         settings.resetBokehToNaturalDefaults()
                     }
@@ -87,10 +90,16 @@ struct SettingsView: View {
                     Picker("Night Behavior", selection: $settings.defaults.nightBehavior) {
                         ForEach(NightCaptureBehavior.allCases) { n in Text(n.displayName).tag(n) }
                     }
-                    Toggle("Auto-Merge After Capture (Off = Battery Saver)", isOn: $settings.defaults.autoMergeAfterCapture)
+                    HStack {
+                        Toggle("Auto-Merge After Capture (Off = Battery Saver)", isOn: $settings.defaults.autoMergeAfterCapture)
+                        InfoHelpButton("Auto-Merge After Capture", "When ON, HDR+/Night bursts merge in the background right after shooting. Turn OFF to shoot fast and save battery, then tap Merge Burst Now in the Gallery later.")
+                    }
                     Toggle("Manual Per-Frame EV Mode", isOn: $settings.defaults.manualEVMode)
                     Toggle("Mirror Front Camera Selfies", isOn: $settings.defaults.mirrorFrontCamera)
-                    Toggle("Apply Viewfinder Preset to Gallery (Off = Original)", isOn: $settings.defaults.applyViewfinderPresetToGallery)
+                    HStack {
+                        Toggle("Apply Viewfinder Preset to Gallery (Off = Original)", isOn: $settings.defaults.applyViewfinderPresetToGallery)
+                        InfoHelpButton("Apply Viewfinder Preset", "When OFF (recommended), Gallery always opens your clean untouched original or merged photo. Turn ON to automatically apply camera FX sliders to newly saved photos.")
+                    }
                     Toggle("Live Viewfinder FX Preview (Off = Full Res)", isOn: $settings.defaults.liveViewfinderFX)
                 }
 
@@ -123,14 +132,29 @@ struct SettingsView: View {
                         .foregroundColor(.secondary)
                     Toggle("Always Keep Immutable Original", isOn: $settings.defaults.alwaysKeepOriginalCopy)
                     Toggle("Auto-Save Copy to Apple Photos", isOn: $settings.defaults.saveCopyToPhotosLibrary)
-                    Toggle("Auto-Delete from Vault After Export", isOn: $settings.defaults.autoDeleteAfterExport)
+                    HStack {
+                        Toggle("Auto-Delete from Vault After Export", isOn: $settings.defaults.autoDeleteAfterExport)
+                        InfoHelpButton("Auto-Delete After Export", "Removes the photo from FinalCam's internal Gallery ONLY after it safely saves to Apple Photos (and never deletes unmerged burst frames).")
+                    }
                     Text("OFF = Keep all photos in FinalCam Gallery. When ON, deletes from FinalCam ONLY after Apple Photos save succeeds.")
                         .font(.caption2)
                         .foregroundColor(.secondary)
-                    Toggle("Thermal-Safe Burst Limits", isOn: $settings.defaults.preferThermalSafeBursts)
-                    Toggle("Auto-Export Shalielie Styles 3 Copy", isOn: $settings.defaults.enableShalielieCompatibilityExport)
-                    Toggle("Allow MediaPipe/Vision People Data", isOn: $settings.defaults.allowExperimentalEstimatedPeopleForShalielie)
-                    Toggle("Include Gallery Edits in Merged + Styles 3 Export", isOn: $settings.defaults.exportEditedWithMetadata)
+                    HStack {
+                        Toggle("Thermal-Safe Burst Limits", isOn: $settings.defaults.preferThermalSafeBursts)
+                        InfoHelpButton("Thermal-Safe Bursts", "Automatically caps burst frame count when the iPhone gets warm so the camera stays responsive and avoids overheating shutdowns.")
+                    }
+                    HStack {
+                        Toggle("Auto-Export Shalielie Styles 3 Copy", isOn: $settings.defaults.enableShalielieCompatibilityExport)
+                        InfoHelpButton("Styles 3 Auto-Export", "Creates a compatibility copy with Apple Photos Texture/Grain/Soft Skin controls enabled (powered by Shalielie StylePortCore v0.7.5).")
+                    }
+                    HStack {
+                        Toggle("Allow MediaPipe/Vision People Data", isOn: $settings.defaults.allowExperimentalEstimatedPeopleForShalielie)
+                        InfoHelpButton("Find Faces for Soft Skin", "Apple Photos Soft Skin needs face boxes, a skin matte, and a Portrait matte. When missing, MediaPipe generates them on-device so Soft Skin can work.")
+                    }
+                    HStack {
+                        Toggle("Include Gallery Edits in Merged + Styles 3 Export", isOn: $settings.defaults.exportEditedWithMetadata)
+                        InfoHelpButton("Include Gallery Edits", "When ON, the 'Save HDR Merged (+ Portrait & Styles 3)' button renders your Tone, Skin, and Bokeh edits before grafting them into the Portrait/Styles 3 container.")
+                    }
                     Text("Shalielie/StylePortCore v0.7.5 (MITNC-1.0) patches untouched native HEIC copies only; originals are never overwritten. iPhone 17 Pro Max has fixed physical apertures; f-stop sliders are computational.")
                         .font(.caption2)
                         .foregroundColor(.secondary)
@@ -138,7 +162,10 @@ struct SettingsView: View {
 
                 Section("Diagnostics & Privacy") {
                     Toggle("Enable Structured Logging", isOn: $settings.defaults.enableDiagnosticsLogging)
-                    Toggle("Strip GPS & Media from Reports", isOn: $settings.defaults.stripLocationFromDiagnosticReports)
+                    HStack {
+                        Toggle("Strip GPS & Media from Reports", isOn: $settings.defaults.stripLocationFromDiagnosticReports)
+                        InfoHelpButton("Privacy Diagnostics", "Removes GPS coordinates and private media paths before you export diagnostic logs for troubleshooting.")
+                    }
                 }
 
                 Section("Session Actions") {

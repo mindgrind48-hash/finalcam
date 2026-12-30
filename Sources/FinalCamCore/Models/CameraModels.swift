@@ -183,6 +183,48 @@ public enum CameraLens: String, Codable, CaseIterable, Identifiable, Sendable {
     public var isFront: Bool { self == .front }
 }
 
+/// Rear multifocal zoom presets tailored for iPhone 17 Pro Max (`0.5×` 13mm, `1×` 24mm, `4×` 100mm, `8×` 200mm optical-quality crop).
+public enum RearZoomPreset: String, Codable, CaseIterable, Identifiable, Sendable {
+    case x05
+    case x1
+    case x4
+    case x8
+
+    public var id: String { rawValue }
+
+    public var displayLabel: String {
+        switch self {
+        case .x05: return "0.5×"
+        case .x1: return "1×"
+        case .x4: return "4×"
+        case .x8: return "8×"
+        }
+    }
+
+    public var backingLens: CameraLens {
+        switch self {
+        case .x05: return .ultraWide
+        case .x1: return .main
+        case .x4, .x8: return .telephoto
+        }
+    }
+
+    public var equivalentFocalLength35mm: Double {
+        switch self {
+        case .x05: return 13.0
+        case .x1: return 24.0
+        case .x4: return 100.0
+        case .x8: return 200.0
+        }
+    }
+
+    /// Returns whether `zoomFactor` falls inside any Apple-reported hardware depth zoom interval.
+    public static func isZoomFactor(_ zoom: Double, withinDepthRanges ranges: [(min: Double, max: Double)], tolerance: Double = 0.05) -> Bool {
+        guard !ranges.isEmpty else { return false }
+        return ranges.contains { zoom >= ($0.min - tolerance) && zoom <= ($0.max + tolerance) }
+    }
+}
+
 /// Supported resolution tiers. Actual pixel dimensions come from `activeFormat.supportedMaxPhotoDimensions`.
 public enum ResolutionPreset: String, Codable, CaseIterable, Identifiable, Sendable {
     case auto

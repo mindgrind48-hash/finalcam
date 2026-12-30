@@ -48,15 +48,24 @@ struct PhotoStylesImporterView: View {
                     }
                 } else {
                     VStack(spacing: 8) {
-                        Toggle("Find Faces for Soft Skin (MediaPipe)", isOn: $findFacesSoftSkin)
-                            .font(.caption.weight(.semibold))
-                        Toggle("Any Image (Experimental SDR Convert)", isOn: $allowAnyImage)
-                            .font(.caption.weight(.semibold))
-                            .onChange(of: allowAnyImage) { _, _ in
-                                if let a = selectedAsset { checkEligibility(a) }
-                            }
-                        Toggle("Texture Only (Strip Depth Copy)", isOn: $textureOnlyNoDepth)
-                            .font(.caption.weight(.semibold))
+                        HStack {
+                            Toggle("Find Faces for Soft Skin (MediaPipe)", isOn: $findFacesSoftSkin)
+                                .font(.caption.weight(.semibold))
+                            InfoHelpButton("Find Faces for Soft Skin", "Apple Photos only unlocks Soft Skin when a photo contains face boxes, a skin mask, and a Portrait matte. MediaPipe detects and adds them on-device when missing.")
+                        }
+                        HStack {
+                            Toggle("Any Image (Experimental SDR Convert)", isOn: $allowAnyImage)
+                                .font(.caption.weight(.semibold))
+                                .onChange(of: allowAnyImage) { _, _ in
+                                    if let a = selectedAsset { checkEligibility(a) }
+                                }
+                            InfoHelpButton("Any Image (SDR Wrap)", "Wraps JPEGs, screenshots, cropped photos, or unsupported HEICs into a Styles 3-compatible SDR HEIC. Loses HDR brightness and original depth map.")
+                        }
+                        HStack {
+                            Toggle("Texture Only (Strip Depth Copy)", isOn: $textureOnlyNoDepth)
+                                .font(.caption.weight(.semibold))
+                            InfoHelpButton("Texture Only", "Strips depth/blur on the exported copy only (original untouched) so Apple Photos prioritizes Texture & Soft Skin controls without blur interference.")
+                        }
 
                         if let selected = selectedAsset {
                             HStack {
@@ -67,6 +76,7 @@ struct PhotoStylesImporterView: View {
                                         .font(.caption2).foregroundColor(.cyan)
                                 }
                                 Spacer()
+                                InfoHelpButton("Export Styles 3", "Saves a brand-new _PhotographicStyle.HEIC copy into Apple Photos keeping your original untouched, preserving date, GPS, favorite flag, and albums.")
                                 Button {
                                     convertSelected(selected)
                                 } label: {

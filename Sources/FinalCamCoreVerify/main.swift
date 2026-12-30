@@ -206,12 +206,12 @@ runTest("OpticalBokeh CoC, 5 PSF kernels & joint bilateral edge") {
         check(abs(sum - 1.0) < 1e-4, "PSF \(prof.rawValue) sum=\(sum)")
     }
     var styleRec = EditRecipe.original()
-    styleRec.applyBokehStyle(.anamorphicFlare)
-    check(styleRec.flareStrength == 0.48 && styleRec.highlightBoost == 3.8, "applyBokehStyle flare failed")
-    styleRec.applyBokehStyle(.mirrorRing)
-    check(styleRec.bokehRim == 0.85, "applyBokehStyle mirrorRing failed")
+    styleRec.applyBokehStylePreset(.anamorphicFlare)
+    check(styleRec.flareStrength == 0.45 && styleRec.highlightBoost == 2.2, "applyBokehStylePreset flare failed")
+    styleRec.applyBokehStylePreset(.mirrorRing)
+    check(styleRec.bokehRim == 0.45, "applyBokehStylePreset mirrorRing failed")
     let legacyRecipe = try JSONDecoder().decode(EditRecipe.self, from: "{\"bokehProfile\":\"swirlyVintage\",\"bokehEnabled\":true}".data(using: .utf8)!)
-    check(legacyRecipe.bokehSwirl == 0.8 && legacyRecipe.virtualFocalLengthMM == 35.0, "legacy EditRecipe bokeh migration failed")
+    check(legacyRecipe.bokehSwirl == 0.65 && legacyRecipe.virtualFocalLengthMM == 75.0 && !legacyRecipe.hasCustomFocusPoint, "legacy EditRecipe bokeh migration failed")
     check(OpticalBokehProfile.allCases.count == 8, "expected 8 optical bokeh profiles")
     let w = 16, h = 16
     var depth = [Float](repeating: 1.2, count: w * h)
@@ -346,9 +346,9 @@ runTest("v8 AI HDR subject-priority exposure (sun vs dark BG vs object mask) & n
     let d = CameraSettingsProfile.factoryDefault
     check(d.aiHDREnabled && !d.autoDeleteAfterExport && d.rememberLastBokehSettings && d.exportEditedWithMetadata, "v8/v9 settings defaults mismatch")
     var natural = EditRecipe.naturalBokehDefault(profile: .swirlyVintage)
-    check(natural.bokehEnabled && natural.bokehIntensity <= 0.5 && natural.bokehSwirl <= 0.55, "natural swirl default too strong")
-    natural.applyBokehStyle(.creamyClassic)
-    check(natural.bokehRim == 0.0 && natural.bokehIntensity == 0.45, "natural creamy default mismatch")
+    check(natural.bokehEnabled && natural.bokehIntensity >= 0.60 && natural.bokehIntensity <= 0.75 && natural.bokehSwirl == 0.65, "natural swirl preset mismatch")
+    natural.applyBokehStylePreset(.creamyClassic)
+    check(natural.bokehRim == 0.0 && natural.bokehIntensity == 0.70 && natural.simulatedApertureFStop == 2.2, "natural creamy preset mismatch")
     // Verify legacy v3 JSON without `exportEditedWithMetadata` migrates cleanly to true.
     let v3NoEdited = try JSONDecoder().decode(CameraSettingsProfile.self, from: "{\"version\":3}".data(using: .utf8)!)
     check(v3NoEdited.exportEditedWithMetadata, "exportEditedWithMetadata migration failed")
@@ -400,6 +400,49 @@ runTest("v10 HDR Enhanced models, ranking, migration, BurstManifest & Sobel edge
     let fused = ExposureFusionMath.fuse(frames: bracket, levels: 6)
     check(fused.pixels.allSatisfy { $0.isFinite && $0 >= 0 && $0 <= 1 }, "6-level fusion produced NaN or out-of-range pixel")
     check(fused.pixels[(16 * w + 24) * 3] > fused.pixels[(16 * w + 8) * 3], "6-level fusion inverted brightness")
+}
+
+runTest("v11 Calibrated multifocal bokeh presets, CoC math, 8x zoom guard & hasCustomFocusPoint") {
+    for prof in OpticalBokehProfile.allCases {
+        let p = prof.defaultOpticalPreset
+        check(p.simulatedApertureFStop >= 2.0 && p.simulatedApertureFStop <= 2.8, "\(prof) f-stop out of 2.0..2.8: \(p.simulatedApertureFStop)")
+        check(p.bokehIntensity >= 0.60 && p.bokehIntensity <= 0.75, "\(prof) intensity out of 0.60..0.75: \(p.bokehIntensity)")
+        check(p.focusRange >= 0.15, "\(prof) focusRange < 0.15: \(p.focusRange)")
+    }
+    check(OpticalBokehProfile.neutralRound.defaultOpticalPreset.bokehSwirl == 0 && OpticalBokehProfile.neutralRound.defaultOpticalPreset.flareStrength == 0, "neutralRound must have zero swirl/flare")
+    check(OpticalBokehProfile.creamyClassic.defaultOpticalPreset.bokehSwirl == 0 && OpticalBokehProfile.creamyClassic.defaultOpticalPreset.flareStrength == 0, "creamyClassic must have zero swirl/flare")
+    check(OpticalBokehProfile.swirlyVintage.defaultOpticalPreset.bokehSwirl > 0, "swirlyVintage must have swirl > 0")
+    check(OpticalBokehProfile.anamorphicFlare.defaultOpticalPreset.flareStrength > 0, "anamorphicFlare must have flare > 0")
+
+    // applyBokehStylePreset must preserve focusPoint, Tone, and Skin flags.
+    var rec = EditRecipe.original(seed: 55)
+    rec.toneEnabled = true
+    rec.exposureEV = 0.4
+    rec.skinTextureEnabled = true
+    rec.skinSmoothing = 0.35
+    rec.focusPoint = NormalizedPoint(x: 0.28, y: 0.32)
+    rec.hasCustomFocusPoint = true
+    rec.bokehEnabled = true
+    rec.applyBokehStylePreset(.mirrorRing)
+    check(rec.focusPoint == NormalizedPoint(x: 0.28, y: 0.32) && rec.hasCustomFocusPoint, "preset overwrote focusPoint")
+    check(rec.toneEnabled && rec.exposureEV == 0.4 && rec.skinTextureEnabled && rec.skinSmoothing == 0.35, "preset overwrote Tone/Skin")
+    check(rec.virtualFocalLengthMM == 100.0 && rec.simulatedApertureFStop == 2.8, "mirrorRing preset mismatch")
+    rec.virtualFocalLengthMM = 200.0
+    rec.clamp()
+    check(rec.virtualFocalLengthMM == 200.0, "clamp() must allow up to 200mm")
+
+    // Calibrated CoC pixel radius check at 1200px width (S=1.5m, z=8.0m)
+    let coc50 = OpticalBokehMath.circleOfConfusionPixels(depthMeters: 8.0, focusMeters: 1.5, focalLengthMM: 50, simulatedApertureFStop: 2.4, intensity: 0.65, maxRadiusPixels: 36.0)
+    let coc85 = OpticalBokehMath.circleOfConfusionPixels(depthMeters: 8.0, focusMeters: 1.5, focalLengthMM: 85, simulatedApertureFStop: 2.2, intensity: 0.70, maxRadiusPixels: 36.0)
+    check(coc50 > 4.0 && coc50 < 15.0, "50mm f/2.4 CoC should be gradual, got \(coc50)")
+    check(coc85 > coc50 && coc85 < 34.0, "85mm f/2.2 CoC should exceed 50mm cleanly, got \(coc85)")
+    print(String(format: "  Calibrated CoC @ 1200px (S=1.5m, z=8.0m): 50mm f/2.4 = %.2f px | 85mm f/2.2 = %.2f px", coc50, coc85))
+
+    // 8× Optical-Quality Portrait metadata & Apple depth zoom-range guard.
+    check(RearZoomPreset.x8.equivalentFocalLength35mm == 200.0 && RearZoomPreset.x8.backingLens == .telephoto, "8x preset metadata mismatch")
+    check(RearZoomPreset.isZoomFactor(4.0, withinDepthRanges: [(min: 1.0, max: 5.0)]), "4.0 inside 1..5")
+    check(!RearZoomPreset.isZoomFactor(8.0, withinDepthRanges: [(min: 1.0, max: 5.0)]), "8.0 outside 1..5")
+    check(RearZoomPreset.isZoomFactor(8.0, withinDepthRanges: [(min: 2.0, max: 2.0), (min: 8.0, max: 8.0)]), "8.0 inside discrete [8..8]")
 }
 
 print("SUMMARY: \(passed) passed, \(failed) failed")

@@ -24,6 +24,10 @@ struct PhotoEditorView: View {
     @State private var statusMessage: String?
     @State private var lastUsedEstimatedMasks = false
     @State private var lastDepthUsed: DepthSourceType = .none
+    @State private var effectiveFocusPoint: NormalizedPoint = .center
+    @State private var showExportAlert = false
+    @State private var exportAlertTitle = "Saved to Apple Photos"
+    @State private var exportAlertMessage = ""
     @State private var allowExperimentalShalieliePeople = true
     @State private var allowExperimentalShalielieConversion = false
     @State private var showDeleteConfirm = false
@@ -69,8 +73,8 @@ struct PhotoEditorView: View {
                                         .stroke(Color.yellow, lineWidth: 2)
                                         .frame(width: 44 / max(1.0, zoomScale), height: 44 / max(1.0, zoomScale))
                                         .position(
-                                            x: fit.minX + fit.width * editor.draftRecipe.focusPoint.x,
-                                            y: fit.minY + fit.height * editor.draftRecipe.focusPoint.y
+                                            x: fit.minX + fit.width * effectiveFocusPoint.x,
+                                            y: fit.minY + fit.height * effectiveFocusPoint.y
                                         )
                                         .allowsHitTesting(false)
                                 }
@@ -131,6 +135,8 @@ struct PhotoEditorView: View {
                                 let ny = (unpannedY - fit.minY) / fit.height
                                 guard nx >= 0, nx <= 1, ny >= 0, ny <= 1 else { return }
                                 editor.draftRecipe.focusPoint = NormalizedPoint(x: nx, y: ny)
+                                editor.draftRecipe.hasCustomFocusPoint = true
+                                effectiveFocusPoint = editor.draftRecipe.focusPoint
                                 editor.draftRecipe.bokehEnabled = true
                                 renderPreview()
                             }
@@ -312,10 +318,16 @@ struct PhotoEditorView: View {
             }
             .onAppear {
                 allowExperimentalShalieliePeople = settings.defaults.allowExperimentalEstimatedPeopleForShalielie
+                effectiveFocusPoint = editor.draftRecipe.focusPoint
                 loadInitialImages()
             }
             .onDisappear {
                 renderTask?.cancel()
+            }
+            .alert(exportAlertTitle, isPresented: $showExportAlert) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text(exportAlertMessage)
             }
         }
     }
@@ -332,12 +344,12 @@ struct PhotoEditorView: View {
             .onChange(of: editor.draftRecipe.toneEnabled) { _, _ in renderPreview() }
 
             if editor.draftRecipe.toneEnabled {
-                sliderRow("Exposure", value: $editor.draftRecipe.exposureEV, range: -2.0...2.0, format: "%+.2f EV")
-                sliderRow("HDR Balance", value: $editor.draftRecipe.hdrBalance, range: 0.0...1.0)
-                sliderRow("Highlight Recovery", value: $editor.draftRecipe.highlightRecovery, range: 0.0...1.0)
-                sliderRow("Shadow Lift", value: $editor.draftRecipe.shadowLift, range: 0.0...1.0)
-                sliderRow("Contrast", value: $editor.draftRecipe.contrast, range: -1.0...1.0)
-                sliderRow("Vibrance", value: $editor.draftRecipe.vibrance, range: -1.0...1.0)
+                sliderRow("Exposure", value: $editor.draftRecipe.exposureEV, range: -2.0...2.0, format: "%+.2f EV", help: "Makes the whole photo brighter (+) or darker (-).")
+                sliderRow("HDR Balance", value: $editor.draftRecipe.hdrBalance, range: 0.0...1.0, help: "Evenly balances bright skies and dark shadows for natural high dynamic range.")
+                sliderRow("Highlight Recovery", value: $editor.draftRecipe.highlightRecovery, range: 0.0...1.0, help: "Brings back detail in bright clouds, windows, and harsh sunlight.")
+                sliderRow("Shadow Lift", value: $editor.draftRecipe.shadowLift, range: 0.0...1.0, help: "Brightens dark areas and shaded faces while keeping deep blacks rich.")
+                sliderRow("Contrast", value: $editor.draftRecipe.contrast, range: -1.0...1.0, help: "Controls punch between dark and bright tones using a smooth perceptual curve.")
+                sliderRow("Vibrance", value: $editor.draftRecipe.vibrance, range: -1.0...1.0, help: "Boosts muted colors gently without making skin look orange.")
             }
         }
     }
@@ -364,12 +376,12 @@ struct PhotoEditorView: View {
                     .font(.caption2.weight(.bold))
                     .foregroundColor(.yellow)
                 }
-                sliderRow("Skin Smoothing", value: $editor.draftRecipe.skinSmoothing, range: 0.0...1.0)
-                sliderRow("Texture (-Soft / +Crisp)", value: $editor.draftRecipe.textureAdjust, range: -1.0...1.0)
-                sliderRow("Fine Detail Preserve", value: $editor.draftRecipe.fineDetailPreservation, range: 0.0...1.0)
-                sliderRow("Skin Detail Recovery", value: $editor.draftRecipe.skinDetailRecovery, range: 0.0...1.0)
-                sliderRow("Natural Skin Tone", value: $editor.draftRecipe.naturalSkinTone, range: 0.0...1.0)
-                sliderRow("Film Grain", value: $editor.draftRecipe.filmGrainIntensity, range: 0.0...1.0)
+                sliderRow("Skin Smoothing", value: $editor.draftRecipe.skinSmoothing, range: 0.0...1.0, help: "Evens skin blotches and blemishes while leaving eyes, brows, lashes, and hair sharp.")
+                sliderRow("Texture (-Soft / +Crisp)", value: $editor.draftRecipe.textureAdjust, range: -1.0...1.0, help: "Negative softens detail for a glowing look; positive brings out crisp micro-detail.")
+                sliderRow("Fine Detail Preserve", value: $editor.draftRecipe.fineDetailPreservation, range: 0.0...1.0, help: "Protects fine skin pores and eyelashes from looking plastic or airbrushed.")
+                sliderRow("Skin Detail Recovery", value: $editor.draftRecipe.skinDetailRecovery, range: 0.0...1.0, help: "Adds back subtle natural skin texture after smoothing.")
+                sliderRow("Natural Skin Tone", value: $editor.draftRecipe.naturalSkinTone, range: 0.0...1.0, help: "Gently calms blotchy redness patches inside skin while preserving warm natural tone.")
+                sliderRow("Film Grain", value: $editor.draftRecipe.filmGrainIntensity, range: 0.0...1.0, help: "Adds deterministic analog-style luminance grain concentrated in midtones.")
             }
         }
     }
@@ -401,7 +413,11 @@ struct PhotoEditorView: View {
                     editor.draftRecipe.colorFringe = last.colorFringe
                     editor.draftRecipe.flareStrength = last.flareStrength
                 } else if on {
-                    editor.draftRecipe.applyBokehStyle(settings.defaults.bokehProfile)
+                    editor.draftRecipe.applyBokehStylePreset(settings.defaults.bokehProfile)
+                    // Default 8× (200mm) captures to long-telephoto compression automatically!
+                    if (editor.record.metadata.equivalentFocalLength35mm ?? 0) >= 180.0 {
+                        editor.draftRecipe.virtualFocalLengthMM = 200.0
+                    }
                 }
                 renderPreview()
             }
@@ -413,30 +429,61 @@ struct PhotoEditorView: View {
                         statusMessage = "Saved current bokeh as default ✓"
                     }
                     .buttonStyle(.bordered).font(.caption2)
-                    Button("Reset Natural") {
-                        settings.resetBokehToNaturalDefaults()
-                        editor.draftRecipe.applyBokehStyle(.creamyClassic)
+                    Button("Reset Style Defaults") {
+                        editor.draftRecipe.applyBokehStylePreset(editor.draftRecipe.bokehProfile)
+                        if (editor.record.metadata.equivalentFocalLength35mm ?? 0) >= 180.0 {
+                            editor.draftRecipe.virtualFocalLengthMM = 200.0
+                        }
                         renderPreview()
                     }
                     .buttonStyle(.bordered).tint(.orange).font(.caption2)
+                    InfoHelpButton(
+                        "Auto Face-Lock Focus",
+                        "Before you tap a spot on the photo, FinalCam automatically locks focus onto the largest detected face. Tap anywhere on the photo to refocus manually (even on the background).",
+                        size: 11
+                    )
                     Spacer()
                 }
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
                         ForEach(OpticalBokehProfile.allCases) { profile in
                             let selected = editor.draftRecipe.bokehProfile == profile
+                            let h = profile.plainEnglishHelp
+                            HStack(spacing: 3) {
+                                Button {
+                                    editor.draftRecipe.applyBokehStylePreset(profile)
+                                    renderPreview()
+                                } label: {
+                                    VStack(spacing: 2) {
+                                        Text(profile.displayName).font(.caption2.weight(.bold))
+                                        Text(profile.subtitle).font(.system(size: 9))
+                                    }
+                                    .foregroundColor(selected ? .black : .white)
+                                }
+                                InfoHelpButton(h.title, h.body, tip: h.tip, tint: selected ? .black.opacity(0.75) : .white.opacity(0.6), size: 10)
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 6)
+                            .background(selected ? Color.yellow : Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
+                        }
+                    }
+                }
+
+                // Multifocal virtual lens chips (24mm–200mm)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach([24.0, 35.0, 50.0, 85.0, 100.0, 135.0, 200.0], id: \.self) { mm in
+                            let active = abs(editor.draftRecipe.virtualFocalLengthMM - mm) < 1.0
                             Button {
-                                editor.draftRecipe.applyBokehStyle(profile)
+                                editor.draftRecipe.virtualFocalLengthMM = mm
                                 renderPreview()
                             } label: {
-                                VStack(spacing: 2) {
-                                    Text(profile.displayName).font(.caption2.weight(.bold))
-                                    Text(profile.subtitle).font(.system(size: 9))
-                                }
-                                .foregroundColor(selected ? .black : .white)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                                .background(selected ? Color.yellow : Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
+                                Text("\(Int(mm))mm")
+                                    .font(.caption2.monospacedDigit().weight(.bold))
+                                    .foregroundColor(active ? .black : .white)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 4)
+                                    .background(active ? Color.mint : Color.white.opacity(0.12), in: Capsule())
                             }
                         }
                     }
@@ -461,23 +508,30 @@ struct PhotoEditorView: View {
                     }
                 }
 
-                sliderRow("Background Blur", value: $editor.draftRecipe.bokehIntensity, range: 0.0...1.0)
-                sliderRow("Foreground Blur", value: $editor.draftRecipe.foregroundBlur, range: 0.0...1.0)
-                sliderRow("Blur Falloff", value: $editor.draftRecipe.blurFalloff, range: 0.2...2.0)
-                sliderRow("Depth Strength", value: $editor.draftRecipe.depthStrength, range: 0.0...2.0)
-                sliderRow("Edge Refinement", value: $editor.draftRecipe.subjectEdgeRefinement, range: 0.0...1.0)
-                sliderRow("Virtual Lens (mm)", value: $editor.draftRecipe.virtualFocalLengthMM, range: 24...85, format: "%.0f")
-                sliderRow("Focus Range", value: $editor.draftRecipe.focusRange, range: 0...1)
-                sliderRow("Highlight Boost", value: $editor.draftRecipe.highlightBoost, range: 0...8)
-                sliderRow("Bokeh Rim", value: $editor.draftRecipe.bokehRim, range: 0...1)
-                sliderRow("Swirl", value: $editor.draftRecipe.bokehSwirl, range: 0...1)
-                sliderRow("Cat-eye", value: $editor.draftRecipe.catEye, range: 0...1)
-                sliderRow("Colour Fringe", value: $editor.draftRecipe.colorFringe, range: 0...1)
-                sliderRow("Flare (Flare style)", value: $editor.draftRecipe.flareStrength, range: 0...1)
-                Text("Active depth: \(lastDepthUsed.displayLabel)")
-                    .font(.caption2)
-                    .foregroundColor(lastDepthUsed.isPhysicallyCaptured ? .green : .orange)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                sliderRow("Background Blur", value: $editor.draftRecipe.bokehIntensity, range: 0.0...1.0, help: "Overall strength of the simulated background blur (calibrated so 0.65–0.72 looks like real glass).")
+                sliderRow("Foreground Blur", value: $editor.draftRecipe.foregroundBlur, range: 0.0...1.0, help: "How softly objects closer than your focused subject blur out.")
+                sliderRow("Blur Falloff", value: $editor.draftRecipe.blurFalloff, range: 0.2...2.0, help: "Controls how smoothly blur ramps up with distance behind the subject (1.0 = natural thin lens).")
+                sliderRow("Depth Strength", value: $editor.draftRecipe.depthStrength, range: 0.0...2.0, help: "Multiplies measured distance separation between subject and background.")
+                sliderRow("Edge Refinement", value: $editor.draftRecipe.subjectEdgeRefinement, range: 0.0...1.0, help: "Protects hair, shoulders, and glasses around an in-focus subject from bleeding into background blur.")
+                sliderRow("Virtual Lens (mm)", value: $editor.draftRecipe.virtualFocalLengthMM, range: 24...200, format: "%.0f", help: "Simulates focal length blur compression from 24 mm wide up to 200 mm telephoto (8× portraits).")
+                sliderRow("Focus Range", value: $editor.draftRecipe.focusRange, range: 0...1, help: "Widens the sharp zone around your subject so both nose and ears stay crisp together.")
+                sliderRow("Highlight Boost", value: $editor.draftRecipe.highlightBoost, range: 0...8, help: "Makes bright lights (>0.55 luma) glow into vivid shaped bokeh orbs without washing out walls or skin.")
+                sliderRow("Bokeh Rim", value: $editor.draftRecipe.bokehRim, range: 0...1, help: "Adds a defined optical ring edge around out-of-focus highlight discs.")
+                sliderRow("Swirl", value: $editor.draftRecipe.bokehSwirl, range: 0...1, help: "Tangentially stretches corner highlights around the frame center (vintage swirl effect).")
+                sliderRow("Cat-eye", value: $editor.draftRecipe.catEye, range: 0...1, help: "Squeezes outer bokeh circles into almond shapes like wide-aperture classic lenses.")
+                sliderRow("Colour Fringe", value: $editor.draftRecipe.colorFringe, range: 0...1, help: "Adds subtle green/purple longitudinal optical fringing to bright highlight edges.")
+                sliderRow("Flare (Flare style)", value: $editor.draftRecipe.flareStrength, range: 0...1, help: "Controls the horizontal blue anamorphic streak strength in the Flare style.")
+                HStack(spacing: 5) {
+                    Text("Active depth: \(lastDepthUsed.displayLabel)")
+                        .font(.caption2)
+                        .foregroundColor(lastDepthUsed.isPhysicallyCaptured ? .green : .orange)
+                    InfoHelpButton(
+                        "Depth Source Provenance",
+                        "CAPTURED_STEREO / CAPTURED_TRUEDEPTH come directly from Apple's hardware sensors. ESTIMATED_NEURAL uses on-device Depth Anything V2 Small (e.g., 8× portraits, ProRAW, HDR+, Night, Zero). ESTIMATED_VISION uses a 2-plane person/foreground mask fallback.",
+                        size: 11
+                    )
+                    Spacer()
+                }
             }
         }
     }
@@ -503,62 +557,145 @@ struct PhotoEditorView: View {
 
             Divider().background(Color.white.opacity(0.2))
 
-            Toggle("Allow SDR Wrap for RAW / Cropped / Merged Photos", isOn: $allowExperimentalShalielieConversion)
-                .font(.caption)
-            Toggle("Find Faces for Soft Skin (MediaPipe / Vision)", isOn: $allowExperimentalShalieliePeople)
-                .font(.caption)
-            Toggle("Include Gallery Edits (Tone/Skin/Bokeh) in Merged + Styles 3", isOn: $settings.defaults.exportEditedWithMetadata)
-                .font(.caption)
+            Text("Save to Apple Photos")
+                .font(.caption.weight(.bold))
+                .foregroundColor(.yellow)
+
+            // 1. Save Real Original (+ Portrait & Styles 3)
+            HStack(spacing: 8) {
+                Button {
+                    saveRealOriginalWithStyles3()
+                } label: {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Save Real Original (+ Portrait & Styles 3)")
+                            .font(.caption.weight(.bold))
+                            .foregroundColor(.white)
+                        Text("Untouched single shot • Keeps Apple Depth, Portrait blur & Styles 3")
+                            .font(.system(size: 10))
+                            .foregroundColor(.white.opacity(0.75))
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(10)
+                    .background(Color.blue.opacity(0.32), in: RoundedRectangle(cornerRadius: 10))
+                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.blue.opacity(0.7), lineWidth: 1))
+                }
+                InfoHelpButton(
+                    "Save Real Original (+ Portrait & Styles 3)",
+                    "Exports your untouched single capture patched with iOS 27 Styles 3 controls so you keep Apple's native Portrait blur, Depth, and Soft Skin/Glow/Grain.",
+                    tip: "Does NOT include multi-frame HDR+/Night merge or Gallery edits.",
+                    size: 14
+                )
+            }
+
+            // 2. Save HDR Merged (+ Portrait & Styles 3)
+            HStack(spacing: 8) {
+                Button {
+                    saveMergedWithStyles3()
+                } label: {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Save HDR Merged (+ Portrait & Styles 3)")
+                            .font(.caption.weight(.bold))
+                            .foregroundColor(.black)
+                        Text("Best lighting & HDR • Keeps Apple Portrait blur & Styles 3")
+                            .font(.system(size: 10))
+                            .foregroundColor(.black.opacity(0.75))
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(10)
+                    .background(Color.yellow, in: RoundedRectangle(cornerRadius: 10))
+                }
+                InfoHelpButton(
+                    "Save HDR Merged (+ Portrait & Styles 3)",
+                    "Takes your HDR+/Night merged image (plus any Gallery edits) and grafts it into the original Portrait/Styles 3 container so Apple Photos gets both merged dynamic range and editable Portrait/Styles 3 controls.",
+                    tip: "If the burst is unmerged, tap Merge Burst First — FinalCam will never silently export an unmerged frame.",
+                    size: 14
+                )
+            }
+
+            // 3. Save HDR Merged Only (Clean Photo)
+            HStack(spacing: 8) {
+                Button {
+                    saveMergedCleanOnly()
+                } label: {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Save HDR Merged Only (Clean Photo)")
+                            .font(.caption.weight(.bold))
+                            .foregroundColor(.white)
+                        Text("Merged photo & edits only • No Portrait or Styles 3 metadata")
+                            .font(.system(size: 10))
+                            .foregroundColor(.white.opacity(0.75))
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(10)
+                    .background(Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 10))
+                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.white.opacity(0.25), lineWidth: 1))
+                }
+                InfoHelpButton(
+                    "Save HDR Merged Only (Clean Photo)",
+                    "Saves the clean Display P3 merged photo and edits directly to Apple Photos with zero Styles 3 or Portrait metadata.",
+                    tip: "Fastest export and 100% identical appearance inside Apple Photos Edit (zero color shift).",
+                    size: 14
+                )
+            }
+
+            HStack(spacing: 8) {
+                Button("Texture Only (No Blur)") {
+                    exportShalielieCopy(textureOnly: true)
+                }
+                .buttonStyle(.bordered)
+                .tint(.orange)
+                .font(.caption2.weight(.semibold))
+                InfoHelpButton("Texture Only", "Strips depth on the Apple Photos export copy only so Soft Skin/Glow/Grain edits cleanly without Portrait blur interference.", size: 12)
+                if editor.record.hasOriginalRAW {
+                    Button("Save + RAW DNG") {
+                        exportToPhotos()
+                    }
+                    .buttonStyle(.bordered)
+                    .font(.caption2.weight(.semibold))
+                }
+                Spacer()
+            }
+
+            Divider().background(Color.white.opacity(0.15))
+
+            HStack {
+                Toggle("Allow SDR Wrap for RAW / Cropped / Merged", isOn: $allowExperimentalShalielieConversion)
+                    .font(.caption)
+                InfoHelpButton("Allow SDR Wrap", "When a photo lacks Apple's native HEIC tile grid, wraps it into an SDR Styles 3 HEIC (drops HDR gain map and depth on the copy).", size: 12)
+            }
+            HStack {
+                Toggle("Find Faces for Soft Skin (MediaPipe)", isOn: $allowExperimentalShalieliePeople)
+                    .font(.caption)
+                InfoHelpButton("Find Faces (Soft Skin)", "Uses MediaPipe on-device to add missing face boxes, skin matte, and Portrait matte so Apple Photos unlocks Soft Skin.", size: 12)
+            }
+            HStack {
+                Toggle("Include Gallery Edits in Merged + Styles 3", isOn: $settings.defaults.exportEditedWithMetadata)
+                    .font(.caption)
+                InfoHelpButton("Include Gallery Edits", "Renders Tone, Skin & Bokeh sliders before grafting into the Portrait/Styles 3 container.", size: 12)
+            }
             if settings.defaults.exportEditedWithMetadata && editor.draftRecipe.bokehEnabled {
                 Text("Tip: Gallery Bokeh is baked into pixels. Turn off Bokeh above if you only want Apple Photos' adjustable blur.")
                     .font(.caption2)
                     .foregroundColor(.yellow)
             }
             if m.depthSource == .none {
-                Text("Note: \(m.mode.displayName) on \(m.lens.displayLabel) has no Apple hardware depth/face mattes (RAW or single-lens API limit). FinalCam uses Vision masks locally; Styles 3 export uses MediaPipe Find Faces.")
+                Text("Note: \(m.mode.displayName) on \(m.lens.displayLabel) has no Apple hardware depth/face mattes. FinalCam uses Depth Anything V2 + Vision locally; Styles 3 export uses MediaPipe Find Faces.")
                     .font(.caption2)
                     .foregroundColor(.orange)
             }
-
-            VStack(spacing: 8) {
-                HStack(spacing: 8) {
-                    Button("Save to Photos") {
-                        exportToPhotos()
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .font(.caption.weight(.semibold))
-
-                    Button("Styles 3 + Blur") {
-                        exportShalielieCopy(textureOnly: false)
-                    }
-                    .buttonStyle(.bordered)
-                    .font(.caption.weight(.semibold))
-                }
-                Button("Export Texture Only (No Depth/Blur)") {
-                    exportShalielieCopy(textureOnly: true)
-                }
-                .buttonStyle(.bordered)
-                .tint(.orange)
-                .font(.caption2.weight(.semibold))
-                if editor.record.hasProcessedBase {
-                    Button("Export Merged + Styles 3 (Exp SDR)") {
-                        exportShalielieCopy(textureOnly: false, fromMergedBase: true)
-                    }
-                    .buttonStyle(.bordered)
-                    .tint(.cyan)
-                    .font(.caption2.weight(.semibold))
-                }
-            }
             if let compat = m.shalielieExportSummary {
-                Text("Styles 3 export: \(compat)").font(.caption2).foregroundColor(.green)
+                Text("Last Styles 3 export: \(compat)").font(.caption2).foregroundColor(.green)
             }
         }
     }
 
-    private func sliderRow(_ label: String, value: Binding<Double>, range: ClosedRange<Double>, format: String = "%.2f") -> some View {
+    private func sliderRow(_ label: String, value: Binding<Double>, range: ClosedRange<Double>, format: String = "%.2f", help: String? = nil) -> some View {
         VStack(spacing: 2) {
-            HStack {
+            HStack(spacing: 4) {
                 Text(label).font(.caption).foregroundColor(.white.opacity(0.85))
+                if let help {
+                    InfoHelpButton(label, help, size: 11)
+                }
                 Spacer()
                 Text(String(format: format, value.wrappedValue))
                     .font(.caption2.monospacedDigit())
@@ -635,6 +772,7 @@ struct PhotoEditorView: View {
                 self.renderedImage = UIImage(cgImage: result.image)
                 self.lastUsedEstimatedMasks = result.usedEstimatedSegmentation
                 self.lastDepthUsed = result.depthSourceUsed
+                self.effectiveFocusPoint = result.effectiveFocusPoint
                 self.isRendering = false
             }
         }
@@ -690,6 +828,223 @@ struct PhotoEditorView: View {
                 isRendering = false
             }
         }
+    }
+
+    /// Button 1: **Save Real Original (+ Portrait & Styles 3)** — untouched original bytes with native Depth/Portrait/Styles 3.
+    private func saveRealOriginalWithStyles3() {
+        statusMessage = "Saving Real Original (+ Portrait & Styles 3)…"
+        let src = layout.originalImageURL
+        let dst = layout.photosCompatExportURL
+        let allowEst = allowExperimentalShalieliePeople
+        let allowConv = allowExperimentalShalielieConversion
+        Task {
+            do {
+                let outcome = try await shalielieBridge.exportCompatibleCopy(
+                    from: src,
+                    to: dst,
+                    allowSDR: true,
+                    allowContainerConversion: allowConv,
+                    allowExperimentalPeopleEstimation: allowEst
+                )
+                editor.record.hasShalielieCompatCopy = true
+                updateShalielieSummary(outcome)
+                try assetManager.updateRecord(editor.record)
+                try await assetManager.exportToPhotosLibrary(fileURL: dst)
+                exportAlertTitle = "Saved Real Original"
+                exportAlertMessage = "Saved untouched original (+ Portrait & Styles 3).\nMode: \(outcome.mode)\(outcome.usedContainerConversion ? " [SDR wrap]" : "")\nSkin matte: \(outcome.hasSkinMatte ? "Yes" : "No") · Portrait matte: \(outcome.hasPortraitMatte ? "Yes" : "No")\n\(outcome.textureSummary)"
+                showExportAlert = true
+                if settings.defaults.autoDeleteAfterExport && !editor.record.hasPendingBurstMerge {
+                    assetManager.deleteAsset(editor.record.id)
+                    dismiss()
+                    return
+                }
+                statusMessage = "Saved Real Original (+ Portrait & Styles 3) ✓"
+            } catch {
+                exportAlertTitle = "Save Failed"
+                exportAlertMessage = error.localizedDescription
+                showExportAlert = true
+                statusMessage = error.localizedDescription
+            }
+        }
+    }
+
+    /// Button 2: **Save HDR Merged (+ Portrait & Styles 3)** — grafts merged pixels (+ optional edits) into Anchor container.
+    private func saveMergedWithStyles3() {
+        if editor.record.hasPendingBurstMerge {
+            statusMessage = "Merging burst first…"
+            assetManager.mergePendingBurst(assetID: editor.record.id) { res in
+                switch res {
+                case .success(let updatedMeta):
+                    editor.record.metadata = updatedMeta
+                    editor.record.hasProcessedBase = true
+                    editor.record.hasPendingBurstMerge = false
+                    loadInitialImages()
+                    saveMergedWithStyles3()
+                case .failure(let err):
+                    exportAlertTitle = "Merge Burst First"
+                    exportAlertMessage = "Could not merge burst before export: \(err.localizedDescription)"
+                    showExportAlert = true
+                    statusMessage = "Merge failed: \(err.localizedDescription)"
+                }
+            }
+            return
+        }
+        statusMessage = "Saving HDR Merged (+ Portrait & Styles 3)…"
+        let baseSrc = editor.record.hasProcessedBase ? layout.processedBaseURL : layout.originalImageURL
+        let dst = layout.photosCompatExportURL
+        let allowEst = allowExperimentalShalieliePeople
+        let wantEdits = settings.defaults.exportEditedWithMetadata && editor.draftRecipe.hasVisualEdits
+        let recipeSnapshot = editor.draftRecipe
+        let laySnapshot = layout
+        let focal = editor.record.metadata.focalLengthMM ?? 24.0
+        let depthSrc = editor.record.metadata.depthSource
+        let assetID = editor.record.id
+
+        Task {
+            do {
+                let finalCG = await Task.detached(priority: .userInitiated) { () -> CGImage? in
+                    guard let cg = ProcessingPipeline.loadDisplayCGImage(from: baseSrc, maxDimension: 4032) else { return nil }
+                    if wantEdits {
+                        return pipeline.render(baseCGImage: cg, assetLayout: laySnapshot, recipe: recipeSnapshot, focalLengthMM: focal, existingDepthSource: depthSrc).image
+                    }
+                    return cg
+                }.value
+                var outcome: ShalielieBridge.ExportOutcome
+                var fellBack = false
+                if let cg = finalCG {
+                    do {
+                        outcome = try await shalielieBridge.exportMergedWithAnchorCG(
+                            anchorURL: layout.originalImageURL,
+                            mergedCGImage: cg,
+                            to: dst,
+                            allowExperimentalPeopleEstimation: allowEst
+                        )
+                    } catch {
+                        fellBack = true
+                        CameraDiagnostics.shared.log(
+                            category: .shalielie,
+                            severity: .warning,
+                            message: "Merged+Styles 3 TileSwap unavailable; falling back to SDR wrap: \(error.localizedDescription)"
+                        )
+                        var tmpURL: URL? = nil
+                        var patchURL = baseSrc
+                        if let enc = MetadataPreservationManager.encodeHEIC(cgImage: cg, quality: 0.95, stripSpatialAux: true) {
+                            let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("FinalCam_MergedGraft_\(assetID.uuidString).heic")
+                            try enc.write(to: tmp, options: [.atomic])
+                            patchURL = tmp
+                            tmpURL = tmp
+                        }
+                        outcome = try await shalielieBridge.exportCompatibleCopy(
+                            from: patchURL,
+                            to: dst,
+                            allowSDR: true,
+                            allowContainerConversion: true,
+                            allowExperimentalPeopleEstimation: allowEst
+                        )
+                        if let t = tmpURL { try? FileManager.default.removeItem(at: t) }
+                    }
+                } else {
+                    throw NSError(domain: "FinalCam.Export", code: -1, userInfo: [NSLocalizedDescriptionKey: "Could not decode merged image."])
+                }
+                editor.record.hasShalielieCompatCopy = true
+                updateShalielieSummary(outcome)
+                try assetManager.updateRecord(editor.record)
+                try await assetManager.exportToPhotosLibrary(fileURL: dst)
+                exportAlertTitle = "Saved HDR Merged (+ Portrait & Styles 3)"
+                let note = fellBack ? "\nNote: Native HEIC grid unavailable, so an SDR Styles 3 wrap was used (no HDR gain map)." : ""
+                exportAlertMessage = "Saved merged\(wantEdits ? " + Gallery edits" : "") to Apple Photos.\nMode: \(outcome.mode)\nSkin matte: \(outcome.hasSkinMatte ? "Yes" : "No") · Portrait matte: \(outcome.hasPortraitMatte ? "Yes" : "No")\(note)\n\(outcome.textureSummary)"
+                showExportAlert = true
+                if settings.defaults.autoDeleteAfterExport && !editor.record.hasPendingBurstMerge {
+                    assetManager.deleteAsset(editor.record.id)
+                    dismiss()
+                    return
+                }
+                statusMessage = "Saved HDR Merged (+ Portrait & Styles 3) ✓"
+            } catch {
+                exportAlertTitle = "Save Failed"
+                exportAlertMessage = error.localizedDescription
+                showExportAlert = true
+                statusMessage = error.localizedDescription
+            }
+        }
+    }
+
+    /// Button 3: **Save HDR Merged Only (Clean Photo)** — zero Styles 3 / Portrait metadata, zero color shift.
+    private func saveMergedCleanOnly() {
+        statusMessage = "Saving clean HDR Merged photo…"
+        let baseSrc = baseURL
+        let lay = layout
+        let recipe = editor.draftRecipe
+        let focal = editor.record.metadata.focalLengthMM ?? 24.0
+        let depthSrc = editor.record.metadata.depthSource
+        let assetID = editor.record.id
+
+        Task {
+            do {
+                let exportURL = FileManager.default.temporaryDirectory.appendingPathComponent("FinalCam_Clean_\(assetID.uuidString).heic")
+                let wrote = await Task.detached(priority: .userInitiated) { () -> Bool in
+                    guard let cg = ProcessingPipeline.loadDisplayCGImage(from: baseSrc, maxDimension: 4032) else { return false }
+                    let finalCG = recipe.hasVisualEdits
+                        ? pipeline.render(baseCGImage: cg, assetLayout: lay, recipe: recipe, focalLengthMM: focal, existingDepthSource: depthSrc).image
+                        : cg
+                    let baseAux = (try? Data(contentsOf: baseSrc)).flatMap { MetadataPreservationManager.inspectAuxiliaryData(in: $0) }
+                    guard let data = MetadataPreservationManager.encodeHEIC(
+                        cgImage: finalCG,
+                        quality: 0.95,
+                        baseProperties: baseAux?.properties,
+                        auxiliaryItems: MetadataPreservationManager.removingGainMaps(baseAux?.auxiliaryItems ?? []),
+                        stripSpatialAux: true
+                    ) else { return false }
+                    return (try? data.write(to: exportURL, options: [.atomic])) != nil
+                }.value
+                guard wrote else {
+                    throw NSError(domain: "FinalCam.Export", code: -2, userInfo: [NSLocalizedDescriptionKey: "Failed to encode clean Display P3 HEIC."])
+                }
+                try await assetManager.exportToPhotosLibrary(fileURL: exportURL)
+                try? FileManager.default.removeItem(at: exportURL)
+                exportAlertTitle = "Saved Clean Photo"
+                exportAlertMessage = "Saved clean HDR merged\(recipe.hasVisualEdits ? " + edited" : "") Display P3 HEIC to Apple Photos with zero Portrait or Styles 3 metadata (fastest save, zero color shift)."
+                showExportAlert = true
+                if settings.defaults.autoDeleteAfterExport && !editor.record.hasPendingBurstMerge {
+                    assetManager.deleteAsset(editor.record.id)
+                    dismiss()
+                    return
+                }
+                statusMessage = "Saved Clean Merged Photo ✓"
+            } catch {
+                exportAlertTitle = "Save Failed"
+                exportAlertMessage = error.localizedDescription
+                showExportAlert = true
+                statusMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private func updateShalielieSummary(_ outcome: ShalielieBridge.ExportOutcome) {
+        let m = editor.record.metadata
+        editor.record.metadata = CaptureMetadataRecord(
+            assetID: m.assetID, capturedAt: m.capturedAt, mode: m.mode, lens: m.lens,
+            deviceModel: m.deviceModel, focalLengthMM: m.focalLengthMM,
+            equivalentFocalLength35mm: m.equivalentFocalLength35mm,
+            physicalApertureFNumber: m.physicalApertureFNumber,
+            exposureTimeSeconds: m.exposureTimeSeconds, iso: m.iso,
+            exposureBiasEV: m.exposureBiasEV, focusPosition: m.focusPosition,
+            orientation: m.orientation, colorSpaceName: m.colorSpaceName,
+            pixelDimensions: m.pixelDimensions, rawKind: m.rawKind,
+            hasHDRGainMap: m.hasHDRGainMap, depthSource: m.depthSource,
+            hasPortraitEffectsMatte: m.hasPortraitEffectsMatte,
+            capturedSemanticMattes: m.capturedSemanticMattes,
+            estimatedMasksGenerated: m.estimatedMasksGenerated,
+            burstFramesCaptured: m.burstFramesCaptured,
+            burstFramesMerged: m.burstFramesMerged,
+            burstFramesRejected: m.burstFramesRejected,
+            appliedStages: m.appliedStages,
+            alignmentMeanResidual: m.alignmentMeanResidual,
+            estimatedSNRBoostDB: m.estimatedSNRBoostDB,
+            captureDurationMS: m.captureDurationMS,
+            processingDurationMS: m.processingDurationMS,
+            shalielieExportSummary: "\(outcome.mode)\(outcome.usedContainerConversion ? " [SDR wrap]" : "") · skin:\(outcome.hasSkinMatte) portrait:\(outcome.hasPortraitMatte): \(outcome.textureSummary)"
+        )
     }
 
     private func exportToPhotos() {

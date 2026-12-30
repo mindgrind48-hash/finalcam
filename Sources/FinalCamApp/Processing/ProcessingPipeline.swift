@@ -11,6 +11,7 @@ public final class ProcessingPipeline: Sendable {
         public let image: CGImage
         public let usedEstimatedSegmentation: Bool
         public let depthSourceUsed: DepthSourceType
+        public let effectiveFocusPoint: NormalizedPoint
         public let renderDurationMS: Double
     }
 
@@ -35,6 +36,7 @@ public final class ProcessingPipeline: Sendable {
                 image: baseCGImage,
                 usedEstimatedSegmentation: false,
                 depthSourceUsed: existingDepthSource,
+                effectiveFocusPoint: recipe.focusPoint,
                 renderDurationMS: (CFAbsoluteTimeGetCurrent() - start) * 1000.0
             )
         }
@@ -45,6 +47,7 @@ public final class ProcessingPipeline: Sendable {
                 image: baseCGImage,
                 usedEstimatedSegmentation: false,
                 depthSourceUsed: existingDepthSource,
+                effectiveFocusPoint: recipe.focusPoint,
                 renderDurationMS: (CFAbsoluteTimeGetCurrent() - start) * 1000.0
             )
         }
@@ -82,11 +85,13 @@ public final class ProcessingPipeline: Sendable {
         )
 
         var cachedSeg: SubjectSegmentationEngine.SegmentationResult?
+        var cachedFaces: FaceDetectionEngine.FaceAnalysis?
         let maskW = min(512, max(64, baseCGImage.width / 3))
         let maskH = max(64, Int((Double(maskW) * Double(baseCGImage.height) / Double(max(1, baseCGImage.width))).rounded()))
 
         if needsSkinOrTexture || recipe.bokehEnabled {
             let faces = faceEngine.analyzeFacesWithExclusionMask(in: baseCGImage, maskWidth: maskW, maskHeight: maskH)
+            cachedFaces = faces
             cachedSeg = segEngine.buildMasks(for: baseCGImage, assetLayout: assetLayout, faceAnalysis: faces, width: maskW, height: maskH)
             usedEstimatedSeg = cachedSeg?.isEstimated ?? false
         }
@@ -96,9 +101,19 @@ public final class ProcessingPipeline: Sendable {
             currentTex = skinned
         }
 
+        // Auto Face-Lock Focus: when bokeh is enabled without a manual tap, lock focus onto the largest detected face!
+        var activeRecipe = recipe
+        if recipe.bokehEnabled && !recipe.hasCustomFocusPoint,
+           let primaryFace = cachedFaces?.faceBoxes.max(by: { ($0.width * $0.height) < ($1.width * $1.height) }) {
+            activeRecipe.focusPoint = NormalizedPoint(
+                x: primaryFace.x + primaryFace.width * 0.5,
+                y: primaryFace.y + primaryFace.height * 0.5
+            )
+        }
+
         // Stage 3: Depth-Aware Optical Bokeh
         var depthUsed: DepthSourceType = .none
-        if recipe.bokehEnabled {
+        if activeRecipe.bokehEnabled {
             let loadedDepth: (header: DepthSidecarHeader, values: [Float])? = assetLayout.flatMap {
                 MetadataPreservationManager.loadDepthSidecar(dataURL: $0.depthMapURL, headerURL: $0.depthHeaderURL)
             }
@@ -119,7 +134,7 @@ public final class ProcessingPipeline: Sendable {
                     matteWidth: cachedSeg?.width ?? 0,
                     matteHeight: cachedSeg?.height ?? 0,
                     focalLengthMM: focalLengthMM,
-                    recipe: recipe
+                    recipe: activeRecipe
                 ) {
                     currentTex = boked
                 }
@@ -130,11 +145,11 @@ public final class ProcessingPipeline: Sendable {
                 if let boked = bokehEngine.apply(
                     to: currentTex, depthValues: ai.values, depthWidth: ai.width, depthHeight: ai.height,
                     subjectMatte: cachedSeg?.personMask ?? [], matteWidth: cachedSeg?.width ?? 0,
-                    matteHeight: cachedSeg?.height ?? 0, focalLengthMM: focalLengthMM, recipe: recipe) {
+                    matteHeight: cachedSeg?.height ?? 0, focalLengthMM: focalLengthMM, recipe: activeRecipe) {
                     currentTex = boked
                 }
             } else if let seg = cachedSeg, seg.personMask.contains(where: { $0 > 0.25 }) {
-                // Honest fallback: invert Vision person silhouette into synthetic 2-plane depth (clearly marked ESTIMATED!).
+                // Honest fallback: invert Vision person/foreground silhouette into synthetic 2-plane depth.
                 let pseudoDepth = seg.personMask.map { Float(1.5 + (1.0 - $0) * 3.5) }
                 depthUsed = .estimatedVision
                 usedEstimatedSeg = true
@@ -147,7 +162,7 @@ public final class ProcessingPipeline: Sendable {
                     matteWidth: seg.width,
                     matteHeight: seg.height,
                     focalLengthMM: focalLengthMM,
-                    recipe: recipe
+                    recipe: activeRecipe
                 ) {
                     currentTex = boked
                 }
@@ -159,6 +174,7 @@ public final class ProcessingPipeline: Sendable {
             image: outputCG,
             usedEstimatedSegmentation: usedEstimatedSeg,
             depthSourceUsed: depthUsed,
+            effectiveFocusPoint: activeRecipe.focusPoint,
             renderDurationMS: (CFAbsoluteTimeGetCurrent() - start) * 1000.0
         )
     }
