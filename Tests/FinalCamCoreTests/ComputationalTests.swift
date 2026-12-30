@@ -277,7 +277,20 @@ final class ComputationalTests: XCTestCase {
 
         let legacy = try JSONDecoder().decode(CameraSettingsProfile.self, from: "{\"version\":3}".data(using: .utf8)!)
         XCTAssertFalse(legacy.hdrLabEnabled)
+        XCTAssertFalse(legacy.hdrLabAIRouterEnabled)
+        XCTAssertTrue(legacy.hdrLabAIFinishingEnabled)
         XCTAssertEqual(legacy.proRAWLocalToneMap, 0.55, accuracy: 1e-6)
         XCTAssertFalse(legacy.enableNightInPortrait)
+    }
+
+    func testV143AISceneRouter() {
+        let dark = SceneAnalyzer.analyzeLuma(luma: [Float](repeating: 0.04, count: 32 * 32), width: 32, height: 32)
+        let staticM = MotionEstimate(globalHandshakePX: 0.2, localSubjectMotionPX: 0.0, classification: .staticTripod)
+        let hot = AISceneRouter.route(mode: .photo, lens: .main, isZoomAtOne: true, isVirtualDevice: false, isProRAWActive: false, hasBayerRAW: true, supportsProRAW: true, scene: dark, motion: staticM, thermal: .serious)
+        XCTAssertEqual(hot.engine, .appleSmartHDR)
+        let indigo = AISceneRouter.route(mode: .photo, lens: .main, isZoomAtOne: true, isVirtualDevice: false, isProRAWActive: false, hasBayerRAW: true, supportsProRAW: true, scene: dark, motion: staticM, thermal: .nominal)
+        XCTAssertEqual(indigo.engine, .indigoUltraStack)
+        XCTAssertGreaterThan(AISceneRouter.skyLikelihood(r: 0.3, g: 0.55, b: 0.95, normalizedY: 0.1), 0.7)
+        XCTAssertEqual(AISceneRouter.skyLikelihood(r: 0.3, g: 0.55, b: 0.95, normalizedY: 0.9), 0.0)
     }
 }

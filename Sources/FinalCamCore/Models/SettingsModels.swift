@@ -166,6 +166,8 @@ public struct CameraSettingsProfile: Codable, Equatable, Sendable {
     public var hdrEnhancedEnabled: Bool
     public var hdrEnhancedMethod: HDRMethod
     public var hdrLabEnabled: Bool
+    public var hdrLabAIRouterEnabled: Bool
+    public var hdrLabAIFinishingEnabled: Bool
     public var hdrLabEngine: HDREngineProfile
     public var hdrToneMapper: HDRToneMapperChoice
     public var proRAWLocalToneMap: Double
@@ -225,6 +227,8 @@ public struct CameraSettingsProfile: Codable, Equatable, Sendable {
         hdrEnhancedEnabled: Bool = false,
         hdrEnhancedMethod: HDRMethod = .adaptiveTrueHDR,
         hdrLabEnabled: Bool = false,
+        hdrLabAIRouterEnabled: Bool = false,
+        hdrLabAIFinishingEnabled: Bool = true,
         hdrLabEngine: HDREngineProfile = .googleHDRPlus,
         hdrToneMapper: HDRToneMapperChoice = .auto,
         proRAWLocalToneMap: Double = 0.55,
@@ -277,6 +281,8 @@ public struct CameraSettingsProfile: Codable, Equatable, Sendable {
         self.hdrEnhancedEnabled = hdrEnhancedEnabled
         self.hdrEnhancedMethod = hdrEnhancedMethod
         self.hdrLabEnabled = hdrLabEnabled
+        self.hdrLabAIRouterEnabled = hdrLabAIRouterEnabled
+        self.hdrLabAIFinishingEnabled = hdrLabAIFinishingEnabled
         self.hdrLabEngine = hdrLabEngine
         self.hdrToneMapper = hdrToneMapper
         self.proRAWLocalToneMap = proRAWLocalToneMap
@@ -333,6 +339,8 @@ public struct CameraSettingsProfile: Codable, Equatable, Sendable {
         hdrEnhancedEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .hdrEnhancedEnabled)) ?? d.hdrEnhancedEnabled
         hdrEnhancedMethod = (try? c.decodeIfPresent(HDRMethod.self, forKey: .hdrEnhancedMethod)) ?? d.hdrEnhancedMethod
         hdrLabEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .hdrLabEnabled)) ?? d.hdrLabEnabled
+        hdrLabAIRouterEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .hdrLabAIRouterEnabled)) ?? d.hdrLabAIRouterEnabled
+        hdrLabAIFinishingEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .hdrLabAIFinishingEnabled)) ?? d.hdrLabAIFinishingEnabled
         hdrLabEngine = (try? c.decodeIfPresent(HDREngineProfile.self, forKey: .hdrLabEngine)) ?? d.hdrLabEngine
         hdrToneMapper = (try? c.decodeIfPresent(HDRToneMapperChoice.self, forKey: .hdrToneMapper)) ?? d.hdrToneMapper
         proRAWLocalToneMap = (try? c.decodeIfPresent(Double.self, forKey: .proRAWLocalToneMap)) ?? d.proRAWLocalToneMap

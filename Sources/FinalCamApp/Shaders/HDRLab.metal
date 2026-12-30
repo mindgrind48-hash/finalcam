@@ -49,6 +49,8 @@ struct HDRLabRenderParams {
     uint toneMapper;    // 0=AgX HDR 60%, 1=Log-Logistic Sigmoid, 2=Clean Linear/Apple Passthrough
     uint hasFaceMask;
     float faceLiftEV;
+    uint hasSkyMask;
+    float skyPullEV;
 };
 
 struct ProRAWRescueParams {
@@ -388,6 +390,7 @@ kernel void renderHDRLabDual(
     texture2d<float, access::read> faceMask [[texture(1)]],
     texture2d<float, access::write> sdrOut [[texture(2)]],
     texture2d<float, access::write> hdrOut [[texture(3)]],
+    texture2d<float, access::read> skyMask [[texture(4)]],
     constant HDRLabRenderParams &params [[buffer(0)]],
     uint2 gid [[thread_position_in_grid]]
 ) {
@@ -408,13 +411,18 @@ kernel void renderHDRLabDual(
     float notNoiseFloor = smoothstep(-7.5f, -5.5f, logL);
     float darkMask = 1.0f - smoothstep(-3.0f, -1.0f, logL);
     float liftEV = clamp(params.shadowLift, 0.0f, 1.0f) * darkMask * notNoiseFloor * 0.70f;
+    float2 uv = (float2(gid) + 0.5f) / float2(float(max(1u, w)), float(max(1u, h)));
     if (params.hasFaceMask != 0u && params.faceLiftEV > 0.001f) {
-        float2 uv = (float2(gid) + 0.5f) / float2(float(max(1u, w)), float(max(1u, h)));
         float fw = clamp(readMaskBilinear(faceMask, uv), 0.0f, 1.0f);
         float faceDark = 1.0f - smoothstep(-2.4f, -0.6f, logL);
         liftEV += fw * faceDark * notNoiseFloor * clamp(params.faceLiftEV, 0.0f, 1.50f);
     }
-    float3 liftedLin = lin * exp2(min(1.8f, liftEV));
+    if (params.hasSkyMask != 0u && params.skyPullEV > 0.001f) {
+        float sw = clamp(readMaskBilinear(skyMask, uv), 0.0f, 1.0f);
+        float skyBright = smoothstep(0.32f, 0.85f, origL);
+        liftEV -= sw * skyBright * clamp(params.skyPullEV, 0.0f, 0.65f);
+    }
+    float3 liftedLin = lin * exp2(clamp(liftEV, -0.65f, 1.8f));
 
     // Apply selected clean-room scene-referred tone mapper!
     float3 sdrLin;

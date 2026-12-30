@@ -58,6 +58,8 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
     @Published public private(set) var currentMotionClass: MotionClass = .handheldSteady
     @Published public private(set) var isThermalConstrained: Bool = false
     @Published public private(set) var aiHDRSummaryTag: String = ""
+    @Published public private(set) var aiRoutedEngineShort: String = ""
+    @Published public private(set) var aiRoutedReasonText: String = ""
     @Published public private(set) var hasTorch: Bool = false
     @Published public private(set) var isTorchActive: Bool = false
     @Published public private(set) var lastCaptureBanner: String?
@@ -166,6 +168,28 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                     self.aiHDRSummaryTag = self.settings.sessionAIHDR ? snap.aiHDR.summaryTag : ""
                     let thermal = CameraDiagnostics.currentThermalLevel()
                     self.isThermalConstrained = (thermal == .serious || thermal == .critical)
+                    if self.settings.sessionHDRLabAIRouter {
+                        let cap = self.capabilityMatrix?.physicalCapabilities[self.settings.sessionLens]
+                        let isProRAWNow = (self.settings.sessionMode == .proRAW || self.settings.sessionRawFormat == .appleProRAW)
+                        let d = AISceneRouter.route(
+                            mode: self.settings.sessionMode,
+                            lens: self.settings.sessionLens,
+                            isZoomAtOne: abs(self.zoomFactor - 1.0) < 0.05,
+                            isVirtualDevice: self.activeDeviceIsVirtual,
+                            isProRAWActive: isProRAWNow,
+                            hasBayerRAW: cap?.supportsBayerRAW ?? false,
+                            supportsProRAW: cap?.supportsAppleProRAW ?? false,
+                            scene: snap.scene,
+                            motion: snap.motion,
+                            thermal: thermal,
+                            allowTopologySwitch: false
+                        )
+                        self.aiRoutedEngineShort = d.engine.shortLabel
+                        self.aiRoutedReasonText = "\(d.engine.displayName) (\(d.engine.scoreOutOf100)/100) — \(d.plainEnglishReason)"
+                    } else if !self.aiRoutedEngineShort.isEmpty {
+                        self.aiRoutedEngineShort = ""
+                        self.aiRoutedReasonText = ""
+                    }
                     if let dev = self.activeCaptureDevice {
                         self.liveISO = dev.iso
                         let d = CMTimeGetSeconds(dev.exposureDuration)
@@ -235,6 +259,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
         let hdrEnhancedPref = settings.sessionHDREnhancedEnabled
         let hdrEnhancedMethodPref = settings.sessionHDREnhancedMethod
         let hdrLabPref = settings.sessionHDRLabEnabled
+        let hdrLabAIRouterPref = settings.sessionHDRLabAIRouter
         let hdrLabEnginePref = settings.sessionHDRLabEngine
         let nightInPortraitPref = settings.sessionNightInPortrait
         let lowLightNow = isLowLightDetected
@@ -243,7 +268,8 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
             if mode == .photo && rawPref == .bayerDNG { return .bayerRAW }
             return mode
         }()
-        let forcePhysicalForLab = (hdrLabPref && hdrLabEnginePref != .appleSmartHDR && hdrLabEnginePref != .appleProRAWPure && hdrLabEnginePref != .proRAWRescue)
+        let forcePhysicalForLab = ((hdrLabPref && hdrLabEnginePref != .appleSmartHDR && hdrLabEnginePref != .appleProRAWPure && hdrLabEnginePref != .proRAWRescue)
+            || (hdrLabAIRouterPref && effectiveMode != .portrait && effectiveMode != .proRAW && !lens.isFront))
             || (nightInPortraitPref && effectiveMode == .portrait && lowLightNow)
         let lockZoom1x = (effectiveMode == .bayerRAW || effectiveMode == .processZero)
 
@@ -381,7 +407,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
 
             let supportedCM = bestFmt.supportedMaxPhotoDimensions
             let supportedPD = supportedCM.map { PhotoDimension(width: Int($0.width), height: Int($0.height)) }
-            let hdrLabLock12 = hdrLabPref && hdrLabEnginePref.requires12MP
+            let hdrLabLock12 = (hdrLabPref && hdrLabEnginePref.requires12MP || hdrLabAIRouterPref)
                 && (effectiveMode == .photo || effectiveMode == .hdrPlus || effectiveMode == .nightSight || effectiveMode == .portrait)
             let hdrEnhancedLock12 = !hdrLabPref && hdrEnhancedPref
                 && (effectiveMode == .photo || effectiveMode == .hdrPlus || effectiveMode == .nightSight || effectiveMode == .portrait)
@@ -862,8 +888,11 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
             if mode == .photo && rawPref == .bayerDNG { return .bayerRAW }
             return mode
         }()
-        let hdrLabOn = settings.sessionHDRLabEnabled
-            && (effectiveMode == .photo || effectiveMode == .hdrPlus || effectiveMode == .nightSight || effectiveMode == .portrait)
+        let hdrLabAIRouterOn = settings.sessionHDRLabAIRouter
+            && (effectiveMode == .photo || effectiveMode == .hdrPlus || effectiveMode == .nightSight || effectiveMode == .portrait || effectiveMode == .proRAW)
+        let hdrLabAIFinishing = settings.sessionHDRLabAIFinishing
+        let hdrLabOn = (settings.sessionHDRLabEnabled || hdrLabAIRouterOn)
+            && (effectiveMode == .photo || effectiveMode == .hdrPlus || effectiveMode == .nightSight || effectiveMode == .portrait || effectiveMode == .proRAW)
         let hdrLabEngine = settings.sessionHDRLabEngine
         let hdrToneMapper = settings.sessionHDRToneMapper
         let proRAWLocalToneMap = settings.sessionProRAWLocalToneMap
@@ -900,6 +929,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
         let captureIsManual = isManualExposureActive && supportsCustomExposure
 
         let bannerProgress: String = {
+            if hdrLabAIRouterOn { return "AI HDR (\(aiRoutedEngineShort.isEmpty ? "Routing" : aiRoutedEngineShort))…" }
             if hdrLabOn { return "HDR Lab (\(hdrLabEngine.shortLabel))…" }
             if nightInPortraitOn { return "Night Portrait capturing…" }
             if hdrEnhancedOn { return "HDR Enhanced (\(hdrEnhancedMethod.shortLabel))…" }
@@ -975,19 +1005,39 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
 
             var resolvedHDREnhancedMethod: HDRMethod? = nil
             var resolvedHDRLabEngineRaw: String? = nil
+            var resolvedAIRouteReason: String? = nil
+            var activeLabEngine = hdrLabEngine
             var captureBayerSamples = false
             var pendingProRAWRescueEV: Float? = nil
             var streamAssetID: UUID? = nil
             var streamBurstURL: URL? = nil
 
             if hdrLabOn {
-                resolvedHDRLabEngineRaw = hdrLabEngine.rawValue
-                stageTags.append("hdr_lab:\(hdrLabEngine.shortLabel)")
-                if hdrLabEngine == .appleSmartHDR {
+                if hdrLabAIRouterOn {
+                    let decision = AISceneRouter.route(
+                        mode: effectiveMode,
+                        lens: lens,
+                        isZoomAtOne: isZoomAtOne,
+                        isVirtualDevice: device.isVirtualDevice,
+                        isProRAWActive: isProRAWActive,
+                        hasBayerRAW: bayerAvailable,
+                        supportsProRAW: self.photoOutput.isAppleProRAWSupported,
+                        scene: motionSnap.scene,
+                        motion: motionSnap.motion,
+                        thermal: thermal,
+                        allowTopologySwitch: false
+                    )
+                    activeLabEngine = decision.engine
+                    resolvedAIRouteReason = decision.reasonTag
+                    stageTags.append("ai_route:\(decision.reasonTag)")
+                }
+                resolvedHDRLabEngineRaw = activeLabEngine.rawValue
+                stageTags.append("hdr_lab:\(activeLabEngine.shortLabel)")
+                if activeLabEngine == .appleSmartHDR {
                     stageTags.append("smart_hdr_native")
-                } else if hdrLabEngine == .appleProRAWPure {
+                } else if activeLabEngine == .appleProRAWPure {
                     stageTags.append("proraw_pure_single")
-                } else if hdrLabEngine == .proRAWRescue {
+                } else if activeLabEngine == .proRAWRescue {
                     if isProRAWActive {
                         pendingProRAWRescueEV = max(device.minExposureTargetBias, min(device.maxExposureTargetBias, -2.5))
                         stageTags.append("proraw_seq_rescue")
@@ -996,7 +1046,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                     }
                 } else if !isProRAWActive && maxBracket >= 2 {
                     let hasEmitter = motionSnap.scene.clippedHighlightFraction > 0.012 || motionSnap.scene.isBacklitPortrait
-                    let rawBiases = hdrLabEngine.plannedEVBiases(
+                    let rawBiases = activeLabEngine.plannedEVBiases(
                         isLowLight: motionSnap.scene.isLowLight,
                         hasBrightEmitter: hasEmitter,
                         maxBracket: maxBracket
@@ -1005,7 +1055,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                     // Balanced chunking guarantees [3,2] for 5f AuraHDR, [3,3] for 6f NTIRE, [4,4,4,4] for 16f Indigo!
                     plannedEVChunks.append(contentsOf: HDRLabMath.chunkBalanced(clampedBiases, maxChunk: maxBracket))
                     captureBayerSamples = useBayerForBracket
-                    if hdrLabEngine.streamsToDiskDuringCapture {
+                    if activeLabEngine.streamsToDiskDuringCapture {
                         let aid = UUID()
                         let tmpBundle = AssetBundleLayout(assetID: aid, assetsContainerURL: self.assetManager.containerURL)
                         try? FileManager.default.createDirectory(at: tmpBundle.burstDirectory, withIntermediateDirectories: true)
@@ -1157,7 +1207,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                 || effectiveMode == .portrait
                 || (self.photoOutput.isDepthDataDeliveryEnabled && effectiveMode == .photo)
                 || defaults.enableShalielieCompatibilityExport
-                || (hdrLabOn && (hdrLabEngine == .appleProRAWPure || hdrLabEngine == .proRAWRescue))
+                || (hdrLabOn && (activeLabEngine == .appleProRAWPure || activeLabEngine == .proRAWRescue))
 
             let multiState = MultiPhaseCaptureState(
                 effectiveMode: effectiveMode,
@@ -1168,8 +1218,10 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                 hdrMethodRaw: resolvedHDREnhancedMethod?.rawValue,
                 hdrLabEngineRaw: resolvedHDRLabEngineRaw,
                 hdrToneMapperRaw: hdrLabOn ? hdrToneMapper.rawValue : (nightInPortraitOn && captureBayerSamples ? HDRToneMapperChoice.agxHDR60.rawValue : nil),
-                proRAWLocalToneMap: (hdrLabOn && hdrLabEngine == .appleProRAWPure) ? proRAWLocalToneMap : nil,
+                proRAWLocalToneMap: (hdrLabOn && activeLabEngine == .appleProRAWPure) ? proRAWLocalToneMap : nil,
                 captureOrientationRaw: captureOriRaw,
+                useAISemanticFinishing: hdrLabAIFinishing,
+                aiRouteReason: resolvedAIRouteReason,
                 captureBayerSamples: captureBayerSamples,
                 pendingProRAWRescueEV: pendingProRAWRescueEV,
                 preallocatedAssetID: streamAssetID,
@@ -1556,6 +1608,8 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                     hdrToneMapperRaw: st.hdrToneMapperRaw,
                     proRAWLocalToneMap: nil,
                     captureOrientationRaw: st.captureOrientationRaw,
+                    useAISemanticFinishing: st.useAISemanticFinishing,
+                    aiRouteReason: st.aiRouteReason,
                     isMerged: false
                 )
                 let enc = JSONEncoder()
@@ -1580,6 +1634,8 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                     hdrLabEngineRaw: st.hdrLabEngineRaw,
                     hdrToneMapperRaw: st.hdrToneMapperRaw,
                     captureOrientationRaw: st.captureOrientationRaw,
+                    useAISemanticFinishing: st.useAISemanticFinishing,
+                    aiRouteReason: st.aiRouteReason,
                     isMerged: false
                 )
                 stages.append(st.autoMergeAfterCapture ? "queued_proraw_rescue" : "deferred_proraw_rescue")
@@ -1611,6 +1667,8 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                     hdrToneMapperRaw: st.hdrToneMapperRaw,
                     proRAWLocalToneMap: st.proRAWLocalToneMap,
                     captureOrientationRaw: st.captureOrientationRaw,
+                    useAISemanticFinishing: st.useAISemanticFinishing,
+                    aiRouteReason: st.aiRouteReason,
                     isMerged: false
                 )
                 stages.append(st.autoMergeAfterCapture ? "queued_bg_merge" : "deferred_merge_battery_saver")
@@ -2032,6 +2090,8 @@ private struct MultiPhaseCaptureState {
     let hdrToneMapperRaw: String?
     let proRAWLocalToneMap: Double?
     let captureOrientationRaw: UInt32
+    let useAISemanticFinishing: Bool
+    let aiRouteReason: String?
     let captureBayerSamples: Bool
     var pendingProRAWRescueEV: Float?
     let preallocatedAssetID: UUID?

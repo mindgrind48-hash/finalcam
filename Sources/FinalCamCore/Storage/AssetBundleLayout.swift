@@ -109,6 +109,8 @@ public struct BurstManifest: Codable, Equatable, Sendable {
     public let hdrToneMapperRaw: String?
     public let proRAWLocalToneMap: Double?
     public let captureOrientationRaw: UInt32?
+    public let useAISemanticFinishing: Bool?
+    public let aiRouteReason: String?
     public var isMerged: Bool
 
     public init(
@@ -125,6 +127,8 @@ public struct BurstManifest: Codable, Equatable, Sendable {
         hdrToneMapperRaw: String? = nil,
         proRAWLocalToneMap: Double? = nil,
         captureOrientationRaw: UInt32? = nil,
+        useAISemanticFinishing: Bool? = nil,
+        aiRouteReason: String? = nil,
         isMerged: Bool = false
     ) {
         self.frames = frames
@@ -140,6 +144,8 @@ public struct BurstManifest: Codable, Equatable, Sendable {
         self.hdrToneMapperRaw = hdrToneMapperRaw
         self.proRAWLocalToneMap = proRAWLocalToneMap
         self.captureOrientationRaw = captureOrientationRaw
+        self.useAISemanticFinishing = useAISemanticFinishing
+        self.aiRouteReason = aiRouteReason
         self.isMerged = isMerged
     }
 
@@ -158,6 +164,8 @@ public struct BurstManifest: Codable, Equatable, Sendable {
         hdrToneMapperRaw = try? c.decodeIfPresent(String.self, forKey: .hdrToneMapperRaw)
         proRAWLocalToneMap = try? c.decodeIfPresent(Double.self, forKey: .proRAWLocalToneMap)
         captureOrientationRaw = try? c.decodeIfPresent(UInt32.self, forKey: .captureOrientationRaw)
+        useAISemanticFinishing = try? c.decodeIfPresent(Bool.self, forKey: .useAISemanticFinishing)
+        aiRouteReason = try? c.decodeIfPresent(String.self, forKey: .aiRouteReason)
         isMerged = (try? c.decodeIfPresent(Bool.self, forKey: .isMerged)) ?? false
     }
 }

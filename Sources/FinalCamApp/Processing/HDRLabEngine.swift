@@ -98,6 +98,7 @@ public final class HDRLabEngine: Sendable {
         var agxPunch: Float; var agxHueRestore: Float
         var xdrHeadroom: Float; var ditherStrength: Float
         var toneMapper: UInt32; var hasFaceMask: UInt32; var faceLiftEV: Float
+        var hasSkyMask: UInt32; var skyPullEV: Float
     }
 
     public init() {}
@@ -112,11 +113,16 @@ public final class HDRLabEngine: Sendable {
         faceBoxes: [FinalCamCore.NormalizedRect] = [],
         targetPortraitAspectRatio: Double? = nil,
         orientation: CGImagePropertyOrientation = .up,
-        pinnedReferenceIndex: Int? = nil
+        pinnedReferenceIndex: Int? = nil,
+        useAISemanticFinishing: Bool = true,
+        aiRouteReason: String? = nil
     ) -> LabResult? {
         guard !frames.isEmpty, MetalContext.shared != nil else { return nil }
         let resolvedTone = toneMapperChoice.resolved(for: engine)
         var stages: [String] = ["hdrlab:\(engine.shortLabel)", "tone:\(resolvedTone.rawValue)"]
+        if let ar = aiRouteReason, !ar.isEmpty {
+            stages.append("ai_route(\(ar))")
+        }
 
         // === Path A: Single-frame Apple ProRAW Pure (adjustable localToneMapAmount + EDR 1.5!) ===
         if engine == .appleProRAWPure, let rawData = frames.first?.loadData() {
@@ -126,6 +132,7 @@ public final class HDRLabEngine: Sendable {
                 toneMapper: resolvedTone,
                 faceBoxes: faceBoxes,
                 targetPortraitAspectRatio: targetPortraitAspectRatio,
+                useAISemanticFinishing: useAISemanticFinishing,
                 stages: &stages
             )
         }
@@ -146,6 +153,7 @@ public final class HDRLabEngine: Sendable {
                     toneMapper: resolvedTone,
                     faceBoxes: faceBoxes,
                     targetPortraitAspectRatio: targetPortraitAspectRatio,
+                    useAISemanticFinishing: useAISemanticFinishing,
                     stages: &stages
                 ) {
                     return res
@@ -169,6 +177,7 @@ public final class HDRLabEngine: Sendable {
                orientation: orientation,
                targetPortraitAspectRatio: targetPortraitAspectRatio,
                pinnedReferenceIndex: pinnedReferenceIndex,
+               useAISemanticFinishing: useAISemanticFinishing,
                stages: &stages
            ) {
             return res
@@ -190,6 +199,7 @@ public final class HDRLabEngine: Sendable {
             faceBoxes: faceBoxes,
             targetPortraitAspectRatio: targetPortraitAspectRatio,
             pinnedReferenceIndex: pinnedReferenceIndex,
+            useAISemanticFinishing: useAISemanticFinishing,
             stages: &stages
         )
     }
@@ -202,6 +212,7 @@ public final class HDRLabEngine: Sendable {
         toneMapper: HDRToneMapperChoice,
         faceBoxes: [FinalCamCore.NormalizedRect],
         targetPortraitAspectRatio: Double?,
+        useAISemanticFinishing: Bool,
         stages: inout [String]
     ) -> LabResult? {
         guard let metal = MetalContext.shared,
@@ -238,6 +249,7 @@ public final class HDRLabEngine: Sendable {
             framesRejected: 0,
             meanResidual: 0.0,
             usedTrueBayerDomain: false,
+            useAISemanticFinishing: useAISemanticFinishing,
             stages: &stages
         )
     }
@@ -251,6 +263,7 @@ public final class HDRLabEngine: Sendable {
         toneMapper: HDRToneMapperChoice,
         faceBoxes: [FinalCamCore.NormalizedRect],
         targetPortraitAspectRatio: Double?,
+        useAISemanticFinishing: Bool,
         stages: inout [String]
     ) -> LabResult? {
         guard let metal = MetalContext.shared,
@@ -265,7 +278,8 @@ public final class HDRLabEngine: Sendable {
             return finalizeRenderAndEncode(
                 linearHDRTex: primDec.texture, toneMapper: toneMapper, isAppleBoosted: false, isNightMode: false,
                 faceBoxes: faceBoxes, targetPortraitAspectRatio: targetPortraitAspectRatio, xdrCapHint: 5.5,
-                framesMerged: 1, framesRejected: 0, meanResidual: 0.0, usedTrueBayerDomain: false, stages: &stages
+                framesMerged: 1, framesRejected: 0, meanResidual: 0.0, usedTrueBayerDomain: false,
+                useAISemanticFinishing: useAISemanticFinishing, stages: &stages
             )
         }
         let rIn = TrueRadianceHDREngine.InputFrame(data: rBytes, isDNG: true, requestedEV: rescueRequestedEV)
@@ -277,7 +291,8 @@ public final class HDRLabEngine: Sendable {
             return finalizeRenderAndEncode(
                 linearHDRTex: primDec.texture, toneMapper: toneMapper, isAppleBoosted: false, isNightMode: false,
                 faceBoxes: faceBoxes, targetPortraitAspectRatio: targetPortraitAspectRatio, xdrCapHint: 5.5,
-                framesMerged: 1, framesRejected: 0, meanResidual: 0.0, usedTrueBayerDomain: false, stages: &stages
+                framesMerged: 1, framesRejected: 0, meanResidual: 0.0, usedTrueBayerDomain: false,
+                useAISemanticFinishing: useAISemanticFinishing, stages: &stages
             )
         }
 
@@ -315,7 +330,8 @@ public final class HDRLabEngine: Sendable {
             return finalizeRenderAndEncode(
                 linearHDRTex: primDec.texture, toneMapper: toneMapper, isAppleBoosted: false, isNightMode: false,
                 faceBoxes: faceBoxes, targetPortraitAspectRatio: targetPortraitAspectRatio, xdrCapHint: 5.5,
-                framesMerged: 1, framesRejected: 1, meanResidual: Double(sh.residual), usedTrueBayerDomain: false, stages: &stages
+                framesMerged: 1, framesRejected: 1, meanResidual: Double(sh.residual), usedTrueBayerDomain: false,
+                useAISemanticFinishing: useAISemanticFinishing, stages: &stages
             )
         }
 
@@ -331,7 +347,8 @@ public final class HDRLabEngine: Sendable {
         return finalizeRenderAndEncode(
             linearHDRTex: outTex, toneMapper: toneMapper, isAppleBoosted: false, isNightMode: false,
             faceBoxes: faceBoxes, targetPortraitAspectRatio: targetPortraitAspectRatio, xdrCapHint: 6.5,
-            framesMerged: 2, framesRejected: 0, meanResidual: Double(sh.residual), usedTrueBayerDomain: false, stages: &stages
+            framesMerged: 2, framesRejected: 0, meanResidual: Double(sh.residual), usedTrueBayerDomain: false,
+            useAISemanticFinishing: useAISemanticFinishing, stages: &stages
         )
     }
 
@@ -347,6 +364,7 @@ public final class HDRLabEngine: Sendable {
         orientation: CGImagePropertyOrientation,
         targetPortraitAspectRatio: Double?,
         pinnedReferenceIndex: Int?,
+        useAISemanticFinishing: Bool,
         stages: inout [String]
     ) -> LabResult? {
         guard let metal = MetalContext.shared,
@@ -636,6 +654,7 @@ public final class HDRLabEngine: Sendable {
             meanResidual: meanRes,
             usedTrueBayerDomain: true,
             orientation: orientation,
+            useAISemanticFinishing: useAISemanticFinishing,
             stages: &stages
         )
     }
@@ -707,6 +726,7 @@ public final class HDRLabEngine: Sendable {
         faceBoxes: [FinalCamCore.NormalizedRect],
         targetPortraitAspectRatio: Double?,
         pinnedReferenceIndex: Int?,
+        useAISemanticFinishing: Bool,
         stages: inout [String]
     ) -> LabResult? {
         guard let metal = MetalContext.shared,
@@ -766,6 +786,7 @@ public final class HDRLabEngine: Sendable {
             framesRejected: rej,
             meanResidual: resList.isEmpty ? 0.0 : resList.reduce(0, +) / Double(resList.count),
             usedTrueBayerDomain: false,
+            useAISemanticFinishing: useAISemanticFinishing,
             stages: &stages
         )
     }
@@ -785,6 +806,7 @@ public final class HDRLabEngine: Sendable {
         meanResidual: Double,
         usedTrueBayerDomain: Bool,
         orientation: CGImagePropertyOrientation = .up,
+        useAISemanticFinishing: Bool = true,
         stages: inout [String]
     ) -> LabResult? {
         guard let metal = MetalContext.shared,
@@ -800,9 +822,30 @@ public final class HDRLabEngine: Sendable {
         }()
         let blackFloor: Float = isAppleBoosted ? 0.0 : min(0.004, stats.p01 * 0.45)
 
-        let fmW = 256, fmH = max(64, Int((Double(fmW) * Double(h) / Double(max(1, w))).rounded()))
-        let fmArr = TrueRadianceHDREngine.makeFeatheredFaceMask(faceBoxes: faceBoxes, width: fmW, height: fmH)
+        // === Layer 3: Lightweight AI-Guided Semantic Masks (<= 256 px, < 2 MB RAM, zero hallucination!) ===
+        var fmArr: [Float]? = nil
+        var fmW = 256, fmH = max(64, Int((Double(fmW) * Double(h) / Double(max(1, w))).rounded()))
+        var skyArr: [Float]? = nil
+        var skyW = 256, skyH = fmH
+        if useAISemanticFinishing && !isAppleBoosted,
+           let thumbCG = Self.makeTinyPreviewCGImage(fromLinearTex: linearHDRTex, exposureGain: exposureGain, orientation: orientation, maxLongEdge: 256) {
+            let masks = SemanticSceneMaskBuilder.build(from: thumbCG, hintedFaceBoxes: [], targetWidth: 256)
+            if let fm = masks.faceMask {
+                let mapped = Self.unorientMask(fm, width: masks.width, height: masks.height, for: orientation)
+                fmArr = mapped.pixels; fmW = mapped.width; fmH = mapped.height
+            }
+            if let sm = masks.skyMask {
+                let mapped = Self.unorientMask(sm, width: masks.width, height: masks.height, for: orientation)
+                skyArr = mapped.pixels; skyW = mapped.width; skyH = mapped.height
+            }
+            stages.append(String(format: "ai_mask(f=%d,sky=%.0f%%)", masks.faceCount, masks.skyCoverage * 100.0))
+        }
+        if fmArr == nil {
+            fmArr = TrueRadianceHDREngine.makeFeatheredFaceMask(faceBoxes: faceBoxes, width: fmW, height: fmH)
+        }
         guard let fmTex = fmArr.flatMap({ metal.makeR32FloatTexture(values: $0, width: fmW, height: fmH) })
+                ?? metal.makeConstantMaskTexture(value: 0, width: 4, height: 4),
+              let skyTex = skyArr.flatMap({ metal.makeR32FloatTexture(values: $0, width: skyW, height: skyH) })
                 ?? metal.makeConstantMaskTexture(value: 0, width: 4, height: 4),
               let sdrTex = metal.makeTexture(width: w, height: h, pixelFormat: .rgba16Float, usage: [.shaderRead, .shaderWrite]),
               let hdrTex = metal.makeTexture(width: w, height: h, pixelFormat: .rgba16Float, usage: [.shaderRead, .shaderWrite]),
@@ -824,11 +867,14 @@ public final class HDRLabEngine: Sendable {
             agxPunch: 1.06, agxHueRestore: 0.60,
             xdrHeadroom: xdrCap, ditherStrength: 0.90,
             toneMapper: tmIdx, hasFaceMask: fmArr != nil ? 1 : 0,
-            faceLiftEV: (isAppleBoosted || fmArr == nil) ? 0.0 : 0.55
+            faceLiftEV: (isAppleBoosted || fmArr == nil) ? 0.0 : 0.55,
+            hasSkyMask: skyArr != nil ? 1 : 0,
+            skyPullEV: (isAppleBoosted || skyArr == nil) ? 0.0 : 0.35
         )
         e.setComputePipelineState(pRender)
         e.setTexture(linearHDRTex, index: 0); e.setTexture(fmTex, index: 1)
         e.setTexture(sdrTex, index: 2); e.setTexture(hdrTex, index: 3)
+        e.setTexture(skyTex, index: 4)
         e.setBytes(&rp, length: MemoryLayout<HDRLabRenderParams>.stride, index: 0)
         metal.dispatch(e, pipeline: pRender, width: w, height: h); e.endEncoding()
         cmd.commit(); cmd.waitUntilCompleted()
@@ -984,6 +1030,88 @@ public final class HDRLabEngine: Sendable {
             default:
                 return r
             }
+        }
+    }
+
+    /// Generates a tiny upright `<= 256 px` sRGB-ish preview from linear HDR float texture for Vision AI mask inference.
+    private static func makeTinyPreviewCGImage(
+        fromLinearTex tex: MTLTexture,
+        exposureGain: Float,
+        orientation: CGImagePropertyOrientation,
+        maxLongEdge: Int
+    ) -> CGImage? {
+        let sw = tex.width, sh = tex.height
+        guard sw >= 8, sh >= 8 else { return nil }
+        let scale = Double(maxLongEdge) / Double(max(sw, sh))
+        let dw = max(16, Int((Double(sw) * min(1.0, scale)).rounded()))
+        let dh = max(16, Int((Double(sh) * min(1.0, scale)).rounded()))
+        var row = [Float16](repeating: 0, count: sw * 4)
+        var bytes = [UInt8](repeating: 255, count: dw * dh * 4)
+        for y in 0..<dh {
+            let sy = min(sh - 1, Int((Double(y) + 0.5) * Double(sh) / Double(dh)))
+            row.withUnsafeMutableBytes { if let b = $0.baseAddress { tex.getBytes(b, bytesPerRow: sw * 8, from: MTLRegionMake2D(0, sy, sw, 1), mipmapLevel: 0) } }
+            for x in 0..<dw {
+                let sx = min(sw - 1, Int((Double(x) + 0.5) * Double(sw) / Double(dw)))
+                let i = sx * 4, o = (y * dw + x) * 4
+                let r = min(1.0, max(0.0, Float(row[i]) * exposureGain))
+                let g = min(1.0, max(0.0, Float(row[i + 1]) * exposureGain))
+                let b = min(1.0, max(0.0, Float(row[i + 2]) * exposureGain))
+                bytes[o] = UInt8((pow(r.isFinite ? r : 0, 1.0 / 2.2) * 255.0).rounded())
+                bytes[o + 1] = UInt8((pow(g.isFinite ? g : 0, 1.0 / 2.2) * 255.0).rounded())
+                bytes[o + 2] = UInt8((pow(b.isFinite ? b : 0, 1.0 / 2.2) * 255.0).rounded())
+                bytes[o + 3] = 255
+            }
+        }
+        guard let provider = CGDataProvider(data: Data(bytes) as CFData),
+              let p3 = CGColorSpace(name: CGColorSpace.displayP3),
+              let rawCG = CGImage(
+                  width: dw, height: dh, bitsPerComponent: 8, bitsPerPixel: 32,
+                  bytesPerRow: dw * 4, space: p3,
+                  bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
+                  provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent
+              ) else { return nil }
+        guard orientation != .up, let ctx = MetalContext.shared?.ciContext else { return rawCG }
+        let oriCI = CIImage(cgImage: rawCG).oriented(orientation)
+        let ext = oriCI.extent.integral
+        let norm = oriCI.transformed(by: CGAffineTransform(translationX: -ext.minX, y: -ext.minY))
+        return ctx.createCGImage(norm, from: CGRect(x: 0, y: 0, width: ext.width, height: ext.height), format: .RGBA8, colorSpace: p3)
+    }
+
+    /// Maps an upright `[0,1]` float mask back into unrotated raw sensor orientation for `renderHDRLabDual`.
+    private static func unorientMask(
+        _ src: [Float],
+        width: Int,
+        height: Int,
+        for orientation: CGImagePropertyOrientation
+    ) -> (pixels: [Float], width: Int, height: Int) {
+        guard orientation != .up, width > 0, height > 0, src.count == width * height else { return (src, width, height) }
+        switch orientation {
+        case .right:
+            let nw = height, nh = width
+            var dst = [Float](repeating: 0, count: nw * nh)
+            for sy in 0..<nh {
+                for sx in 0..<nw {
+                    let ux = min(width - 1, max(0, width - 1 - sy))
+                    let uy = min(height - 1, max(0, sx))
+                    dst[sy * nw + sx] = src[uy * width + ux]
+                }
+            }
+            return (dst, nw, nh)
+        case .left:
+            let nw = height, nh = width
+            var dst = [Float](repeating: 0, count: nw * nh)
+            for sy in 0..<nh {
+                for sx in 0..<nw {
+                    let ux = min(width - 1, max(0, sy))
+                    let uy = min(height - 1, max(0, height - 1 - sx))
+                    dst[sy * nw + sx] = src[uy * width + ux]
+                }
+            }
+            return (dst, nw, nh)
+        case .down:
+            return (src.reversed(), width, height)
+        default:
+            return (src, width, height)
         }
     }
 }

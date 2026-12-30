@@ -182,6 +182,8 @@ public final class PhotoAssetManager: ObservableObject {
         hdrToneMapperRaw: String? = nil,
         proRAWLocalToneMap: Double? = nil,
         captureOrientationRaw: UInt32? = nil,
+        useAISemanticFinishing: Bool? = nil,
+        aiRouteReason: String? = nil,
         isMerged: Bool = false
     ) throws -> BurstManifest {
         let fileMgr = FileManager.default
@@ -215,6 +217,8 @@ public final class PhotoAssetManager: ObservableObject {
             hdrToneMapperRaw: hdrToneMapperRaw,
             proRAWLocalToneMap: proRAWLocalToneMap,
             captureOrientationRaw: captureOrientationRaw,
+            useAISemanticFinishing: useAISemanticFinishing,
+            aiRouteReason: aiRouteReason,
             isMerged: isMerged
         )
         let enc = JSONEncoder()
@@ -314,7 +318,9 @@ public final class PhotoAssetManager: ObservableObject {
                     faceBoxes: manifest.faceBoxes ?? [],
                     targetPortraitAspectRatio: manifest.targetPortraitAspectRatio,
                     orientation: ori,
-                    pinnedReferenceIndex: manifest.pinnedReferenceIndex
+                    pinnedReferenceIndex: manifest.pinnedReferenceIndex,
+                    useAISemanticFinishing: manifest.useAISemanticFinishing ?? true,
+                    aiRouteReason: manifest.aiRouteReason
                 ) {
                     encodedData = res.encodedHEIC
                     thumbCG = res.sdrImage

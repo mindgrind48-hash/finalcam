@@ -489,7 +489,35 @@ runTest("v14.2 HDR Engine Lab (11 engines, Indigo 16f, AuraHDR 5f, ProRAW Rescue
     let def = CameraSettingsProfile.factoryDefault
     check(!def.hdrLabEnabled && def.hdrLabEngine == .googleHDRPlus && !def.enableNightInPortrait, "v14 factory defaults mismatch")
     let legacy = try JSONDecoder().decode(CameraSettingsProfile.self, from: "{\"version\":3}".data(using: .utf8)!)
-    check(!legacy.hdrLabEnabled && legacy.proRAWLocalToneMap == 0.55 && !legacy.enableNightInPortrait, "v14 legacy migration mismatch")
+    check(!legacy.hdrLabEnabled && !legacy.hdrLabAIRouterEnabled && legacy.hdrLabAIFinishingEnabled && legacy.proRAWLocalToneMap == 0.55 && !legacy.enableNightInPortrait, "v14 legacy migration mismatch")
+}
+
+runTest("v14.3 AI Scene Router & sky likelihood masks") {
+    let w = 32, h = 32
+    let dark = SceneAnalyzer.analyzeLuma(luma: [Float](repeating: 0.04, count: w * h), width: w, height: h)
+    var bright = [Float](repeating: 0.99, count: w * h)
+    for y in 12..<24 { for x in 10..<22 { bright[y * w + x] = 0.08 } }
+    let extreme = SceneAnalyzer.analyzeLuma(luma: bright, width: w, height: h)
+    let staticM = MotionEstimate(globalHandshakePX: 0.2, localSubjectMotionPX: 0.0, classification: .staticTripod)
+    let fastM = MotionEstimate(globalHandshakePX: 1.0, localSubjectMotionPX: 5.0, classification: .fastAction)
+
+    let hot = AISceneRouter.route(mode: .photo, lens: .main, isZoomAtOne: true, isVirtualDevice: false, isProRAWActive: false, hasBayerRAW: true, supportsProRAW: true, scene: extreme, motion: staticM, thermal: .serious)
+    check(hot.engine == .appleSmartHDR && hot.reasonTag == "thermal_safe", "thermal hot must pick SmartHDR: \(hot)")
+
+    let act = AISceneRouter.route(mode: .photo, lens: .main, isZoomAtOne: true, isVirtualDevice: false, isProRAWActive: false, hasBayerRAW: true, supportsProRAW: true, scene: extreme, motion: fastM, thermal: .nominal)
+    check(act.engine == .appleSmartHDR && act.reasonTag == "action_smart", "fast action must avoid ghosting: \(act)")
+
+    let aura = AISceneRouter.route(mode: .photo, lens: .main, isZoomAtOne: true, isVirtualDevice: false, isProRAWActive: false, hasBayerRAW: true, supportsProRAW: true, scene: extreme, motion: staticM, thermal: .nominal)
+    check(aura.engine == .auraHDRBracket, "stationary extreme DR must pick AuraHDR: \(aura)")
+
+    let indigo = AISceneRouter.route(mode: .photo, lens: .main, isZoomAtOne: true, isVirtualDevice: false, isProRAWActive: false, hasBayerRAW: true, supportsProRAW: true, scene: dark, motion: staticM, thermal: .nominal)
+    check(indigo.engine == .indigoUltraStack, "dark clean shadows must pick Indigo 16f: \(indigo)")
+
+    let proR = AISceneRouter.route(mode: .proRAW, lens: .main, isZoomAtOne: true, isVirtualDevice: false, isProRAWActive: true, hasBayerRAW: true, supportsProRAW: true, scene: extreme, motion: staticM, thermal: .nominal, allowTopologySwitch: false)
+    check(proR.engine == .proRAWRescue && !proR.requiresTopologySwitch, "ProRAW session high DR must pick ProRAW Rescue: \(proR)")
+
+    check(AISceneRouter.skyLikelihood(r: 0.3, g: 0.55, b: 0.95, normalizedY: 0.1) > 0.7, "upper blue sky missed")
+    check(AISceneRouter.skyLikelihood(r: 0.3, g: 0.55, b: 0.95, normalizedY: 0.9) == 0.0, "lower frame must never classify as sky")
 }
 
 print("SUMMARY: \(passed) passed, \(failed) failed")

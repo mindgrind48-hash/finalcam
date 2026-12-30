@@ -37,9 +37,19 @@ struct SettingsView: View {
                     .font(.caption)
                 }
 
-                Section("HDR Engine Lab (Flagship & Open-Source Engines)") {
-                    Toggle("Enable HDR Engine Lab", isOn: $settings.defaults.hdrLabEnabled)
-                    if settings.defaults.hdrLabEnabled {
+                Section("HDR Engine Lab (AI Auto-Route or Manual Engines)") {
+                    Toggle("AI Auto-Route HDR (Pre-Shutter Brain)", isOn: $settings.defaults.hdrLabAIRouterEnabled)
+                    if settings.defaults.hdrLabAIRouterEnabled {
+                        Text("AI reads live motion, faces, clipping & heat to route between Smart HDR (moving/hot), ProRAW Rescue (backlit), Indigo 16f (dark shadows), NTIRE 3×2f (night LEDs), and AuraHDR 5f (stationary extreme DR) — all inside one zero-wait safe topology.")
+                            .font(.caption2)
+                            .foregroundColor(.mint)
+                    }
+                    Toggle("AI Semantic Finishing (<= 256 px Face + Sky)", isOn: $settings.defaults.hdrLabAIFinishingEnabled)
+                    Text("Uses lightweight Vision face/person + sky masks (zero pixel hallucination!) to lift backlit faces and preserve rich skies inside linear Metal.")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                    Toggle("Enable Manual HDR Engine Lab", isOn: $settings.defaults.hdrLabEnabled)
+                    if settings.defaults.hdrLabEnabled && !settings.defaults.hdrLabAIRouterEnabled {
                         HStack {
                             Picker("HDR Engine", selection: $settings.defaults.hdrLabEngine) {
                                 ForEach(HDREngineProfile.rankedAll) { eng in
@@ -85,9 +95,13 @@ struct SettingsView: View {
                             }
                         }
                     } else {
-                        Text("OFF — uses standard camera / TrueRadiance toggle. Turn ON to switch directly between Apple Smart HDR, ProRAW Pure, Google HDR+ (Bayer), HDR+ Enhanced, Photon Quad ESD4D, HDRMerge Poisson, NTIRE 2026 Tier & Oppo/Xiaomi FusionLM+ToneLM+ProXDR.")
+                        Text("OFF — uses standard camera / TrueRadiance toggle. Turn ON either AI Auto-Route above or Manual HDR Engine Lab here to compare all 11 engines (AuraHDR, Indigo 16f, ProRAW Rescue, Google HDR+, NTIRE 2026, ESD4D, Poisson, Oppo/Xiaomi, Smart HDR).")
                             .font(.caption2)
                             .foregroundColor(.secondary)
+                    } else if settings.defaults.hdrLabAIRouterEnabled {
+                        Text("AI Auto-Route is overriding manual engine pick. Turn AI Auto-Route OFF above to lock a specific engine manually.")
+                            .font(.caption2)
+                            .foregroundColor(.orange)
                     }
                     Toggle("Night Sight in Portrait (AI Depth)", isOn: $settings.defaults.enableNightInPortrait)
                     Text("Apple blocks Night long-exposure brackets on the virtual Portrait lens. When ON in low light, shoots a multi-frame denoised burst on the physical lens and applies Depth Anything V2 ZEISS bokeh.")

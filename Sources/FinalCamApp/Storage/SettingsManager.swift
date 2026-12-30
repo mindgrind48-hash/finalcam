@@ -24,6 +24,8 @@ public final class SettingsManager: ObservableObject {
     @Published public var sessionHDREnhancedEnabled: Bool
     @Published public var sessionHDREnhancedMethod: HDRMethod
     @Published public var sessionHDRLabEnabled: Bool
+    @Published public var sessionHDRLabAIRouter: Bool
+    @Published public var sessionHDRLabAIFinishing: Bool
     @Published public var sessionHDRLabEngine: HDREngineProfile
     @Published public var sessionHDRToneMapper: HDRToneMapperChoice
     @Published public var sessionProRAWLocalToneMap: Double
@@ -72,6 +74,8 @@ public final class SettingsManager: ObservableObject {
         self.sessionHDREnhancedEnabled = loaded.hdrEnhancedEnabled
         self.sessionHDREnhancedMethod = loaded.hdrEnhancedMethod
         self.sessionHDRLabEnabled = loaded.hdrLabEnabled
+        self.sessionHDRLabAIRouter = loaded.hdrLabAIRouterEnabled
+        self.sessionHDRLabAIFinishing = loaded.hdrLabAIFinishingEnabled
         self.sessionHDRLabEngine = loaded.hdrLabEngine
         self.sessionHDRToneMapper = loaded.hdrToneMapper
         self.sessionProRAWLocalToneMap = loaded.proRAWLocalToneMap
@@ -112,6 +116,8 @@ public final class SettingsManager: ObservableObject {
         next.hdrEnhancedEnabled = sessionHDREnhancedEnabled
         next.hdrEnhancedMethod = sessionHDREnhancedMethod
         next.hdrLabEnabled = sessionHDRLabEnabled
+        next.hdrLabAIRouterEnabled = sessionHDRLabAIRouter
+        next.hdrLabAIFinishingEnabled = sessionHDRLabAIFinishing
         next.hdrLabEngine = sessionHDRLabEngine
         next.hdrToneMapper = sessionHDRToneMapper
         next.proRAWLocalToneMap = sessionProRAWLocalToneMap
@@ -161,6 +167,8 @@ public final class SettingsManager: ObservableObject {
         sessionHDREnhancedEnabled = defaults.hdrEnhancedEnabled
         sessionHDREnhancedMethod = defaults.hdrEnhancedMethod
         sessionHDRLabEnabled = defaults.hdrLabEnabled
+        sessionHDRLabAIRouter = defaults.hdrLabAIRouterEnabled
+        sessionHDRLabAIFinishing = defaults.hdrLabAIFinishingEnabled
         sessionHDRLabEngine = defaults.hdrLabEngine
         sessionHDRToneMapper = defaults.hdrToneMapper
         sessionProRAWLocalToneMap = defaults.proRAWLocalToneMap
