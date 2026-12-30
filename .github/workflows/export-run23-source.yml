@@ -1,0 +1,105 @@
+name: Export FinalCam Run 23 Complete Source TXT
+
+on:
+  push:
+    branches:
+      - export/finalcam-run23-source-txt
+    paths:
+      - .github/workflows/export-run23-source.yml
+
+permissions:
+  contents: read
+
+jobs:
+  export-source:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out exact Run 23 source commit
+        uses: actions/checkout@v4
+        with:
+          ref: 8cf91b2a0eca99716c11df5c59eeb0c585e5b59c
+          fetch-depth: 0
+
+      - name: Generate complete readable source dump
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          import subprocess
+          import hashlib
+
+          sha = "8cf91b2a0eca99716c11df5c59eeb0c585e5b59c"
+          repo = "https://github.com/mindgrind48-hash/finalcam"
+          raw = subprocess.check_output(
+              ["git", "ls-tree", "-r", "-l", sha], text=True
+          )
+          entries = []
+          for line in raw.splitlines():
+              meta, path = line.split("\t", 1)
+              mode, obj_type, blob_sha, size = meta.split()
+              entries.append((path, blob_sha, int(size)))
+
+          text_files = []
+          binary_files = []
+          for path, blob_sha, size in sorted(entries):
+              data = subprocess.check_output(["git", "show", f"{sha}:{path}"])
+              suffix = pathlib.PurePosixPath(path).suffix.lower()
+              is_binary = suffix in {".bin", ".png", ".mov"} or b"\x00" in data
+              if not is_binary:
+                  try:
+                      content = data.decode("utf-8")
+                  except UnicodeDecodeError:
+                      is_binary = True
+              if is_binary:
+                  binary_files.append((path, size, blob_sha))
+              else:
+                  text_files.append((path, content, size, blob_sha))
+
+          lines = [
+              "FINALCAM — RUN #23 COMPLETE TEXT SOURCE EXPORT",
+              f"Repository: {repo}",
+              f"Source commit: {sha}",
+              "Actions run: #23",
+              "Build status: success",
+              "Branch at source commit: dev/initial-implementation",
+              "",
+              "THIS IS THE ACTUAL SOURCE CODE DUMP, NOT AN EXPORTER SCRIPT.",
+              f"All {len(text_files)} text-based files from the exact source commit are copied below without intentional code changes.",
+              "Each file is delimited by FILE_START and FILE_END. The path shown is relative to the repository root.",
+              f"Binary assets: {len(binary_files)} files are listed in the manifest at the end. Binary image/profile/model/media bytes cannot be represented as readable source text.",
+              "",
+              "=" * 70,
+              "",
+          ]
+
+          for path, content, size, blob_sha in text_files:
+              lines.append(f"FILE_START: {path}")
+              lines.append("=" * 72)
+              lines.append(content.rstrip("\n"))
+              lines.append(f"FILE_END: {path}")
+              lines.append("")
+
+          lines.extend([
+              "BINARY FILE MANIFEST (not embedded as readable text)",
+              "Path\tSize\tGit blob SHA",
+          ])
+          for path, size, blob_sha in binary_files:
+              lines.append(f"{path}\t{size} bytes\t{blob_sha}")
+          lines.append("")
+          lines.append("END OF SOURCE EXPORT")
+
+          output = "\n".join(lines) + "\n"
+          pathlib.Path("FinalCam_Run23_Complete_Source.txt").write_text(output, encoding="utf-8")
+          print(f"Text files: {len(text_files)}")
+          print(f"Binary manifest entries: {len(binary_files)}")
+          print(f"Output bytes: {len(output.encode('utf-8'))}")
+          print(f"SHA-256: {hashlib.sha256(output.encode('utf-8')).hexdigest()}")
+          PY
+
+      - name: Upload source TXT
+        uses: actions/upload-artifact@v4
+        with:
+          name: FinalCam-Run23-Complete-Source-TXT
+          path: FinalCam_Run23_Complete_Source.txt
+          if-no-files-found: error
+          retention-days: 30
