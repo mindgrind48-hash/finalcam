@@ -7,6 +7,7 @@ import SwiftUI
 /// so the center viewfinder stays **100% unobstructed** while adjusting Shutter Speed, ISO, Focus, WB, or FX!
 struct CameraView: View {
     enum UpperDeckTab: String, CaseIterable, Identifiable {
+        case hdr = "HDR"
         case pro = "PRO"
         case fx = "FX"
         case ev = "EV"
@@ -22,6 +23,7 @@ struct CameraView: View {
     @State private var showSettings = false
     @State private var showDiagnostics = false
     @State private var showCameraHelp = false
+    @State private var showHDRLabGuide = false
     @State private var activeDeckTab: UpperDeckTab? = nil
     @State private var unavailableReason: String?
 
@@ -151,20 +153,63 @@ struct CameraView: View {
                 .environmentObject(diagnostics)
                 .environmentObject(settings)
         }
+        .sheet(isPresented: $showHDRLabGuide) {
+            NavigationStack {
+                List {
+                    Section("Quick Winner Guide (When to Beat Apple)") {
+                        Text("• Max Real Optical Detail (zero moiré, 27 MP) -> Wronski MFSR 1.5× (96/100)\n• Extreme Sun / Windows / LEDs -> AuraHDR Max Stops (95/100)\n• Cleanest DSLR Shadows & Natural Texture -> Adobe Project Indigo Stack (94/100)\n• Best Everyday High-DR Balance (Fast & Cool) -> ProRAW + -2.5 EV Rescue (92/100)\n• Moving Kids / Pets / 24–48 MP / Native Depth -> Apple Smart HDR (86/100)")
+                            .font(.caption)
+                    }
+                    Section("All 12 Engines Ranked (/100)") {
+                        ForEach(HDREngineProfile.rankedAll) { eng in
+                            VStack(alignment: .leading, spacing: 5) {
+                                HStack {
+                                    Text("\(eng.scoreOutOf100)/100")
+                                        .font(.caption2.weight(.bold).monospacedDigit())
+                                        .foregroundColor(.black)
+                                        .padding(.horizontal, 6).padding(.vertical, 2)
+                                        .background(eng.scoreOutOf100 >= 92 ? Color.green : (eng.scoreOutOf100 >= 89 ? Color.yellow : Color.orange), in: Capsule())
+                                    Text(eng.categoryGroup).font(.caption2.weight(.semibold)).foregroundColor(.cyan)
+                                }
+                                Text(eng.displayName).font(.subheadline.weight(.bold))
+                                Text("Best for: \(eng.bestUseCase)").font(.caption.weight(.medium))
+                                HStack(spacing: 6) {
+                                    ForEach(eng.situationScores, id: \.label) { item in
+                                        Text("\(item.label) \(item.score)")
+                                            .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                                            .padding(.horizontal, 5).padding(.vertical, 2)
+                                            .background(Color.secondary.opacity(0.16), in: RoundedRectangle(cornerRadius: 4))
+                                    }
+                                }
+                                Text(eng.plainEnglishSummary).font(.caption).foregroundColor(.secondary)
+                                Text("iOS Limit: \(eng.appleConstraintNote)").font(.caption2).foregroundColor(.orange)
+                            }
+                            .padding(.vertical, 4)
+                        }
+                    }
+                    Text("Ratings compare dynamic range stops, shadow cleanliness, highlight roll-off, speed & thermals on iPhone 17 Pro Max. All open-source algorithms are clean-room Swift/Metal implementations of published math (zero GPL code copied).")
+                        .font(.caption2).foregroundColor(.secondary)
+                }
+                .navigationTitle("HDR Engine Lab Guide")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("Done") { showHDRLabGuide = false } } }
+            }
+        }
         .sheet(isPresented: $showCameraHelp) {
             NavigationStack {
                 List {
+                    Section("HDR Controls") {
+                        helpRow("Big HDR Button", "Tap HDR above the preview to open every HDR, AI Auto-Route, Engine Lab, HDR Enhanced, HDR+, Night Sight, Burst Frames, and Detail toggle in full-size readable controls.")
+                        helpRow("HDR-E (12 MP)", "Turns FinalCam's TrueRadiance HDR Enhanced engine on/off. Merges real multi-exposure frames in linear floating-point space, uses Guided Filter + AgX filmic tone mapping, and embeds an ISO 21496-1 XDR HDR Gain Map.")
+                        helpRow("HDR+ / Night", "Standard multi-frame burst capture. Auto-merges in background or later in Gallery when Auto-Merge is off.")
+                        helpRow("AI", "Prioritizes detected faces/subjects so your face stays brightly lit while strong highlights drop exposure.")
+                    }
                     Section("HDR Engine Lab (Ratings /100)") {
                         helpRow("Wronski MFSR 1.5× · 96/100", "12f -1.7 EV Bayer splatted onto 27 MP RGB with anisotropic kernels (no demosaic!). Beats 18 Pro HEIC micro-detail on steady shots.")
                         helpRow("AuraHDR · 95/100", "5f -3..+2 EV Bayer bracket ([3,2] chunks). Most physical stops for extreme sun, windows & LEDs (steady hold).")
                         helpRow("Adobe Indigo · 94/100", "16f -1.7 EV Bayer stack streamed to disk (<140 MB RAM). Cleanest shadows & natural DSLR detail.")
                         helpRow("ProRAW + -2.5 EV Rescue · 92/100", "Best everyday balance: 2 sequential linear ProRAW DNGs with clipped-only max() rescue (fast & cool).")
-                        helpRow("Apple Smart HDR · 86/100", "Fastest & coolest for moving kids/pets, 24/48 MP & native Depth/Styles 3. See Settings -> HDR Engine Lab -> ⓘ for all 12 engines.")
-                    }
-                    Section("HDR Controls") {
-                        helpRow("HDR-E (12 MP)", "Turns FinalCam's new TrueRadiance HDR Enhanced engine on/off. Merges real multi-exposure frames in linear floating-point space, uses Guided Filter + AgX filmic tone mapping, and embeds an ISO 21496-1 XDR HDR Gain Map.")
-                        helpRow("HDR+ / Night", "Standard multi-frame burst capture. Auto-merges in background or later in Gallery when Auto-Merge is off.")
-                        helpRow("AI", "Prioritizes detected faces/subjects so your face stays brightly lit while strong highlights drop exposure.")
+                        helpRow("Apple Smart HDR · 86/100", "Fastest & coolest for moving kids/pets, 24/48 MP & native Depth/Styles 3. Tap HDR -> Guide for all 12 engines.")
                     }
                     Section("Camera & Zoom") {
                         helpRow("8× Portrait", "200mm telephoto Portrait framing. Uses Apple depth when supported at that zoom, or Depth Anything V2 neural depth automatically in the editor.")
@@ -285,80 +330,65 @@ struct CameraView: View {
     }
 
     private var quickToggleBar: some View {
-        HStack(spacing: 5) {
-            cyclePill(
-                title: "AI-HDR",
-                value: settings.sessionHDRLabAIRouter ? (engine.aiRoutedEngineShort.isEmpty ? "AUTO" : "→\(engine.aiRoutedEngineShort)") : "OFF",
-                activeColor: .mint,
-                isOn: settings.sessionHDRLabAIRouter
-            ) {
-                settings.sessionHDRLabAIRouter.toggle()
-                settings.defaults.hdrLabAIRouterEnabled = settings.sessionHDRLabAIRouter
-                engine.reconfigure(mode: settings.sessionMode, lens: settings.sessionLens, resolution: settings.sessionResolution)
-            }
-            cyclePill(title: "Lab", value: settings.sessionHDRLabEnabled ? settings.sessionHDRLabEngine.shortLabel : "OFF", activeColor: .green, isOn: settings.sessionHDRLabEnabled && !settings.sessionHDRLabAIRouter) {
-                settings.sessionHDRLabEnabled.toggle()
-                settings.defaults.hdrLabEnabled = settings.sessionHDRLabEnabled
-                if settings.sessionHDRLabEnabled && settings.sessionHDRLabAIRouter {
-                    settings.sessionHDRLabAIRouter = false
-                    settings.defaults.hdrLabAIRouterEnabled = false
+        HStack(spacing: 8) {
+            let hdrOpen = (activeDeckTab == .hdr)
+            let hdrIsActive = isAnyHDROverrideActive
+            let hdrAccent = activeHDRAccentColor
+            Button {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    activeDeckTab = hdrOpen ? nil : .hdr
                 }
-                engine.reconfigure(mode: settings.sessionMode, lens: settings.sessionLens, resolution: settings.sessionResolution)
-            }
-            cyclePill(title: "HDR-E", value: settings.sessionHDREnhancedEnabled ? settings.sessionHDREnhancedMethod.shortLabel : "OFF", activeColor: .mint, isOn: settings.sessionHDREnhancedEnabled) {
-                settings.sessionHDREnhancedEnabled.toggle()
-                settings.defaults.hdrEnhancedEnabled = settings.sessionHDREnhancedEnabled
-                engine.reconfigure(mode: settings.sessionMode, lens: settings.sessionLens, resolution: settings.sessionResolution)
-            }
-            cyclePill(title: "HDR+", value: settings.sessionHDRToggle.displayLabel, activeColor: .orange, isOn: settings.sessionHDRToggle != .off) {
-                let wasOff = (settings.sessionHDRToggle == .off)
-                let all = ComputationalToggle.allCases
-                if let i = all.firstIndex(of: settings.sessionHDRToggle) {
-                    settings.sessionHDRToggle = all[(i + 1) % all.count]
-                    let isNowOff = (settings.sessionHDRToggle == .off)
-                    if settings.sessionMode == .photo && wasOff != isNowOff {
-                        engine.reconfigure(mode: isNowOff ? .photo : .hdrPlus, lens: settings.sessionLens, resolution: settings.sessionResolution)
-                    }
-                    engine.syncLiveFXParams()
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: activeHDRIconName)
+                        .font(.system(size: 13, weight: .bold))
+                    Text("HDR")
+                        .font(.system(size: 13, weight: .heavy))
+                    Text("·")
+                        .font(.system(size: 13, weight: .bold))
+                        .opacity(0.6)
+                    Text(activeHDRSummaryLabel)
+                        .font(.system(size: 12, weight: .bold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                    Spacer(minLength: 4)
+                    Image(systemName: hdrOpen ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 11, weight: .bold))
                 }
+                .foregroundColor((hdrOpen || hdrIsActive) ? .black : .white)
+                .padding(.horizontal, 13)
+                .frame(maxWidth: .infinity)
+                .frame(height: 36)
+                .background(
+                    hdrOpen ? hdrAccent : (hdrIsActive ? hdrAccent.opacity(0.92) : Color.white.opacity(0.15)),
+                    in: Capsule()
+                )
+                .overlay(
+                    Capsule().stroke(
+                        hdrIsActive ? hdrAccent : Color.white.opacity(0.24),
+                        lineWidth: hdrOpen ? 2 : 1
+                    )
+                )
             }
-            cyclePill(title: "Night", value: settings.sessionNightToggle.displayLabel, activeColor: .indigo, isOn: settings.sessionNightToggle != .off) {
-                let wasOff = (settings.sessionNightToggle == .off)
-                let all = ComputationalToggle.allCases
-                if let i = all.firstIndex(of: settings.sessionNightToggle) {
-                    settings.sessionNightToggle = all[(i + 1) % all.count]
-                    let isNowOff = (settings.sessionNightToggle == .off)
-                    if settings.sessionMode == .photo && wasOff != isNowOff {
-                        engine.reconfigure(mode: isNowOff ? .photo : .nightSight, lens: settings.sessionLens, resolution: settings.sessionResolution)
-                    }
-                    engine.syncLiveFXParams()
-                }
-            }
-            cyclePill(title: "AI", value: settings.sessionAIHDR ? "ON" : "OFF", activeColor: .mint, isOn: settings.sessionAIHDR) {
-                settings.sessionAIHDR.toggle()
-                settings.defaults.aiHDREnabled = settings.sessionAIHDR
-            }
-            cyclePill(title: "Frames", value: settings.sessionFrameCount.displayLabel, activeColor: .cyan, isOn: settings.sessionFrameCount != .auto) {
-                let all = FrameCountPreference.allCases
-                if let i = all.firstIndex(of: settings.sessionFrameCount) {
-                    settings.sessionFrameCount = all[(i + 1) % all.count]
-                }
-            }
-            Spacer()
-            ForEach(UpperDeckTab.allCases) { tab in
-                let isOpen = activeDeckTab == tab
+
+            ForEach([UpperDeckTab.pro, .fx, .ev]) { tab in
+                let isOpen = (activeDeckTab == tab)
                 Button {
                     withAnimation(.easeInOut(duration: 0.18)) {
                         activeDeckTab = isOpen ? nil : tab
                     }
                 } label: {
                     Text(tab.rawValue)
-                        .font(.system(size: 10, weight: .bold))
+                        .font(.system(size: 12, weight: .bold))
                         .foregroundColor(isOpen ? .black : .yellow)
-                        .padding(.horizontal, 9)
-                        .frame(height: 25)
+                        .padding(.horizontal, 13)
+                        .frame(height: 36)
                         .background(isOpen ? Color.yellow : Color.white.opacity(0.14), in: Capsule())
+                        .overlay(
+                            Capsule().stroke(isOpen ? Color.yellow : Color.white.opacity(0.14), lineWidth: 1)
+                        )
                 }
+                .fixedSize(horizontal: true, vertical: false)
             }
         }
     }
@@ -367,8 +397,9 @@ struct CameraView: View {
 
     private func upperControlDeck(for tab: UpperDeckTab) -> some View {
         ScrollView {
-            VStack(spacing: 7) {
+            VStack(spacing: 8) {
                 switch tab {
+                case .hdr: hdrControlsDeck
                 case .pro: proControlsDeck
                 case .fx: fxControlsDeck
                 case .ev: evControlsDeck
@@ -376,9 +407,392 @@ struct CameraView: View {
             }
             .padding(10)
         }
-        .frame(maxHeight: activeDeckTab == .ev ? 245 : 195)
-        .background(Color(white: 0.10), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Color.white.opacity(0.14), lineWidth: 1))
+        .frame(maxHeight: tab == .hdr ? 310 : (tab == .ev ? 245 : 195))
+        .background(Color(white: 0.10), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(Color.white.opacity(0.16), lineWidth: 1))
+    }
+
+    private var hdrControlsDeck: some View {
+        VStack(spacing: 10) {
+            // Header row with active summary + Guide + Done
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("HDR & Night Controls")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundColor(.white)
+                    Text("Active: \(activeHDRSummaryLabel)")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundColor(isAnyHDROverrideActive ? activeHDRAccentColor : .white.opacity(0.65))
+                        .lineLimit(1)
+                }
+                Spacer()
+                Button {
+                    showHDRLabGuide = true
+                } label: {
+                    Label("Guide", systemImage: "info.circle")
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(.cyan)
+                        .padding(.horizontal, 10)
+                        .frame(height: 30)
+                        .background(Color.white.opacity(0.12), in: Capsule())
+                }
+                Button {
+                    withAnimation(.easeInOut(duration: 0.18)) { activeDeckTab = nil }
+                } label: {
+                    Text("Done")
+                        .font(.caption.weight(.bold))
+                        .foregroundColor(.black)
+                        .padding(.horizontal, 11)
+                        .frame(height: 30)
+                        .background(Color.yellow, in: Capsule())
+                }
+            }
+
+            // Card 1: AI Auto-Route & Smart Metering
+            hdrDeckCard(title: "AI HDR (Auto-Route & Subject Metering)") {
+                Toggle("AI Auto-Route HDR", isOn: Binding(
+                    get: { settings.sessionHDRLabAIRouter },
+                    set: { enabled in
+                        settings.sessionHDRLabAIRouter = enabled
+                        settings.defaults.hdrLabAIRouterEnabled = enabled
+                        engine.reconfigure(mode: settings.sessionMode, lens: settings.sessionLens, resolution: settings.sessionResolution)
+                    }
+                ))
+                .font(.footnote.weight(.semibold))
+                .foregroundColor(.white)
+                .tint(.mint)
+                .disabled(isBusy)
+
+                if settings.sessionHDRLabAIRouter {
+                    Text(engine.aiRoutedReasonText.isEmpty
+                         ? "Analyzing scene motion, faces, light & heat to pick the best engine automatically."
+                         : engine.aiRoutedReasonText)
+                        .font(.caption2)
+                        .foregroundColor(.mint)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+
+                Toggle("AI Face & Sky Masks (≤256 px)", isOn: Binding(
+                    get: { settings.sessionHDRLabAIFinishing },
+                    set: { enabled in
+                        settings.sessionHDRLabAIFinishing = enabled
+                        settings.defaults.hdrLabAIFinishingEnabled = enabled
+                    }
+                ))
+                .font(.footnote)
+                .foregroundColor(.white.opacity(0.92))
+                .tint(.mint)
+
+                Toggle("AI Subject-Priority Metering", isOn: Binding(
+                    get: { settings.sessionAIHDR },
+                    set: { enabled in
+                        settings.sessionAIHDR = enabled
+                        settings.defaults.aiHDREnabled = enabled
+                    }
+                ))
+                .font(.footnote)
+                .foregroundColor(.white.opacity(0.92))
+                .tint(.mint)
+            }
+
+            // Card 2: Manual HDR Engine Lab (All 12 Engines)
+            hdrDeckCard(title: "HDR Engine Lab (12 Engines · Manual)") {
+                Toggle("Enable Manual Engine Lab", isOn: Binding(
+                    get: { settings.sessionHDRLabEnabled },
+                    set: { enabled in
+                        settings.sessionHDRLabEnabled = enabled
+                        settings.defaults.hdrLabEnabled = enabled
+                        if enabled && settings.sessionHDRLabAIRouter {
+                            settings.sessionHDRLabAIRouter = false
+                            settings.defaults.hdrLabAIRouterEnabled = false
+                        }
+                        engine.reconfigure(mode: settings.sessionMode, lens: settings.sessionLens, resolution: settings.sessionResolution)
+                    }
+                ))
+                .font(.footnote.weight(.semibold))
+                .foregroundColor(.white)
+                .tint(.green)
+                .disabled(isBusy)
+
+                if settings.sessionHDRLabEnabled && !settings.sessionHDRLabAIRouter {
+                    HStack {
+                        Text("Engine")
+                            .font(.footnote)
+                            .foregroundColor(.white.opacity(0.85))
+                        Spacer()
+                        Picker("Engine", selection: Binding(
+                            get: { settings.sessionHDRLabEngine },
+                            set: { picked in
+                                settings.sessionHDRLabEngine = picked
+                                settings.defaults.hdrLabEngine = picked
+                                engine.reconfigure(mode: settings.sessionMode, lens: settings.sessionLens, resolution: settings.sessionResolution)
+                            }
+                        )) {
+                            ForEach(HDREngineProfile.rankedAll) { eng in
+                                Text("\(eng.scoreOutOf100)/100 · \(eng.displayName)").tag(eng)
+                            }
+                        }
+                        .pickerStyle(.menu)
+                        .labelsHidden()
+                        .tint(.green)
+                        .disabled(isBusy)
+                    }
+
+                    HStack(spacing: 6) {
+                        Text("\(settings.sessionHDRLabEngine.scoreOutOf100)/100")
+                            .font(.caption2.weight(.bold).monospacedDigit())
+                            .foregroundColor(.black)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.green, in: Capsule())
+                        Text(settings.sessionHDRLabEngine.bestUseCase)
+                            .font(.caption2)
+                            .foregroundColor(.white.opacity(0.82))
+                            .lineLimit(2)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    if settings.sessionHDRLabEngine == .appleProRAWPure {
+                        HStack(spacing: 6) {
+                            Text("Local Tone")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundColor(.white.opacity(0.85))
+                            Slider(value: Binding(
+                                get: { settings.sessionProRAWLocalToneMap },
+                                set: { val in
+                                    settings.sessionProRAWLocalToneMap = val
+                                    settings.defaults.proRAWLocalToneMap = val
+                                }
+                            ), in: 0.0...1.0)
+                            .tint(.yellow)
+                            Text(String(format: "%.2f", settings.sessionProRAWLocalToneMap))
+                                .font(.caption2.monospacedDigit())
+                                .foregroundColor(.yellow)
+                                .frame(width: 34, alignment: .trailing)
+                        }
+                    }
+                } else if settings.sessionHDRLabAIRouter {
+                    Text("AI Auto-Route is overriding manual engine selection. Turn AI Auto-Route off above to lock one engine.")
+                        .font(.caption2)
+                        .foregroundColor(.orange)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+
+                HStack {
+                    Text("Tone Mapper")
+                        .font(.footnote)
+                        .foregroundColor(.white.opacity(0.85))
+                    Spacer()
+                    Picker("Tone Mapper", selection: Binding(
+                        get: { settings.sessionHDRToneMapper },
+                        set: { choice in
+                            settings.sessionHDRToneMapper = choice
+                            settings.defaults.hdrToneMapper = choice
+                        }
+                    )) {
+                        ForEach(HDRToneMapperChoice.allCases) { tm in
+                            Text(tm.displayName).tag(tm)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .labelsHidden()
+                    .tint(.yellow)
+                }
+            }
+
+            // Card 3: HDR Enhanced (TrueRadiance 12 MP)
+            hdrDeckCard(title: "HDR Enhanced (12 MP · TrueRadiance)") {
+                Toggle("Enable HDR Enhanced", isOn: Binding(
+                    get: { settings.sessionHDREnhancedEnabled },
+                    set: { enabled in
+                        settings.sessionHDREnhancedEnabled = enabled
+                        settings.defaults.hdrEnhancedEnabled = enabled
+                        engine.reconfigure(mode: settings.sessionMode, lens: settings.sessionLens, resolution: settings.sessionResolution)
+                    }
+                ))
+                .font(.footnote.weight(.semibold))
+                .foregroundColor(.white)
+                .tint(.cyan)
+                .disabled(isBusy)
+
+                if settings.sessionHDREnhancedEnabled {
+                    HStack {
+                        Text("Method")
+                            .font(.footnote)
+                            .foregroundColor(.white.opacity(0.85))
+                        Spacer()
+                        Picker("Method", selection: Binding(
+                            get: { settings.sessionHDREnhancedMethod },
+                            set: { method in
+                                settings.sessionHDREnhancedMethod = method
+                                settings.defaults.hdrEnhancedMethod = method
+                                engine.reconfigure(mode: settings.sessionMode, lens: settings.sessionLens, resolution: settings.sessionResolution)
+                            }
+                        )) {
+                            ForEach(HDRMethod.rankedAll) { method in
+                                Text(method.displayName).tag(method)
+                            }
+                        }
+                        .pickerStyle(.menu)
+                        .labelsHidden()
+                        .tint(.cyan)
+                        .disabled(isBusy)
+                    }
+                }
+            }
+
+            // Card 4: Classic HDR+, Night Sight & Burst Frames
+            hdrDeckCard(title: "Classic HDR+, Night Sight & Frames") {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("HDR+").font(.caption.weight(.semibold)).foregroundColor(.orange)
+                    Picker("HDR+", selection: Binding(
+                        get: { settings.sessionHDRToggle },
+                        set: { next in
+                            let wasOff = (settings.sessionHDRToggle == .off)
+                            settings.sessionHDRToggle = next
+                            settings.defaults.hdrToggle = next
+                            let isNowOff = (next == .off)
+                            if settings.sessionMode == .photo && wasOff != isNowOff {
+                                engine.reconfigure(mode: isNowOff ? .photo : .hdrPlus, lens: settings.sessionLens, resolution: settings.sessionResolution)
+                            }
+                            engine.syncLiveFXParams()
+                        }
+                    )) {
+                        ForEach(ComputationalToggle.allCases) { t in Text(t.displayLabel).tag(t) }
+                    }
+                    .pickerStyle(.segmented)
+                    .disabled(isBusy)
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Night Sight").font(.caption.weight(.semibold)).foregroundColor(.indigo)
+                    Picker("Night Sight", selection: Binding(
+                        get: { settings.sessionNightToggle },
+                        set: { next in
+                            let wasOff = (settings.sessionNightToggle == .off)
+                            settings.sessionNightToggle = next
+                            settings.defaults.nightToggle = next
+                            let isNowOff = (next == .off)
+                            if settings.sessionMode == .photo && wasOff != isNowOff {
+                                engine.reconfigure(mode: isNowOff ? .photo : .nightSight, lens: settings.sessionLens, resolution: settings.sessionResolution)
+                            }
+                            engine.syncLiveFXParams()
+                        }
+                    )) {
+                        ForEach(ComputationalToggle.allCases) { t in Text(t.displayLabel).tag(t) }
+                    }
+                    .pickerStyle(.segmented)
+                    .disabled(isBusy)
+                }
+
+                Toggle("Night Sight in Portrait (AI Depth)", isOn: Binding(
+                    get: { settings.sessionNightInPortrait },
+                    set: { enabled in
+                        settings.sessionNightInPortrait = enabled
+                        settings.defaults.enableNightInPortrait = enabled
+                        if settings.sessionMode == .portrait {
+                            engine.reconfigure(mode: settings.sessionMode, lens: settings.sessionLens, resolution: settings.sessionResolution)
+                        }
+                    }
+                ))
+                .font(.footnote)
+                .foregroundColor(.white.opacity(0.92))
+                .tint(.indigo)
+                .disabled(isBusy)
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Burst Frames").font(.caption.weight(.semibold)).foregroundColor(.cyan)
+                    Picker("Burst Frames", selection: Binding(
+                        get: { settings.sessionFrameCount },
+                        set: { count in
+                            settings.sessionFrameCount = count
+                            settings.defaults.frameCountPreference = count
+                        }
+                    )) {
+                        ForEach(FrameCountPreference.allCases) { f in Text(f.displayLabel).tag(f) }
+                    }
+                    .pickerStyle(.segmented)
+                }
+            }
+
+            // Card 5: Detail & Optics Tuning (iPhone 18 Pro Detail Upgrades)
+            hdrDeckCard(title: "Real Detail & Optics") {
+                Toggle("Zero Artificial Sharpening / Low NR", isOn: Binding(
+                    get: { settings.sessionRawZeroSharpen },
+                    set: { enabled in
+                        settings.sessionRawZeroSharpen = enabled
+                        settings.defaults.rawZeroArtificialSharpening = enabled
+                    }
+                ))
+                .font(.footnote)
+                .foregroundColor(.white.opacity(0.92))
+                .tint(.yellow)
+
+                Toggle("48 → 24 MP Lanczos-2 Supersample", isOn: Binding(
+                    get: { settings.sessionHDRLabSupersample48To24 },
+                    set: { enabled in
+                        settings.sessionHDRLabSupersample48To24 = enabled
+                        settings.defaults.hdrLabSupersample48To24 = enabled
+                    }
+                ))
+                .font(.footnote)
+                .foregroundColor(.white.opacity(0.92))
+                .tint(.yellow)
+
+                Toggle("Optical RL Deconvolution (2-iter)", isOn: Binding(
+                    get: { settings.sessionHDRLabOpticalDeconv },
+                    set: { enabled in
+                        settings.sessionHDRLabOpticalDeconv = enabled
+                        settings.defaults.hdrLabOpticalDeconv = enabled
+                    }
+                ))
+                .font(.footnote)
+                .foregroundColor(.white.opacity(0.92))
+                .tint(.yellow)
+            }
+
+            // Quick reset button
+            if isAnyHDROverrideActive {
+                Button {
+                    settings.sessionHDRLabAIRouter = false
+                    settings.defaults.hdrLabAIRouterEnabled = false
+                    settings.sessionHDRLabEnabled = false
+                    settings.defaults.hdrLabEnabled = false
+                    settings.sessionHDREnhancedEnabled = false
+                    settings.defaults.hdrEnhancedEnabled = false
+                    settings.sessionHDRToggle = .off
+                    settings.defaults.hdrToggle = .off
+                    settings.sessionNightToggle = .off
+                    settings.defaults.nightToggle = .off
+                    if settings.sessionMode == .hdrPlus || settings.sessionMode == .nightSight {
+                        settings.sessionMode = .photo
+                    }
+                    engine.syncLiveFXParams()
+                    engine.reconfigure(mode: settings.sessionMode, lens: settings.sessionLens, resolution: settings.sessionResolution)
+                } label: {
+                    Label("Turn Off All HDR & Night Overrides", systemImage: "xmark.circle.fill")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundColor(.red)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 36)
+                        .background(Color.red.opacity(0.14), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+                .disabled(isBusy)
+            }
+        }
+    }
+
+    private func hdrDeckCard<Content: View>(title: String, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title.uppercased())
+                .font(.system(size: 10, weight: .bold))
+                .tracking(0.6)
+                .foregroundColor(.white.opacity(0.58))
+            content()
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 
     private var proControlsDeck: some View {
@@ -856,16 +1270,60 @@ struct CameraView: View {
         .padding(.vertical, 2)
     }
 
-    private func cyclePill(title: String, value: String, activeColor: Color, isOn: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 2) {
-                Text(title).font(.system(size: 9, weight: .semibold))
-                Text(value).font(.system(size: 9, weight: .bold))
-            }
-            .foregroundColor(isOn ? .black : .white.opacity(0.8))
-            .padding(.horizontal, 7)
-            .frame(height: 25)
-            .background(isOn ? activeColor : Color.white.opacity(0.14), in: Capsule())
+    private var isAnyHDROverrideActive: Bool {
+        settings.sessionHDRLabAIRouter
+            || settings.sessionHDRLabEnabled
+            || settings.sessionHDREnhancedEnabled
+            || settings.sessionHDRToggle != .off
+            || settings.sessionNightToggle != .off
+    }
+
+    private var activeHDRSummaryLabel: String {
+        if settings.sessionHDRLabAIRouter {
+            let short = engine.aiRoutedEngineShort.isEmpty ? "AUTO" : engine.aiRoutedEngineShort
+            return "AI → \(short)"
+        } else if settings.sessionHDRLabEnabled {
+            return settings.sessionHDRLabEngine.shortLabel
+        } else if settings.sessionHDREnhancedEnabled {
+            return "HDR-E · \(settings.sessionHDREnhancedMethod.shortLabel)"
+        } else if settings.sessionHDRToggle != .off && settings.sessionNightToggle != .off {
+            return "HDR+ & Night"
+        } else if settings.sessionNightToggle != .off {
+            return "Night \(settings.sessionNightToggle.displayLabel)"
+        } else if settings.sessionHDRToggle != .off {
+            return "HDR+ \(settings.sessionHDRToggle.displayLabel)"
+        } else {
+            return "OFF"
+        }
+    }
+
+    private var activeHDRAccentColor: Color {
+        if settings.sessionHDRLabAIRouter {
+            return .mint
+        } else if settings.sessionHDRLabEnabled {
+            return .green
+        } else if settings.sessionHDREnhancedEnabled {
+            return .cyan
+        } else if settings.sessionNightToggle != .off {
+            return .indigo
+        } else if settings.sessionHDRToggle != .off {
+            return .orange
+        } else {
+            return .yellow
+        }
+    }
+
+    private var activeHDRIconName: String {
+        if settings.sessionHDRLabAIRouter {
+            return "sparkles"
+        } else if settings.sessionHDRLabEnabled || settings.sessionHDREnhancedEnabled {
+            return "slider.horizontal.3"
+        } else if settings.sessionNightToggle != .off {
+            return "moon.stars.fill"
+        } else if settings.sessionHDRToggle != .off {
+            return "sun.max.fill"
+        } else {
+            return "camera.metering.multispot"
         }
     }
 
