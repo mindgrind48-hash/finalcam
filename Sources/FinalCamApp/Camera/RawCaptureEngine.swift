@@ -85,10 +85,12 @@ public enum RawCaptureEngine {
             settings.flashMode = flashMode
         }
 
-        // Apple requires `.speed` prioritization for Bayer RAW formats (`isBayerRAWPixelFormat`),
-        // minimal-processing Zero mode on ALL lenses (including Front TrueDepth!),
-        // AND manual Shutter/ISO (`setExposureModeCustom`) so multi-frame fusion doesn't override them!
-        if rawKind == .bayer || mode == .processZero || isManualExposure {
+        // Use `.balanced` (or max) on Apple ProRAW when manual exposure is active instead of `.speed`
+        // to avoid hardware/format-specific ProRAW `.speed` rejections on iPhone.
+        // Traditional Bayer RAW and minimal-processing Zero mode continue using `.speed`.
+        if rawKind == .appleProRAW {
+            settings.photoQualityPrioritization = isManualExposure ? .balanced : output.maxPhotoQualityPrioritization
+        } else if rawKind == .bayer || mode == .processZero || isManualExposure {
             settings.photoQualityPrioritization = .speed
             settings.isAutoVirtualDeviceFusionEnabled = false
             settings.isAutoContentAwareDistortionCorrectionEnabled = false

@@ -173,8 +173,8 @@ kernel void spliceLinearHighlights(
     if (rLuma < pLuma * 0.45f) {
         blend = 0.0f;
     }
-    // Never splice unrecovered clipped noise darker than a near-white highlight unless rescue carries real headroom.
-    float3 spliced = mix(pRGB, max(rRGB, pRGB * 0.85f), blend);
+    // Preserve full natural sky/sunset chromaticity without clamping R/G up to 0.85!
+    float3 spliced = mix(pRGB, rRGB, blend);
     outLinear.write(float4(clamp(spliced, 0.0f, 32.0f), 1.0f), gid);
 }
 
@@ -298,6 +298,38 @@ kernel void buildLaplacianLevelR16F(
     float f = fine.read(gid).r;
     float c = sampleBilinearR(coarse, uv);
     outLap.write(float4(f - c, 0.0f, 0.0f, 1.0f), gid);
+}
+
+/// Fused Laplacian band + normalized weighted blend (eliminates 3 full-res Laplacian pyramids -> ~40% less VRAM!).
+kernel void blendLaplacianLevelR16F(
+    texture2d<float, access::read> fine0 [[texture(0)]],
+    texture2d<float, access::read> coarse0 [[texture(1)]],
+    texture2d<float, access::read> fine1 [[texture(2)]],
+    texture2d<float, access::read> coarse1 [[texture(3)]],
+    texture2d<float, access::read> fine2 [[texture(4)]],
+    texture2d<float, access::read> coarse2 [[texture(5)]],
+    texture2d<float, access::read> w0 [[texture(6)]],
+    texture2d<float, access::read> w1 [[texture(7)]],
+    texture2d<float, access::read> w2 [[texture(8)]],
+    texture2d<float, access::write> outBlended [[texture(9)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint w = outBlended.get_width();
+    uint h = outBlended.get_height();
+    if (gid.x >= w || gid.y >= h) {
+        return;
+    }
+    float2 uv = (float2(gid) + 0.5f) / float2(float(max(1u, w)), float(max(1u, h)));
+    float l0 = fine0.read(gid).r - sampleBilinearR(coarse0, uv);
+    float l1 = fine1.read(gid).r - sampleBilinearR(coarse1, uv);
+    float l2 = fine2.read(gid).r - sampleBilinearR(coarse2, uv);
+    float wt0 = max(0.0f, w0.read(gid).r);
+    float wt1 = max(0.0f, w1.read(gid).r);
+    float wt2 = max(0.0f, w2.read(gid).r);
+    float invSum = 1.0f / max(1e-5f, wt0 + wt1 + wt2);
+    float val = (l0 * wt0 + l1 * wt1 + l2 * wt2) * invSum;
+    if (!isfinite(val)) val = 0.0f;
+    outBlended.write(float4(val, 0.0f, 0.0f, 1.0f), gid);
 }
 
 kernel void blendPyramidLevelR16F(

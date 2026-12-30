@@ -483,6 +483,17 @@ struct CameraView: View {
     private var fxControlsDeck: some View {
         VStack(spacing: 7) {
             HStack {
+                Toggle("HDR Enhanced (12 MP)", isOn: $settings.sessionHDREnhancedEnabled)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundColor(.yellow)
+                    .onChange(of: settings.sessionHDREnhancedEnabled) { _, on in
+                        settings.defaults.hdrEnhancedEnabled = on
+                        engine.reconfigure(mode: settings.sessionMode, lens: settings.sessionLens, resolution: settings.sessionResolution)
+                    }
+                InfoHelpButton("HDR Enhanced (12 MP)", "Enables FinalCam's 16-bit Extended Linear Luminance-Only 6-level Laplacian HDR engine (locked to 12 MP). Choose ranked methods #1–#5 in Settings or via the E: pill.", size: 11)
+                Spacer()
+            }
+            HStack {
                 Toggle("Live FX (Approx)", isOn: $settings.sessionLiveFX)
                     .font(.caption2.weight(.semibold))
                     .foregroundColor(.white)

@@ -226,7 +226,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
         }
     }
 
-    /// Centralized topology resolver shared by `reconfigure` and `capturePhoto` (fixes Run #22 Bug #3).
+    /// Centralized topology resolver shared by `reconfigure` and `capturePhoto` (delegates to `FinalCamCore`).
     nonisolated public static func resolveEffectiveMode(
         mode: CaptureMode,
         rawPref: RawCaptureFormatPreference,
@@ -235,19 +235,14 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
         hdrEnhancedEnabled: Bool,
         hdrMethod: HDRMethod
     ) -> (effectiveMode: CaptureMode, hdrEnhancedActive: Bool) {
-        if mode == .photo && rawPref == .appleProRAW { return (.proRAW, false) }
-        if mode == .photo && rawPref == .bayerDNG { return (.bayerRAW, false) }
-        if (mode == .photo || mode == .hdrPlus) && hdrEnhancedEnabled && rawPref == .off && nightToggle != .on {
-            if hdrMethod.prefersProRAWTopology {
-                return (.proRAW, true)
-            }
-            return (.hdrPlus, true)
-        }
-        if mode == .photo {
-            if nightToggle != .off { return (.nightSight, false) }
-            if hdrToggle != .off { return (.hdrPlus, false) }
-        }
-        return (mode, false)
+        CaptureMode.resolveEffectiveTopology(
+            mode: mode,
+            rawPref: rawPref,
+            hdrToggle: hdrToggle,
+            nightToggle: nightToggle,
+            hdrEnhancedEnabled: hdrEnhancedEnabled,
+            hdrMethod: hdrMethod
+        )
     }
 
     public func selectRearZoomPreset(_ preset: RearZoomPreset) {
@@ -629,14 +624,44 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
             return
         }
         sessionQueue.async { [weak self] in
-            guard let device = self?.activeDevice else { return }
+            guard let self, let device = self.activeDevice else { return }
             let clamped = max(device.minAvailableVideoZoomFactor, min(device.maxAvailableVideoZoomFactor, factor))
             do {
                 try device.lockForConfiguration()
                 device.videoZoomFactor = clamped
                 device.unlockForConfiguration()
+                // Keep rear zoom preset & 8× AI Depth badge synced with pinch-to-zoom!
+                let eqPreset: RearZoomPreset? = {
+                    guard device.position == .back else { return nil }
+                    if device.isVirtualDevice {
+                        let switches = device.virtualDeviceSwitchOverVideoZoomFactors.map { CGFloat($0.doubleValue) }
+                        let mainSwitch = switches.first ?? 2.0
+                        let teleSwitch = switches.count >= 2 ? switches[1] : (switches.last ?? 4.0)
+                        if clamped >= teleSwitch * 1.85 { return .x8 }
+                        if clamped >= teleSwitch * 0.85 { return .x4 }
+                        if clamped >= mainSwitch * 0.85 { return .x1 }
+                        return .x05
+                    }
+                    if device.deviceType == .builtInTelephotoCamera { return clamped >= 1.85 ? .x8 : .x4 }
+                    if device.deviceType == .builtInUltraWideCamera { return .x05 }
+                    return .x1
+                }()
+                let eightXAIDepth: Bool = {
+                    guard eqPreset == .x8 else { return false }
+                    if #available(iOS 17.2, *) {
+                        let ranges = device.activeFormat.supportedVideoZoomRangesForDepthDataDelivery.map {
+                            (min: Double($0.lowerBound), max: Double($0.upperBound))
+                        }
+                        if ranges.isEmpty { return false }
+                        return !RearZoomPreset.isZoomFactor(Double(clamped), withinDepthRanges: ranges)
+                    }
+                    return false
+                }()
                 Task { @MainActor [weak self] in
-                    self?.zoomFactor = clamped
+                    guard let self else { return }
+                    self.zoomFactor = clamped
+                    if let p = eqPreset { self.activeRearZoomPreset = p }
+                    self.isEightXUsingAIDepth = eightXAIDepth
                 }
             } catch {}
         }
@@ -1010,7 +1035,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
             let isThermalCap = (thermal == .serious || thermal == .critical) && defaults.preferThermalSafeBursts
             let bayerAvailable = RawCaptureEngine.preferredBayerFormat(in: self.photoOutput) != nil
             let maxBracket = self.photoOutput.maxBracketedCapturePhotoCount
-            let isProRAWActive = self.photoOutput.isAppleProRAWEnabled || effectiveMode == .proRAW
+            let isProRAWActive = self.photoOutput.isAppleProRAWEnabled
             let measuredDur = CMTimeGetSeconds(device.exposureDuration)
             let measuredISO = device.iso
 
@@ -1278,30 +1303,34 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                 rDur = min(maxDur, max(minDur, rDur))
                 let cmDur = CMTimeMakeWithSeconds(rDur, preferredTimescale: 1_000_000_000)
 
+                let restoreAutoAE: () -> Void = { [weak self] in
+                    self?.sessionQueue.async { [weak self] in
+                        guard let self, let dev = self.activeDevice, !st.isManualExposure else { return }
+                        do {
+                            try dev.lockForConfiguration()
+                            if dev.isExposureModeSupported(.continuousAutoExposure) {
+                                dev.exposureMode = .continuousAutoExposure
+                            }
+                            dev.unlockForConfiguration()
+                        } catch {}
+                    }
+                }
                 var fired = false
                 let fireRescueShot: () -> Void = { [weak self] in
                     guard let self, !fired else { return }
                     fired = true
+                    let rescueUseBayer = RawCaptureEngine.preferredBayerFormat(in: self.photoOutput) != nil
                     let req = RawCaptureEngine.makePhotoSettings(
-                        mode: .proRAW,
+                        mode: rescueUseBayer ? .bayerRAW : .proRAW,
                         output: self.photoOutput,
-                        maxDimensions: self.activeMaxDimensions,
+                        maxDimensions: rescueUseBayer ? nil : self.activeMaxDimensions,
                         flashMode: .off,
                         includeDepthAndMattes: false,
                         isManualExposure: true
                     )
                     let uid = req.settings.uniqueID
                     let coord = PhotoCaptureCoordinator(rawKind: req.rawKind, evBiases: [-2.5], isAnchor: false) { [weak self] result in
-                        self?.sessionQueue.async { [weak self] in
-                            guard let self, let dev = self.activeDevice, !st.isManualExposure else { return }
-                            do {
-                                try dev.lockForConfiguration()
-                                if dev.isExposureModeSupported(.continuousAutoExposure) {
-                                    dev.exposureMode = .continuousAutoExposure
-                                }
-                                dev.unlockForConfiguration()
-                            } catch {}
-                        }
+                        restoreAutoAE()
                         Task { @MainActor [weak self] in
                             guard let self else { return }
                             self.inFlightDelegates.removeValue(forKey: uid)
@@ -1321,7 +1350,12 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                 }
 
                 let timeout = DispatchWorkItem { [weak self] in
-                    self?.sessionQueue.async { fireRescueShot() }
+                    self?.sessionQueue.async {
+                        if !fired {
+                            restoreAutoAE()
+                            fireRescueShot()
+                        }
+                    }
                 }
                 self.sessionQueue.asyncAfter(deadline: .now() + 0.45, execute: timeout)
                 do {
@@ -1333,6 +1367,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                     device.unlockForConfiguration()
                 } catch {
                     timeout.cancel()
+                    restoreAutoAE()
                     fireRescueShot()
                 }
             }
@@ -1553,6 +1588,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                         hdrStrength: hdrStrength,
                         isLowLight: st.isLowLightScene,
                         targetPortraitAspectRatio: targetRatio,
+                        faceBoxes: st.faceBoxes,
                         maxLongEdge: 4096,
                         tagPrefix: tag
                     )
@@ -1563,6 +1599,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                         hdrStrength: hdrStrength,
                         isLowLight: st.isLowLightScene,
                         targetPortraitAspectRatio: targetRatio,
+                        faceBoxes: st.faceBoxes,
                         maxLongEdge: 4096,
                         tagPrefix: tag
                     )
@@ -1751,8 +1788,9 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
         isMergedNow: Bool
     ) {
         let isPureRAWCapture = (st.hdrEnhancedMethod == nil) && (st.effectiveMode == .proRAW || st.effectiveMode == .bayerRAW || st.effectiveMode == .processZero)
+        let isHDREnhancedShot = (st.hdrEnhancedMethod != nil)
         let wantStyles3 = !isPureRAWCapture && (
-            st.defaults.enableShalielieCompatibilityExport
+            (!isHDREnhancedShot && st.defaults.enableShalielieCompatibilityExport)
                 || st.exportMode == .styles3Native
                 || st.exportMode == .styles3TextureOnly
                 || st.exportMode == .styles3ExperimentalMerged
@@ -1769,8 +1807,12 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
             if wantStyles3 {
                 do {
                     let hasMergedBase = isMergedNow && FileManager.default.fileExists(atPath: bundle.processedBaseURL.path)
+                    let anchorHasGrid: Bool = {
+                        guard let raw = try? Data(contentsOf: bundle.originalImageURL) else { return false }
+                        return raw.range(of: Data("dimg".utf8)) != nil
+                    }()
                     var graftedOutcome: ShalielieBridge.ExportOutcome? = nil
-                    if hasMergedBase && st.exportMode != .styles3TextureOnly {
+                    if hasMergedBase && st.exportMode != .styles3TextureOnly && anchorHasGrid {
                         do {
                             graftedOutcome = try await self.shalielieBridge.exportMergedWithAnchorMetadata(
                                 anchorURL: bundle.originalImageURL,
@@ -1787,9 +1829,12 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                             )
                         }
                     }
-                    let compat: ShalielieBridge.ExportOutcome
+                    let compat: ShalielieBridge.ExportOutcome?
                     if let g = graftedOutcome {
                         compat = g
+                    } else if isHDREnhancedShot && !anchorHasGrid && st.exportMode != .styles3ExperimentalMerged {
+                        // Avoid wastefully SDR-wrapping bare HDR Enhanced preview HEICs when user did not request SDR wrap!
+                        compat = nil
                     } else {
                         let isMergedExport = (st.exportMode == .styles3ExperimentalMerged && hasMergedBase)
                         var sourceForPatch = isMergedExport ? bundle.processedBaseURL : bundle.originalImageURL
@@ -1811,33 +1856,35 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                         )
                         if let tmp = tempNoDepthURL { try? FileManager.default.removeItem(at: tmp) }
                     }
-                    compatReady = true
-                    currentRecord.hasShalielieCompatCopy = true
-                    let m = currentRecord.metadata
-                    currentRecord.metadata = CaptureMetadataRecord(
-                        assetID: m.assetID, capturedAt: m.capturedAt, mode: m.mode, lens: m.lens,
-                        deviceModel: m.deviceModel, focalLengthMM: m.focalLengthMM,
-                        equivalentFocalLength35mm: m.equivalentFocalLength35mm,
-                        physicalApertureFNumber: m.physicalApertureFNumber,
-                        exposureTimeSeconds: m.exposureTimeSeconds, iso: m.iso,
-                        exposureBiasEV: m.exposureBiasEV, focusPosition: m.focusPosition,
-                        orientation: m.orientation, colorSpaceName: m.colorSpaceName,
-                        pixelDimensions: m.pixelDimensions, rawKind: m.rawKind,
-                        hasHDRGainMap: m.hasHDRGainMap, depthSource: m.depthSource,
-                        hasPortraitEffectsMatte: m.hasPortraitEffectsMatte,
-                        capturedSemanticMattes: m.capturedSemanticMattes,
-                        estimatedMasksGenerated: m.estimatedMasksGenerated,
-                        burstFramesCaptured: m.burstFramesCaptured,
-                        burstFramesMerged: m.burstFramesMerged,
-                        burstFramesRejected: m.burstFramesRejected,
-                        appliedStages: m.appliedStages,
-                        alignmentMeanResidual: m.alignmentMeanResidual,
-                        estimatedSNRBoostDB: m.estimatedSNRBoostDB,
-                        captureDurationMS: m.captureDurationMS,
-                        processingDurationMS: m.processingDurationMS,
-                        shalielieExportSummary: "\(compat.mode)\(compat.usedContainerConversion ? " [SDR wrap]" : "") · skin:\(compat.hasSkinMatte) portrait:\(compat.hasPortraitMatte): \(compat.textureSummary)"
-                    )
-                    try? self.assetManager.updateRecord(currentRecord)
+                    if let compat {
+                        compatReady = true
+                        currentRecord.hasShalielieCompatCopy = true
+                        let m = currentRecord.metadata
+                        currentRecord.metadata = CaptureMetadataRecord(
+                            assetID: m.assetID, capturedAt: m.capturedAt, mode: m.mode, lens: m.lens,
+                            deviceModel: m.deviceModel, focalLengthMM: m.focalLengthMM,
+                            equivalentFocalLength35mm: m.equivalentFocalLength35mm,
+                            physicalApertureFNumber: m.physicalApertureFNumber,
+                            exposureTimeSeconds: m.exposureTimeSeconds, iso: m.iso,
+                            exposureBiasEV: m.exposureBiasEV, focusPosition: m.focusPosition,
+                            orientation: m.orientation, colorSpaceName: m.colorSpaceName,
+                            pixelDimensions: m.pixelDimensions, rawKind: m.rawKind,
+                            hasHDRGainMap: m.hasHDRGainMap, depthSource: m.depthSource,
+                            hasPortraitEffectsMatte: m.hasPortraitEffectsMatte,
+                            capturedSemanticMattes: m.capturedSemanticMattes,
+                            estimatedMasksGenerated: m.estimatedMasksGenerated,
+                            burstFramesCaptured: m.burstFramesCaptured,
+                            burstFramesMerged: m.burstFramesMerged,
+                            burstFramesRejected: m.burstFramesRejected,
+                            appliedStages: m.appliedStages,
+                            alignmentMeanResidual: m.alignmentMeanResidual,
+                            estimatedSNRBoostDB: m.estimatedSNRBoostDB,
+                            captureDurationMS: m.captureDurationMS,
+                            processingDurationMS: m.processingDurationMS,
+                            shalielieExportSummary: "\(compat.mode)\(compat.usedContainerConversion ? " [SDR wrap]" : "") · skin:\(compat.hasSkinMatte) portrait:\(compat.hasPortraitMatte): \(compat.textureSummary)"
+                        )
+                        try? self.assetManager.updateRecord(currentRecord)
+                    }
                 } catch {
                     self.diagnostics.log(category: .shalielie, severity: .warning, message: "Styles 3 patch skipped: \(error.localizedDescription)")
                 }
@@ -1857,8 +1904,9 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                     exportURL = hasMerged ? bundle.processedBaseURL : bundle.originalImageURL
                     exportRAW = rawData != nil ? bundle.originalRAWURL : nil
                 }
-                // Always attach the companion .DNG when the user explicitly shot ProRAW or Bayer RAW!
-                if (st.rawKind == .appleProRAW || st.rawKind == .bayer) && rawData != nil {
+                // Only attach companion .DNG on pure RAW captures (or explicit HEIC+RAW mode) so HDR Enhanced
+                // doesn't dump 50 MB DNGs into Apple Photos uninvited (DNG stays safe inside FinalCam Vault!).
+                if isPureRAWCapture && (st.rawKind == .appleProRAW || st.rawKind == .bayer) && rawData != nil {
                     exportRAW = bundle.originalRAWURL
                 }
                 do {

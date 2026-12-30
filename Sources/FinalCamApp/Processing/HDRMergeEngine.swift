@@ -404,6 +404,7 @@ public final class HDRMergeEngine: Sendable {
                isoEstimate: isoEstimate,
                isNightMode: isNightMode,
                hdrStrength: hdrStrength,
+               faceBoxes: faceBoxes,
                anchorHEICData: anchorHEICData,
                decodeLinearHDR: decodeLinearHDR,
                stages: &stages,
@@ -736,6 +737,7 @@ public final class HDRMergeEngine: Sendable {
         isoEstimate: Double,
         isNightMode: Bool,
         hdrStrength: Double,
+        faceBoxes: [FinalCamCore.NormalizedRect],
         anchorHEICData: Data?,
         decodeLinearHDR: ((Int, Int) -> LinearRGBImage?)?,
         stages: inout [String],
@@ -750,13 +752,16 @@ public final class HDRMergeEngine: Sendable {
         let noise = WienerNoiseModel.fromISO(isoEstimate)
         var accum = [Float](repeating: 0, count: w * h * 3)
         var wAcc = [Float](repeating: 0, count: w * h)
+        var refMaxVal: Float = 1.0
+        for v in refLinear.pixels { if v > refMaxVal { refMaxVal = v } }
+        let refClipCeiling: Float = refMaxVal <= 1.05 ? 0.90 : max(0.985, refMaxVal * 0.98)
 
         // Seed accumulator with reference frame (lower weight on clipped pixels so darker frames rescue highlights).
         for i in 0..<(w * h) {
             let b = i * 3
             let r = refLinear.pixels[b], g = refLinear.pixels[b + 1], bl = refLinear.pixels[b + 2]
             let mx = max(r, max(g, bl))
-            let wt: Float = mx > 0.90 ? 0.15 : 1.0
+            let wt: Float = mx > refClipCeiling ? 0.15 : 1.0
             accum[b] = r * wt; accum[b + 1] = g * wt; accum[b + 2] = bl * wt
             wAcc[i] = wt
         }
@@ -790,6 +795,10 @@ public final class HDRMergeEngine: Sendable {
                     return
                 }
                 let gain = Float(pow(2.0, Double(refEV - evList[srcIdx])))
+                var altFrameMax: Float = 1.0
+                for v in altLin.pixels { if v > altFrameMax { altFrameMax = v } }
+                let altHardUnitCap = altFrameMax <= 1.05
+                let altClipLimit: Float = altHardUnitCap ? 0.985 : max(0.985, altFrameMax * 0.98)
                 for y in 0..<h {
                     for x in 0..<w {
                         let i = y * w + x
@@ -802,12 +811,12 @@ public final class HDRMergeEngine: Sendable {
                         let sb = (sy * w + sx) * 3
                         let rRaw = altLin.pixels[sb], gRaw = altLin.pixels[sb + 1], bRaw = altLin.pixels[sb + 2]
                         let rawMax = max(rRaw, max(gRaw, bRaw))
-                        // Reject clipped alt pixels in bright scenes or on clipped ref highlights!
-                        if rawMax > 0.96 { continue }
+                        // Only reject truly saturated pixels — preserve extended-linear highlights > 1.0 from CIRAWFilter!
+                        if rawMax > altClipLimit { continue }
                         let rA = rRaw * gain, gA = gRaw * gain, bA = bRaw * gain
                         let refL = 0.229 * rRef + 0.692 * gRef + 0.079 * bRef
                         let altL = 0.229 * rA + 0.692 * gA + 0.079 * bA
-                        let refClipped = max(rRef, max(gRef, bRef)) > 0.85
+                        let refClipped = max(rRef, max(gRef, bRef)) > refClipCeiling
                         let diff = abs(altL - refL)
                         let sigma = Float(sqrt(max(1e-6, noise.variance(at: Double(min(1.0, refL))) * 12.0)))
                         // Suppress ghosts in non-clipped regions; allow darker rescue frames to restore clipped highlights!
@@ -834,17 +843,21 @@ public final class HDRMergeEngine: Sendable {
         }
 
         var linearImg = LinearRGBImage(width: w, height: h, pixels: mergedPx)
-        // Align merged linear HDR onto Anchor HEIC geometry before Laplacian compression!
+        // Align merged linear HDR onto Anchor HEIC geometry (guarded by aspect ratio!) before Laplacian compression.
         if let aData = anchorHEICData,
            let aCG = Self.decodeUprightData(aData, maxLongEdge: 480),
            let aProxy = grayProxy(aCG, width: pw, height: ph) {
-            let aEdges = FrameAlignmentMath.edgeMagnitudeProxy(aProxy, width: pw, height: ph)
-            let anchorAlign = FrameAlignmentMath.alignTiles(
-                reference: aEdges, target: refEdges, width: pw, height: ph, tileSize: 16, searchRadius: 3, rejectResidualThreshold: 0.35
-            )
-            let meanShift = anchorAlign.shifts.reduce(0.0) { $0 + Double(hypot($1.dx, $1.dy)) } / Double(max(1, anchorAlign.shifts.count))
-            if anchorAlign.rejectedTileFraction <= 0.72 && anchorAlign.meanResidual <= 0.42 && meanShift > 0.15 {
-                linearImg = warpRGBBilinearTiled(image: linearImg, tileAlignment: anchorAlign, scaleX: scaleX, scaleY: scaleY)
+            let aRatio = Double(aCG.width) / Double(max(1, aCG.height))
+            let mRatio = Double(w) / Double(max(1, h))
+            if abs(aRatio - mRatio) <= 0.04 {
+                let aEdges = FrameAlignmentMath.edgeMagnitudeProxy(aProxy, width: pw, height: ph)
+                let anchorAlign = FrameAlignmentMath.alignTiles(
+                    reference: aEdges, target: refEdges, width: pw, height: ph, tileSize: 16, searchRadius: 3, rejectResidualThreshold: 0.35
+                )
+                let meanShift = anchorAlign.shifts.reduce(0.0) { $0 + Double(hypot($1.dx, $1.dy)) } / Double(max(1, anchorAlign.shifts.count))
+                if anchorAlign.rejectedTileFraction <= 0.72 && anchorAlign.meanResidual <= 0.42 && meanShift > 0.15 {
+                    linearImg = warpRGBBilinearTiled(image: linearImg, tileAlignment: anchorAlign, scaleX: scaleX, scaleY: scaleY)
+                }
             }
         }
 
@@ -861,16 +874,21 @@ public final class HDRMergeEngine: Sendable {
             hdrTex.replace(region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0, withBytes: raw.baseAddress!, bytesPerRow: w * 4 * MemoryLayout<Float16>.size)
         }
 
+        let isPortrait = h > w
+        let fmW = isPortrait ? 192 : 256
+        let fmH = isPortrait ? 256 : 192
+        let faceMask = HybridHDREngine.makeFeatheredFaceMask(faceBoxes: faceBoxes, width: fmW, height: fmH)
+
         rejectedCount = linRejected
         mergedCount = linMergedCount
         stages.append("linear16f_bayer_merge(\(linMergedCount)f)")
         stages.append("laplacian6_luma_sdr")
         return HybridHDREngine().compressLinearToSDR(
             hdrLinear: hdrTex,
-            skinMask: nil,
+            skinMask: faceMask,
             skyMask: nil,
-            maskWidth: 0,
-            maskHeight: 0,
+            maskWidth: faceMask != nil ? fmW : 0,
+            maskHeight: faceMask != nil ? fmH : 0,
             hdrStrength: hdrStrength,
             isLowLight: isNightMode
         )

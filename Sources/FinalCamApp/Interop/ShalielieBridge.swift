@@ -302,8 +302,10 @@ public final class ShalielieBridge: Sendable {
         }
 
         let afterAux = MetadataPreservationManager.inspectAuxiliaryData(in: result.data)
-        let imageIOHasSkin = afterAux?.semanticMatteTypes.contains("skin") ?? false
-        let imageIOHasPortrait = afterAux?.hasPortraitEffectsMatte ?? false
+        let imageIOHasSkin = (afterAux?.semanticMatteTypes.contains("skin") ?? false)
+            || result.data.range(of: Data("semanticskinmattev2".utf8)) != nil
+        let imageIOHasPortrait = (afterAux?.hasPortraitEffectsMatte ?? false)
+            || result.data.range(of: Data("semanticpersonmatte".utf8)) != nil
         var lost: [String] = []
         if !usedConversion, let b = beforeAux, let a = afterAux {
             if !expectHDRGainMapDropped && b.hasHDRGainMap && !a.hasHDRGainMap { lost.append("HDR gain map") }

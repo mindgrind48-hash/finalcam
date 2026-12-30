@@ -357,3 +357,30 @@ public struct CameraSettingsProfile: Codable, Equatable, Sendable {
 
     public static let factoryDefault = CameraSettingsProfile()
 }
+
+public extension CaptureMode {
+    /// Centralized capture topology resolver shared by `CameraCaptureEngine.reconfigure` and `capturePhoto`.
+    /// Never promotes `Photo` off virtual depth topology on `.auto` — only on explicit `.on` or active HDR Enhanced!
+    static func resolveEffectiveTopology(
+        mode: CaptureMode,
+        rawPref: RawCaptureFormatPreference,
+        hdrToggle: ComputationalToggle,
+        nightToggle: ComputationalToggle,
+        hdrEnhancedEnabled: Bool,
+        hdrMethod: HDRMethod
+    ) -> (effectiveMode: CaptureMode, hdrEnhancedActive: Bool) {
+        if mode == .photo && rawPref == .appleProRAW { return (.proRAW, false) }
+        if mode == .photo && rawPref == .bayerDNG { return (.bayerRAW, false) }
+        if (mode == .photo || mode == .hdrPlus) && hdrEnhancedEnabled && hdrMethod != .legacyMertens && rawPref == .off && nightToggle != .on {
+            if hdrMethod.prefersProRAWTopology {
+                return (.proRAW, true)
+            }
+            return (.hdrPlus, true)
+        }
+        if mode == .photo {
+            if nightToggle == .on { return (.nightSight, false) }
+            if hdrToggle == .on { return (.hdrPlus, false) }
+        }
+        return (mode, false)
+    }
+}

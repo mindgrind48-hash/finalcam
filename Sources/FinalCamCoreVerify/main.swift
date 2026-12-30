@@ -445,6 +445,25 @@ runTest("v11 Calibrated multifocal bokeh presets, CoC math, 8x zoom guard & hasC
     check(RearZoomPreset.isZoomFactor(8.0, withinDepthRanges: [(min: 2.0, max: 2.0), (min: 8.0, max: 8.0)]), "8.0 inside discrete [8..8]")
 }
 
+runTest("v12 Auto depth preservation, HDR-E Classic guard & topology routing") {
+    let rNightAuto = CaptureMode.resolveEffectiveTopology(mode: .photo, rawPref: .off, hdrToggle: .off, nightToggle: .auto, hdrEnhancedEnabled: false, hdrMethod: .maxHybrid)
+    check(rNightAuto.effectiveMode == .photo && !rNightAuto.hdrEnhancedActive, "Photo + Night Auto must stay .photo")
+    let rHDRAuto = CaptureMode.resolveEffectiveTopology(mode: .photo, rawPref: .off, hdrToggle: .auto, nightToggle: .off, hdrEnhancedEnabled: false, hdrMethod: .maxHybrid)
+    check(rHDRAuto.effectiveMode == .photo && !rHDRAuto.hdrEnhancedActive, "Photo + HDR+ Auto must stay .photo")
+    let rNightOn = CaptureMode.resolveEffectiveTopology(mode: .photo, rawPref: .off, hdrToggle: .off, nightToggle: .on, hdrEnhancedEnabled: false, hdrMethod: .maxHybrid)
+    check(rNightOn.effectiveMode == .nightSight, "Photo + Night On must use .nightSight")
+    let rHDROn = CaptureMode.resolveEffectiveTopology(mode: .photo, rawPref: .off, hdrToggle: .on, nightToggle: .off, hdrEnhancedEnabled: false, hdrMethod: .maxHybrid)
+    check(rHDROn.effectiveMode == .hdrPlus, "Photo + HDR+ On must use .hdrPlus")
+    let rClassic = CaptureMode.resolveEffectiveTopology(mode: .photo, rawPref: .off, hdrToggle: .off, nightToggle: .off, hdrEnhancedEnabled: true, hdrMethod: .legacyMertens)
+    check(rClassic.effectiveMode == .photo && !rClassic.hdrEnhancedActive, "HDR Enhanced + Classic must keep hdrEnhancedActive == false")
+    let rProPlus = CaptureMode.resolveEffectiveTopology(mode: .photo, rawPref: .off, hdrToggle: .off, nightToggle: .off, hdrEnhancedEnabled: true, hdrMethod: .proRAWFusion)
+    check(rProPlus.effectiveMode == .proRAW && rProPlus.hdrEnhancedActive, "HDR Enhanced ProRAW+ must route to (.proRAW, true)")
+    let rBayer = CaptureMode.resolveEffectiveTopology(mode: .photo, rawPref: .off, hdrToggle: .off, nightToggle: .off, hdrEnhancedEnabled: true, hdrMethod: .bayerHDRPlus)
+    check(rBayer.effectiveMode == .hdrPlus && rBayer.hdrEnhancedActive, "HDR Enhanced Bayer+ must route to (.hdrPlus, true)")
+    let rPortrait = CaptureMode.resolveEffectiveTopology(mode: .portrait, rawPref: .off, hdrToggle: .auto, nightToggle: .auto, hdrEnhancedEnabled: true, hdrMethod: .maxHybrid)
+    check(rPortrait.effectiveMode == .portrait && !rPortrait.hdrEnhancedActive, "Portrait must keep virtual depth topology even with HDR Enhanced ON")
+}
+
 print("SUMMARY: \(passed) passed, \(failed) failed")
 fflush(stdout)
 exit(failed == 0 ? 0 : 1)

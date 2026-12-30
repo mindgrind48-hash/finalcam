@@ -111,6 +111,46 @@ public final class HybridHDREngine: Sendable {
         return (tex, exifProduct)
     }
 
+    /// Computes a Jetsam-safe working long edge for 7-pyramid `rgba16Float`/`r16Float` fusion.
+    public static func safeWorkingLongEdge(requestedMax: Int = 4096) -> Int {
+        let availBytes = Int64(os_proc_available_memory())
+        let availMB = availBytes > 0 ? (availBytes / (1024 * 1024)) : 1200
+        let usableMB = max(180, availMB - 300)
+        // ~34 bytes/px peak across rgba16Float (8) + 7 r16Float base+coarse (~16) + rgba8Unorm (4) + scratch.
+        let maxPixels = (Double(usableMB) * 1024.0 * 1024.0) / 34.0
+        let rawLongEdge = Int(sqrt(max(1.0, maxPixels) * (4.0 / 3.0)))
+        return max(1280, min(requestedMax, rawLongEdge))
+    }
+
+    /// Generates a smooth feathered face mask from top-left normalized `faceBoxes` (works for pure DNG captures!).
+    public static func makeFeatheredFaceMask(faceBoxes: [FinalCamCore.NormalizedRect], width: Int, height: Int) -> [Float]? {
+        guard !faceBoxes.isEmpty, width > 0, height > 0 else { return nil }
+        var mask = [Float](repeating: 0, count: width * height)
+        for box in faceBoxes {
+            let cx = Float(box.x + box.width * 0.5)
+            let cy = Float(box.y + box.height * 0.5)
+            let rx = Float(max(0.04, box.width * 0.65))
+            let ry = Float(max(0.04, box.height * 0.72))
+            let x0 = max(0, Int((cx - rx * 1.35) * Float(width)))
+            let x1 = min(width, Int((cx + rx * 1.35) * Float(width)))
+            let y0 = max(0, Int((cy - ry * 1.35) * Float(height)))
+            let y1 = min(height, Int((cy + ry * 1.35) * Float(height)))
+            guard x1 > x0, y1 > y0 else { continue }
+            for y in y0..<y1 {
+                let dy = (Float(y) + 0.5) / Float(height) - cy
+                for x in x0..<x1 {
+                    let dx = (Float(x) + 0.5) / Float(width) - cx
+                    let d = hypot(dx / rx, dy / ry)
+                    let t = max(0.0, min(1.0, (1.35 - d) / 0.85))
+                    let w = t * t * (3.0 - 2.0 * t)
+                    let idx = y * width + x
+                    if w > mask[idx] { mask[idx] = w }
+                }
+            }
+        }
+        return mask.contains(where: { $0 > 0.01 }) ? mask : nil
+    }
+
     /// Runs **Method #4 (ProRAW Fusion)** or **HEIC Linear Fusion** on a single image buffer.
     public func fuseSingle(
         dngData: Data?,
@@ -118,25 +158,27 @@ public final class HybridHDREngine: Sendable {
         hdrStrength: Double,
         isLowLight: Bool,
         targetPortraitAspectRatio: Double?,
+        faceBoxes: [FinalCamCore.NormalizedRect] = [],
         maxLongEdge: Int = 4096,
         tagPrefix: String
     ) -> HybridResult? {
+        let safeEdge = Self.safeWorkingLongEdge(requestedMax: maxLongEdge)
         var stages: [String] = []
         let primaryTex: MTLTexture
-        if let dng = dngData, let decoded = decodeLinearRAWToTexture(dngData: dng, maxLongEdge: maxLongEdge) {
+        if let dng = dngData, let decoded = decodeLinearRAWToTexture(dngData: dng, maxLongEdge: safeEdge) {
             primaryTex = decoded.texture
             stages.append("\(tagPrefix)_linear16f(\(primaryTex.width)x\(primaryTex.height))")
         } else if let heic = heicData,
-                  let cg = HDRMergeEngine.decodeUprightData(heic, maxLongEdge: maxLongEdge),
+                  let cg = HDRMergeEngine.decodeUprightData(heic, maxLongEdge: safeEdge),
                   let metal = MetalContext.shared,
-                  let tex = metal.makeLinearRGBA16FTexture(from: cg, maxLongEdge: maxLongEdge) {
+                  let tex = metal.makeLinearRGBA16FTexture(from: cg, maxLongEdge: safeEdge) {
             primaryTex = tex
             stages.append("\(tagPrefix)_heic16f(\(tex.width)x\(tex.height))")
         } else {
             return nil
         }
 
-        let masks = extractSemanticMasks(from: heicData, fallbackWidth: 256, fallbackHeight: 192)
+        let masks = extractSemanticMasks(from: heicData, targetWidth: primaryTex.width, targetHeight: primaryTex.height, faceBoxes: faceBoxes)
         guard var outCG = compressLinearToSDR(
             hdrLinear: primaryTex,
             skinMask: masks.skin,
@@ -177,10 +219,12 @@ public final class HybridHDREngine: Sendable {
         hdrStrength: Double,
         isLowLight: Bool,
         targetPortraitAspectRatio: Double?,
+        faceBoxes: [FinalCamCore.NormalizedRect] = [],
         maxLongEdge: Int = 4096,
         tagPrefix: String
     ) -> HybridResult? {
         guard let metal = MetalContext.shared else { return nil }
+        let safeEdge = Self.safeWorkingLongEdge(requestedMax: maxLongEdge)
         var stages: [String] = []
         let primaryTex: MTLTexture
         let rescueTex: MTLTexture
@@ -188,18 +232,18 @@ public final class HybridHDREngine: Sendable {
         var rProd = rescueEVProd
 
         if let pDNG = primaryDNG, let rDNG = rescueDNG,
-           let pDec = decodeLinearRAWToTexture(dngData: pDNG, maxLongEdge: maxLongEdge),
-           let rDec = decodeLinearRAWToTexture(dngData: rDNG, maxLongEdge: maxLongEdge) {
+           let pDec = decodeLinearRAWToTexture(dngData: pDNG, maxLongEdge: safeEdge),
+           let rDec = decodeLinearRAWToTexture(dngData: rDNG, maxLongEdge: safeEdge) {
             primaryTex = pDec.texture
             rescueTex = rDec.texture
             if pProd == nil { pProd = pDec.exifExposureProduct }
             if rProd == nil { rProd = rDec.exifExposureProduct }
             stages.append("\(tagPrefix)_dual_proraw16f(\(primaryTex.width)x\(primaryTex.height))")
         } else if let pH = primaryHEIC, let rH = rescueHEIC,
-                  let pCG = HDRMergeEngine.decodeUprightData(pH, maxLongEdge: maxLongEdge),
-                  let rCG = HDRMergeEngine.decodeUprightData(rH, maxLongEdge: maxLongEdge),
-                  let pT = metal.makeLinearRGBA16FTexture(from: pCG, maxLongEdge: maxLongEdge),
-                  let rT = metal.makeLinearRGBA16FTexture(from: rCG, maxLongEdge: maxLongEdge) {
+                  let pCG = HDRMergeEngine.decodeUprightData(pH, maxLongEdge: safeEdge),
+                  let rCG = HDRMergeEngine.decodeUprightData(rH, maxLongEdge: safeEdge),
+                  let pT = metal.makeLinearRGBA16FTexture(from: pCG, maxLongEdge: safeEdge),
+                  let rT = metal.makeLinearRGBA16FTexture(from: rCG, maxLongEdge: safeEdge) {
             primaryTex = pT
             rescueTex = rT
             stages.append("\(tagPrefix)_dual_heic16f(\(pT.width)x\(pT.height))")
@@ -210,7 +254,8 @@ public final class HybridHDREngine: Sendable {
                 hdrStrength: hdrStrength,
                 isLowLight: isLowLight,
                 targetPortraitAspectRatio: targetPortraitAspectRatio,
-                maxLongEdge: maxLongEdge,
+                faceBoxes: faceBoxes,
+                maxLongEdge: safeEdge,
                 tagPrefix: "\(tagPrefix)_fallback"
             )
         }
@@ -288,7 +333,7 @@ public final class HybridHDREngine: Sendable {
             hdrToFuse = primaryTex
         }
 
-        let masks = extractSemanticMasks(from: primaryHEIC, fallbackWidth: 256, fallbackHeight: 192)
+        let masks = extractSemanticMasks(from: primaryHEIC, targetWidth: hdrToFuse.width, targetHeight: hdrToFuse.height, faceBoxes: faceBoxes)
         guard var outCG = compressLinearToSDR(
             hdrLinear: hdrToFuse,
             skinMask: masks.skin,
@@ -334,7 +379,7 @@ public final class HybridHDREngine: Sendable {
         guard let metal = MetalContext.shared,
               let pipeSynth = try? metal.pipeline(named: "buildSyntheticExposuresAndWeights"),
               let pipeDown = try? metal.pipeline(named: "downsampleGaussianR16F"),
-              let pipeLap = try? metal.pipeline(named: "buildLaplacianLevelR16F"),
+              let pipeFusedLap = try? metal.pipeline(named: "blendLaplacianLevelR16F"),
               let pipeBlend = try? metal.pipeline(named: "blendPyramidLevelR16F"),
               let pipeRecon = try? metal.pipeline(named: "reconstructPyramidLevelR16F"),
               let pipeFinal = try? metal.pipeline(named: "applyFusedLuminanceToSDR"),
@@ -351,7 +396,7 @@ public final class HybridHDREngine: Sendable {
         let skyTex = metal.makeR16FloatTexture(values: hasSky ? skyMask! : [0], width: hasSky ? safeMW : 1, height: hasSky ? safeMH : 1)
         guard let skT = skinTex, let syT = skyTex else { return nil }
 
-        // Allocate 6-level Gaussian pyramids for 3 exposures and 3 weights in `r16Float`.
+        // Fused 7-pyramid layout (eliminates 3 separate Laplacian pyramids -> ~40% less GPU VRAM!).
         var dims: [(Int, Int)] = [(w, h)]
         for _ in 1..<levels {
             let prev = dims.last!
@@ -370,8 +415,7 @@ public final class HybridHDREngine: Sendable {
 
         guard let lNegG = allocPyr(), let lMidG = allocPyr(), let lPosG = allocPyr(),
               let wNegG = allocPyr(), let wMidG = allocPyr(), let wPosG = allocPyr(),
-              let lapNeg = allocPyr(), let lapMid = allocPyr(), let lapPos = allocPyr(),
-              let fusedLap = allocPyr(), let recon = allocPyr() else {
+              let fusedLap = allocPyr() else {
             return nil
         }
 
@@ -421,53 +465,50 @@ public final class HybridHDREngine: Sendable {
             encodeDown(wPosG[lvl - 1], wPosG[lvl])
         }
 
-        // Pass 3: Build Laplacian levels and blend per-level with normalized Gaussian weights.
-        func encodeLap(_ fine: MTLTexture, _ coarse: MTLTexture, _ out: MTLTexture) {
-            if let enc = cmd.makeComputeCommandEncoder() {
-                enc.setComputePipelineState(pipeLap)
-                enc.setTexture(fine, index: 0)
-                enc.setTexture(coarse, index: 1)
-                enc.setTexture(out, index: 2)
-                metal.dispatch(enc, pipeline: pipeLap, width: out.width, height: out.height)
-                enc.endEncoding()
-            }
-        }
+        // Pass 3: Fused Laplacian band + normalized weighted blend directly into `fusedLap`.
         for lvl in 0..<(levels - 1) {
-            encodeLap(lNegG[lvl], lNegG[lvl + 1], lapNeg[lvl])
-            encodeLap(lMidG[lvl], lMidG[lvl + 1], lapMid[lvl])
-            encodeLap(lPosG[lvl], lPosG[lvl + 1], lapPos[lvl])
-        }
-
-        for lvl in 0..<levels {
-            let src0 = (lvl == levels - 1) ? lNegG[lvl] : lapNeg[lvl]
-            let src1 = (lvl == levels - 1) ? lMidG[lvl] : lapMid[lvl]
-            let src2 = (lvl == levels - 1) ? lPosG[lvl] : lapPos[lvl]
             if let enc = cmd.makeComputeCommandEncoder() {
-                enc.setComputePipelineState(pipeBlend)
-                enc.setTexture(src0, index: 0)
-                enc.setTexture(src1, index: 1)
-                enc.setTexture(src2, index: 2)
-                enc.setTexture(wNegG[lvl], index: 3)
-                enc.setTexture(wMidG[lvl], index: 4)
-                enc.setTexture(wPosG[lvl], index: 5)
-                enc.setTexture(fusedLap[lvl], index: 6)
-                metal.dispatch(enc, pipeline: pipeBlend, width: dims[lvl].0, height: dims[lvl].1)
+                enc.setComputePipelineState(pipeFusedLap)
+                enc.setTexture(lNegG[lvl], index: 0)
+                enc.setTexture(lNegG[lvl + 1], index: 1)
+                enc.setTexture(lMidG[lvl], index: 2)
+                enc.setTexture(lMidG[lvl + 1], index: 3)
+                enc.setTexture(lPosG[lvl], index: 4)
+                enc.setTexture(lPosG[lvl + 1], index: 5)
+                enc.setTexture(wNegG[lvl], index: 6)
+                enc.setTexture(wMidG[lvl], index: 7)
+                enc.setTexture(wPosG[lvl], index: 8)
+                enc.setTexture(fusedLap[lvl], index: 9)
+                metal.dispatch(enc, pipeline: pipeFusedLap, width: dims[lvl].0, height: dims[lvl].1)
                 enc.endEncoding()
             }
         }
+        let top = levels - 1
+        if let enc = cmd.makeComputeCommandEncoder() {
+            enc.setComputePipelineState(pipeBlend)
+            enc.setTexture(lNegG[top], index: 0)
+            enc.setTexture(lMidG[top], index: 1)
+            enc.setTexture(lPosG[top], index: 2)
+            enc.setTexture(wNegG[top], index: 3)
+            enc.setTexture(wMidG[top], index: 4)
+            enc.setTexture(wPosG[top], index: 5)
+            enc.setTexture(fusedLap[top], index: 6)
+            metal.dispatch(enc, pipeline: pipeBlend, width: dims[top].0, height: dims[top].1)
+            enc.endEncoding()
+        }
 
-        // Pass 4: Reconstruct from coarsest level back to full resolution.
-        var coarseTex = fusedLap[levels - 1]
+        // Pass 4: Reconstruct from coarsest level back to full resolution (reuses lNegG as destination to save an 8th pyramid!).
+        var coarseTex = fusedLap[top]
         for lvl in stride(from: levels - 2, through: 0, by: -1) {
             if let enc = cmd.makeComputeCommandEncoder() {
                 enc.setComputePipelineState(pipeRecon)
                 enc.setTexture(fusedLap[lvl], index: 0)
                 enc.setTexture(coarseTex, index: 1)
-                enc.setTexture(recon[lvl], index: 2)
+                enc.setTexture(lNegG[lvl], index: 2)
                 metal.dispatch(enc, pipeline: pipeRecon, width: dims[lvl].0, height: dims[lvl].1)
                 enc.endEncoding()
             }
-            coarseTex = recon[lvl]
+            coarseTex = lNegG[lvl]
         }
 
         // Pass 5: Hue-preserving luminance ratio transfer -> Display P3 OETF -> 1-LSB IGN dither.
@@ -565,36 +606,74 @@ public final class HybridHDREngine: Sendable {
         return out
     }
 
-    private func extractSemanticMasks(from heicData: Data?, fallbackWidth: Int, fallbackHeight: Int) -> (skin: [Float]?, sky: [Float]?, width: Int, height: Int) {
-        guard let data = heicData, let src = CGImageSourceCreateWithData(data as CFData, nil) else {
-            return (nil, nil, 0, 0)
-        }
-        func loadMatte(_ auxType: CFString) -> ([Float], Int, Int)? {
-            guard let dict = CGImageSourceCopyAuxiliaryDataInfoAtIndex(src, 0, auxType) as? [CFString: Any],
-                  let dataRef = dict[kCGImageAuxiliaryDataInfoData] as? Data,
-                  let desc = dict[kCGImageAuxiliaryDataInfoDataDescription] as? [CFString: Any],
-                  let mw = (desc[kCGImagePropertyWidth] as? NSNumber)?.intValue,
-                  let mh = (desc[kCGImagePropertyHeight] as? NSNumber)?.intValue,
-                  let bpr = (desc[kCGImagePropertyBytesPerRow] as? NSNumber)?.intValue,
-                  mw > 0, mh > 0, bpr >= mw, dataRef.count >= mh * bpr else {
-                return nil
-            }
-            var out = [Float](repeating: 0, count: fallbackWidth * fallbackHeight)
-            dataRef.withUnsafeBytes { raw in
-                guard let base = raw.baseAddress else { return }
-                let bytes = base.assumingMemoryBound(to: UInt8.self)
-                for y in 0..<fallbackHeight {
-                    let sy = min(mh - 1, (y * mh) / fallbackHeight)
-                    for x in 0..<fallbackWidth {
-                        let sx = min(mw - 1, (x * mw) / fallbackWidth)
-                        out[y * fallbackWidth + x] = Float(bytes[sy * bpr + sx]) / 255.0
+    private func extractSemanticMasks(
+        from heicData: Data?,
+        targetWidth: Int,
+        targetHeight: Int,
+        faceBoxes: [FinalCamCore.NormalizedRect]
+    ) -> (skin: [Float]?, sky: [Float]?, width: Int, height: Int) {
+        // Match mask aspect ratio to upright `hdrLinear` (portrait 192×256 vs landscape 256×192).
+        let isPortrait = targetHeight > targetWidth
+        let mwOut = isPortrait ? 192 : 256
+        let mhOut = isPortrait ? 256 : 192
+        let linearCtx = CIContext(options: [.workingColorSpace: NSNull(), .outputColorSpace: NSNull(), .useSoftwareRenderer: false])
+
+        var skin: [Float]? = nil
+        var sky: [Float]? = nil
+        if let data = heicData, let src = CGImageSourceCreateWithData(data as CFData, nil) {
+            let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any]
+            let ori = (props?[kCGImagePropertyOrientation] as? NSNumber)?.int32Value ?? 1
+            func loadOrientedMatte(_ auxType: CFString) -> [Float]? {
+                guard let dict = CGImageSourceCopyAuxiliaryDataInfoAtIndex(src, 0, auxType) as? [CFString: Any],
+                      let dataRef = dict[kCGImageAuxiliaryDataInfoData] as? Data,
+                      let desc = dict[kCGImageAuxiliaryDataInfoDataDescription] as? [CFString: Any],
+                      let mw = (desc[kCGImagePropertyWidth] as? NSNumber)?.intValue,
+                      let mh = (desc[kCGImagePropertyHeight] as? NSNumber)?.intValue,
+                      let bpr = (desc[kCGImagePropertyBytesPerRow] as? NSNumber)?.intValue,
+                      mw > 0, mh > 0, bpr >= mw, dataRef.count >= mh * bpr else {
+                    return nil
+                }
+                let rawCI = CIImage(
+                    bitmapData: dataRef,
+                    bytesPerRow: bpr,
+                    size: CGSize(width: mw, height: mh),
+                    format: .L8,
+                    colorSpace: nil
+                ).oriented(forExifOrientation: ori)
+                let ex = rawCI.extent
+                guard ex.width > 0, ex.height > 0 else { return nil }
+                let scaled = rawCI
+                    .transformed(by: CGAffineTransform(translationX: -ex.origin.x, y: -ex.origin.y))
+                    .transformed(by: CGAffineTransform(scaleX: CGFloat(mwOut) / ex.width, y: CGFloat(mhOut) / ex.height))
+                var bytes = [UInt8](repeating: 0, count: mwOut * mhOut)
+                bytes.withUnsafeMutableBytes { raw in
+                    linearCtx.render(
+                        scaled,
+                        toBitmap: raw.baseAddress!,
+                        rowBytes: mwOut,
+                        bounds: CGRect(x: 0, y: 0, width: mwOut, height: mhOut),
+                        format: .L8,
+                        colorSpace: nil
+                    )
+                }
+                // Flip Core Image bottom-up bitmap rows to top-down Metal texture rows!
+                var out = [Float](repeating: 0, count: mwOut * mhOut)
+                for y in 0..<mhOut {
+                    let srcRow = (mhOut - 1 - y) * mwOut
+                    let dstRow = y * mwOut
+                    for x in 0..<mwOut {
+                        out[dstRow + x] = Float(bytes[srcRow + x]) / 255.0
                     }
                 }
+                return out
             }
-            return (out, fallbackWidth, fallbackHeight)
+            skin = loadOrientedMatte(kCGImageAuxiliaryDataTypeSemanticSegmentationSkinMatte)
+            sky = loadOrientedMatte(kCGImageAuxiliaryDataTypeSemanticSegmentationSkyMatte)
         }
-        let skin = loadMatte(kCGImageAuxiliaryDataTypeSemanticSegmentationSkinMatte)?.0
-        let sky = loadMatte(kCGImageAuxiliaryDataTypeSemanticSegmentationSkyMatte)?.0
-        return (skin, sky, fallbackWidth, fallbackHeight)
+        // Fallback feathered face mask for pure DNG ProRAW Fusion / Dual-ProRAW where HEIC mattes are absent.
+        if skin == nil {
+            skin = Self.makeFeatheredFaceMask(faceBoxes: faceBoxes, width: mwOut, height: mhOut)
+        }
+        return (skin, sky, mwOut, mhOut)
     }
 }

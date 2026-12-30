@@ -97,5 +97,8 @@ final class PersistenceAndModelsTests: XCTestCase {
         let migrated = try JSONDecoder().decode(CameraSettingsProfile.self, from: "{\"version\":3}".data(using: .utf8)!)
         XCTAssertFalse(migrated.hdrEnhancedEnabled)
         XCTAssertEqual(migrated.defaultHDRMethod, .maxHybrid)
+        XCTAssertEqual(CaptureMode.resolveEffectiveTopology(mode: .photo, rawPref: .off, hdrToggle: .auto, nightToggle: .auto, hdrEnhancedEnabled: false, hdrMethod: .maxHybrid).effectiveMode, .photo)
+        XCTAssertFalse(CaptureMode.resolveEffectiveTopology(mode: .photo, rawPref: .off, hdrToggle: .off, nightToggle: .off, hdrEnhancedEnabled: true, hdrMethod: .legacyMertens).hdrEnhancedActive)
+        XCTAssertEqual(CaptureMode.resolveEffectiveTopology(mode: .portrait, rawPref: .off, hdrToggle: .auto, nightToggle: .auto, hdrEnhancedEnabled: true, hdrMethod: .maxHybrid).effectiveMode, .portrait)
     }
 }

@@ -108,7 +108,7 @@ public final class PhotoAssetManager: ObservableObject {
         }
         if let thumb = thumbnailCGImage {
             writeThumbnailJPEG(thumb, to: bundle.thumbnailURL)
-        } else if let src = CGImageSourceCreateWithData(originalHEICData as CFData, nil),
+        } else if let src = CGImageSourceCreateWithData((processedBaseData ?? originalHEICData) as CFData, nil),
                   let thumb = CGImageSourceCreateThumbnailAtIndex(src, 0, [
                     kCGImageSourceCreateThumbnailFromImageAlways: true,
                     kCGImageSourceCreateThumbnailWithTransform: true,

@@ -321,6 +321,17 @@ struct PhotoEditorView: View {
                 effectiveFocusPoint = editor.draftRecipe.focusPoint
                 loadInitialImages()
             }
+            .onChange(of: assetManager.assets) { _, updatedList in
+                // Keep editor live-synced when background burst merge completes while viewing the photo!
+                if let live = updatedList.first(where: { $0.id == editor.record.id }),
+                   (live.hasProcessedBase != editor.record.hasProcessedBase
+                    || live.hasPendingBurstMerge != editor.record.hasPendingBurstMerge) {
+                    editor.record.metadata = live.metadata
+                    editor.record.hasProcessedBase = live.hasProcessedBase
+                    editor.record.hasPendingBurstMerge = live.hasPendingBurstMerge
+                    loadInitialImages()
+                }
+            }
             .onDisappear {
                 renderTask?.cancel()
             }
@@ -412,6 +423,10 @@ struct PhotoEditorView: View {
                     editor.draftRecipe.catEye = last.catEye
                     editor.draftRecipe.colorFringe = last.colorFringe
                     editor.draftRecipe.flareStrength = last.flareStrength
+                    // Always honor 8× (200mm) telephoto compression unless saved recipe was already >= 180mm!
+                    if (editor.record.metadata.equivalentFocalLength35mm ?? 0) >= 180.0 && last.virtualFocalLengthMM < 180.0 {
+                        editor.draftRecipe.virtualFocalLengthMM = 200.0
+                    }
                 } else if on {
                     editor.draftRecipe.applyBokehStylePreset(settings.defaults.bokehProfile)
                     // Default 8× (200mm) captures to long-telephoto compression automatically!
@@ -902,8 +917,10 @@ struct PhotoEditorView: View {
 
         Task {
             do {
+                // Full 48 MP native resolution when unedited; RAM-budgeted high-res cap when rendering edits!
+                let exportLongEdge = wantEdits ? HybridHDREngine.safeWorkingLongEdge(requestedMax: 5712) : 8064
                 let finalCG = await Task.detached(priority: .userInitiated) { () -> CGImage? in
-                    guard let cg = ProcessingPipeline.loadDisplayCGImage(from: baseSrc, maxDimension: 4032) else { return nil }
+                    guard let cg = ProcessingPipeline.loadDisplayCGImage(from: baseSrc, maxDimension: exportLongEdge) else { return nil }
                     if wantEdits {
                         return pipeline.render(baseCGImage: cg, assetLayout: laySnapshot, recipe: recipeSnapshot, focalLengthMM: focal, existingDepthSource: depthSrc).image
                     }
@@ -971,6 +988,25 @@ struct PhotoEditorView: View {
 
     /// Button 3: **Save HDR Merged Only (Clean Photo)** — zero Styles 3 / Portrait metadata, zero color shift.
     private func saveMergedCleanOnly() {
+        if editor.record.hasPendingBurstMerge {
+            statusMessage = "Merging burst first…"
+            assetManager.mergePendingBurst(assetID: editor.record.id) { res in
+                switch res {
+                case .success(let updatedMeta):
+                    editor.record.metadata = updatedMeta
+                    editor.record.hasProcessedBase = true
+                    editor.record.hasPendingBurstMerge = false
+                    loadInitialImages()
+                    saveMergedCleanOnly()
+                case .failure(let err):
+                    exportAlertTitle = "Merge Burst First"
+                    exportAlertMessage = "Could not merge burst before export: \(err.localizedDescription)"
+                    showExportAlert = true
+                    statusMessage = "Merge failed: \(err.localizedDescription)"
+                }
+            }
+            return
+        }
         statusMessage = "Saving clean HDR Merged photo…"
         let baseSrc = baseURL
         let lay = layout
@@ -982,8 +1018,10 @@ struct PhotoEditorView: View {
         Task {
             do {
                 let exportURL = FileManager.default.temporaryDirectory.appendingPathComponent("FinalCam_Clean_\(assetID.uuidString).heic")
+                // Keep full 24/48 MP resolution when unedited; RAM-budgeted high-res cap when edited!
+                let exportLongEdge = recipe.hasVisualEdits ? HybridHDREngine.safeWorkingLongEdge(requestedMax: 5712) : 8064
                 let wrote = await Task.detached(priority: .userInitiated) { () -> Bool in
-                    guard let cg = ProcessingPipeline.loadDisplayCGImage(from: baseSrc, maxDimension: 4032) else { return false }
+                    guard let cg = ProcessingPipeline.loadDisplayCGImage(from: baseSrc, maxDimension: exportLongEdge) else { return false }
                     let finalCG = recipe.hasVisualEdits
                         ? pipeline.render(baseCGImage: cg, assetLayout: lay, recipe: recipe, focalLengthMM: focal, existingDepthSource: depthSrc).image
                         : cg
