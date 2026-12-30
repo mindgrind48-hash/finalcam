@@ -1,7 +1,7 @@
-# FinalCam Release Validation Report (v8)
+# FinalCam Release Validation Report (v9.1)
 
-> **Date (UTC):** 2026-12-30T01:02Z  
-> **Status:** CI Green — **0 Errors, 0 Swift/Code Warnings, 0 Metal `-Wall` Warnings, 14/14 Core Tests Passed**, Unsigned IPA Built with Hybrid Tile Swap + AI HDR + MediaPipe + `DepthAnythingV2SmallF16.mlpackage`; **Physical iPhone 17 Pro Max Retest Pending (`NOT VERIFIED`)**
+> **Date (UTC):** 2026-12-30T03:41Z  
+> **Status:** CI Green — **0 Errors, 0 Swift/Code Warnings, 0 Metal `-Wall` Warnings, 14/14 Core Tests Passed**, Unsigned IPA Built with Merged+Edited+Metadata (Styles 3) Toggle + v9 Audit Stabilization + MediaPipe + `DepthAnythingV2SmallF16.mlpackage`; **Physical iPhone 17 Pro Max Retest Pending (`NOT VERIFIED`)**
 
 ---
 
@@ -13,17 +13,17 @@
 | Application Display Name | `FinalCam` |
 | Bundle Identifier | `com.mindgrind.freshcam` |
 | Branch | `dev/initial-implementation` (`main` intentionally left clean pending device sign-off) |
-| Verified Build Commit SHA | `85996e3284760d90f4be741ef2a2405c80937d1f` |
-| GitHub Actions Run URL | `https://github.com/mindgrind48-hash/finalcam/actions/runs/52649709703` |
-| Build Number | `20` |
+| Verified Build Commit SHA | `9c1dde55c90a6594d960f605f64a9f7d56568098` |
+| GitHub Actions Run URL | `https://github.com/mindgrind48-hash/finalcam/actions/runs/52671435893` |
+| Build Number | `22` |
 | Runner Used | `ubuntu-24.04-arm` (Linux `aarch64`) |
 | Toolchain Used | `owngoal-dev/xcodebuild-linux-action-arm64@v1.3.0` (`tiann/iDroid`), `Xcode 27.3` (`Build version 27C47`), `iOS 27.3 -sdk iphoneos27.3`, XcodeGen `2.48.0` (SHA-256 verified) |
 | Build Result | **SUCCESS** (all 12 build/verify/package steps passed, **0 errors, 0 Swift/code warnings, 0 Metal `-Wall` warnings**) |
 | Target Architecture | `arm64` |
 | Minimum iOS Version | `17.0` (`UIRequiredDeviceCapabilities`: `arm64`, `metal`) |
 | IPA Artifact Name | `FinalCam-unsigned-ipa` (`FinalCam.ipa`, `FinalCam.ipa.sha256`, `BUILD_INFO.txt`) |
-| IPA Size | `90,408,860` bytes (~86.2 MiB, includes MediaPipe + Find Faces models + `DepthAnythingV2SmallF16.mlpackage`) |
-| SHA-256 Checksum | `44431c0979b5ba6a739c1ed2a99abef2b5f1e638b7986802b082126a8cd54aa5` |
+| IPA Size | `90,433,475` bytes (~86.2 MiB, includes MediaPipe + Find Faces models + `DepthAnythingV2SmallF16.mlpackage`) |
+| SHA-256 Checksum | `dbeecff428d4cef75c7e5c6c5b2424414cb0eb548cebb1bb5c34f15c16daea69` |
 | Signing Status | **UNSIGNED** — requires signing via AltStore, SideStore, Sideloadly, or Xcode before installing |
 
 ---
@@ -56,9 +56,13 @@
   - Added Front camera `.builtInTrueDepthCamera` vs `.builtInWideAngleCamera` `customExp` diagnostic logging + honest notice in the `PRO` deck when custom exposure is unsupported.
   - Added rear **Continuous Torch** toggle + `5%–100%` intensity slider (`AVCaptureDevice.setTorchModeOn(level:)`), **Auto-Delete from Vault After Export** toggle (default `OFF`, deletes only after Apple Photos save succeeds), natural defaults for `Creamy` (`f/2.8`, `0.45`) and `Swirl` (`f/2.8`, `0.48`, swirl `0.48`), **Remember Last Used Bokeh Settings** (`ON`), `Save Bokeh Default` / `Reset Natural` buttons, and section-level Reset in Settings.
 
+- **v9 / v9.1 (`9b00dbf`, `9c1dde5`) — Merged+Edited+Metadata (Styles 3) Export Toggle & Verified Stabilization Pass**:
+  - Added `Include Gallery Edits (Tone/Skin/Bokeh) in Merged + Styles 3` toggle (`exportEditedWithMetadata`, default `ON`) in `PhotoEditorView` & `SettingsView`, plus `ShalielieBridge.exportMergedWithAnchorCG(...)` grafting edited merged pixels into the Anchor HEIC's intact Depth/Portrait/Semantic/Exif/MakerNote graph (with baked-bokeh hint & `[Edited]` label).
+  - Fixed all confirmed real bugs from the v8 audit: Front `.pro`/`.nightSight`/`.bayerRAW`/`.processZero` routed to `.builtInWideAngleCamera` first (honest `supportsManualExposure`); `handleAutoExportAfterCapture` fixed to keep Hybrid Tile Swap output via `usedHybridGraft` and skip Styles 3 on pure RAW/Zero; Pass 1 exact native Anchor dimensions; top-down `CVPixelBuffer` reader + size-scoped cache key in `AIDepthEstimator`; invalid disparity mapped to `0.0` + 8-pass dilation + median fallback in `PortraitBokehEngine`; 2-pass half-res bokeh (`<= 112` taps, `maxRadiusPX <= 72`) + full-res composite + smooth subject-gated anamorphic flare (`OpticalBokeh.metal` declaration order fixed in `9c1dde5`); `1/15s` frame-rate drop in Photo/Portrait; ProRAW reconfigure ordering; `aiPin` hoisted into `MultiPhaseCaptureState`; `autoDeleteAfterExport` guarded against unmerged bursts; `stripDepthAuxiliary` passes `stripSpatialAux: (baseOri != 1)`; cross-chunk EV calibration in `finalizeCaptureFast`; `isHighestPhotoQualitySupported` tie-breaks; torch reset, `removeObserver`, `HDR+`/`Night` pill reconfigure, `resolutionShortLabel` clamp, letterbox tap rejection, and manual bilinear `access::read` in `SkinTexture.metal`.
+
 ---
 
-## 3. Automated Verification Results (Build #20, Run `52649709703`)
+## 3. Automated Verification Results (Build #22, Run `52671435893`)
 
 - **`FinalCamCoreVerify`**: **14 passed, 0 failed** (adds `v8 AI HDR` sun/dark-BG/object-mask + natural bokeh defaults + v8 settings defaults test).
 - **Metal Shaders (`-Wall`, `iphoneos` & `iphonesimulator`)**: All **5** shaders (`Demosaic`, `HDRPlus`, `OpticalBokeh`, `SkinTexture`, `ToneMapping`) compiled with **0 errors and 0 warnings**.
@@ -95,5 +99,5 @@
 | Unit & core math tests | 15 | **14** | `FinalCamCoreVerify` **14/14** (incl. AI HDR, natural bokeh, migration, `faceBoxes`). |
 | Architecture, preservation & licensing | 15 | **15** | `MITNC-1.0` verbatim, Apache-2.0 notices added, honest depth/SDR labels. |
 | CI reproducibility & deliverables | 10 | **10** | All 3 external models & 3 XCFrameworks SHA-256-verified in CI. |
-| Physical iPhone 17 Pro Max runtime verification | 25 | **0** | **`NOT VERIFIED`** — waiting on sideload retest of Build `#20`. |
+| Physical iPhone 17 Pro Max runtime verification | 25 | **0** | **`NOT VERIFIED`** — waiting on sideload retest of Build `#22`. |
 | **Total (Evidence-Based)** | **100** | **74 / 100** | **74 / 75 (98.7%) of everything verifiable without physical device access.** |
