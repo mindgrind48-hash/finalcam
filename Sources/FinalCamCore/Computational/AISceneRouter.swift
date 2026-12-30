@@ -35,7 +35,7 @@ public enum AISceneRouter {
         isProRAWActive: Bool,
         hasBayerRAW: Bool,
         supportsProRAW: Bool,
-        scene: SceneAnalysis,
+        scene: SceneMetrics,
         motion: MotionEstimate,
         thermal: ThermalLevel,
         allowTopologySwitch: Bool = false
