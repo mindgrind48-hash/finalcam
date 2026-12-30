@@ -103,6 +103,8 @@ public struct BurstManifest: Codable, Equatable, Sendable {
     public let pinnedReferenceIndex: Int?
     public let targetPortraitAspectRatio: Double?
     public let faceBoxes: [NormalizedRect]?
+    public let useTrueRadianceHDR: Bool
+    public let hdrMethodRaw: String?
     public var isMerged: Bool
 
     public init(
@@ -113,6 +115,8 @@ public struct BurstManifest: Codable, Equatable, Sendable {
         pinnedReferenceIndex: Int? = nil,
         targetPortraitAspectRatio: Double? = nil,
         faceBoxes: [NormalizedRect]? = nil,
+        useTrueRadianceHDR: Bool = false,
+        hdrMethodRaw: String? = nil,
         isMerged: Bool = false
     ) {
         self.frames = frames
@@ -122,7 +126,23 @@ public struct BurstManifest: Codable, Equatable, Sendable {
         self.pinnedReferenceIndex = pinnedReferenceIndex
         self.targetPortraitAspectRatio = targetPortraitAspectRatio
         self.faceBoxes = faceBoxes
+        self.useTrueRadianceHDR = useTrueRadianceHDR
+        self.hdrMethodRaw = hdrMethodRaw
         self.isMerged = isMerged
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        frames = try c.decode([FrameEntry].self, forKey: .frames)
+        isNightMode = try c.decode(Bool.self, forKey: .isNightMode)
+        isoEstimate = try c.decode(Double.self, forKey: .isoEstimate)
+        hdrStrength = try c.decode(Double.self, forKey: .hdrStrength)
+        pinnedReferenceIndex = try c.decodeIfPresent(Int.self, forKey: .pinnedReferenceIndex)
+        targetPortraitAspectRatio = try c.decodeIfPresent(Double.self, forKey: .targetPortraitAspectRatio)
+        faceBoxes = try c.decodeIfPresent([NormalizedRect].self, forKey: .faceBoxes)
+        useTrueRadianceHDR = (try? c.decodeIfPresent(Bool.self, forKey: .useTrueRadianceHDR)) ?? false
+        hdrMethodRaw = try? c.decodeIfPresent(String.self, forKey: .hdrMethodRaw)
+        isMerged = (try? c.decodeIfPresent(Bool.self, forKey: .isMerged)) ?? false
     }
 }
 

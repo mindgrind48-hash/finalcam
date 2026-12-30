@@ -236,14 +236,15 @@ public enum SkinTextureMath {
             let H = origL - midPlusBase[i]  // High-band: pores / fine texture
             let w = min(max(skinMask[i], 0), 1)
 
-            // Skin smoothing targets mid-band strongly while keeping pores intact.
+            // Independent controls (never cancel each other via max!):
             let midAtten = 1.0 - w * s * 0.80
-            let highSkinAtten = 1.0 - w * s * 0.30 * (1.0 - max(fKeep, poreRec))
+            let highSkinAtten = (1.0 - w * s * 0.45 * (1.0 - fKeep)) * (0.80 + 0.30 * fKeep)
+            let recoveryBoost = w * poreRec * 0.55
 
             // Global/local texture slider adjusts micro-contrast without blowing out shadows.
             let shadowGuard = min(1.0, max(0.25, origL * 3.5))
             let texScale = 1.0 + t * 0.45 * shadowGuard
-            var newL = B + M * midAtten * texScale + H * highSkinAtten * texScale
+            var newL = B + M * midAtten * texScale + H * (highSkinAtten + recoveryBoost) * texScale
 
             // Deterministic luminance-weighted film grain (attenuated in pure blacks and whites).
             if gInt > 0.001 {

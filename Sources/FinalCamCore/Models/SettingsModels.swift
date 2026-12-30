@@ -163,6 +163,8 @@ public struct CameraSettingsProfile: Codable, Equatable, Sendable {
 
     // Independent computational toggles (usable in Photo, Portrait, RAW, ProRAW)
     public var hdrToggle: ComputationalToggle
+    public var hdrEnhancedEnabled: Bool
+    public var hdrEnhancedMethod: HDRMethod
     public var aiHDREnabled: Bool
     public var nightToggle: ComputationalToggle
     public var frameCountPreference: FrameCountPreference
@@ -215,6 +217,8 @@ public struct CameraSettingsProfile: Codable, Equatable, Sendable {
         flash: FlashPreference = .off,
         frontAspectRatio: FrontAspectRatioChoice = .ratio4x3,
         hdrToggle: ComputationalToggle = .off,
+        hdrEnhancedEnabled: Bool = false,
+        hdrEnhancedMethod: HDRMethod = .adaptiveTrueHDR,
         aiHDREnabled: Bool = true,
         nightToggle: ComputationalToggle = .off,
         frameCountPreference: FrameCountPreference = .auto,
@@ -260,6 +264,8 @@ public struct CameraSettingsProfile: Codable, Equatable, Sendable {
         self.flash = flash
         self.frontAspectRatio = frontAspectRatio
         self.hdrToggle = hdrToggle
+        self.hdrEnhancedEnabled = hdrEnhancedEnabled
+        self.hdrEnhancedMethod = hdrEnhancedMethod
         self.aiHDREnabled = aiHDREnabled
         self.nightToggle = nightToggle
         self.frameCountPreference = frameCountPreference
@@ -309,6 +315,8 @@ public struct CameraSettingsProfile: Codable, Equatable, Sendable {
         flash = (try? c.decodeIfPresent(FlashPreference.self, forKey: .flash)) ?? d.flash
         frontAspectRatio = (try? c.decodeIfPresent(FrontAspectRatioChoice.self, forKey: .frontAspectRatio)) ?? d.frontAspectRatio
         hdrToggle = (try? c.decodeIfPresent(ComputationalToggle.self, forKey: .hdrToggle)) ?? d.hdrToggle
+        hdrEnhancedEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .hdrEnhancedEnabled)) ?? d.hdrEnhancedEnabled
+        hdrEnhancedMethod = (try? c.decodeIfPresent(HDRMethod.self, forKey: .hdrEnhancedMethod)) ?? d.hdrEnhancedMethod
         aiHDREnabled = (try? c.decodeIfPresent(Bool.self, forKey: .aiHDREnabled)) ?? d.aiHDREnabled
         nightToggle = (try? c.decodeIfPresent(ComputationalToggle.self, forKey: .nightToggle)) ?? d.nightToggle
         frameCountPreference = (try? c.decodeIfPresent(FrameCountPreference.self, forKey: .frameCountPreference)) ?? d.frameCountPreference

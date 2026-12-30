@@ -51,7 +51,7 @@ static inline float computeCoC(float z, constant OpticalBokehParams &p) {
     float f = max(0.004f, p.focalLengthMM * 0.001f);
     float denom = max(0.02f, max(1.0f, p.simulatedApertureFStop) * max(0.05f, focus - f));
     float delta = max(0.0f, fabs(depth - focus) - p.focusRange);
-    float radius = (f * f / denom) * delta / depth * 145000.0f * p.depthStrength * p.bokehIntensity;
+    float radius = (f * f / denom) * delta / depth * 20000.0f * p.depthStrength * p.bokehIntensity;
     // Apply blurFalloff BEFORE scaleFactor so 48 MP exports match 1200 px preview identically.
     radius = pow(max(0.0f, radius), clamp(p.blurFalloff, 0.2f, 2.0f)) * max(0.35f, p.scaleFactor);
     if (depth < focus) radius *= p.foregroundBlur;
@@ -107,7 +107,12 @@ kernel void compositeBokehFullRes(
     float blend = smoothstep(0.45f, 2.2f, coc);
     float2 uv = float2(gid) / float2(float(max(1u, w - 1u)), float(max(1u, h - 1u)));
     float4 blurred = sampleBilinearRead(halfBokeh, uv);
-    outRGB.write(float4(mix(orig.rgb, blurred.rgb, blend), orig.a), gid);
+    float3 combined = mix(orig.rgb, blurred.rgb, blend);
+    if (params.profile == 6u && params.flare > 0.01f) {
+        float3 streakAdd = max(float3(0.0f), blurred.rgb - orig.rgb) * (1.0f - blend) * (1.0f - protect * 0.75f);
+        combined = clamp(combined + streakAdd, 0.0f, 1.0f);
+    }
+    outRGB.write(float4(combined, orig.a), gid);
 }
 
 static inline float apertureWeight(float2 v, uint profile, float rim) {
@@ -121,8 +126,9 @@ static inline float apertureWeight(float2 v, uint profile, float rim) {
         wt *= exp(-1.95f * d * d);
     } else if (profile == 7u) {
         // Hollow annular catadioptric mirror-lens bokeh ring.
-        float inner = smoothstep(0.42f, 0.62f, d);
-        wt *= (0.08f + 0.92f * inner);
+        float inner = smoothstep(0.45f, 0.65f, d);
+        float outer = 1.0f - smoothstep(0.84f, 1.0f, d);
+        wt = outer * (0.06f + 0.94f * inner);
     }
     return wt * (1.0f + rim * smoothstep(0.60f, 0.86f, d) * (1.0f - smoothstep(0.86f, 1.0f, d)));
 }
@@ -211,8 +217,9 @@ kernel void applyOpticalBokeh(
     float squeeze = 1.0f + radial * (params.catEye + params.swirl * 1.35f);
 
     int taps = clamp(int(coc * 5.0f), 48, 112);
-    float3 sum = orig.rgb * 0.12f;
-    float total = 0.12f;
+    float centerW = mix(0.12f, 0.0f, smoothstep(1.0f, 4.5f, coc));
+    float3 sum = orig.rgb * centerW;
+    float total = centerW;
     for (int i = 0; i < taps; ++i) {
         float r = sqrt((float(i) + 0.5f) / float(taps));
         float theta = float(i) * 2.39996323f + noise * 6.2831853f;
@@ -231,7 +238,7 @@ kernel void applyOpticalBokeh(
         }
         float3 col = inputRGB.read(sc).rgb;
         float luma = rgbLuma(col);
-        float boost = 1.0f + pow(clamp(luma, 0.0f, 1.0f), 2.5f) * params.highlightBoost;
+        float boost = 1.0f + pow(max(0.0f, luma - 0.55f) / 0.45f, 2.0f) * params.highlightBoost;
         if (params.fringe > 0.0f && luma > 0.65f && r > 0.72f) {
             float k = 0.12f * params.fringe * smoothstep(0.72f, 0.96f, r);
             col.g *= 1.0f + k;

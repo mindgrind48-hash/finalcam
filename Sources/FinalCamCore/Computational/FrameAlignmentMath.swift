@@ -223,6 +223,27 @@ public enum FrameAlignmentMath {
             let y0 = min(height - tileSize, ty * stride)
             for tx in 0..<tilesX {
                 let x0 = min(width - tileSize, tx * stride)
+                // Flatness guard: low-texture tiles (smooth walls, skin, skies, glowing LEDs) snap
+                // strictly to the global rigid seed instead of drifting randomly & warping the middle!
+                var tMean = 0.0
+                let tArea = Double(tileSize * tileSize)
+                for y in 0..<tileSize {
+                    let rRow = (y0 + y) * width + x0
+                    for x in 0..<tileSize { tMean += Double(reference[rRow + x]) }
+                }
+                tMean /= tArea
+                var tVar = 0.0
+                for y in 0..<tileSize {
+                    let rRow = (y0 + y) * width + x0
+                    for x in 0..<tileSize {
+                        let dv = Double(reference[rRow + x]) - tMean
+                        tVar += dv * dv
+                    }
+                }
+                if (tVar / tArea) < 0.00055 {
+                    shifts.append(TileShift(tileX: tx, tileY: ty, dx: Float(baseDX), dy: Float(baseDY), residualError: 0.0))
+                    continue
+                }
                 var bestSSD = Double.greatestFiniteMagnitude
                 var bestDX = baseDX
                 var bestDY = baseDY

@@ -97,8 +97,14 @@ enum TileSwap {
             throw StylePortError.invalidData("Wide ipma is not supported for tile swap.")
         }
 
-        // Append unique new encoding properties (colr/pixi/hvcC) while staying <= 127 indices.
+        // Pre-seed cache with existing `ipco` properties so identical colr/pixi boxes are reused
+        // instead of duplicating past the 127-property narrow-`ipma` limit on Portrait photos.
         var appendedCache: [Bytes: Int] = [:]
+        for existingProp in props.properties where existingProp.index <= 127 {
+            if let existingBox = try? byteSlice(meta, existingProp.box.offset, existingProp.box.size) {
+                appendedCache[existingBox] = existingProp.index
+            }
+        }
         func ensureProp(_ box: Bytes?) throws -> Int? {
             guard let box else { return nil }
             if let existing = appendedCache[box] { return existing }

@@ -21,6 +21,7 @@ struct PhotoStylesImporterView: View {
     @State private var statusMessage: String?
     @State private var lastReportDetails: [String] = []
     @State private var thumbnails: [String: UIImage] = [:]
+    @State private var showHelp = false
 
     private let bridge = ShalielieBridge()
     private let imageManager = PHCachingImageManager()
@@ -145,8 +146,26 @@ struct PhotoStylesImporterView: View {
             .navigationTitle("Import to Styles 3")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button { showHelp = true } label: { Image(systemName: "info.circle").foregroundColor(.cyan) }
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Done") { dismiss() }
+                }
+            }
+            .sheet(isPresented: $showHelp) {
+                NavigationStack {
+                    List {
+                        Text("Find Faces for Soft Skin: Uses MediaPipe models inside StylePortCore to add face regions, skin mattes, and Portrait mattes when missing. Note: upstream Shalielie skips mirrored front selfies.")
+                            .font(.caption)
+                        Text("Any Image (Experimental SDR Convert): Wraps non-native or cropped images into a Styles 3-compatible SDR HEIC (drops original XDR gain map & depth).")
+                            .font(.caption)
+                        Text("Texture Only: Strips depth on the exported copy only so Photos focuses strictly on Soft Skin, Glow & Grain.")
+                            .font(.caption)
+                    }
+                    .navigationTitle("Styles 3 Importer Help")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("Done") { showHelp = false } } }
                 }
             }
             .onAppear {

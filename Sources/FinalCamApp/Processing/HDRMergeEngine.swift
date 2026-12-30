@@ -377,17 +377,16 @@ public final class HDRMergeEngine: Sendable {
             for slot in validIndices.indices where slot != refSlot {
                 autoreleasepool {
                     let srcIdx = validIndices[slot]
-                    let tileRes = FrameAlignmentMath.alignTiles(
-                        reference: proxies[refSlot],
-                        target: proxies[slot],
+                    // Strictly rigid global Sobel shift (constant dx, dy -> ZERO shape-shifting / rubber-sheet stretch!).
+                    let rigid = TrueRadianceMath.estimateRigidShift(
+                        referenceGray: proxies[refSlot],
+                        targetGray: proxies[slot],
                         width: pw,
                         height: ph,
-                        tileSize: 16,
-                        searchRadius: 2,
-                        rejectResidualThreshold: 0.30
+                        maxShiftFraction: 0.03
                     )
-                    residuals.append(tileRes.meanResidual)
-                    if tileRes.rejectedTileFraction > 0.75 || tileRes.meanResidual > 0.34 {
+                    residuals.append(Double(rigid.residual))
+                    if !rigid.accepted {
                         rejectedCount += 1
                         return
                     }
@@ -396,12 +395,11 @@ public final class HDRMergeEngine: Sendable {
                         rejectedCount += 1
                         return
                     }
-                    let warped = warpAndDeghostPerceptualTiled(
+                    let warped = warpAndDeghostPerceptualRigid(
                         reference: refRGB,
                         target: altRGB,
-                        tileAlignment: tileRes,
-                        scaleX: scaleX,
-                        scaleY: scaleY,
+                        shiftDX: Int((rigid.dx * scaleX).rounded()),
+                        shiftDY: Int((rigid.dy * scaleY).rounded()),
                         evDelta: evList[srcIdx] - refEV
                     )
                     alignedFrames.append(warped)
@@ -646,42 +644,29 @@ public final class HDRMergeEngine: Sendable {
         return (Int((dx * scaleX).rounded()), Int((dy * scaleY).rounded()), res > 0.28)
     }
 
-    /// Per-tile aligned + exposure-compensated ghost rejection for Mertens fusion.
-    private func warpAndDeghostPerceptualTiled(
+    /// Strictly rigid exposure-compensated alignment for legacy HEIC Mertens fusion (ZERO fake grey, ZERO stretch!).
+    private func warpAndDeghostPerceptualRigid(
         reference: LinearRGBImage,
         target: LinearRGBImage,
-        tileAlignment: FrameAlignmentResult,
-        scaleX: Float,
-        scaleY: Float,
+        shiftDX: Int,
+        shiftDY: Int,
         evDelta: Float
     ) -> LinearRGBImage {
         let w = reference.width
         let h = reference.height
         var out = [Float](repeating: 0, count: w * h * 3)
         let expComp = Float(pow(2.0, -Double(evDelta)))
-        let ghostLow: Float = 0.14
-        let ghostHigh: Float = 0.30
+        let ghostLow: Float = 0.16
+        let ghostHigh: Float = 0.34
 
         for y in 0..<h {
+            let sy = min(h - 1, max(0, y + shiftDY))
             for x in 0..<w {
                 let dIdx = (y * w + x) * 3
                 let rR = reference.pixels[dIdx]
                 let rG = reference.pixels[dIdx + 1]
                 let rB = reference.pixels[dIdx + 2]
-
-                let tVec = lookupTileShift(tileAlignment: tileAlignment, x: x, y: y, width: w, height: h, scaleX: scaleX, scaleY: scaleY)
-                if tVec.rejected {
-                    let refL = 0.2126 * rR + 0.7152 * rG + 0.0722 * rB
-                    let matched = linearToSRGB(min(1.0, srgbToLinear(refL) / max(0.05, expComp)))
-                    let ratio = refL > 1e-4 ? (matched / refL) : 1.0
-                    out[dIdx] = min(1.0, rR * ratio)
-                    out[dIdx + 1] = min(1.0, rG * ratio)
-                    out[dIdx + 2] = min(1.0, rB * ratio)
-                    continue
-                }
-
-                let sy = min(h - 1, max(0, y + tVec.dy))
-                let sx = min(w - 1, max(0, x + tVec.dx))
+                let sx = min(w - 1, max(0, x + shiftDX))
                 let sIdx = (sy * w + sx) * 3
                 let tR = target.pixels[sIdx]
                 let tG = target.pixels[sIdx + 1]
@@ -689,7 +674,10 @@ public final class HDRMergeEngine: Sendable {
 
                 let refL = 0.2126 * rR + 0.7152 * rG + 0.0722 * rB
                 let tgtL = 0.2126 * tR + 0.7152 * tG + 0.0722 * tB
-                if refL < 0.08 || refL > 0.88 || tgtL < 0.06 || tgtL > 0.92 {
+                // Preserve unclipped alternate highlights cleanly when reference clips (> 0.85).
+                if refL > 0.85 && tgtL < 0.92 {
+                    out[dIdx] = tR; out[dIdx + 1] = tG; out[dIdx + 2] = tB
+                } else if refL < 0.06 || tgtL < 0.05 || tgtL > 0.94 {
                     out[dIdx] = tR; out[dIdx + 1] = tG; out[dIdx + 2] = tB
                 } else {
                     let tLinComp = min(1.0, srgbToLinear(tgtL) * expComp)
@@ -697,18 +685,13 @@ public final class HDRMergeEngine: Sendable {
                     if diff <= ghostLow {
                         out[dIdx] = tR; out[dIdx + 1] = tG; out[dIdx + 2] = tB
                     } else if diff >= ghostHigh {
-                        let matched = linearToSRGB(min(1.0, srgbToLinear(refL) / max(0.05, expComp)))
-                        let ratio = refL > 1e-4 ? (matched / refL) : 1.0
-                        out[dIdx] = min(1.0, rR * ratio)
-                        out[dIdx + 1] = min(1.0, rG * ratio)
-                        out[dIdx + 2] = min(1.0, rB * ratio)
+                        // Fall back cleanly to REAL reference pixels (never synthesize darkened fake grey!).
+                        out[dIdx] = rR; out[dIdx + 1] = rG; out[dIdx + 2] = rB
                     } else {
                         let tBlend = (diff - ghostLow) / (ghostHigh - ghostLow)
-                        let matched = linearToSRGB(min(1.0, srgbToLinear(refL) / max(0.05, expComp)))
-                        let ratio = refL > 1e-4 ? (matched / refL) : 1.0
-                        out[dIdx] = tR * (1.0 - tBlend) + min(1.0, rR * ratio) * tBlend
-                        out[dIdx + 1] = tG * (1.0 - tBlend) + min(1.0, rG * ratio) * tBlend
-                        out[dIdx + 2] = tB * (1.0 - tBlend) + min(1.0, rB * ratio) * tBlend
+                        out[dIdx] = tR * (1.0 - tBlend) + rR * tBlend
+                        out[dIdx + 1] = tG * (1.0 - tBlend) + rG * tBlend
+                        out[dIdx + 2] = tB * (1.0 - tBlend) + rB * tBlend
                     }
                 }
             }

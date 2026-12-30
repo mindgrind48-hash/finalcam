@@ -207,9 +207,9 @@ runTest("OpticalBokeh CoC, 5 PSF kernels & joint bilateral edge") {
     }
     var styleRec = EditRecipe.original()
     styleRec.applyBokehStyle(.anamorphicFlare)
-    check(styleRec.flareStrength == 0.48 && styleRec.highlightBoost == 3.8, "applyBokehStyle flare failed")
+    check(styleRec.flareStrength == 0.45 && styleRec.highlightBoost == 2.2, "applyBokehStyle ZEISS Cine-flare failed")
     styleRec.applyBokehStyle(.mirrorRing)
-    check(styleRec.bokehRim == 0.85, "applyBokehStyle mirrorRing failed")
+    check(styleRec.bokehRim == 0.45, "applyBokehStyle ZEISS Mirotar failed")
     let legacyRecipe = try JSONDecoder().decode(EditRecipe.self, from: "{\"bokehProfile\":\"swirlyVintage\",\"bokehEnabled\":true}".data(using: .utf8)!)
     check(legacyRecipe.bokehSwirl == 0.8 && legacyRecipe.virtualFocalLengthMM == 35.0, "legacy EditRecipe bokeh migration failed")
     check(OpticalBokehProfile.allCases.count == 8, "expected 8 optical bokeh profiles")
@@ -346,12 +346,79 @@ runTest("v8 AI HDR subject-priority exposure (sun vs dark BG vs object mask) & n
     let d = CameraSettingsProfile.factoryDefault
     check(d.aiHDREnabled && !d.autoDeleteAfterExport && d.rememberLastBokehSettings && d.exportEditedWithMetadata, "v8/v9 settings defaults mismatch")
     var natural = EditRecipe.naturalBokehDefault(profile: .swirlyVintage)
-    check(natural.bokehEnabled && natural.bokehIntensity <= 0.5 && natural.bokehSwirl <= 0.55, "natural swirl default too strong")
+    check(natural.bokehEnabled && natural.bokehIntensity == 0.72 && natural.bokehSwirl == 0.65, "natural ZEISS Biotar default mismatch")
     natural.applyBokehStyle(.creamyClassic)
-    check(natural.bokehRim == 0.0 && natural.bokehIntensity == 0.45, "natural creamy default mismatch")
+    check(natural.bokehRim == 0.0 && natural.bokehIntensity == 0.70 && natural.simulatedApertureFStop == 2.2, "natural ZEISS Sonnar default mismatch")
     // Verify legacy v3 JSON without `exportEditedWithMetadata` migrates cleanly to true.
     let v3NoEdited = try JSONDecoder().decode(CameraSettingsProfile.self, from: "{\"version\":3}".data(using: .utf8)!)
-    check(v3NoEdited.exportEditedWithMetadata, "exportEditedWithMetadata migration failed")
+    check(v3NoEdited.exportEditedWithMetadata && !v3NoEdited.hdrEnhancedEnabled, "v3 migration mismatch")
+}
+
+runTest("v13 TrueRadiance HDR (photon SNR, rigid Sobel shift, AgX filmic curve, ranked HDR methods)") {
+    // 1. Clipped 0 EV frame (0.98) MUST get 0 weight so unclipped -3 EV frame (0.125) owns bright sun/LED!
+    let wClip = TrueRadianceMath.sensorWellWeight(rawMax: 0.98, exposureRatio: 1.0)
+    let wShort = TrueRadianceMath.sensorWellWeight(rawMax: 0.125, exposureRatio: 0.125)
+    check(wClip == 0.0 && wShort > 0.0, "clipped frame must drop to 0 weight")
+
+    let sunMerged = TrueRadianceMath.mergeRadiancePixel(samples: [
+        (r: 1.0, g: 1.0, b: 1.0, exposureRatio: 1.0, isReference: true),
+        (r: 0.5, g: 0.45, b: 0.35, exposureRatio: 0.125, isReference: false)
+    ])
+    check(sunMerged.r > 3.5 && sunMerged.r > sunMerged.b, "unclipped -3 EV sun must survive with warm hue: \(sunMerged)")
+
+    // 2. Deep noisy -3 EV shadow (< 0.015) drops below clean +1 EV shadow weight.
+    let wNoise = TrueRadianceMath.sensorWellWeight(rawMax: 0.005, exposureRatio: 0.125)
+    let wClean = TrueRadianceMath.sensorWellWeight(rawMax: 0.25, exposureRatio: 2.0)
+    check(wClean > wNoise * 100.0, "clean longer shadow must dominate noisy -3 EV shadow")
+
+    // 3. AgX crisp filmic curve: deep black, punchy mid, monotonic bright separation up to 16.0, warm sunset!
+    let blk = TrueRadianceMath.agxFilmicMap(r: 0.004, g: 0.004, b: 0.004)
+    let mid = TrueRadianceMath.agxFilmicMap(r: 0.18, g: 0.18, b: 0.18)
+    let w85 = TrueRadianceMath.agxFilmicMap(r: 0.85, g: 0.85, b: 0.85)
+    let l2 = TrueRadianceMath.agxFilmicMap(r: 2.0, g: 2.0, b: 2.0)
+    let l8 = TrueRadianceMath.agxFilmicMap(r: 8.0, g: 8.0, b: 8.0)
+    let l16 = TrueRadianceMath.agxFilmicMap(r: 16.0, g: 16.0, b: 16.0)
+    let sunset = TrueRadianceMath.agxFilmicMap(r: 2.8, g: 1.1, b: 0.22)
+    check(blk.r < 0.01, "black must stay deep (zero haze): \(blk)")
+    check(mid.r > 0.18 && mid.r < 0.30, "midtone should sit crisp: \(mid)")
+    check(w85.r < l2.r && l2.r < l8.r && l8.r <= l16.r, "highlights must stay strictly monotonic")
+    check(sunset.r > sunset.g && sunset.g > sunset.b, "sunset orange hue must stay vivid: \(sunset)")
+
+    // 4. Ranked HDR methods cover 1..4 cleanly.
+    let ranks = HDRMethod.rankedAll.map(\.rank)
+    check(ranks == [1, 2, 3, 4], "HDRMethod ranks must be 1..4")
+
+    // 5. Rigid Sobel shift recovers exact translation even across 3-stop brightness shift!
+    let sz = 64
+    var refG = [Float](repeating: 0.05, count: sz * sz)
+    var tgtG = [Float](repeating: 0.01, count: sz * sz)
+    for y in 20..<44 {
+        for x in 20..<44 {
+            refG[y * sz + x] = 0.80
+        }
+    }
+    for y in 20..<44 {
+        for x in 20..<44 {
+            let ty = y + 2, tx = x - 1
+            if ty >= 0 && ty < sz && tx >= 0 && tx < sz { tgtG[ty * sz + tx] = 0.20 }
+        }
+    }
+    let sh = TrueRadianceMath.estimateRigidShift(referenceGray: refG, targetGray: tgtG, width: sz, height: sz)
+    check(sh.accepted && abs(sh.dx + 1.0) < 0.6 && abs(sh.dy - 2.0) < 0.6, "rigid Sobel shift failed: \(sh)")
+}
+
+runTest("v13 independent skin controls, ZEISS display names & rawValues") {
+    var rec = EditRecipe.original()
+    rec.skinTextureEnabled = true
+    rec.naturalSkinTone = 0.5
+    check(rec.hasVisualEdits, "naturalSkinTone alone must trigger hasVisualEdits")
+    rec.naturalSkinTone = 0.0
+    rec.skinDetailRecovery = 0.4
+    check(rec.hasVisualEdits, "skinDetailRecovery alone must trigger hasVisualEdits")
+    rec.skinDetailRecovery = 0.0
+    rec.fineDetailPreservation = 0.2
+    check(rec.hasVisualEdits, "fineDetailPreservation alone must trigger hasVisualEdits")
+    check(OpticalBokehProfile.allCases.allSatisfy { $0.displayName.hasPrefix("ZEISS ") }, "all 8 bokeh names must use ZEISS display names")
 }
 
 print("SUMMARY: \(passed) passed, \(failed) failed")

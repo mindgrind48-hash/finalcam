@@ -342,6 +342,11 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
             // ProRAW reconfigure order: clear mutually-exclusive depth/mattes/responsive/fast flags FIRST,
             // set maxPhotoDimensions SECOND, and ONLY THEN query isAppleProRAWSupported & enable ProRAW!
             let wantProRAWRequest = (effectiveMode == .proRAW)
+                || (settings.sessionHDREnhancedEnabled
+                    && effectiveMode != .portrait
+                    && effectiveMode != .bayerRAW
+                    && effectiveMode != .processZero
+                    && settings.sessionHDREnhancedMethod == .proRAWTrueTone)
             self.photoOutput.maxPhotoQualityPrioritization = .quality
             if self.photoOutput.isPortraitEffectsMatteDeliverySupported {
                 self.photoOutput.isPortraitEffectsMatteDeliveryEnabled = false
@@ -362,10 +367,14 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
 
             let supportedCM = bestFmt.supportedMaxPhotoDimensions
             let supportedPD = supportedCM.map { PhotoDimension(width: Int($0.width), height: Int($0.height)) }
-            let effectiveResPreset: ResolutionPreset = (wantProRAWRequest && resolution == .mp24)
-                ? (supportedPD.contains(where: { $0.megapixels >= 40.0 }) ? .mp48 : .mp12)
-                : resolution
-            let requireBayerCap = lockZoom1x || ((effectiveMode == .hdrPlus || effectiveMode == .nightSight) && (resolution == .auto || resolution == .mp12))
+            let hdrEnhancedLock12 = settings.sessionHDREnhancedEnabled
+                && (effectiveMode == .photo || effectiveMode == .hdrPlus || effectiveMode == .nightSight || effectiveMode == .portrait)
+            let effectiveResPreset: ResolutionPreset = hdrEnhancedLock12
+                ? .mp12
+                : ((wantProRAWRequest && resolution == .mp24)
+                    ? (supportedPD.contains(where: { $0.megapixels >= 40.0 }) ? .mp48 : .mp12)
+                    : resolution)
+            let requireBayerCap = lockZoom1x || hdrEnhancedLock12 || ((effectiveMode == .hdrPlus || effectiveMode == .nightSight) && (resolution == .auto || resolution == .mp12))
             let chosenPD = HardwareCapabilityMatrix.resolveDimension(
                 preset: effectiveResPreset,
                 supported: supportedPD,
@@ -538,6 +547,27 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
         }
     }
 
+    /// Sets optical-quality **8× (200mm)** zoom on virtual triple camera (or clamps cleanly to maxZoom);
+    /// Portrait uses hardware depth when within `supportedVideoZoomRangesForDepthDataDelivery`,
+    /// seamlessly falling back to Depth Anything V2 + Vision neural depth inside the editor.
+    public func setPortrait8xZoom() {
+        sessionQueue.async { [weak self] in
+            guard let device = self?.activeDevice else { return }
+            let switches = device.virtualDeviceSwitchOverVideoZoomFactors.map { CGFloat($0.doubleValue) }
+            let fourX = switches.count >= 2 ? switches[1] : (switches.last ?? 4.0)
+            let target = min(device.maxAvailableVideoZoomFactor, fourX * 2.0)
+            do {
+                try device.lockForConfiguration()
+                device.videoZoomFactor = max(device.minAvailableVideoZoomFactor, target)
+                device.unlockForConfiguration()
+                Task { @MainActor [weak self] in
+                    self?.zoomFactor = target
+                    self?.lastCaptureBanner = "8× (200mm) Portrait — AI Depth ready if outside Apple depth range"
+                }
+            } catch {}
+        }
+    }
+
     public func setTorch(enabled: Bool, level: Float) {
         let clampedLevel = min(max(level, 0.01), 1.0)
         sessionQueue.async { [weak self] in
@@ -552,13 +582,13 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
             }
             do {
                 try device.lockForConfiguration()
+                defer { device.unlockForConfiguration() }
                 if enabled {
                     let safeMax = min(clampedLevel, AVCaptureDevice.maxAvailableTorchLevel)
                     try device.setTorchModeOn(level: max(0.01, safeMax))
                 } else {
                     device.torchMode = .off
                 }
-                device.unlockForConfiguration()
                 Task { @MainActor [weak self] in
                     self?.isTorchActive = enabled
                 }
@@ -788,6 +818,9 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
         let rawPref = settings.sessionRawFormat
         let resChoice = settings.sessionResolution
         let hdrToggle = settings.sessionHDRToggle
+        let hdrEnhancedOn = settings.sessionHDREnhancedEnabled
+            && (effectiveMode == .photo || effectiveMode == .hdrPlus || effectiveMode == .nightSight || effectiveMode == .portrait)
+        let hdrEnhancedMethod = settings.sessionHDREnhancedMethod
         let aiHDREnabled = settings.sessionAIHDR
         let nightToggle = settings.sessionNightToggle
         let framePref = settings.sessionFrameCount
@@ -828,7 +861,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
         }()
         let wantsHDR: Bool = {
             if effectiveMode == .processZero || wantsNight || (effectiveMode == .pro && isManualExposureActive) { return false }
-            if effectiveMode == .hdrPlus { return true }
+            if hdrEnhancedOn || effectiveMode == .hdrPlus { return true }
             switch hdrToggle {
             case .on: return true
             case .off: return false
@@ -840,7 +873,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
         }()
         let captureIsManual = isManualExposureActive && supportsCustomExposure
 
-        state = .capturing(progressText: wantsNight ? "Night Sight capturing…" : (wantsHDR ? "HDR+ capturing…" : "Capturing \(effectiveMode.displayName)…"))
+        state = .capturing(progressText: hdrEnhancedOn ? "HDR Enhanced (\(hdrEnhancedMethod.shortLabel))…" : (wantsNight ? "Night Sight capturing…" : (wantsHDR ? "HDR+ capturing…" : "Capturing \(effectiveMode.displayName)…")))
 
         sessionQueue.async { [weak self] in
             guard let self else { return }
@@ -893,12 +926,62 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
             var stageTags: [String] = [effectiveMode.rawValue]
             var aiPin: Int? = nil
 
-            let bayerDimSafe = (resChoice == .auto || resChoice == .mp12)
+            let bayerDimSafe = hdrEnhancedOn || (resChoice == .auto || resChoice == .mp12)
             let isZoomAtOne = abs(device.videoZoomFactor - 1.0) < 0.01
             let useBayerForBracket = bayerAvailable && !device.isVirtualDevice && bayerDimSafe && isZoomAtOne
-                && (effectiveMode == .bayerRAW || effectiveMode == .hdrPlus || effectiveMode == .nightSight)
+                && (effectiveMode == .bayerRAW || effectiveMode == .hdrPlus || effectiveMode == .nightSight || hdrEnhancedOn)
 
-            if !isProRAWActive && maxBracket >= 2 {
+            var resolvedHDREnhancedMethod: HDRMethod? = nil
+            if hdrEnhancedOn {
+                let picked: HDRMethod
+                if hdrEnhancedMethod == .adaptiveTrueHDR {
+                    let isMoving = motionSnap.motion.classification == .fastAction || motionSnap.motion.classification == .movingSubject
+                    let brightScene = motionSnap.scene.clippedHighlightFraction > 0.015 || motionSnap.scene.isBacklitPortrait
+                    if isMoving && isProRAWActive {
+                        picked = .proRAWTrueTone
+                    } else if motionSnap.scene.isLowLight || motionSnap.scene.dynamicRangeStops > 5.2 {
+                        picked = .multiEVBayerStack
+                    } else if brightScene {
+                        picked = .dualRawSunRescue
+                    } else {
+                        picked = .dualRawSunRescue
+                    }
+                } else {
+                    picked = hdrEnhancedMethod
+                }
+                resolvedHDREnhancedMethod = picked
+                stageTags.append("hdr_enhanced:\(picked.rawValue)")
+
+                if !isProRAWActive && maxBracket >= 2 && picked != .proRAWTrueTone {
+                    let rawBiases: [Float]
+                    if picked == .dualRawSunRescue {
+                        let highlightEV: Float = motionSnap.scene.isLowLight ? -2.5 : -3.0
+                        rawBiases = (motionSnap.scene.dynamicRangeStops > 5.6 && maxBracket >= 3)
+                            ? [highlightEV, -1.2, 0.0]
+                            : [highlightEV, 0.0]
+                    } else {
+                        if motionSnap.scene.isLowLight {
+                            rawBiases = motionSnap.scene.clippedHighlightFraction > 0.015
+                                ? [-2.2, -0.8, 0.0, 0.0]
+                                : [0.0, 0.0, 0.0, 0.0]
+                        } else {
+                            rawBiases = maxBracket >= 4
+                                ? [-3.0, -1.2, 0.0, 1.2]
+                                : [-2.8, 0.0, 1.2]
+                        }
+                    }
+                    let clampedBiases = rawBiases.map { max(device.minExposureTargetBias, min(device.maxExposureTargetBias, $0)) }
+                    var remaining = clampedBiases
+                    while !remaining.isEmpty {
+                        let take = min(remaining.count, maxBracket)
+                        plannedEVChunks.append(Array(remaining.prefix(take)))
+                        remaining.removeFirst(take)
+                    }
+                    stageTags.append("tr_ev:\(clampedBiases.count)f")
+                } else if isProRAWActive {
+                    stageTags.append("tr_proraw_single")
+                }
+            } else if !isProRAWActive && maxBracket >= 2 {
                 if wantsNight, let cap = lensCap {
                     let plan = self.nightEngine.planCapture(
                         scene: motionSnap.scene,
@@ -983,6 +1066,8 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                 lens: lens,
                 wantsHDR: wantsHDR,
                 wantsNight: wantsNight,
+                useTrueRadianceHDR: hdrEnhancedOn,
+                hdrMethodRaw: resolvedHDREnhancedMethod?.rawValue,
                 useBayerForBracket: useBayerForBracket,
                 isManualExposure: captureIsManual,
                 autoMergeAfterCapture: autoMerge,
@@ -1205,6 +1290,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
         let targetRatio = st.aspectChoice.portraitWidthOverHeight
         let hdrStrength = st.defaults.hdrStrength.isAuto ? 0.80 : st.defaults.hdrStrength.manualValue
         let hasMultiBurst = (st.dngFrames.count + st.heicFrames.count) >= 2 && (st.wantsHDR || st.wantsNight)
+        let hasSingleProRAWEnhanced = st.useTrueRadianceHDR && !hasMultiBurst && st.anchorRAW != nil
 
         processingQueue.async { [weak self] in
             guard let self else { return }
@@ -1259,9 +1345,12 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
 
             // Save burst frames with global cross-chunk EV calibration anchored to the nominal 0 EV frame!
             var savedManifest: BurstManifest?
-            if hasMultiBurst {
-                let calDNGs = Self.calibrateFramesAcrossChunks(st.dngFrames)
-                let calHEICs = Self.calibrateFramesAcrossChunks(st.heicFrames)
+            if hasMultiBurst || hasSingleProRAWEnhanced {
+                let calDNGs: [(data: Data, evBias: Float)] = {
+                    if hasSingleProRAWEnhanced, let raw = st.anchorRAW { return [(raw, 0.0)] }
+                    return Self.calibrateFramesAcrossChunks(st.dngFrames)
+                }()
+                let calHEICs: [(data: Data, evBias: Float)] = hasSingleProRAWEnhanced ? [] : Self.calibrateFramesAcrossChunks(st.heicFrames)
                 savedManifest = try? PhotoAssetManager.saveBurstFrames(
                     bundle: bundle,
                     dngFrames: calDNGs,
@@ -1272,6 +1361,8 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                     pinnedReferenceIndex: st.pinnedReferenceIndex,
                     targetPortraitAspectRatio: targetRatio,
                     faceBoxes: st.faceBoxes,
+                    useTrueRadianceHDR: st.useTrueRadianceHDR,
+                    hdrMethodRaw: st.hdrMethodRaw,
                     isMerged: false
                 )
                 stages.append(st.autoMergeAfterCapture ? "queued_bg_merge" : "deferred_merge_battery_saver")
@@ -1669,6 +1760,8 @@ private struct MultiPhaseCaptureState {
     let lens: CameraLens
     let wantsHDR: Bool
     let wantsNight: Bool
+    let useTrueRadianceHDR: Bool
+    let hdrMethodRaw: String?
     let useBayerForBracket: Bool
     let isManualExposure: Bool
     let autoMergeAfterCapture: Bool

@@ -16,14 +16,14 @@ public enum OpticalBokehProfile: String, Codable, CaseIterable, Identifiable, Se
 
     public var displayName: String {
         switch self {
-        case .neutralRound: return "Classic"
-        case .creamyClassic: return "Creamy"
-        case .swirlyVintage: return "Swirl"
-        case .hexSpatial: return "Wide"
-        case .cineTriangle: return "Triangle"
-        case .cineOval: return "Oval"
-        case .anamorphicFlare: return "Flare"
-        case .mirrorRing: return "Mirror"
+        case .neutralRound: return "ZEISS Planar"
+        case .creamyClassic: return "ZEISS Sonnar"
+        case .swirlyVintage: return "ZEISS Biotar"
+        case .hexSpatial: return "ZEISS Distagon"
+        case .cineTriangle: return "ZEISS B-Speed"
+        case .cineOval: return "ZEISS Cinematic"
+        case .anamorphicFlare: return "ZEISS Cine-flare"
+        case .mirrorRing: return "ZEISS Mirotar"
         }
     }
 
@@ -287,6 +287,9 @@ public struct EditRecipe: Codable, Equatable, Sendable {
             skinSmoothing > 0.001
                 || abs(textureAdjust) > 0.001
                 || filmGrainIntensity > 0.001
+                || abs(fineDetailPreservation - 0.85) > 0.001
+                || skinDetailRecovery > 0.001
+                || naturalSkinTone > 0.001
         )
         return hasTone || hasSkin || bokehEnabled
     }
@@ -312,7 +315,7 @@ public struct EditRecipe: Codable, Equatable, Sendable {
         blurFalloff = min(max(blurFalloff, 0.2), 2.0)
         depthStrength = min(max(depthStrength, 0.0), 2.0)
         subjectEdgeRefinement = min(max(subjectEdgeRefinement, 0.0), 1.0)
-        virtualFocalLengthMM = min(max(virtualFocalLengthMM, 24.0), 85.0)
+        virtualFocalLengthMM = min(max(virtualFocalLengthMM, 24.0), 200.0)
         focusRange = min(max(focusRange, 0.0), 1.0)
         highlightBoost = min(max(highlightBoost, 0.0), 8.0)
         bokehRim = min(max(bokehRim, 0.0), 1.0)
@@ -327,32 +330,27 @@ public struct EditRecipe: Codable, Equatable, Sendable {
 public extension EditRecipe {
     mutating func applyBokehStyle(_ style: OpticalBokehProfile) {
         bokehProfile = style
-        simulatedApertureFStop = 2.8
-        bokehIntensity = 0.48
-        foregroundBlur = 0.25
         blurFalloff = 1.0
         depthStrength = 1.0
-        subjectEdgeRefinement = 0.80
-        focusRange = 0.0
-        bokehRim = 0.20; bokehSwirl = 0; catEye = 0; colorFringe = 0
-        flareStrength = 0; highlightBoost = 2.6
+        subjectEdgeRefinement = 0.85
+        bokehRim = 0.0; bokehSwirl = 0.0; catEye = 0.10; colorFringe = 0.0; flareStrength = 0.0
         switch style {
         case .neutralRound:
-            bokehRim = 0.12; highlightBoost = 2.2
+            virtualFocalLengthMM = 50; simulatedApertureFStop = 2.4; bokehIntensity = 0.65; focusRange = 0.18; foregroundBlur = 0.40; highlightBoost = 1.4
         case .creamyClassic:
-            bokehRim = 0.0; bokehIntensity = 0.45; highlightBoost = 2.0
+            virtualFocalLengthMM = 85; simulatedApertureFStop = 2.2; bokehIntensity = 0.70; blurFalloff = 1.05; focusRange = 0.18; foregroundBlur = 0.45; highlightBoost = 1.2; catEye = 0.08
         case .swirlyVintage:
-            bokehSwirl = 0.48; catEye = 0.22; bokehIntensity = 0.48; highlightBoost = 2.6
+            virtualFocalLengthMM = 75; simulatedApertureFStop = 2.0; bokehIntensity = 0.72; focusRange = 0.16; foregroundBlur = 0.40; highlightBoost = 2.2; bokehRim = 0.35; bokehSwirl = 0.65; catEye = 0.45; colorFringe = 0.20
         case .hexSpatial:
-            bokehRim = 0.22; highlightBoost = 2.6
+            virtualFocalLengthMM = 35; simulatedApertureFStop = 2.8; bokehIntensity = 0.62; blurFalloff = 0.95; focusRange = 0.22; foregroundBlur = 0.35; highlightBoost = 1.8; bokehRim = 0.22; catEye = 0.15; colorFringe = 0.05
         case .cineTriangle:
-            bokehRim = 0.40; colorFringe = 0.35; highlightBoost = 3.2
+            virtualFocalLengthMM = 50; simulatedApertureFStop = 2.0; bokehIntensity = 0.72; focusRange = 0.16; foregroundBlur = 0.40; highlightBoost = 2.5; bokehRim = 0.42; catEye = 0.20; colorFringe = 0.30
         case .cineOval:
-            catEye = 0.18; highlightBoost = 2.8
+            virtualFocalLengthMM = 50; simulatedApertureFStop = 2.2; bokehIntensity = 0.68; focusRange = 0.18; foregroundBlur = 0.40; highlightBoost = 2.0; bokehRim = 0.20; catEye = 0.25; colorFringe = 0.15
         case .anamorphicFlare:
-            flareStrength = 0.48; highlightBoost = 3.8
+            virtualFocalLengthMM = 50; simulatedApertureFStop = 2.2; bokehIntensity = 0.68; focusRange = 0.18; foregroundBlur = 0.40; highlightBoost = 2.2; bokehRim = 0.18; catEye = 0.20; colorFringe = 0.20; flareStrength = 0.45
         case .mirrorRing:
-            bokehRim = 0.85; highlightBoost = 3.8
+            virtualFocalLengthMM = 100; simulatedApertureFStop = 2.8; bokehIntensity = 0.70; focusRange = 0.20; foregroundBlur = 0.35; highlightBoost = 2.8; bokehRim = 0.45; catEye = 0.05
         }
     }
 

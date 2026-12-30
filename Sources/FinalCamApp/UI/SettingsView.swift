@@ -4,6 +4,7 @@ import SwiftUI
 struct SettingsView: View {
     @EnvironmentObject private var settings: SettingsManager
     @Environment(\.dismiss) private var dismiss
+    @State private var showHDRHelp = false
     let onApplyToSession: () -> Void
 
     var body: some View {
@@ -33,6 +34,33 @@ struct SettingsView: View {
                         settings.resetBokehToNaturalDefaults()
                     }
                     .font(.caption)
+                }
+
+                Section("HDR Enhanced (12 MP · TrueRadiance + XDR Gain Map)") {
+                    Toggle("Enable HDR Enhanced (12 MP)", isOn: $settings.defaults.hdrEnhancedEnabled)
+                    if settings.defaults.hdrEnhancedEnabled {
+                        HStack {
+                            Picker("HDR Enhanced Method", selection: $settings.defaults.hdrEnhancedMethod) {
+                                ForEach(HDRMethod.rankedAll) { method in
+                                    Text(method.displayName).tag(method)
+                                }
+                            }
+                            Button {
+                                showHDRHelp = true
+                            } label: {
+                                Image(systemName: "info.circle")
+                                    .foregroundColor(.cyan)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        Text(settings.defaults.hdrEnhancedMethod.capabilitySummary)
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    } else {
+                        Text("OFF — uses standard camera capture. Turn ON to enable real multi-EV linear radiance merging + AgX filmic tone + iOS 18+ ISO 21496-1 XDR Gain Maps at 12 MP.")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
                 }
 
                 Section("HDR+, AI HDR & Night Sight") {
@@ -125,6 +153,29 @@ struct SettingsView: View {
             }
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
+            .sheet(isPresented: $showHDRHelp) {
+                NavigationStack {
+                    List {
+                        ForEach(HDRMethod.rankedAll) { method in
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(method.displayName).font(.subheadline.weight(.bold))
+                                Text(method.capabilitySummary).font(.caption).foregroundColor(.secondary)
+                            }
+                            .padding(.vertical, 4)
+                        }
+                        Text("All HDR Enhanced modes lock capture to 12 MP so Bayer RAW, Apple ProRAW, and multi-EV linear radiance merging run safely without memory spikes. On iPhone 17 Pro Max (iOS 18+/27), exported Clean HDR HEICs embed an ISO 21496-1 XDR Gain Map so bright sun & LED detail glow naturally on the OLED screen.")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
+                    .navigationTitle("HDR Enhanced Guide")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            Button("Done") { showHDRHelp = false }
+                        }
+                    }
+                }
+            }
             .onChange(of: settings.defaults) { _, _ in
                 settings.syncSessionFromDefaults()
             }

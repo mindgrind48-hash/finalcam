@@ -27,6 +27,7 @@ struct PhotoEditorView: View {
     @State private var allowExperimentalShalieliePeople = true
     @State private var allowExperimentalShalielieConversion = false
     @State private var showDeleteConfirm = false
+    @State private var showEditorHelp = false
     @State private var renderTask: Task<Void, Never>?
     @State private var currentLoadedMaxDim: Int = 1200
     @State private var zoomScale: CGFloat = 1.0
@@ -61,6 +62,7 @@ struct PhotoEditorView: View {
                             let zoomCanvas = ZStack {
                                 Image(uiImage: display)
                                     .resizable()
+                                    .allowedDynamicRange(.high)
                                     .scaledToFit()
                                     .frame(width: geo.size.width, height: geo.size.height)
 
@@ -299,6 +301,11 @@ struct PhotoEditorView: View {
                     Button("Close") { dismiss() }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        showEditorHelp = true
+                    } label: { Image(systemName: "info.circle").foregroundColor(.cyan) }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
                     Button(role: .destructive) {
                         showDeleteConfirm = true
                     } label: { Image(systemName: "trash").foregroundColor(.red) }
@@ -308,6 +315,27 @@ struct PhotoEditorView: View {
                 Button("Delete Permanently", role: .destructive) {
                     assetManager.deleteAsset(editor.record.id)
                     dismiss()
+                }
+            }
+            .sheet(isPresented: $showEditorHelp) {
+                NavigationStack {
+                    List {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("3 Save Options Explained").font(.subheadline.weight(.bold))
+                            Text("1. Save Original + Portrait/Styles 3: Sends the untouched native HEIC with Apple Photos Soft Skin, Glow, Grain & Portrait blur.\n2. Save Merged + Portrait/Styles 3: Grafts your merged HDR (and optional Gallery edits) into the native Portrait & Styles 3 container via Hybrid Tile Swap.\n3. Save Merged Only (Clean XDR HDR): Exports FinalCam's merged photo WITH its ISO 21496-1 XDR HDR Gain Map directly (no Styles 3 patch — full XDR brightness on iPhone 17 Pro Max).").font(.caption).foregroundColor(.secondary)
+                        }
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("Skin & Texture Controls").font(.subheadline.weight(.bold))
+                            Text("Skin Smoothing softens blemishes while Fine Detail Preserve protects pores/eyes/hair, Skin Detail Recovery adds back crisp micro-texture, and Natural Skin Tone balances blotchy redness — each works independently even at Smoothing = 0.").font(.caption).foregroundColor(.secondary)
+                        }
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("ZEISS Bokeh Note").font(.subheadline.weight(.bold))
+                            Text("All 8 optical PSF styles simulate classic lens rendering computationally using hardware depth first, or Depth Anything V2 + Vision neural depth automatically when hardware depth is unavailable. iPhone 17 Pro Max has fixed physical apertures.").font(.caption).foregroundColor(.secondary)
+                        }
+                    }
+                    .navigationTitle("Editor Help")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("Done") { showEditorHelp = false } } }
                 }
             }
             .onAppear {
@@ -466,7 +494,7 @@ struct PhotoEditorView: View {
                 sliderRow("Blur Falloff", value: $editor.draftRecipe.blurFalloff, range: 0.2...2.0)
                 sliderRow("Depth Strength", value: $editor.draftRecipe.depthStrength, range: 0.0...2.0)
                 sliderRow("Edge Refinement", value: $editor.draftRecipe.subjectEdgeRefinement, range: 0.0...1.0)
-                sliderRow("Virtual Lens (mm)", value: $editor.draftRecipe.virtualFocalLengthMM, range: 24...85, format: "%.0f")
+                sliderRow("Virtual Lens (mm)", value: $editor.draftRecipe.virtualFocalLengthMM, range: 24...200, format: "%.0f")
                 sliderRow("Focus Range", value: $editor.draftRecipe.focusRange, range: 0...1)
                 sliderRow("Highlight Boost", value: $editor.draftRecipe.highlightBoost, range: 0...8)
                 sliderRow("Bokeh Rim", value: $editor.draftRecipe.bokehRim, range: 0...1)
@@ -521,33 +549,42 @@ struct PhotoEditorView: View {
             }
 
             VStack(spacing: 8) {
-                HStack(spacing: 8) {
-                    Button("Save to Photos") {
-                        exportToPhotos()
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .font(.caption.weight(.semibold))
+                Button {
+                    exportShalielieCopy(textureOnly: false, fromMergedBase: false, forceOriginalAnchor: true)
+                } label: {
+                    Label("Save Original + Portrait / Styles 3", systemImage: "person.crop.rectangle")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .font(.caption.weight(.semibold))
 
-                    Button("Styles 3 + Blur") {
-                        exportShalielieCopy(textureOnly: false)
+                if editor.record.hasProcessedBase {
+                    Button {
+                        exportShalielieCopy(textureOnly: false, fromMergedBase: true)
+                    } label: {
+                        Label("Save Merged + Portrait / Styles 3", systemImage: "sparkles.rectangle.stack")
+                            .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.bordered)
+                    .tint(.cyan)
                     .font(.caption.weight(.semibold))
                 }
+
+                Button {
+                    exportToPhotos()
+                } label: {
+                    Label(editor.record.hasProcessedBase ? "Save Merged Only (Clean XDR HDR)" : "Save to Photos (Clean)", systemImage: "square.and.arrow.down")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .font(.caption.weight(.semibold))
+
                 Button("Export Texture Only (No Depth/Blur)") {
                     exportShalielieCopy(textureOnly: true)
                 }
                 .buttonStyle(.bordered)
                 .tint(.orange)
                 .font(.caption2.weight(.semibold))
-                if editor.record.hasProcessedBase {
-                    Button("Export Merged + Styles 3 (Exp SDR)") {
-                        exportShalielieCopy(textureOnly: false, fromMergedBase: true)
-                    }
-                    .buttonStyle(.bordered)
-                    .tint(.cyan)
-                    .font(.caption2.weight(.semibold))
-                }
             }
             if let compat = m.shalielieExportSummary {
                 Text("Styles 3 export: \(compat)").font(.caption2).foregroundColor(.green)
@@ -742,11 +779,13 @@ struct PhotoEditorView: View {
         }
     }
 
-    private func exportShalielieCopy(textureOnly: Bool = false, fromMergedBase: Bool = false) {
-        statusMessage = fromMergedBase
-            ? "Preparing Merged + Styles 3 (Exp SDR) copy…"
-            : (textureOnly ? "Preparing Texture-Only Styles 3 copy…" : "Preparing Styles 3 (Blur + Texture) copy…")
-        let src = fromMergedBase ? layout.processedBaseURL : layout.originalImageURL
+    private func exportShalielieCopy(textureOnly: Bool = false, fromMergedBase: Bool = false, forceOriginalAnchor: Bool = false) {
+        statusMessage = forceOriginalAnchor
+            ? "Preparing Original + Portrait / Styles 3…"
+            : (fromMergedBase
+                ? "Preparing Merged + Portrait / Styles 3…"
+                : (textureOnly ? "Preparing Texture-Only Styles 3 copy…" : "Preparing Styles 3 (Blur + Texture) copy…"))
+        let src = (fromMergedBase && !forceOriginalAnchor) ? layout.processedBaseURL : layout.originalImageURL
         let dst = layout.photosCompatExportURL
         let allowEst = allowExperimentalShalieliePeople
         let allowConv = allowExperimentalShalielieConversion || allowExperimentalShalieliePeople || textureOnly || fromMergedBase
@@ -754,9 +793,9 @@ struct PhotoEditorView: View {
         Task {
             do {
                 let outcome: ShalielieBridge.ExportOutcome
-                let wantEditedGraft = settings.defaults.exportEditedWithMetadata && editor.draftRecipe.hasVisualEdits
+                let wantEditedGraft = !forceOriginalAnchor && settings.defaults.exportEditedWithMetadata && editor.draftRecipe.hasVisualEdits
                 var usedEditedPixels = false
-                if !textureOnly && (editor.record.hasProcessedBase || wantEditedGraft) {
+                if !textureOnly && !forceOriginalAnchor && (editor.record.hasProcessedBase || wantEditedGraft) {
                     if wantEditedGraft {
                         let baseSrc = editor.record.hasProcessedBase ? layout.processedBaseURL : layout.originalImageURL
                         let recipeSnapshot = editor.draftRecipe

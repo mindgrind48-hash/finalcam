@@ -175,6 +175,8 @@ public final class PhotoAssetManager: ObservableObject {
         pinnedReferenceIndex: Int?,
         targetPortraitAspectRatio: Double?,
         faceBoxes: [FinalCamCore.NormalizedRect]? = nil,
+        useTrueRadianceHDR: Bool = false,
+        hdrMethodRaw: String? = nil,
         isMerged: Bool = false
     ) throws -> BurstManifest {
         let fileMgr = FileManager.default
@@ -198,6 +200,8 @@ public final class PhotoAssetManager: ObservableObject {
             pinnedReferenceIndex: pinnedReferenceIndex,
             targetPortraitAspectRatio: targetPortraitAspectRatio,
             faceBoxes: faceBoxes,
+            useTrueRadianceHDR: useTrueRadianceHDR,
+            hdrMethodRaw: hdrMethodRaw,
             isMerged: isMerged
         )
         let enc = JSONEncoder()
@@ -254,48 +258,104 @@ public final class PhotoAssetManager: ObservableObject {
 
         mergeQueue.async { [weak self] in
             let procStart = CFAbsoluteTimeGetCurrent()
-            let merger = HDRMergeEngine()
-            guard let merged = merger.mergeBurstFromDisk(bundle: bundle, manifest: manifest, anchorHEICURL: originalHEICURL) else {
-                Task { @MainActor [weak self] in
-                    self?.mergingAssetIDs.remove(assetID)
-                    let err = NSError(domain: "FinalCam.Merge", code: -1, userInfo: [NSLocalizedDescriptionKey: "Failed to merge saved burst frames."])
-                    CameraDiagnostics.shared.log(category: .hdrMerge, severity: .error, message: err.localizedDescription)
-                    onComplete?(.failure(err))
-                }
-                return
-            }
+            let hasDNGFrames = manifest.frames.contains(where: { $0.isDNG })
+            let runTrueRadiance = manifest.useTrueRadianceHDR || hasDNGFrames
 
-            let auxInspect = (try? Data(contentsOf: originalHEICURL))
-                .flatMap { MetadataPreservationManager.inspectAuxiliaryData(in: $0) }
-            // Strip spatial aux on merged HEIC if aspect ratio OR exact pixel dimensions changed
-            // (e.g., Jetsam RAM budgeter downscaled 24MP -> 3200px) so Apple Photos never mis-blurs faces!
-            let baseW = (auxInspect?.properties[kCGImagePropertyPixelWidth] as? Int) ?? merged.image.width
-            let baseH = (auxInspect?.properties[kCGImagePropertyPixelHeight] as? Int) ?? merged.image.height
-            let baseOri = (auxInspect?.properties[kCGImagePropertyOrientation] as? Int) ?? 1
-            let swapped = (baseOri >= 5 && baseOri <= 8)
-            let effW = swapped ? baseH : baseW
-            let effH = swapped ? baseW : baseH
-            let dimsChanged = (effW != merged.image.width || effH != merged.image.height)
-            let oriChanged = (baseOri != 1)
-            let stripSpatial = (manifest.targetPortraitAspectRatio != nil) || dimsChanged || oriChanged
-            guard let encoded = MetadataPreservationManager.encodeHEIC(
-                cgImage: merged.image,
-                quality: 0.95,
-                baseProperties: auxInspect?.properties,
-                auxiliaryItems: MetadataPreservationManager.removingGainMaps(auxInspect?.auxiliaryItems ?? []),
-                preserveAuxIfAspectMatches: true,
-                stripSpatialAux: stripSpatial
-            ) else {
-                Task { @MainActor [weak self] in
-                    self?.mergingAssetIDs.remove(assetID)
-                    let err = NSError(domain: "FinalCam.Merge", code: -2, userInfo: [NSLocalizedDescriptionKey: "Failed to encode merged Display P3 HEIC."])
-                    onComplete?(.failure(err))
+            let encodedData: Data
+            let thumbCG: CGImage
+            let framesMerged: Int
+            let framesRejected: Int
+            let meanRes: Double
+            let outW: Int
+            let outH: Int
+            let outHasGainMap: Bool
+            let outStages: [String]
+            let snrDB: Double?
+
+            if runTrueRadiance {
+                let inputs: [TrueRadianceHDREngine.InputFrame] = manifest.frames.compactMap { entry in
+                    let url = bundle.burstDirectory.appendingPathComponent(entry.filename)
+                    guard let data = try? Data(contentsOf: url) else { return nil }
+                    return TrueRadianceHDREngine.InputFrame(data: data, isDNG: entry.isDNG, requestedEV: entry.evBias)
                 }
-                return
+                let trEngine = TrueRadianceHDREngine()
+                if let res = trEngine.process(
+                    frames: inputs,
+                    isNightMode: manifest.isNightMode,
+                    hdrStrength: manifest.hdrStrength,
+                    faceBoxes: manifest.faceBoxes ?? [],
+                    targetPortraitAspectRatio: manifest.targetPortraitAspectRatio,
+                    pinnedReferenceIndex: manifest.pinnedReferenceIndex,
+                    methodTag: manifest.hdrMethodRaw ?? (manifest.isNightMode ? "tr_night" : "tr_hdr")
+                ) {
+                    encodedData = res.encodedHDRHEIC
+                    thumbCG = res.sdrImage
+                    framesMerged = res.framesMerged
+                    framesRejected = res.framesRejected
+                    meanRes = res.meanResidual
+                    outW = res.sdrImage.width
+                    outH = res.sdrImage.height
+                    outHasGainMap = res.hasISOGainMap
+                    outStages = res.appliedStages
+                    snrDB = res.framesMerged > 1 ? 10.0 * log10(Double(res.framesMerged)) : 0.0
+                } else {
+                    Task { @MainActor [weak self] in
+                        self?.mergingAssetIDs.remove(assetID)
+                        let err = NSError(domain: "FinalCam.Merge", code: -3, userInfo: [NSLocalizedDescriptionKey: "TrueRadiance HDR merge failed."])
+                        CameraDiagnostics.shared.log(category: .hdrMerge, severity: .error, message: err.localizedDescription)
+                        onComplete?(.failure(err))
+                    }
+                    return
+                }
+            } else {
+                let merger = HDRMergeEngine()
+                guard let merged = merger.mergeBurstFromDisk(bundle: bundle, manifest: manifest, anchorHEICURL: originalHEICURL) else {
+                    Task { @MainActor [weak self] in
+                        self?.mergingAssetIDs.remove(assetID)
+                        let err = NSError(domain: "FinalCam.Merge", code: -1, userInfo: [NSLocalizedDescriptionKey: "Failed to merge saved burst frames."])
+                        CameraDiagnostics.shared.log(category: .hdrMerge, severity: .error, message: err.localizedDescription)
+                        onComplete?(.failure(err))
+                    }
+                    return
+                }
+                let auxInspect = (try? Data(contentsOf: originalHEICURL))
+                    .flatMap { MetadataPreservationManager.inspectAuxiliaryData(in: $0) }
+                let baseW = (auxInspect?.properties[kCGImagePropertyPixelWidth] as? Int) ?? merged.image.width
+                let baseH = (auxInspect?.properties[kCGImagePropertyPixelHeight] as? Int) ?? merged.image.height
+                let baseOri = (auxInspect?.properties[kCGImagePropertyOrientation] as? Int) ?? 1
+                let swapped = (baseOri >= 5 && baseOri <= 8)
+                let effW = swapped ? baseH : baseW
+                let effH = swapped ? baseW : baseH
+                let stripSpatial = (manifest.targetPortraitAspectRatio != nil) || (effW != merged.image.width || effH != merged.image.height) || (baseOri != 1)
+                guard let enc = MetadataPreservationManager.encodeHEIC(
+                    cgImage: merged.image,
+                    quality: 0.95,
+                    baseProperties: auxInspect?.properties,
+                    auxiliaryItems: MetadataPreservationManager.removingGainMaps(auxInspect?.auxiliaryItems ?? []),
+                    preserveAuxIfAspectMatches: true,
+                    stripSpatialAux: stripSpatial
+                ) else {
+                    Task { @MainActor [weak self] in
+                        self?.mergingAssetIDs.remove(assetID)
+                        let err = NSError(domain: "FinalCam.Merge", code: -2, userInfo: [NSLocalizedDescriptionKey: "Failed to encode merged Display P3 HEIC."])
+                        onComplete?(.failure(err))
+                    }
+                    return
+                }
+                encodedData = enc
+                thumbCG = merged.image
+                framesMerged = merged.framesMerged
+                framesRejected = merged.framesRejected
+                meanRes = merged.meanAlignmentResidual
+                outW = merged.image.width
+                outH = merged.image.height
+                outHasGainMap = false
+                outStages = merged.appliedStages
+                snrDB = merged.estimatedSNRBoostDB
             }
 
             let procMS = (CFAbsoluteTimeGetCurrent() - procStart) * 1000.0
-            let updatedStages = baseMeta.appliedStages + merged.appliedStages
+            let updatedStages = baseMeta.appliedStages + outStages
             let updatedMeta = CaptureMetadataRecord(
                 assetID: baseMeta.assetID,
                 capturedAt: baseMeta.capturedAt,
@@ -311,19 +371,19 @@ public final class PhotoAssetManager: ObservableObject {
                 focusPosition: baseMeta.focusPosition,
                 orientation: 1,
                 colorSpaceName: "Display P3",
-                pixelDimensions: PhotoDimension(width: merged.image.width, height: merged.image.height),
+                pixelDimensions: PhotoDimension(width: outW, height: outH),
                 rawKind: baseMeta.rawKind,
-                hasHDRGainMap: false,
+                hasHDRGainMap: outHasGainMap,
                 depthSource: baseMeta.depthSource,
                 hasPortraitEffectsMatte: baseMeta.hasPortraitEffectsMatte,
                 capturedSemanticMattes: baseMeta.capturedSemanticMattes,
                 estimatedMasksGenerated: baseMeta.estimatedMasksGenerated,
                 burstFramesCaptured: manifest.frames.count,
-                burstFramesMerged: merged.framesMerged,
-                burstFramesRejected: merged.framesRejected,
+                burstFramesMerged: framesMerged,
+                burstFramesRejected: framesRejected,
                 appliedStages: updatedStages,
-                alignmentMeanResidual: merged.meanAlignmentResidual,
-                estimatedSNRBoostDB: merged.estimatedSNRBoostDB,
+                alignmentMeanResidual: meanRes,
+                estimatedSNRBoostDB: snrDB,
                 captureDurationMS: baseMeta.captureDurationMS,
                 processingDurationMS: procMS,
                 shalielieExportSummary: baseMeta.shalielieExportSummary
@@ -334,15 +394,15 @@ public final class PhotoAssetManager: ObservableObject {
                 do {
                     try self.updateMergedBase(
                         assetID: assetID,
-                        processedData: encoded,
-                        thumbnailCGImage: merged.image,
+                        processedData: encodedData,
+                        thumbnailCGImage: thumbCG,
                         metadata: updatedMeta
                     )
                     self.mergingAssetIDs.remove(assetID)
                     CameraDiagnostics.shared.log(
                         category: manifest.isNightMode ? .nightProcessing : .hdrMerge,
-                        message: "Merged \(merged.framesMerged)/\(manifest.frames.count) frames in \(String(format: "%.0f", procMS)) ms.",
-                        details: ["stages": merged.appliedStages.joined(separator: ", ")]
+                        message: "Merged \(framesMerged)/\(manifest.frames.count) frames in \(String(format: "%.0f", procMS)) ms (isoGM:\(outHasGainMap)).",
+                        details: ["stages": outStages.joined(separator: ", ")]
                     )
                     onComplete?(.success(updatedMeta))
                 } catch {

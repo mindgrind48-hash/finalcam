@@ -186,26 +186,35 @@ kernel void applyThreeBandSkinAndGrain(
 
     float sAmt = clamp(params.smoothing, 0.0f, 1.0f);
     float t = clamp(params.textureAdjust, -1.0f, 1.0f);
-    float keepFine = max(clamp(params.fineDetailPreservation, 0.0f, 1.0f),
-                         clamp(params.skinDetailRecovery, 0.0f, 1.0f));
+    float fKeep = clamp(params.fineDetailPreservation, 0.0f, 1.0f);
+    float recAmt = clamp(params.skinDetailRecovery, 0.0f, 1.0f);
 
+    // Independent controls (never cancel each other via max!):
+    // - `fineDetailPreservation` directly scales high-band pore retention during smoothing AND subtle crispness.
+    // - `skinDetailRecovery` independently re-injects micro-texture on skin even when smoothing == 0!
     float midAtten = 1.0f - maskW * sAmt * 0.84f;
-    float highAtten = 1.0f - maskW * sAmt * 0.30f * (1.0f - keepFine);
+    float highAtten = (1.0f - maskW * sAmt * 0.45f * (1.0f - fKeep)) * (0.80f + 0.30f * fKeep);
+    float recoveryBoost = maskW * recAmt * 0.55f;
 
     float shadowGuard = clamp(origL * 2.4f, 0.25f, 1.0f);
     float texScale = 1.0f + t * 0.42f * shadowGuard;
 
-    float newPerceptualL = baseL + midBand * midAtten * texScale + highBand * highAtten * texScale;
+    float newPerceptualL = baseL
+        + midBand * midAtten * texScale
+        + highBand * (highAtten + recoveryBoost) * texScale;
     float newLinearL = perceptualToLinear(newPerceptualL);
 
     // Hue-preserving multiplicative luminance ratio scaling (ZERO gray desaturation or pink/orange shift!).
     float lumRatio = origLinearL > 1e-5f ? (newLinearL / origLinearL) : 1.0f;
     float3 outRGB = origRGB * clamp(lumRatio, 0.0f, 4.0f);
 
-    // Gentle blotch-saturation damping only on bright redness spikes inside skin (preserves warm natural skin!).
-    float satDamp = maskW * clamp(params.naturalSkinTone, 0.0f, 1.0f) * sAmt * 0.08f;
+    // Independent Natural Skin Tone balancing (works even when skinSmoothing == 0!).
+    // Evens blotchy redness spikes toward balanced warm skin while keeping natural undertone intact.
+    float toneAmt = maskW * clamp(params.naturalSkinTone, 0.0f, 1.0f);
     float outL = luminance(outRGB);
-    if (satDamp > 0.001f && outRGB.r > outRGB.g * 1.38f) {
+    if (toneAmt > 0.001f) {
+        float redExcess = max(0.0f, (outRGB.r - outRGB.g * 1.18f) / max(0.05f, outRGB.r));
+        float satDamp = min(0.38f, toneAmt * (0.14f + redExcess * 0.42f));
         outRGB = mix(outRGB, float3(outL), satDamp);
     }
 

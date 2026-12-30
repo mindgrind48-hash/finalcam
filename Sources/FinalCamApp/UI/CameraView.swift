@@ -21,6 +21,7 @@ struct CameraView: View {
     @State private var showGallery = false
     @State private var showSettings = false
     @State private var showDiagnostics = false
+    @State private var showCameraHelp = false
     @State private var activeDeckTab: UpperDeckTab? = nil
     @State private var unavailableReason: String?
 
@@ -50,6 +51,7 @@ struct CameraView: View {
                             CameraPreviewView(
                                 session: engine.session,
                                 device: engine.activeCaptureDevice,
+                                isReconfiguring: engine.state == .configuring,
                                 currentZoom: engine.zoomFactor,
                                 isFrontMirrored: settings.sessionMirrorFront,
                                 liveFXOverlay: settings.sessionLiveFX ? engine.liveFXOverlayImage : nil,
@@ -149,6 +151,24 @@ struct CameraView: View {
                 .environmentObject(diagnostics)
                 .environmentObject(settings)
         }
+        .sheet(isPresented: $showCameraHelp) {
+            NavigationStack {
+                List {
+                    Section("HDR Controls") {
+                        helpRow("HDR-E (12 MP)", "Turns FinalCam's new TrueRadiance HDR Enhanced engine on/off. Merges real multi-exposure frames in linear floating-point space, uses Guided Filter + AgX filmic tone mapping, and embeds an ISO 21496-1 XDR HDR Gain Map.")
+                        helpRow("HDR+ / Night", "Standard multi-frame burst capture. Auto-merges in background or later in Gallery when Auto-Merge is off.")
+                        helpRow("AI", "Prioritizes detected faces/subjects so your face stays brightly lit while strong highlights drop exposure.")
+                    }
+                    Section("Camera & Zoom") {
+                        helpRow("8× Portrait", "200mm telephoto Portrait framing. Uses Apple depth when supported at that zoom, or Depth Anything V2 neural depth automatically in the editor.")
+                        helpRow("PRO / FX / EV", "Upper control decks stay above the viewfinder so faces are never blocked while tuning Shutter Speed, ISO, WB, Focus, or per-frame EV.")
+                    }
+                }
+                .navigationTitle("Camera Help")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("Done") { showCameraHelp = false } } }
+            }
+        }
         .alert("Mode Unavailable", isPresented: Binding(get: { unavailableReason != nil }, set: { if !$0 { unavailableReason = nil } })) {
             Button("OK", role: .cancel) {}
         } message: {
@@ -231,6 +251,14 @@ struct CameraView: View {
                 .overlay(Capsule().stroke(engine.isManualExposureActive ? Color.yellow.opacity(0.8) : Color.clear, lineWidth: 1))
             }
 
+            Button { showCameraHelp = true } label: {
+                Image(systemName: "info.circle")
+                    .font(.caption.weight(.semibold))
+                    .foregroundColor(.cyan)
+                    .frame(width: 30, height: 30)
+                    .background(Color.white.opacity(0.12), in: Circle())
+            }
+
             Button { showDiagnostics = true } label: {
                 Image(systemName: "waveform.path.ecg")
                     .font(.caption.weight(.semibold))
@@ -251,6 +279,11 @@ struct CameraView: View {
 
     private var quickToggleBar: some View {
         HStack(spacing: 5) {
+            cyclePill(title: "HDR-E", value: settings.sessionHDREnhancedEnabled ? settings.sessionHDREnhancedMethod.shortLabel : "OFF", activeColor: .mint, isOn: settings.sessionHDREnhancedEnabled) {
+                settings.sessionHDREnhancedEnabled.toggle()
+                settings.defaults.hdrEnhancedEnabled = settings.sessionHDREnhancedEnabled
+                engine.reconfigure(mode: settings.sessionMode, lens: settings.sessionLens, resolution: settings.sessionResolution)
+            }
             cyclePill(title: "HDR+", value: settings.sessionHDRToggle.displayLabel, activeColor: .orange, isOn: settings.sessionHDRToggle != .off) {
                 let wasOff = (settings.sessionHDRToggle == .off)
                 let all = ComputationalToggle.allCases
@@ -632,7 +665,7 @@ struct CameraView: View {
     private var lensSelectorBar: some View {
         HStack(spacing: 8) {
             ForEach([CameraLens.ultraWide, .main, .telephoto], id: \.self) { lens in
-                let isSelected = settings.sessionLens == lens
+                let isSelected = settings.sessionLens == lens && engine.zoomFactor < 6.0
                 Button {
                     settings.sessionLens = lens
                     engine.reconfigure(mode: settings.sessionMode, lens: lens, resolution: settings.sessionResolution)
@@ -643,6 +676,20 @@ struct CameraView: View {
                         .frame(width: 40, height: 30)
                         .background(isSelected ? Color.black.opacity(0.85) : Color.white.opacity(0.10), in: Circle())
                         .overlay(Circle().stroke(isSelected ? Color.yellow.opacity(0.85) : Color.clear, lineWidth: 1))
+                }
+            }
+            if settings.sessionMode == .portrait && !settings.sessionLens.isFront {
+                let is8x = engine.zoomFactor >= 6.0
+                Button {
+                    settings.sessionLens = .telephoto
+                    engine.setPortrait8xZoom()
+                } label: {
+                    Text("8×")
+                        .font(.caption.weight(is8x ? .bold : .medium))
+                        .foregroundColor(is8x ? .yellow : .white)
+                        .frame(width: 40, height: 30)
+                        .background(is8x ? Color.black.opacity(0.85) : Color.white.opacity(0.10), in: Circle())
+                        .overlay(Circle().stroke(is8x ? Color.yellow.opacity(0.85) : Color.clear, lineWidth: 1))
                 }
             }
         }
@@ -773,6 +820,14 @@ struct CameraView: View {
                     .font(.caption2.monospacedDigit()).foregroundColor(.yellow).frame(width: 44, alignment: .trailing)
             }
         }
+    }
+
+    private func helpRow(_ title: String, _ detail: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title).font(.subheadline.weight(.semibold))
+            Text(detail).font(.caption).foregroundColor(.secondary)
+        }
+        .padding(.vertical, 2)
     }
 
     private func cyclePill(title: String, value: String, activeColor: Color, isOn: Bool, action: @escaping () -> Void) -> some View {

@@ -279,7 +279,7 @@ enum PeopleDetection {
 
     /// Vision's one-channel mask scaled to the given size.
     static func grayPixels(of mask: CVPixelBuffer, width: Int, height: Int) -> [UInt8]? {
-        CVPixelBufferLockBaseAddress(mask, .readOnly)
+        guard CVPixelBufferLockBaseAddress(mask, .readOnly) == kCVReturnSuccess else { return nil }
         defer { CVPixelBufferUnlockBaseAddress(mask, .readOnly) }
         guard CVPixelBufferGetPixelFormatType(mask) == kCVPixelFormatType_OneComponent8,
               let base = CVPixelBufferGetBaseAddress(mask),

@@ -218,4 +218,26 @@ final class ComputationalTests: XCTestCase {
         let wb = ToneMappingMath.estimateLowLightWhiteBalance(image: LinearRGBImage(width: w, height: h, pixels: px), blendWithNeutral: 0.7)
         XCTAssertGreaterThan(wb.b, wb.r)
     }
+
+    func testTrueRadianceHDRAndIndependentSkinControls() {
+        XCTAssertEqual(TrueRadianceMath.sensorWellWeight(rawMax: 0.98, exposureRatio: 1.0), 0.0)
+        let merged = TrueRadianceMath.mergeRadiancePixel(samples: [
+            (r: 1.0, g: 1.0, b: 1.0, exposureRatio: 1.0, isReference: true),
+            (r: 0.5, g: 0.45, b: 0.35, exposureRatio: 0.125, isReference: false)
+        ])
+        XCTAssertGreaterThan(merged.r, 3.5)
+        let blk = TrueRadianceMath.agxFilmicMap(r: 0.004, g: 0.004, b: 0.004)
+        let l8 = TrueRadianceMath.agxFilmicMap(r: 8.0, g: 8.0, b: 8.0)
+        let sunset = TrueRadianceMath.agxFilmicMap(r: 2.8, g: 1.1, b: 0.22)
+        XCTAssertLessThan(blk.r, 0.01)
+        XCTAssertGreaterThan(l8.r, 0.80)
+        XCTAssertGreaterThan(sunset.r, sunset.g)
+        XCTAssertEqual(HDRMethod.rankedAll.map(\.rank), [1, 2, 3, 4])
+
+        var rec = EditRecipe.original()
+        rec.skinTextureEnabled = true
+        rec.naturalSkinTone = 0.5
+        XCTAssertTrue(rec.hasVisualEdits)
+        XCTAssertTrue(OpticalBokehProfile.allCases.allSatisfy { $0.displayName.hasPrefix("ZEISS ") })
+    }
 }
