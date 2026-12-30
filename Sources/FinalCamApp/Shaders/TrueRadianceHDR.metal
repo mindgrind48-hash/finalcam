@@ -43,6 +43,7 @@ struct DualRenderParams {
     float ditherStrength;   // 1-LSB IGN triangular dithering
     uint hasFaceMask;       // 1 when face/skin mask texture is populated
     float faceLiftEV;       // Backlit face-only lift EV (clamped 0..1.65)
+    uint toneMapperMode;    // 0=AgX Filmic, 1=Log-Logistic Sigmoid, 2=Neutral Clean, 3=Crisp Filmic (Build #31)
 };
 
 static inline float lumaP3(float3 c) {
@@ -324,6 +325,39 @@ static inline float linearToDisplayP3OETF(float x) {
     return (v <= 0.0031308f) ? (v * 12.92f) : (1.055f * pow(v, 1.0f / 2.4f) - 0.055f);
 }
 
+static inline float trLogLogisticSigmoid(float val, float contrast, float skew) {
+    const float mag = 1.0f;
+    const float grey = 0.18f;
+    float pp = pow(10.0f, -clamp(skew, -1.0f, 1.0f) * 0.45f);
+    float r = clamp(pow(grey / mag, 1.0f / pp), 1e-5f, 0.9999f);
+    float fp = clamp(contrast, 0.3f, 3.0f) / max(0.05f, pp * (1.0f - r));
+    float fg = pow(grey, fp);
+    float pe = fg * (1.0f - r) / r;
+    float x = max(0.0f, val);
+    float fr = pow(x, fp);
+    float out = mag * pow(fr / max(1e-12f, pe + fr), pp);
+    return isfinite(out) ? clamp(out, 0.0f, 1.0f) : mag;
+}
+
+static inline float3 trCrispFilmic(float3 lin) {
+    float l = max(1e-5f, lumaP3(lin));
+    float mapped;
+    const float knee = 0.78f;
+    if (l <= knee) {
+        mapped = l;
+    } else {
+        float hr = 1.0f - knee;
+        float u = l - knee;
+        mapped = knee + hr * (u / (u + hr * 1.08f));
+    }
+    float p = pow(clamp(mapped, 0.0f, 1.0f), 1.0f / 2.2f);
+    float t = clamp((p - 0.68f) / 0.24f, 0.0f, 1.0f);
+    float sFade = 1.0f - (t * t * (3.0f - 2.0f * t));
+    p = clamp(p - (0.07f * 0.35f * sFade) * sin(6.2831853f * p), 0.0f, 1.0f);
+    float lOut = pow(p, 2.2f);
+    return clamp(lin * (lOut / l), 0.0f, 1.0f);
+}
+
 /// Renders BOTH:
 /// - `sdrOut` (`rgba8` / `rgba16Float` Display P3 OETF): crisp halo-free Guided Filter + AgX filmic base
 /// - `hdrOut` (`rgba16Float` Extended Linear Display P3): real merged HDR radiance for ISO 21496-1 Gain Map!
@@ -381,8 +415,24 @@ kernel void renderTrueRadianceDual(
     float sdrScale = clamp(localGain * detailBoost, 0.20f, 6.0f);
     float3 adaptedForSDR = lin * sdrScale;
 
-    // === 2. AgX Filmic Display P3 SDR Base (vivid sunsets, crisp blacks, unclipped LED/sun!) ===
-    float3 sdrLin = agxFilmic(adaptedForSDR, params.agxPunch);
+    // === 2. Selectable Tone Curve Display P3 SDR Base (AgX / Sigmoid / Neutral / Build #31 Crisp Filmic) ===
+    float3 sdrLin;
+    if (params.toneMapperMode == 1u) {
+        float3 perCh = float3(
+            trLogLogisticSigmoid(adaptedForSDR.r, 1.55f, -0.25f),
+            trLogLogisticSigmoid(adaptedForSDR.g, 1.55f, -0.25f),
+            trLogLogisticSigmoid(adaptedForSDR.b, 1.55f, -0.25f)
+        );
+        float luOut = lumaP3(perCh);
+        float luIn = max(1e-6f, lumaP3(adaptedForSDR));
+        sdrLin = clamp(mix(perCh, clamp(adaptedForSDR * (luOut / luIn), 0.0f, 1.0f), 0.25f), 0.0f, 1.0f);
+    } else if (params.toneMapperMode == 2u) {
+        sdrLin = clamp(adaptedForSDR, 0.0f, 1.0f);
+    } else if (params.toneMapperMode == 3u) {
+        sdrLin = trCrispFilmic(adaptedForSDR);
+    } else {
+        sdrLin = agxFilmic(adaptedForSDR, params.agxPunch);
+    }
     float dither = (ignNoise(gid, 0.0f) - ignNoise(gid, 17.31f)) * (clamp(params.ditherStrength, 0.0f, 1.5f) / 255.0f);
     float3 sdrP3 = clamp(float3(
         linearToDisplayP3OETF(sdrLin.r),

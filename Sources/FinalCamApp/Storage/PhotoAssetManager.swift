@@ -357,6 +357,7 @@ public final class PhotoAssetManager: ObservableObject {
                     return TrueRadianceHDREngine.InputFrame(data: data, isDNG: entry.isDNG, requestedEV: entry.evBias)
                 }
                 let trEngine = TrueRadianceHDREngine()
+                let trTone = HDRToneMapperChoice(rawValue: manifest.hdrToneMapperRaw ?? "") ?? .auto
                 if let res = trEngine.process(
                     frames: inputs,
                     isNightMode: manifest.isNightMode,
@@ -364,7 +365,8 @@ public final class PhotoAssetManager: ObservableObject {
                     faceBoxes: manifest.faceBoxes ?? [],
                     targetPortraitAspectRatio: manifest.targetPortraitAspectRatio,
                     pinnedReferenceIndex: manifest.pinnedReferenceIndex,
-                    methodTag: manifest.hdrMethodRaw ?? (manifest.isNightMode ? "tr_night" : "tr_hdr")
+                    methodTag: manifest.hdrMethodRaw ?? (manifest.isNightMode ? "tr_night" : "tr_hdr"),
+                    toneMapper: trTone
                 ) {
                     encodedData = res.encodedHDRHEIC
                     thumbCG = res.sdrImage

@@ -10,6 +10,8 @@ struct GalleryView: View {
 
     @State private var selectedRecord: FinalCamAssetRecord?
     @State private var showStylesImporter = false
+    @State private var copiedRecipe: EditRecipe? = nil
+    @State private var galleryToast: String? = nil
 
     private let columns = [
         GridItem(.flexible(), spacing: 4),
@@ -40,9 +42,46 @@ struct GalleryView: View {
                                     )
                                 }
                                 .buttonStyle(.plain)
+                                .contextMenu {
+                                    Button {
+                                        copiedRecipe = record.editHistory.currentRecipe
+                                        galleryToast = "Copied edit recipe ✓"
+                                    } label: {
+                                        Label("Copy Edit Recipe", systemImage: "doc.on.doc")
+                                    }
+                                    if let clip = copiedRecipe {
+                                        Button {
+                                            applyRecipe(clip, to: record)
+                                        } label: {
+                                            Label("Paste Edit Recipe", systemImage: "doc.on.clipboard")
+                                        }
+                                    }
+                                    Button(role: .destructive) {
+                                        assetManager.deleteAsset(record.id)
+                                    } label: {
+                                        Label("Delete", systemImage: "trash")
+                                    }
+                                }
                             }
                         }
                         .padding(6)
+                    }
+                    .overlay(alignment: .bottom) {
+                        if let toast = galleryToast {
+                            Text(toast)
+                                .font(.caption.weight(.semibold))
+                                .foregroundColor(.black)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(Color.yellow, in: Capsule())
+                                .padding(.bottom, 12)
+                                .onAppear {
+                                    Task { @MainActor in
+                                        try? await Task.sleep(nanoseconds: 1_800_000_000)
+                                        if galleryToast == toast { galleryToast = nil }
+                                    }
+                                }
+                        }
                     }
                 }
             }
@@ -72,6 +111,15 @@ struct GalleryView: View {
                     .environmentObject(diagnostics)
             }
         }
+    }
+
+    private func applyRecipe(_ clip: EditRecipe, to target: FinalCamAssetRecord) {
+        var updated = target
+        var r = clip
+        r.filmGrainSeed = target.editHistory.currentRecipe.filmGrainSeed
+        updated.editHistory.commit(label: "Pasted Recipe", recipe: r)
+        try? assetManager.updateRecord(updated)
+        galleryToast = "Pasted edit recipe ✓"
     }
 }
 

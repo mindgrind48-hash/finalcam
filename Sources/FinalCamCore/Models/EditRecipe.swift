@@ -105,6 +105,17 @@ public struct EditRecipe: Codable, Equatable, Sendable {
     public var filmGrainIntensity: Double      // 0.0 ... 1.0 (luminance-weighted deterministic grain)
     public var filmGrainSeed: UInt64
 
+    // Film Looks, .cube 3D LUTs & Halation
+    public var filmLookID: String              // "natural" or built-in preset ID or "cube:<filename>"
+    public var filmLookIntensity: Double       // 0.0 ... 1.0
+    public var halationIntensity: Double       // 0.0 ... 1.0
+
+    // Real RAW source editing (CIRAWFilter) & Geometry
+    public var useRAWSource: Bool
+    public var straightenDegrees: Double       // -15.0 ... +15.0
+    public var cropAspectPreset: String        // "free", "1:1", "4:3", "3:4", "16:9", "9:16"
+    public var autoPerspective: Bool
+
     // Computational Depth & Optical Bokeh
     public var bokehEnabled: Bool
     public var focusPoint: NormalizedPoint
@@ -144,6 +155,13 @@ public struct EditRecipe: Codable, Equatable, Sendable {
         naturalSkinTone: Double = 0.4,
         filmGrainIntensity: Double = 0.0,
         filmGrainSeed: UInt64 = 1,
+        filmLookID: String = "natural",
+        filmLookIntensity: Double = 1.0,
+        halationIntensity: Double = 0.0,
+        useRAWSource: Bool = false,
+        straightenDegrees: Double = 0.0,
+        cropAspectPreset: String = "free",
+        autoPerspective: Bool = false,
         bokehEnabled: Bool = false,
         focusPoint: NormalizedPoint = .center,
         simulatedApertureFStop: Double = 2.8,
@@ -181,6 +199,13 @@ public struct EditRecipe: Codable, Equatable, Sendable {
         self.naturalSkinTone = naturalSkinTone
         self.filmGrainIntensity = filmGrainIntensity
         self.filmGrainSeed = filmGrainSeed
+        self.filmLookID = filmLookID
+        self.filmLookIntensity = filmLookIntensity
+        self.halationIntensity = halationIntensity
+        self.useRAWSource = useRAWSource
+        self.straightenDegrees = straightenDegrees
+        self.cropAspectPreset = cropAspectPreset
+        self.autoPerspective = autoPerspective
         self.bokehEnabled = bokehEnabled
         self.focusPoint = focusPoint
         self.simulatedApertureFStop = simulatedApertureFStop
@@ -220,6 +245,13 @@ public struct EditRecipe: Codable, Equatable, Sendable {
         naturalSkinTone = (try? c.decodeIfPresent(Double.self, forKey: .naturalSkinTone)) ?? d.naturalSkinTone
         filmGrainIntensity = (try? c.decodeIfPresent(Double.self, forKey: .filmGrainIntensity)) ?? d.filmGrainIntensity
         filmGrainSeed = (try? c.decodeIfPresent(UInt64.self, forKey: .filmGrainSeed)) ?? d.filmGrainSeed
+        filmLookID = (try? c.decodeIfPresent(String.self, forKey: .filmLookID)) ?? d.filmLookID
+        filmLookIntensity = (try? c.decodeIfPresent(Double.self, forKey: .filmLookIntensity)) ?? d.filmLookIntensity
+        halationIntensity = (try? c.decodeIfPresent(Double.self, forKey: .halationIntensity)) ?? d.halationIntensity
+        useRAWSource = (try? c.decodeIfPresent(Bool.self, forKey: .useRAWSource)) ?? d.useRAWSource
+        straightenDegrees = (try? c.decodeIfPresent(Double.self, forKey: .straightenDegrees)) ?? d.straightenDegrees
+        cropAspectPreset = (try? c.decodeIfPresent(String.self, forKey: .cropAspectPreset)) ?? d.cropAspectPreset
+        autoPerspective = (try? c.decodeIfPresent(Bool.self, forKey: .autoPerspective)) ?? d.autoPerspective
         bokehEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .bokehEnabled)) ?? d.bokehEnabled
         focusPoint = (try? c.decodeIfPresent(NormalizedPoint.self, forKey: .focusPoint)) ?? d.focusPoint
         simulatedApertureFStop = (try? c.decodeIfPresent(Double.self, forKey: .simulatedApertureFStop)) ?? d.simulatedApertureFStop
@@ -291,7 +323,9 @@ public struct EditRecipe: Codable, Equatable, Sendable {
                 || skinDetailRecovery > 0.001
                 || naturalSkinTone > 0.001
         )
-        return hasTone || hasSkin || bokehEnabled
+        let hasLook = (filmLookID != "natural" && filmLookIntensity > 0.001) || halationIntensity > 0.001
+        let hasGeom = abs(straightenDegrees) > 0.05 || cropAspectPreset != "free" || autoPerspective
+        return hasTone || hasSkin || hasLook || hasGeom || bokehEnabled || useRAWSource
     }
 
     public mutating func clamp() {
@@ -309,6 +343,9 @@ public struct EditRecipe: Codable, Equatable, Sendable {
         skinDetailRecovery = min(max(skinDetailRecovery, 0.0), 1.0)
         naturalSkinTone = min(max(naturalSkinTone, 0.0), 1.0)
         filmGrainIntensity = min(max(filmGrainIntensity, 0.0), 1.0)
+        filmLookIntensity = min(max(filmLookIntensity, 0.0), 1.0)
+        halationIntensity = min(max(halationIntensity, 0.0), 1.0)
+        straightenDegrees = min(max(straightenDegrees, -15.0), 15.0)
         simulatedApertureFStop = min(max(simulatedApertureFStop, 1.4), 16.0)
         bokehIntensity = min(max(bokehIntensity, 0.0), 1.0)
         foregroundBlur = min(max(foregroundBlur, 0.0), 1.0)

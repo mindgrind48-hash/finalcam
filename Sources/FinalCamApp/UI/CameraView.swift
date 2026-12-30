@@ -60,10 +60,34 @@ struct CameraView: View {
                                 onFocus: { devPt, uiPt in
                                     engine.focus(at: devPt, uiPoint: uiPt)
                                 },
+                                onLockAEAF: { devPt, uiPt in
+                                    engine.lockAEAF(at: devPt, uiPoint: uiPt)
+                                },
                                 onZoom: { factor in
                                     engine.setZoom(factor)
+                                },
+                                onHardwareShutter: {
+                                    engine.capturePhoto()
                                 }
                             )
+
+                            if settings.sessionGrid != .off {
+                                CompositionGridOverlay(mode: settings.sessionGrid)
+                            }
+
+                            if settings.sessionShowZebras, let zebra = engine.liveZebraImage {
+                                Image(uiImage: zebra)
+                                    .resizable()
+                                    .scaledToFit()
+                                    .allowsHitTesting(false)
+                            }
+
+                            if settings.sessionShowFocusPeaking && engine.isManualFocusActive, let peak = engine.livePeakingImage {
+                                Image(uiImage: peak)
+                                    .resizable()
+                                    .scaledToFit()
+                                    .allowsHitTesting(false)
+                            }
 
                             if let ratio = settings.sessionFrontAspectRatio.portraitWidthOverHeight {
                                 AspectCropOverlay(
@@ -72,6 +96,44 @@ struct CameraView: View {
                                     sensorRatio: engine.activeSensorAspectRatio
                                 )
                                 .allowsHitTesting(false)
+                            }
+
+                            if settings.sessionShowLevel {
+                                HorizonLevelOverlay(rollDegrees: engine.liveRollDegrees)
+                            }
+
+                            if settings.sessionShowHistogram && !engine.liveHistogram.isEmpty {
+                                VStack {
+                                    HStack {
+                                        ViewfinderHistogramView(bins: engine.liveHistogram)
+                                        Spacer()
+                                    }
+                                    Spacer()
+                                }
+                                .padding(10)
+                                .allowsHitTesting(false)
+                            }
+
+                            if engine.isAEAFLocked {
+                                VStack {
+                                    Text("AE/AF LOCK")
+                                        .font(.system(size: 10, weight: .bold))
+                                        .foregroundColor(.black)
+                                        .padding(.horizontal, 9)
+                                        .padding(.vertical, 3)
+                                        .background(Color.yellow, in: Capsule())
+                                    Spacer()
+                                }
+                                .padding(.top, 10)
+                                .allowsHitTesting(false)
+                            }
+
+                            if engine.selfTimerCountdown > 0 {
+                                Text("\(engine.selfTimerCountdown)")
+                                    .font(.system(size: 86, weight: .heavy).monospacedDigit())
+                                    .foregroundColor(.white)
+                                    .shadow(color: .black.opacity(0.85), radius: 12)
+                                    .onTapGesture { engine.cancelSelfTimer() }
                             }
                         }
                     }
@@ -211,9 +273,10 @@ struct CameraView: View {
                         helpRow("ProRAW + -2.5 EV Rescue · 92/100", "Best everyday balance: 2 sequential linear ProRAW DNGs with clipped-only max() rescue (fast & cool).")
                         helpRow("Apple Smart HDR · 86/100", "Fastest & coolest for moving kids/pets, 24/48 MP & native Depth/Styles 3. Tap HDR -> Guide for all 12 engines.")
                     }
-                    Section("Camera & Zoom") {
+                    Section("Camera Control & Viewfinder Aids") {
+                        helpRow("Hardware Shutter & Camera Control", "Volume Up/Down, Action button, Camera Control click, and H2 AirPods stem clicks trigger the shutter (iOS 17.2+). On iPhone 16/17 Pro (iOS 18+), slide Camera Control for Zoom, Exposure Bias & Manual Focus. (Lock Screen LockedCameraCapture requires an Apple Developer provisioning profile, unavailable in unsigned sideloaded IPAs.)")
                         helpRow("8× Portrait", "200mm telephoto Portrait framing. Uses Apple depth when supported at that zoom, or Depth Anything V2 neural depth automatically in the editor.")
-                        helpRow("PRO / FX / EV", "Upper control decks stay above the viewfinder so faces are never blocked while tuning Shutter Speed, ISO, WB, Focus, or per-frame EV.")
+                        helpRow("AE/AF Lock & Aids", "Long-press viewfinder to lock AE/AF (tap to unlock). Enable live Histogram, Clipping Zebras, Focus Peaking, Grids, Level, Self-Timer, Handheld Long Exposure, and opt-in GPS inside FX or Settings.")
                     }
                 }
                 .navigationTitle("Camera Help")
@@ -238,11 +301,13 @@ struct CameraView: View {
                     settings.sessionFlash = all[(idx + 1) % all.count]
                 }
             } label: {
-                Image(systemName: flashIcon)
-                    .font(.caption.weight(.semibold))
-                    .foregroundColor(settings.sessionFlash == .on ? .yellow : .white)
-                    .frame(width: 30, height: 30)
-                    .background(Color.white.opacity(0.12), in: Circle())
+                    Image(systemName: flashIcon)
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(settings.sessionFlash == .on ? .yellow : .white)
+                        .rotationEffect(.degrees(engine.liveIconRotationDegrees))
+                        .animation(.easeInOut(duration: 0.2), value: engine.liveIconRotationDegrees)
+                        .frame(width: 30, height: 30)
+                        .background(Color.white.opacity(0.12), in: Circle())
             }
 
             Menu {
@@ -638,6 +703,27 @@ struct CameraView: View {
                         .tint(.cyan)
                         .disabled(isBusy)
                     }
+
+                    HStack {
+                        Text("Tone Curve")
+                            .font(.footnote)
+                            .foregroundColor(.white.opacity(0.85))
+                        Spacer()
+                        Picker("Tone Curve", selection: Binding(
+                            get: { settings.sessionHDRToneMapper },
+                            set: { choice in
+                                settings.sessionHDRToneMapper = choice
+                                settings.defaults.hdrToneMapper = choice
+                            }
+                        )) {
+                            ForEach(HDRToneMapperChoice.allCases) { tm in
+                                Text(tm.displayName).tag(tm)
+                            }
+                        }
+                        .pickerStyle(.menu)
+                        .labelsHidden()
+                        .tint(.yellow)
+                    }
                 }
             }
 
@@ -797,6 +883,25 @@ struct CameraView: View {
 
     private var proControlsDeck: some View {
         VStack(spacing: 7) {
+            Picker("Priority", selection: Binding(
+                get: { settings.sessionExposurePriority },
+                set: { prio in
+                    settings.sessionExposurePriority = prio
+                    settings.defaults.exposurePriorityMode = prio
+                    if prio == .auto {
+                        engine.setAutoExposure()
+                    } else if engine.supportsCustomExposure {
+                        engine.setManualExposure(durationSeconds: engine.liveExposureSeconds, iso: engine.liveISO)
+                    } else {
+                        settings.sessionMode = .pro
+                        engine.reconfigure(mode: .pro, lens: settings.sessionLens, resolution: settings.sessionResolution)
+                    }
+                }
+            )) {
+                ForEach(ExposurePriorityMode.allCases) { p in Text(p.displayLabel).tag(p) }
+            }
+            .pickerStyle(.segmented)
+
             HStack {
                 Text("Exposure").font(.caption2.weight(.bold)).foregroundColor(.white)
                 Button {
@@ -1006,6 +1111,47 @@ struct CameraView: View {
             autoSliderRow("Tex", binding: $settings.sessionTexture, range: -1...1) { engine.syncLiveFXParams() }
             autoSliderRow("Grain", binding: $settings.sessionGrain, range: 0...1) { engine.syncLiveFXParams() }
             autoSliderRow("Blur", binding: $settings.sessionBokehIntensity, range: 0...1) { engine.syncLiveFXParams() }
+            Divider().background(Color.white.opacity(0.16))
+            HStack {
+                Toggle("Histogram", isOn: $settings.sessionShowHistogram).font(.caption2).foregroundColor(.white)
+                Toggle("Zebras", isOn: $settings.sessionShowZebras).font(.caption2).foregroundColor(.white)
+                Toggle("Level", isOn: $settings.sessionShowLevel).font(.caption2).foregroundColor(.white)
+            }
+            HStack {
+                Toggle("Peaking", isOn: $settings.sessionShowFocusPeaking).font(.caption2).foregroundColor(.white)
+                Toggle("GPS", isOn: Binding(
+                    get: { settings.sessionEnableGPS },
+                    set: { on in
+                        settings.sessionEnableGPS = on
+                        settings.defaults.enableGPSTagging = on
+                        LocationProvider.shared.setEnabled(on)
+                    }
+                )).font(.caption2).foregroundColor(.white)
+            }
+            HStack(spacing: 8) {
+                Text("Grid").font(.caption2.weight(.semibold)).foregroundColor(.white.opacity(0.8))
+                Picker("Grid", selection: $settings.sessionGrid) {
+                    ForEach(CompositionGridMode.allCases) { g in Text(g.displayLabel).tag(g) }
+                }
+                .pickerStyle(.segmented)
+            }
+            HStack(spacing: 8) {
+                Text("Timer").font(.caption2.weight(.semibold)).foregroundColor(.white.opacity(0.8))
+                Picker("Timer", selection: $settings.sessionSelfTimerSeconds) {
+                    Text("Off").tag(0); Text("3s").tag(3); Text("10s").tag(10)
+                }
+                .pickerStyle(.segmented)
+            }
+            HStack(spacing: 8) {
+                Text("Long Exp").font(.caption2.weight(.semibold)).foregroundColor(.white.opacity(0.8))
+                Picker("Long Exp", selection: $settings.sessionLongExposureMode) {
+                    ForEach(LongExposureMode.allCases) { m in Text(m.displayLabel).tag(m) }
+                }
+                .pickerStyle(.menu)
+                .labelsHidden()
+                .tint(.cyan)
+                Spacer()
+            }
         }
     }
 
@@ -1220,6 +1366,8 @@ struct CameraView: View {
                 Image(systemName: "arrow.triangle.2.circlepath.camera.fill")
                     .font(.title3)
                     .foregroundColor(.white)
+                    .rotationEffect(.degrees(engine.liveIconRotationDegrees))
+                    .animation(.easeInOut(duration: 0.2), value: engine.liveIconRotationDegrees)
                     .frame(width: 52, height: 52)
                     .background(Color.white.opacity(0.14), in: Circle())
             }

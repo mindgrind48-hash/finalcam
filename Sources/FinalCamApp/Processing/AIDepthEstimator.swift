@@ -44,7 +44,9 @@ final class AIDepthEstimator: @unchecked Sendable {
 
     func depth(for image: CGImage, key: String) -> Depth? {
         lock.lock(); defer { lock.unlock() }
-        let cacheKey = "\(key)_\(image.width)x\(image.height)"
+        // Key by asset path + rounded aspect ratio so preview/zoom/export reuse 1 Core ML run while crops invalidate cleanly (Build #31).
+        let aspectBucket = Int((Double(image.width) / Double(max(1, image.height)) * 100.0).rounded())
+        let cacheKey = "\(key)_\(aspectBucket)"
         if let hit = cache[cacheKey] { return hit }
         guard let model = loadModel() else { return nil }
         let request = VNCoreMLRequest(model: model)
@@ -56,7 +58,7 @@ final class AIDepthEstimator: @unchecked Sendable {
         guard w * h >= 100 else { return nil }
 
         // Read CVPixelBuffer directly in top-down order (avoids CIContext bottom-up vertical flip!).
-        CVPixelBufferLockBaseAddress(buffer, .readOnly)
+        guard CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return nil }
         defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
         guard let base = CVPixelBufferGetBaseAddress(buffer) else { return nil }
         let bytesPerRow = CVPixelBufferGetBytesPerRow(buffer)
@@ -105,10 +107,11 @@ final class AIDepthEstimator: @unchecked Sendable {
         let s = raw.sorted()
         let lo = s[s.count / 50], hi = s[s.count - 1 - s.count / 50]
         guard hi > lo else { return nil }
-        // Model gives relative inverse depth (bigger = nearer). Map to pseudo-metres.
+        // Model gives relative inverse depth (bigger = nearer). Map to calibrated pseudo-metres
+        // (1.0 m near subject to 8.0 m far background) matching Apple stereo depth CoC strength (Build #31).
         let values = raw.map { v -> Float in
             let t = min(1, max(0, (v - lo) / (hi - lo)))
-            return 1 / (0.15 + t * 1.35)
+            return 1 / (0.125 + t * 0.875)
         }
         let result: Depth = (values, w, h)
         cache = [cacheKey: result]

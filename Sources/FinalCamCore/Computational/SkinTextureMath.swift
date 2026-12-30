@@ -190,6 +190,7 @@ public enum SkinTextureMath {
         textureAdjust: Double,
         fineDetailPreservation: Double,
         detailRecovery: Double,
+        naturalSkinTone: Double = 0.0,
         grainIntensity: Double,
         grainSeed: UInt64
     ) -> LinearRGBImage {
@@ -211,6 +212,7 @@ public enum SkinTextureMath {
         let t = Float(min(max(textureAdjust, -1), 1))
         let fKeep = Float(min(max(fineDetailPreservation, 0), 1))
         let poreRec = Float(min(max(detailRecovery, 0), 1))
+        let nTone = Float(min(max(naturalSkinTone, 0), 1))
         let gInt = Float(min(max(grainIntensity, 0), 1))
 
         var out = image.pixels
@@ -236,17 +238,13 @@ public enum SkinTextureMath {
             let H = origL - midPlusBase[i]  // High-band: pores / fine texture
             let w = min(max(skinMask[i], 0), 1)
 
-            // Independent controls (never cancel each other via max!), strictly gated by skinMask
-            // so eyes, brows, lashes, lips, hair, and background (`w == 0`) stay 100% untouched!
+            // Independent controls (Build #31): fineDetailPreservation resists smoothing; skinDetailRecovery actively restores micro-texture.
             let midAtten = 1.0 - w * s * 0.80
-            let skinCrispFactor = 1.0 + w * ((0.80 + 0.30 * fKeep) - 1.0)
-            let highSkinAtten = (1.0 - w * s * 0.45 * (1.0 - fKeep)) * skinCrispFactor
-            let recoveryBoost = w * poreRec * 0.55
-
-            // Global/local texture slider adjusts micro-contrast without blowing out shadows.
+            let highAtten = 1.0 - w * s * 0.82 * (1.0 - fKeep)
             let shadowGuard = min(1.0, max(0.25, origL * 3.5))
             let texScale = 1.0 + t * 0.45 * shadowGuard
-            var newL = B + M * midAtten * texScale + H * (highSkinAtten + recoveryBoost) * texScale
+            let highOut = H * highAtten * texScale + H * w * poreRec * 0.75 * shadowGuard
+            var newL = B + M * midAtten * texScale + highOut
 
             // Deterministic luminance-weighted film grain (attenuated in pure blacks and whites).
             if gInt > 0.001 {
@@ -256,9 +254,33 @@ public enum SkinTextureMath {
 
             let deltaL = newL - origL
             let bIdx = i * 3
-            out[bIdx] = min(max(image.pixels[bIdx] + deltaL, 0.0), 1.0)
-            out[bIdx + 1] = min(max(image.pixels[bIdx + 1] + deltaL, 0.0), 1.0)
-            out[bIdx + 2] = min(max(image.pixels[bIdx + 2] + deltaL, 0.0), 1.0)
+            var rOut = min(max(image.pixels[bIdx] + deltaL, 0.0), 1.0)
+            var gOut = min(max(image.pixels[bIdx + 1] + deltaL, 0.0), 1.0)
+            var bOut = min(max(image.pixels[bIdx + 2] + deltaL, 0.0), 1.0)
+
+            // Independent Fitzpatrick-safe perceptual redness calming (works even when skinSmoothing == 0!).
+            if nTone > 0.001 && w > 0.001 {
+                let pr = pow(rOut, 1.0 / 2.2)
+                let pg = pow(gOut, 1.0 / 2.2)
+                let pb = pow(bOut, 1.0 / 2.2)
+                let pL = max(0.08, 0.2126 * pr + 0.7152 * pg + 0.0722 * pb)
+                let redRatio = (pr - pg) / pL
+                let excess = max(0.0, redRatio - 0.18)
+                if excess > 0.0 {
+                    let calm = w * nTone * min(1.0, excess * 2.2) * 0.55
+                    let targetR = pg + 0.18 * pL
+                    let nr = pr + (targetR - pr) * calm
+                    let ng = pg + (pL - pg) * calm * 0.15
+                    let nb = pb + (pL - pb) * calm * 0.08
+                    rOut = min(max(pow(max(0, nr), 2.2), 0.0), 1.0)
+                    gOut = min(max(pow(max(0, ng), 2.2), 0.0), 1.0)
+                    bOut = min(max(pow(max(0, nb), 2.2), 0.0), 1.0)
+                }
+            }
+
+            out[bIdx] = rOut
+            out[bIdx + 1] = gOut
+            out[bIdx + 2] = bOut
         }
 
         return LinearRGBImage(width: image.width, height: image.height, pixels: out)

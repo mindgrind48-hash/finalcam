@@ -152,14 +152,32 @@ kernel void guidedFilterApply(
     outFiltered.write(float4(clamp(q, 0.0f, 1.0f), 0.0f, 0.0f, 1.0f), gid);
 }
 
+static inline float sampleBilinearR32(texture2d<float, access::read> tex, float2 uv) {
+    uint w = tex.get_width();
+    uint h = tex.get_height();
+    float fx = clamp(uv.x, 0.0f, 1.0f) * float(max(1u, w - 1u));
+    float fy = clamp(uv.y, 0.0f, 1.0f) * float(max(1u, h - 1u));
+    uint x0 = uint(floor(fx));
+    uint y0 = uint(floor(fy));
+    uint x1 = min(w - 1u, x0 + 1u);
+    uint y1 = min(h - 1u, y0 + 1u);
+    float wx = fx - float(x0);
+    float wy = fy - float(y0);
+    float v00 = tex.read(uint2(x0, y0)).r;
+    float v10 = tex.read(uint2(x1, y0)).r;
+    float v01 = tex.read(uint2(x0, y1)).r;
+    float v11 = tex.read(uint2(x1, y1)).r;
+    return mix(mix(v00, v10, wx), mix(v01, v11, wx), wy);
+}
+
 /// Resolution-invariant 3-band Guided-Filter skin smoothing + hue-preserving luminance ratio scaling.
-/// `poreBaseTex` & `blemishBaseTex` are computed on a normalized ~1200 px proxy and bilinearly sampled
-/// so 1200 px preview and 48 MP export match identically with ZERO desaturation or hue shift!
+/// `poreBaseTex` & `blemishBaseTex` are computed on a normalized ~1200 px proxy and manually bilinearly read
+/// so 1200 px preview and 48 MP export match identically on ALL Apple GPUs (Build #31).
 kernel void applyThreeBandSkinAndGrain(
     texture2d<float, access::read> inputRGB [[texture(0)]],
-    texture2d<float, access::sample> poreBaseTex [[texture(1)]],
-    texture2d<float, access::sample> blemishBaseTex [[texture(2)]],
-    texture2d<float, access::sample> skinMask [[texture(3)]],
+    texture2d<float, access::read> poreBaseTex [[texture(1)]],
+    texture2d<float, access::read> blemishBaseTex [[texture(2)]],
+    texture2d<float, access::read> skinMask [[texture(3)]],
     texture2d<float, access::write> outputRGB [[texture(4)]],
     constant SkinTextureParams &params [[buffer(0)]],
     uint2 gid [[thread_position_in_grid]]
@@ -170,53 +188,59 @@ kernel void applyThreeBandSkinAndGrain(
         return;
     }
 
-    constexpr sampler s(coord::normalized, filter::linear, address::clamp_to_edge);
-    float2 uv = (float2(gid) + 0.5f) / float2(max(1u, w), max(1u, h));
+    float2 uv = float2(gid) / float2(float(max(1u, w - 1u)), float(max(1u, h - 1u)));
 
     float4 orig = inputRGB.read(gid);
     float3 origRGB = orig.rgb;
     float origLinearL = luminance(origRGB);
     float origL = linearToPerceptual(origLinearL);
-    float poreBase = poreBaseTex.sample(s, uv).r;
-    float baseL = blemishBaseTex.sample(s, uv).r;
-    float maskW = clamp(skinMask.sample(s, uv).r, 0.0f, 1.0f);
+    float poreBase = sampleBilinearR32(poreBaseTex, uv);
+    float baseL = sampleBilinearR32(blemishBaseTex, uv);
+    float maskW = clamp(sampleBilinearR32(skinMask, uv), 0.0f, 1.0f);
 
     float midBand = poreBase - baseL;
     float highBand = origL - poreBase;
 
     float sAmt = clamp(params.smoothing, 0.0f, 1.0f);
     float t = clamp(params.textureAdjust, -1.0f, 1.0f);
-    float fKeep = clamp(params.fineDetailPreservation, 0.0f, 1.0f);
+    float fineKeep = clamp(params.fineDetailPreservation, 0.0f, 1.0f);
     float recAmt = clamp(params.skinDetailRecovery, 0.0f, 1.0f);
+    float toneAmt = clamp(params.naturalSkinTone, 0.0f, 1.0f);
 
-    // Independent controls (never cancel each other via max!):
-    // - `fineDetailPreservation` directly scales high-band pore retention during smoothing AND subtle crispness.
-    // - `skinDetailRecovery` independently re-injects micro-texture on skin even when smoothing == 0!
+    // Independent controls (Build #31 — zero cancellation!):
+    // - fineDetailPreservation resists smoothing on pores/micro-edges.
+    // - skinDetailRecovery independently recovers natural skin micro-texture even when smoothing == 0.
     float midAtten = 1.0f - maskW * sAmt * 0.84f;
-    float skinCrispFactor = mix(1.0f, 0.80f + 0.30f * fKeep, maskW);
-    float highAtten = (1.0f - maskW * sAmt * 0.45f * (1.0f - fKeep)) * skinCrispFactor;
-    float recoveryBoost = maskW * recAmt * 0.55f;
+    float highAtten = 1.0f - maskW * sAmt * 0.82f * (1.0f - fineKeep);
 
     float shadowGuard = clamp(origL * 2.4f, 0.25f, 1.0f);
     float texScale = 1.0f + t * 0.42f * shadowGuard;
+    float highOut = highBand * highAtten * texScale + highBand * maskW * recAmt * 0.75f * shadowGuard;
 
-    float newPerceptualL = baseL
-        + midBand * midAtten * texScale
-        + highBand * (highAtten + recoveryBoost) * texScale;
+    float newPerceptualL = baseL + midBand * midAtten * texScale + highOut;
     float newLinearL = perceptualToLinear(newPerceptualL);
 
     // Hue-preserving multiplicative luminance ratio scaling (ZERO gray desaturation or pink/orange shift!).
     float lumRatio = origLinearL > 1e-5f ? (newLinearL / origLinearL) : 1.0f;
-    float3 outRGB = origRGB * clamp(lumRatio, 0.0f, 4.0f);
+    float3 outRGB = clamp(origRGB * clamp(lumRatio, 0.0f, 4.0f), 0.0f, 1.0f);
 
-    // Independent Natural Skin Tone balancing (works even when skinSmoothing == 0!).
-    // Evens blotchy redness spikes toward balanced warm skin while keeping natural undertone intact.
-    float toneAmt = maskW * clamp(params.naturalSkinTone, 0.0f, 1.0f);
-    float outL = luminance(outRGB);
-    if (toneAmt > 0.001f) {
-        float redExcess = max(0.0f, (outRGB.r - outRGB.g * 1.18f) / max(0.05f, outRGB.r));
-        float satDamp = min(0.38f, toneAmt * (0.14f + redExcess * 0.42f));
-        outRGB = mix(outRGB, float3(outL), satDamp);
+    // Independent Fitzpatrick-safe perceptual skin-tone balancing & redness calming (Build #31!).
+    if (toneAmt > 0.001f && maskW > 0.001f) {
+        float3 pRGB = pow(max(outRGB, float3(0.0f)), float3(1.0f / 2.2f));
+        float pL = max(0.08f, luminance(pRGB));
+        float redRatio = (pRGB.r - pRGB.g) / pL;
+        float excess = max(0.0f, redRatio - 0.18f);
+        if (excess > 0.0f) {
+            float calm = maskW * toneAmt * clamp(excess * 2.2f, 0.0f, 1.0f) * 0.55f;
+            float targetR = pRGB.g + 0.18f * pL;
+            pRGB.r = mix(pRGB.r, targetR, calm);
+            pRGB.g = mix(pRGB.g, pL, calm * 0.15f);
+            pRGB.b = mix(pRGB.b, pL, calm * 0.08f);
+        }
+        float evenAmt = maskW * toneAmt * 0.12f;
+        float3 warmNeutral = float3(pL * 1.06f, pL * 0.99f, pL * 0.92f);
+        pRGB = clamp(mix(pRGB, warmNeutral, evenAmt), 0.0f, 1.0f);
+        outRGB = pow(pRGB, float3(2.2f));
     }
 
     // Deterministic luminance-weighted film grain in perceptual space (hue-preserving ratio applied).

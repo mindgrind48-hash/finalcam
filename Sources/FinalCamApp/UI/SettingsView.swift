@@ -150,6 +150,11 @@ struct SettingsView: View {
                         Text(settings.defaults.hdrEnhancedMethod.capabilitySummary)
                             .font(.caption2)
                             .foregroundColor(.secondary)
+                        Picker("Tone Curve (HDR Enhanced)", selection: $settings.defaults.hdrToneMapper) {
+                            ForEach(HDRToneMapperChoice.allCases) { tm in
+                                Text(tm.displayName).tag(tm)
+                            }
+                        }
                     } else {
                         Text("OFF — uses standard camera capture. Turn ON to enable real multi-EV linear radiance merging + AgX filmic tone + iOS 18+ ISO 21496-1 XDR Gain Maps at 12 MP.")
                             .font(.caption2)
@@ -226,7 +231,33 @@ struct SettingsView: View {
                         .foregroundColor(.secondary)
                 }
 
+                Section("Viewfinder Aids & Remote Shutter") {
+                    Toggle("Live Corner Histogram", isOn: $settings.defaults.showHistogram)
+                    Toggle("Highlight Clipping Zebras (>97%)", isOn: $settings.defaults.showHighlightZebras)
+                    Toggle("Focus Peaking (Manual Focus)", isOn: $settings.defaults.showFocusPeaking)
+                    Picker("Composition Grid", selection: $settings.defaults.compositionGrid) {
+                        ForEach(CompositionGridMode.allCases) { g in Text(g.displayLabel).tag(g) }
+                    }
+                    Toggle("Center Horizon Level", isOn: $settings.defaults.showHorizonLevel)
+                    Toggle("Rotate Icons With Gravity", isOn: $settings.defaults.rotateIconsWithGravity)
+                    Picker("Self-Timer", selection: $settings.defaults.selfTimerSeconds) {
+                        Text("Off").tag(0)
+                        Text("3s").tag(3)
+                        Text("10s").tag(10)
+                    }
+                    Picker("Handheld Long Exposure", selection: $settings.defaults.longExposureMode) {
+                        ForEach(LongExposureMode.allCases) { m in Text(m.displayLabel).tag(m) }
+                    }
+                }
+
                 Section("Diagnostics & Privacy") {
+                    Toggle("Save GPS Location in Photo EXIF (Opt-In)", isOn: $settings.defaults.enableGPSTagging)
+                        .onChange(of: settings.defaults.enableGPSTagging) { _, on in
+                            LocationProvider.shared.setEnabled(on)
+                        }
+                    Text("When ON, requests When-In-Use location to embed {GPS} coordinates into exported photos for Apple Photos Maps. Diagnostic reports always strip location.")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
                     Toggle("Enable Structured Logging", isOn: $settings.defaults.enableDiagnosticsLogging)
                     Toggle("Strip GPS & Media from Reports", isOn: $settings.defaults.stripLocationFromDiagnosticReports)
                 }

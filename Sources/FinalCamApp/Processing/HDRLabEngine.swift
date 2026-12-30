@@ -1143,6 +1143,7 @@ public final class HDRLabEngine: Sendable {
             case .agxHDR60, .auto: return 0
             case .logLogisticSigmoid: return 1
             case .appleNative: return 2
+            case .crispFilmic: return 3
             }
         }()
         let xdrCap = min(xdrCapHint, max(2.0, stats.whiteRef * exposureGain * 1.1))

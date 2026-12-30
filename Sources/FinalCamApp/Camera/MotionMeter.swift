@@ -17,12 +17,20 @@ public final class MotionMeter: @unchecked Sendable {
     private var lastFaceBoxes: [FinalCamCore.NormalizedRect] = []
     private var lastSubjectMask: [Float]? = nil
     private var lastAIHDR: AIHDRDecision = SceneAnalyzer.planAIHDR(luma: [], width: 0, height: 0)
+    private var lastHistogram: [Float] = [Float](repeating: 0, count: 64)
+    private var lastZebraImage: CGImage? = nil
+    private var lastPeakingImage: CGImage? = nil
+    private var wantZebras: Bool = false
+    private var wantFocusPeaking: Bool = false
+    private var lastRollDegrees: Double = 0.0
+    private var lastIconRotationDegrees: Double = 0.0
     private var frameCounter: Int = 0
     private var gyroSamples: [Double] = []
     private let maxGyroSamples = 8
 
-    private let targetW = 128
-    private let targetH = 96
+    private var lastFrameW: Int = 128
+    private var lastFrameH: Int = 96
+    private let baseLongSide = 128
 
     public init() {}
 
@@ -45,6 +53,50 @@ public final class MotionMeter: @unchecked Sendable {
         if motionManager.isGyroActive {
             motionManager.stopGyroUpdates()
         }
+        if motionManager.isDeviceMotionActive {
+            motionManager.stopDeviceMotionUpdates()
+        }
+    }
+
+    public func startLevelUpdates() {
+        guard motionManager.isDeviceMotionAvailable, !motionManager.isDeviceMotionActive else { return }
+        motionManager.deviceMotionUpdateInterval = 1.0 / 20.0
+        motionManager.startDeviceMotionUpdates(to: OperationQueue()) { [weak self] dm, _ in
+            guard let self, let g = dm?.gravity else { return }
+            // Roll relative to portrait upright (`g.y = -1`, `g.x = 0`).
+            let rawAngle = atan2(g.x, -g.y) * 180.0 / .pi
+            // Map to nearest cardinal icon rotation for landscape shooting while UI stays portrait.
+            let iconDeg: Double
+            if abs(g.x) > 0.72 && abs(g.y) < 0.55 {
+                iconDeg = g.x > 0 ? -90.0 : 90.0
+            } else if g.y > 0.75 {
+                iconDeg = 180.0
+            } else {
+                iconDeg = 0.0
+            }
+            // Horizon roll deviation relative to nearest 90° axis.
+            let modAngle = (rawAngle + 45.0).truncatingRemainder(dividingBy: 90.0)
+            let centered = modAngle < 0 ? (modAngle + 90.0 - 45.0) : (modAngle - 45.0)
+            self.lock.lock()
+            self.lastRollDegrees = centered
+            self.lastIconRotationDegrees = iconDeg
+            self.lock.unlock()
+        }
+    }
+
+    public func setViewfinderOverlayFlags(zebras: Bool, focusPeaking: Bool) {
+        lock.lock()
+        wantZebras = zebras
+        wantFocusPeaking = focusPeaking
+        if !zebras { lastZebraImage = nil }
+        if !focusPeaking { lastPeakingImage = nil }
+        lock.unlock()
+    }
+
+    public var aidSnapshot: (histogram: [Float], zebraImage: CGImage?, peakingImage: CGImage?, rollDegrees: Double, iconRotationDegrees: Double) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (lastHistogram, lastZebraImage, lastPeakingImage, lastRollDegrees, lastIconRotationDegrees)
     }
 
     public var currentSnapshot: (motion: MotionEstimate, scene: SceneMetrics, faces: [FinalCamCore.NormalizedRect], aiHDR: AIHDRDecision) {
@@ -61,7 +113,24 @@ public final class MotionMeter: @unchecked Sendable {
         lastAnalyzeTime = now
         frameCounter += 1
 
-        guard let luma = extractDownsampledLuma(from: pb, outW: targetW, outH: targetH) else { return }
+        let srcW = CVPixelBufferGetWidth(pb)
+        let srcH = CVPixelBufferGetHeight(pb)
+        let outW = srcH > srcW ? 96 : baseLongSide
+        let outH = srcH > srcW ? baseLongSide : 96
+        guard let luma = extractDownsampledLuma(from: pb, outW: outW, outH: outH) else { return }
+
+        // Compute compact 64-bin live histogram & optional zebra / focus peaking masks cleanly from `luma`.
+        var hist = [Float](repeating: 0, count: 64)
+        for v in luma {
+            let b = min(63, max(0, Int((v * 63.0).rounded())))
+            hist[b] += 1.0
+        }
+        lock.lock()
+        let buildZ = wantZebras
+        let buildP = wantFocusPeaking
+        lock.unlock()
+        let zebraCG: CGImage? = buildZ ? Self.makeZebraMask(luma: luma, width: outW, height: outH, threshold: 0.965) : nil
+        let peakCG: CGImage? = buildP ? Self.makeFocusPeakingMask(luma: luma, width: outW, height: outH) : nil
 
         var faceBoxes = lastFaceBoxes
         var fgMask = lastSubjectMask
@@ -81,18 +150,18 @@ public final class MotionMeter: @unchecked Sendable {
                    let obs = fgReq.results?.first,
                    !obs.allInstances.isEmpty,
                    let scaled = try? obs.generateScaledMaskForImage(forInstances: obs.allInstances, from: handler) {
-                    fgMask = extractFloatMask(from: scaled, outW: targetW, outH: targetH)
+                    fgMask = extractFloatMask(from: scaled, outW: outW, outH: outH)
                 } else {
                     fgMask = nil
                 }
             }
         }
 
-        let scene = SceneAnalyzer.analyzeLuma(luma: luma, width: targetW, height: targetH, faceBoxes: faceBoxes)
-        let aiHDR = SceneAnalyzer.planAIHDR(luma: luma, width: targetW, height: targetH, faceBoxes: faceBoxes, foregroundMask: fgMask)
+        let scene = SceneAnalyzer.analyzeLuma(luma: luma, width: outW, height: outH, faceBoxes: faceBoxes)
+        let aiHDR = SceneAnalyzer.planAIHDR(luma: luma, width: outW, height: outH, faceBoxes: faceBoxes, foregroundMask: fgMask)
         var motion = MotionEstimate.steady
-        if let prev = previousLuma {
-            let optical = MotionMeterMath.estimateMotion(previous: prev, current: luma, width: targetW, height: targetH)
+        if let prev = previousLuma, lastFrameW == outW, lastFrameH == outH {
+            let optical = MotionMeterMath.estimateMotion(previous: prev, current: luma, width: outW, height: outH)
             // Fuse rolling 8-sample RMS gyroscope angular velocity (rad/s) with optical flow
             // so normal handheld breathing/wobble (~0.02–0.06 rad/s) is NEVER misclassified as TRIPOD!
             lock.lock()
@@ -122,12 +191,66 @@ public final class MotionMeter: @unchecked Sendable {
 
         lock.lock()
         previousLuma = luma
+        lastFrameW = outW
+        lastFrameH = outH
         lastMotion = motion
         lastScene = scene
         lastFaceBoxes = faceBoxes
         lastSubjectMask = fgMask
         lastAIHDR = aiHDR
+        lastHistogram = hist
+        if buildZ { lastZebraImage = zebraCG }
+        if buildP { lastPeakingImage = peakCG }
         lock.unlock()
+    }
+
+    private static func makeZebraMask(luma: [Float], width: Int, height: Int, threshold: Float) -> CGImage? {
+        guard width > 0, height > 0, luma.count >= width * height else { return nil }
+        var px = [UInt8](repeating: 0, count: width * height * 4)
+        var any = false
+        for y in 0..<height {
+            for x in 0..<width {
+                if luma[y * width + x] >= threshold && ((x + y) % 4 < 2) {
+                    let d = (y * width + x) * 4
+                    px[d] = 255; px[d + 1] = 48; px[d + 2] = 48; px[d + 3] = 175
+                    any = true
+                }
+            }
+        }
+        guard any, let provider = CGDataProvider(data: Data(px) as CFData) else { return nil }
+        return CGImage(
+            width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
+            bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.last.rawValue),
+            provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent
+        )
+    }
+
+    private static func makeFocusPeakingMask(luma: [Float], width: Int, height: Int) -> CGImage? {
+        guard width >= 3, height >= 3, luma.count >= width * height else { return nil }
+        var px = [UInt8](repeating: 0, count: width * height * 4)
+        var any = false
+        for y in 1..<(height - 1) {
+            let ym = (y - 1) * width, y0 = y * width, yp = (y + 1) * width
+            for x in 1..<(width - 1) {
+                let gx = -luma[ym + x - 1] + luma[ym + x + 1] - 2 * luma[y0 + x - 1] + 2 * luma[y0 + x + 1] - luma[yp + x - 1] + luma[yp + x + 1]
+                let gy = -luma[ym + x - 1] - 2 * luma[ym + x] - luma[ym + x + 1] + luma[yp + x - 1] + 2 * luma[yp + x] + luma[yp + x + 1]
+                let mag = sqrt(gx * gx + gy * gy)
+                if mag > 0.55 {
+                    let d = (y0 + x) * 4
+                    let alpha = UInt8(min(230, max(110, Int((mag * 190.0).rounded()))))
+                    px[d] = 52; px[d + 1] = 255; px[d + 2] = 96; px[d + 3] = alpha
+                    any = true
+                }
+            }
+        }
+        guard any, let provider = CGDataProvider(data: Data(px) as CFData) else { return nil }
+        return CGImage(
+            width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
+            bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.last.rawValue),
+            provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent
+        )
     }
 
     private func extractFloatMask(from pb: CVPixelBuffer, outW: Int, outH: Int) -> [Float]? {

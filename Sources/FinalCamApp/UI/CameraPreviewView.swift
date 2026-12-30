@@ -1,10 +1,13 @@
 import AVFoundation
+import AVKit
 import SwiftUI
 import UIKit
 
 /// Hardware-backed live camera preview using `AVCaptureDevice.RotationCoordinator` (iOS 17+)
 /// so preview orientation always matches physical capture orientation (never 90° sideways),
-/// with optional real-time Core Image FX preview overlay, tap-to-focus, and pinch-to-zoom.
+/// with optional real-time Core Image FX preview overlay, tap-to-focus, long-press AE/AF Lock,
+/// pinch-to-zoom, and hardware remote shutter (`AVCaptureEventInteraction`: Volume, Action,
+/// Camera Control & H2 AirPods clicks on iOS 17.2+).
 struct CameraPreviewView: UIViewRepresentable {
     let session: AVCaptureSession
     let device: AVCaptureDevice?
@@ -13,7 +16,9 @@ struct CameraPreviewView: UIViewRepresentable {
     let isFrontMirrored: Bool
     let liveFXOverlay: UIImage?
     let onFocus: (CGPoint, CGPoint) -> Void
+    let onLockAEAF: (CGPoint, CGPoint) -> Void
     let onZoom: (CGFloat) -> Void
+    let onHardwareShutter: () -> Void
 
     func makeUIView(context: Context) -> PreviewUIView {
         let view = PreviewUIView()
@@ -26,15 +31,20 @@ struct CameraPreviewView: UIViewRepresentable {
         view.fxImageView.isUserInteractionEnabled = false
         view.addSubview(view.fxImageView)
         view.onFocus = onFocus
+        view.onLockAEAF = onLockAEAF
         view.onZoom = onZoom
+        view.onHardwareShutter = onHardwareShutter
         view.installGestures()
+        view.installHardwareCaptureInteraction()
         return view
     }
 
     func updateUIView(_ uiView: PreviewUIView, context: Context) {
         uiView.baseZoom = currentZoom
         uiView.onFocus = onFocus
+        uiView.onLockAEAF = onLockAEAF
         uiView.onZoom = onZoom
+        uiView.onHardwareShutter = onHardwareShutter
         uiView.updateRotationCoordinator(for: device)
         if let conn = uiView.previewLayer.connection, conn.isVideoMirroringSupported {
             CATransaction.begin()
@@ -62,7 +72,9 @@ struct CameraPreviewView: UIViewRepresentable {
         private var rotationObservation: NSKeyValueObservation?
         private var previewHiddenForSwitch = false
         var onFocus: ((CGPoint, CGPoint) -> Void)?
+        var onLockAEAF: ((CGPoint, CGPoint) -> Void)?
         var onZoom: ((CGFloat) -> Void)?
+        var onHardwareShutter: (() -> Void)?
 
         override func layoutSubviews() {
             super.layoutSubviews()
@@ -136,17 +148,41 @@ struct CameraPreviewView: UIViewRepresentable {
 
         func installGestures() {
             let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap(_:)))
+            let longPress = UILongPressGestureRecognizer(target: self, action: #selector(handleLongPress(_:)))
+            longPress.minimumPressDuration = 0.55
+            tap.require(toFail: longPress)
             let pinch = UIPinchGestureRecognizer(target: self, action: #selector(handlePinch(_:)))
             addGestureRecognizer(tap)
+            addGestureRecognizer(longPress)
             addGestureRecognizer(pinch)
+        }
+
+        func installHardwareCaptureInteraction() {
+            if #available(iOS 17.2, *) {
+                let interaction = AVCaptureEventInteraction { [weak self] event in
+                    if event.phase == .ended {
+                        Task { @MainActor [weak self] in
+                            self?.onHardwareShutter?()
+                        }
+                    }
+                }
+                addInteraction(interaction)
+            }
         }
 
         @objc private func handleTap(_ gesture: UITapGestureRecognizer) {
             let point = gesture.location(in: self)
             let devicePoint = previewLayer.captureDevicePointConverted(fromLayerPoint: point)
-            // Ignore taps on the black `.resizeAspect` letterbox bars outside normalized 0...1 sensor bounds.
             guard devicePoint.x >= 0, devicePoint.x <= 1, devicePoint.y >= 0, devicePoint.y <= 1 else { return }
             onFocus?(devicePoint, point)
+        }
+
+        @objc private func handleLongPress(_ gesture: UILongPressGestureRecognizer) {
+            guard gesture.state == .began else { return }
+            let point = gesture.location(in: self)
+            let devicePoint = previewLayer.captureDevicePointConverted(fromLayerPoint: point)
+            guard devicePoint.x >= 0, devicePoint.x <= 1, devicePoint.y >= 0, devicePoint.y <= 1 else { return }
+            onLockAEAF?(devicePoint, point)
         }
 
         @objc private func handlePinch(_ gesture: UIPinchGestureRecognizer) {

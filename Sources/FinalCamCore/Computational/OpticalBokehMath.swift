@@ -24,8 +24,8 @@ public enum OpticalBokehMath {
 
         let denom = max(0.02, N * max(0.05, S - f))
         let optical = (f * f / denom) * abs(z - S) / z
-        // Map physical sensor-plane CoC (meters) to artistic mobile pixel blur radius.
-        var radius = optical * 120_000.0 * depthStrength * intensity
+        // Map physical 35mm-equivalent sensor CoC (meters) to pixel radius at 1200 px baseline (Build #31).
+        var radius = optical * 20_000.0 * depthStrength * intensity
         radius = pow(max(0.0, radius), max(0.2, min(2.0, falloff)))
         if z < S {
             radius *= foregroundBlurScale
@@ -92,8 +92,8 @@ public enum OpticalBokehMath {
                     // Hollow annular catadioptric mirror-lens bokeh ring.
                     let d = hypot(ux, uy)
                     let outer = d <= 1.0 ? smoothstep(1.0, 0.84, d) : 0.0
-                    let inner = smoothstep(0.42, 0.62, d)
-                    weight = outer * (0.08 + 0.92 * inner)
+                    let inner = smoothstep(0.45, 0.65, d)
+                    weight = outer * (0.06 + 0.94 * inner)
                 }
 
                 kernel[(ky + r) * size + (kx + r)] = Float(weight)

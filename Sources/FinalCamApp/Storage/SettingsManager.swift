@@ -53,6 +53,16 @@ public final class SettingsManager: ObservableObject {
     @Published public var sessionBokehIntensity: AutoOrManual<Double>
     @Published public var sessionSimulatedAperture: AutoOrManual<Double>
     @Published public var sessionBokehProfile: OpticalBokehProfile
+    @Published public var sessionEnableGPS: Bool
+    @Published public var sessionShowHistogram: Bool
+    @Published public var sessionShowZebras: Bool
+    @Published public var sessionShowFocusPeaking: Bool
+    @Published public var sessionGrid: CompositionGridMode
+    @Published public var sessionShowLevel: Bool
+    @Published public var sessionRotateIcons: Bool
+    @Published public var sessionSelfTimerSeconds: Int
+    @Published public var sessionLongExposureMode: LongExposureMode
+    @Published public var sessionExposurePriority: ExposurePriorityMode
 
     private let fileURL: URL
 
@@ -106,6 +116,16 @@ public final class SettingsManager: ObservableObject {
         self.sessionBokehIntensity = loaded.bokehIntensity
         self.sessionSimulatedAperture = loaded.simulatedAperture
         self.sessionBokehProfile = loaded.bokehProfile
+        self.sessionEnableGPS = loaded.enableGPSTagging
+        self.sessionShowHistogram = loaded.showHistogram
+        self.sessionShowZebras = loaded.showHighlightZebras
+        self.sessionShowFocusPeaking = loaded.showFocusPeaking
+        self.sessionGrid = loaded.compositionGrid
+        self.sessionShowLevel = loaded.showHorizonLevel
+        self.sessionRotateIcons = loaded.rotateIconsWithGravity
+        self.sessionSelfTimerSeconds = loaded.selfTimerSeconds
+        self.sessionLongExposureMode = loaded.longExposureMode
+        self.sessionExposurePriority = loaded.exposurePriorityMode
     }
 
     public func saveSessionAsDefault() {
@@ -151,6 +171,16 @@ public final class SettingsManager: ObservableObject {
         next.bokehIntensity = sessionBokehIntensity
         next.simulatedAperture = sessionSimulatedAperture
         next.bokehProfile = sessionBokehProfile
+        next.enableGPSTagging = sessionEnableGPS
+        next.showHistogram = sessionShowHistogram
+        next.showHighlightZebras = sessionShowZebras
+        next.showFocusPeaking = sessionShowFocusPeaking
+        next.compositionGrid = sessionGrid
+        next.showHorizonLevel = sessionShowLevel
+        next.rotateIconsWithGravity = sessionRotateIcons
+        next.selfTimerSeconds = sessionSelfTimerSeconds
+        next.longExposureMode = sessionLongExposureMode
+        next.exposurePriorityMode = sessionExposurePriority
         defaults = next
         CameraDiagnostics.shared.log(
             category: .cameraConfig,
@@ -205,6 +235,16 @@ public final class SettingsManager: ObservableObject {
         sessionBokehIntensity = defaults.bokehIntensity
         sessionSimulatedAperture = defaults.simulatedAperture
         sessionBokehProfile = defaults.bokehProfile
+        sessionEnableGPS = defaults.enableGPSTagging
+        sessionShowHistogram = defaults.showHistogram
+        sessionShowZebras = defaults.showHighlightZebras
+        sessionShowFocusPeaking = defaults.showFocusPeaking
+        sessionGrid = defaults.compositionGrid
+        sessionShowLevel = defaults.showHorizonLevel
+        sessionRotateIcons = defaults.rotateIconsWithGravity
+        sessionSelfTimerSeconds = defaults.selfTimerSeconds
+        sessionLongExposureMode = defaults.longExposureMode
+        sessionExposurePriority = defaults.exposurePriorityMode
     }
 
     public func saveLastBokehSettings(from recipe: EditRecipe) {

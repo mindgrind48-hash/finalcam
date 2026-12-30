@@ -267,6 +267,7 @@ public enum HDRToneMapperChoice: String, Codable, CaseIterable, Identifiable, Se
     case agxHDR60 = "agx_hdr_60"
     case logLogisticSigmoid = "log_logistic_sigmoid"
     case appleNative = "apple_native"
+    case crispFilmic = "crisp_filmic_b31"
 
     public var id: String { rawValue }
 
@@ -276,6 +277,7 @@ public enum HDRToneMapperChoice: String, Codable, CaseIterable, Identifiable, Se
         case .agxHDR60: return "AgX HDR (60% Hue Restore)"
         case .logLogisticSigmoid: return "Log-Logistic Sigmoid (Crisp White)"
         case .appleNative: return "Apple Native Curve"
+        case .crispFilmic: return "Crisp Filmic (Build #31)"
         }
     }
 

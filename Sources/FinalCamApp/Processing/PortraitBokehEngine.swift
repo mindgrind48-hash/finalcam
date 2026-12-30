@@ -189,6 +189,7 @@ public final class PortraitBokehEngine: Sendable {
 
         cmd.commit()
         cmd.waitUntilCompleted()
+        guard cmd.status == .completed, cmd.error == nil else { return nil }
         return outTex
     }
 

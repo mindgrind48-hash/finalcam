@@ -46,7 +46,7 @@ struct HDRLabRenderParams {
     float agxHueRestore;
     float xdrHeadroom;
     float ditherStrength;
-    uint toneMapper;    // 0=AgX HDR 60%, 1=Log-Logistic Sigmoid, 2=Clean Linear/Apple Passthrough
+    uint toneMapper;    // 0=AgX HDR 60%, 1=Log-Logistic Sigmoid, 2=Clean Linear/Apple Passthrough, 3=Crisp Filmic (Build #31)
     uint hasFaceMask;
     float faceLiftEV;
     uint hasSkyMask;
@@ -482,6 +482,15 @@ kernel void renderHDRLabDual(
         float luIn = max(1e-6f, lumaP3(liftedLin));
         float3 hueRef = clamp(liftedLin * (luOut / luIn), 0.0f, 1.0f);
         sdrLin = clamp(mix(perCh, hueRef, 0.25f), 0.0f, 1.0f);
+    } else if (params.toneMapper == 3u) {
+        float l = max(1e-5f, lumaP3(liftedLin));
+        const float knee = 0.78f;
+        float mapped = (l <= knee) ? l : (knee + (1.0f - knee) * ((l - knee) / ((l - knee) + (1.0f - knee) * 1.08f)));
+        float p = pow(clamp(mapped, 0.0f, 1.0f), 1.0f / 2.2f);
+        float t = clamp((p - 0.68f) / 0.24f, 0.0f, 1.0f);
+        float sFade = 1.0f - (t * t * (3.0f - 2.0f * t));
+        p = clamp(p - (0.07f * 0.35f * sFade) * sin(6.2831853f * p), 0.0f, 1.0f);
+        sdrLin = clamp(liftedLin * (pow(p, 2.2f) / l), 0.0f, 1.0f);
     } else {
         // Apple native / linear passthrough (only soft shoulder > 0.92).
         float l = lumaP3(liftedLin);

@@ -78,6 +78,7 @@ public final class TrueRadianceHDREngine: Sendable {
         var ditherStrength: Float
         var hasFaceMask: UInt32
         var faceLiftEV: Float
+        var toneMapperMode: UInt32
     }
 
     public init() {}
@@ -170,7 +171,8 @@ public final class TrueRadianceHDREngine: Sendable {
         faceBoxes: [FinalCamCore.NormalizedRect] = [],
         targetPortraitAspectRatio: Double? = nil,
         pinnedReferenceIndex: Int? = nil,
-        methodTag: String = "true_radiance"
+        methodTag: String = "true_radiance",
+        toneMapper: HDRToneMapperChoice = .auto
     ) -> RadianceResult? {
         guard !frames.isEmpty, let metal = MetalContext.shared else { return nil }
 
@@ -420,6 +422,13 @@ public final class TrueRadianceHDREngine: Sendable {
         let hlCompress = Float(min(1.0, max(0.0, (excessStops - 0.15) / 3.2))) * Float(min(1.0, max(0.35, hdrStrength)))
         let xdrHeadroom: Float = min(8.0, max(2.0, scaledPeak * 1.05))
 
+        let tmMode: UInt32
+        switch toneMapper {
+        case .auto, .agxHDR60: tmMode = 0
+        case .logLogisticSigmoid: tmMode = 1
+        case .appleNative: tmMode = 2
+        case .crispFilmic: tmMode = 3
+        }
         if let e = cmd.makeComputeCommandEncoder() {
             var dp = DualRenderParams(
                 exposureGain: exposureGain,
@@ -431,7 +440,8 @@ public final class TrueRadianceHDREngine: Sendable {
                 xdrHeadroom: xdrHeadroom,
                 ditherStrength: 0.90,
                 hasFaceMask: hasFaces ? 1 : 0,
-                faceLiftEV: (isAppleBoostedSingle || !hasFaces) ? 0.0 : 0.65
+                faceLiftEV: (isAppleBoostedSingle || !hasFaces) ? 0.0 : 0.65,
+                toneMapperMode: tmMode
             )
             e.setComputePipelineState(pDual)
             e.setTexture(hdrTex, index: 0)
@@ -499,7 +509,7 @@ public final class TrueRadianceHDREngine: Sendable {
         }
         guard let finalHEIC = heicData else { return nil }
 
-        stages.append(String(format: "agx_guided_v13(w=%.1f,p50=%.2f,xdr=%.1fx,isoGM=%d)", stats.whiteRef, stats.p50, xdrHeadroom, wroteISOGainMap ? 1 : 0))
+        stages.append(String(format: "tr_tone=%d(w=%.1f,p50=%.2f,xdr=%.1fx,isoGM=%d)", tmMode, stats.whiteRef, stats.p50, xdrHeadroom, wroteISOGainMap ? 1 : 0))
         let meanRes = residuals.isEmpty ? 0.0 : residuals.reduce(0, +) / Double(residuals.count)
 
         return RadianceResult(

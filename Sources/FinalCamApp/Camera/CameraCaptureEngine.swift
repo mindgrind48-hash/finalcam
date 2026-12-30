@@ -65,6 +65,13 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
     @Published public private(set) var lastCaptureBanner: String?
     @Published public private(set) var lastSavedAssetID: UUID?
     @Published public private(set) var focusIndicatorPoint: CGPoint?
+    @Published public private(set) var isAEAFLocked: Bool = false
+    @Published public private(set) var selfTimerCountdown: Int = 0
+    @Published public private(set) var liveHistogram: [Float] = []
+    @Published public private(set) var liveZebraImage: UIImage?
+    @Published public private(set) var livePeakingImage: UIImage?
+    @Published public private(set) var liveRollDegrees: Double = 0.0
+    @Published public private(set) var liveIconRotationDegrees: Double = 0.0
     @Published public private(set) var liveFXOverlayImage: UIImage?
 
     nonisolated public let session = AVCaptureSession()
@@ -76,6 +83,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
     nonisolated private let photoOutput = AVCapturePhotoOutput()
     nonisolated private let videoDataOutput = AVCaptureVideoDataOutput()
     nonisolated private let motionMeter = MotionMeter()
+    nonisolated(unsafe) private let cameraControls = CameraControlBridge()
     nonisolated(unsafe) private var activeDevice: AVCaptureDevice?
     nonisolated(unsafe) private var rotationCoordinator: AVCaptureDevice.RotationCoordinator?
     nonisolated(unsafe) private var activeMaxDimensions: CMVideoDimensions?
@@ -87,6 +95,10 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
     private var inFlightDelegates: [Int64: PhotoCaptureCoordinator] = [:]
     private var activeMultiPhase: MultiPhaseCaptureState?
     private var hudTimer: Timer?
+    private var selfTimerTask: Task<Void, Never>?
+    private var lastHapticZoomStop: Int = -1
+    private let lightHaptic = UIImpactFeedbackGenerator(style: .light)
+    private let mediumHaptic = UIImpactFeedbackGenerator(style: .medium)
 
     private let settings = SettingsManager.shared
     private let assetManager = PhotoAssetManager.shared
@@ -145,6 +157,19 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
             }
 
             self.motionMeter.startGyro()
+            self.motionMeter.startLevelUpdates()
+            LocationProvider.shared.setEnabled(self.settings.sessionEnableGPS)
+            self.cameraControls.onZoomChange = { [weak self] factor in
+                // System zoom slider already mutates `device.videoZoomFactor`; only mirror UI state (zero feedback jitter!).
+                Task { @MainActor [weak self] in self?.zoomFactor = factor }
+            }
+            self.cameraControls.onExposureBiasChange = { [weak self] bias in
+                // System exposure bias slider already mutates `device.exposureTargetBias`; only mirror UI state.
+                Task { @MainActor [weak self] in self?.settings.sessionExposureEV = Double(bias) }
+            }
+            self.cameraControls.onManualFocusChange = { [weak self] pos in
+                Task { @MainActor [weak self] in self?.setManualFocus(lensPosition: pos) }
+            }
             NotificationCenter.default.removeObserver(self, name: AVCaptureDevice.subjectAreaDidChangeNotification, object: nil)
             NotificationCenter.default.addObserver(self, selector: #selector(self.subjectAreaChanged(_:)), name: AVCaptureDevice.subjectAreaDidChangeNotification, object: nil)
             self.state = .configuring
@@ -191,9 +216,47 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                         self.aiRoutedReasonText = ""
                     }
                     if let dev = self.activeCaptureDevice {
-                        self.liveISO = dev.iso
+                        let newISO = dev.iso
                         let d = CMTimeGetSeconds(dev.exposureDuration)
-                        if d.isFinite && d > 0 { self.liveExposureSeconds = d }
+                        let newDur = (d.isFinite && d > 0) ? d : self.liveExposureSeconds
+                        self.liveISO = newISO
+                        self.liveExposureSeconds = newDur
+
+                        // Shutter-Priority (`Tv`) / ISO-Priority (`Sv`) live auto-balance using current EV product.
+                        let prio = self.settings.sessionExposurePriority
+                        if self.supportsCustomExposure && !self.isCaptureBusy {
+                            let evProduct = max(1e-4, Double(newISO) * newDur)
+                            if prio == .shutterPriority {
+                                let autoISO = Float(min(Double(self.maxSupportedISO), max(Double(self.minSupportedISO), evProduct / max(1e-5, self.manualShutterSeconds))))
+                                if abs(autoISO - self.manualISOValue) / max(1.0, self.manualISOValue) > 0.08 {
+                                    self.setManualExposure(durationSeconds: self.manualShutterSeconds, iso: autoISO)
+                                }
+                            } else if prio == .isoPriority {
+                                let autoDur = min(self.maxSupportedExposureSeconds, max(self.minSupportedExposureSeconds, evProduct / max(1.0, Double(self.manualISOValue))))
+                                if abs(autoDur - self.manualShutterSeconds) / max(1e-5, self.manualShutterSeconds) > 0.08 {
+                                    self.setManualExposure(durationSeconds: autoDur, iso: self.manualISOValue)
+                                }
+                            }
+                        }
+                    }
+
+                    // Viewfinder aids (histogram, zebras, focus peaking, horizon level, icon rotation).
+                    let wantZ = self.settings.sessionShowZebras
+                    let wantP = self.settings.sessionShowFocusPeaking && self.isManualFocusActive
+                    self.motionMeter.setViewfinderOverlayFlags(zebras: wantZ, focusPeaking: wantP)
+                    let aid = self.motionMeter.aidSnapshot
+                    if self.settings.sessionShowHistogram {
+                        self.liveHistogram = aid.histogram
+                    }
+                    self.liveZebraImage = wantZ ? aid.zebraImage.map { UIImage(cgImage: $0) } : nil
+                    self.livePeakingImage = wantP ? aid.peakingImage.map { UIImage(cgImage: $0) } : nil
+                    if self.settings.sessionShowLevel {
+                        self.liveRollDegrees = aid.rollDegrees
+                    }
+                    if self.settings.sessionRotateIcons {
+                        self.liveIconRotationDegrees = aid.iconRotationDegrees
+                    } else if self.liveIconRotationDegrees != 0 {
+                        self.liveIconRotationDegrees = 0
                     }
                     self.syncLiveFXParams()
                 }
@@ -202,6 +265,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
     }
 
     public func stop() {
+        cancelSelfTimer()
         hudTimer?.invalidate()
         hudTimer = nil
         motionMeter.stopGyro()
@@ -268,9 +332,13 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
             if mode == .photo && rawPref == .bayerDNG { return .bayerRAW }
             return mode
         }()
-        let forcePhysicalForLab = ((hdrLabPref && hdrLabEnginePref != .appleSmartHDR && hdrLabEnginePref != .appleProRAWPure && hdrLabEnginePref != .proRAWRescue)
-            || (hdrLabAIRouterPref && effectiveMode != .portrait && effectiveMode != .proRAW && !lens.isFront))
+        // NEVER let generic HDR Lab / AI-HDR silently strip virtual stereo depth from Portrait mode!
+        // Only switch Portrait off the virtual camera when user explicitly enables Night-in-Portrait in low light.
+        let forcePhysicalForLab = (
+            (hdrLabPref && effectiveMode != .portrait && hdrLabEnginePref != .appleSmartHDR && hdrLabEnginePref != .appleProRAWPure && hdrLabEnginePref != .proRAWRescue)
+            || (hdrLabAIRouterPref && effectiveMode != .portrait && effectiveMode != .proRAW && effectiveMode != .photo && !lens.isFront)
             || (nightInPortraitPref && effectiveMode == .portrait && lowLightNow)
+        )
         let lockZoom1x = (effectiveMode == .bayerRAW || effectiveMode == .processZero)
 
         diagnostics.isLoggingEnabled = settings.defaults.enableDiagnosticsLogging
@@ -316,7 +384,9 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
             self.rotationCoordinator = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: nil)
 
             let preferHighISO12 = (effectiveMode == .pro || effectiveMode == .nightSight) && (resolution == .mp12 || resolution == .auto)
-            let needsDepth = effectiveMode == .portrait
+            // Select depth-capable device format for BOTH `.portrait` AND `.photo` (not just `.portrait`!).
+            let wantDepthTopology = !lockZoom1x && !forcePhysicalForLab && (effectiveMode == .portrait || effectiveMode == .photo)
+            let needsDepth = wantDepthTopology && (device.isVirtualDevice || lens.isFront)
             let bestFmt = (needsDepth ? CameraCapabilityDetector.bestDepthFormat(for: device) : nil)
                 ?? CameraCapabilityDetector.bestPhotoFormat(for: device, preferHighISO12MP: preferHighISO12)
             do {
@@ -457,7 +527,25 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                     self.photoOutput.isPortraitEffectsMatteDeliveryEnabled = true
                 }
                 self.photoOutput.enabledSemanticSegmentationMatteTypes = self.photoOutput.availableSemanticSegmentationMatteTypes
+            } else if wantDepth && !wantProRAW {
+                // On iPhone 15/16/17 Pro, 24/48 MP maxPhotoDimensions can hide stereo depth delivery; step down to 12 MP!
+                if let safe12 = supportedCM
+                    .filter({ Int($0.width) * Int($0.height) <= 14_000_000 })
+                    .max(by: { (Int($0.width) * Int($0.height)) < (Int($1.width) * Int($1.height)) }) {
+                    self.photoOutput.maxPhotoDimensions = safe12
+                    self.activeMaxDimensions = safe12
+                    if self.photoOutput.isDepthDataDeliverySupported {
+                        self.photoOutput.isDepthDataDeliveryEnabled = true
+                        if self.photoOutput.isPortraitEffectsMatteDeliverySupported {
+                            self.photoOutput.isPortraitEffectsMatteDeliveryEnabled = true
+                        }
+                        self.photoOutput.enabledSemanticSegmentationMatteTypes = self.photoOutput.availableSemanticSegmentationMatteTypes
+                    }
+                }
             }
+
+            // Register hardware Camera Control sliders on iPhone 16 / 17 Pro Max (iOS 18+).
+            self.cameraControls.configure(session: self.session, device: device, queue: self.sessionQueue)
 
             self.session.commitConfiguration()
 
@@ -583,7 +671,16 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                 device.videoZoomFactor = clamped
                 device.unlockForConfiguration()
                 Task { @MainActor [weak self] in
-                    self?.zoomFactor = clamped
+                    guard let self else { return }
+                    self.zoomFactor = clamped
+                    // Subtle tactile tick when crossing optical stops (0.5×, 1×, 2×, 4×, 8×).
+                    let bucket = Int((clamped * 2.0).rounded())
+                    if [1, 2, 4, 8, 16].contains(bucket) && bucket != self.lastHapticZoomStop {
+                        self.lastHapticZoomStop = bucket
+                        self.lightHaptic.impactOccurred()
+                    } else if ![1, 2, 4, 8, 16].contains(bucket) {
+                        self.lastHapticZoomStop = -1
+                    }
                 }
             } catch {}
         }
@@ -767,6 +864,8 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
 
     public func focus(at devicePoint: CGPoint, uiPoint: CGPoint) {
         focusIndicatorPoint = uiPoint
+        isAEAFLocked = false
+        lightHaptic.impactOccurred()
         let manualFocus = isManualFocusActive
         let manualExposure = isManualExposureActive
         sessionQueue.async { [weak self] in
@@ -786,13 +885,37 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
         }
         Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 1_200_000_000)
-            self?.focusIndicatorPoint = nil
+            if self?.isAEAFLocked == false {
+                self?.focusIndicatorPoint = nil
+            }
         }
+    }
+
+    public func lockAEAF(at devicePoint: CGPoint, uiPoint: CGPoint) {
+        focusIndicatorPoint = uiPoint
+        isAEAFLocked = true
+        mediumHaptic.impactOccurred()
+        sessionQueue.async { [weak self] in
+            guard let device = self?.activeDevice else { return }
+            do {
+                try device.lockForConfiguration()
+                if device.isFocusPointOfInterestSupported { device.focusPointOfInterest = devicePoint }
+                if device.isExposurePointOfInterestSupported { device.exposurePointOfInterest = devicePoint }
+                if device.isFocusModeSupported(.locked) {
+                    device.focusMode = .locked
+                }
+                if device.isExposureModeSupported(.locked) {
+                    device.exposureMode = .locked
+                }
+                device.unlockForConfiguration()
+            } catch {}
+        }
+        lastCaptureBanner = "AE/AF Locked — tap preview to unlock"
     }
 
     @objc nonisolated private func subjectAreaChanged(_ notification: Notification) {
         Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self, !self.isAEAFLocked else { return }
             let manualFocus = self.isManualFocusActive
             let manualExposure = self.isManualExposureActive
             self.sessionQueue.async { [weak self] in
@@ -852,9 +975,37 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
         } catch {}
     }
 
-    public func capturePhoto() {
+    public func cancelSelfTimer() {
+        selfTimerTask?.cancel()
+        selfTimerTask = nil
+        selfTimerCountdown = 0
+    }
+
+    public func capturePhoto(bypassTimer: Bool = false) {
         guard case .ready = state else { return }
+        if !bypassTimer && settings.sessionSelfTimerSeconds > 0 && selfTimerCountdown == 0 {
+            let secs = settings.sessionSelfTimerSeconds
+            selfTimerCountdown = secs
+            selfTimerTask?.cancel()
+            selfTimerTask = Task { @MainActor [weak self] in
+                guard let self else { return }
+                for rem in stride(from: secs, through: 1, by: -1) {
+                    self.selfTimerCountdown = rem
+                    self.lightHaptic.impactOccurred()
+                    try? await Task.sleep(nanoseconds: 1_000_000_000)
+                    if Task.isCancelled {
+                        self.selfTimerCountdown = 0
+                        return
+                    }
+                }
+                self.selfTimerCountdown = 0
+                self.capturePhoto(bypassTimer: true)
+            }
+            return
+        }
+        mediumHaptic.impactOccurred()
         let mode = settings.sessionMode
+        let longExpMode = settings.sessionLongExposureMode
         let lens = settings.sessionLens
         let flashPref = settings.sessionFlash
         let rawPref = settings.sessionRawFormat
@@ -917,7 +1068,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
             }
         }()
         let wantsHDR: Bool = {
-            if effectiveMode == .processZero || wantsNight || (effectiveMode == .pro && isManualExposureActive) { return false }
+            if longExpMode != .off || effectiveMode == .processZero || wantsNight || (effectiveMode == .pro && isManualExposureActive) { return false }
             if hdrLabOn { return hdrLabAIRouterOn ? true : (hdrLabEngine != .appleSmartHDR) }
             if hdrEnhancedOn || effectiveMode == .hdrPlus { return true }
             switch hdrToggle {
@@ -932,6 +1083,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
         let captureIsManual = isManualExposureActive && supportsCustomExposure
 
         let bannerProgress: String = {
+            if longExpMode != .off { return "Long Exp (\(longExpMode.displayLabel))…" }
             if hdrLabAIRouterOn { return "AI HDR (\(aiRoutedEngineShort.isEmpty ? "Routing" : aiRoutedEngineShort))…" }
             if hdrLabOn { return "HDR Lab (\(hdrLabEngine.shortLabel))…" }
             if nightInPortraitOn { return "Night Portrait capturing…" }
@@ -1015,7 +1167,16 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
             var streamAssetID: UUID? = nil
             var streamBurstURL: URL? = nil
 
-            if hdrLabOn {
+            if longExpMode != .off && !isProRAWActive && maxBracket >= 2 {
+                let targetCount = 15
+                var left = targetCount
+                while left > 0 {
+                    let take = min(left, maxBracket)
+                    plannedEVChunks.append(Array(repeating: Float(0.0), count: take))
+                    left -= take
+                }
+                stageTags.append("long_exp:\(longExpMode.rawValue)_\(targetCount)f")
+            } else if hdrLabOn {
                 if hdrLabAIRouterOn {
                     let decision = AISceneRouter.route(
                         mode: effectiveMode,
@@ -1224,7 +1385,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                 useTrueRadianceHDR: hdrEnhancedOn,
                 hdrMethodRaw: resolvedHDREnhancedMethod?.rawValue,
                 hdrLabEngineRaw: resolvedHDRLabEngineRaw,
-                hdrToneMapperRaw: hdrLabOn ? hdrToneMapper.rawValue : (nightInPortraitOn && captureBayerSamples ? HDRToneMapperChoice.agxHDR60.rawValue : nil),
+                hdrToneMapperRaw: (hdrLabOn || hdrEnhancedOn) ? hdrToneMapper.rawValue : (nightInPortraitOn && captureBayerSamples ? HDRToneMapperChoice.agxHDR60.rawValue : nil),
                 proRAWLocalToneMap: (hdrLabOn && activeLabEngine == .appleProRAWPure) ? proRAWLocalToneMap : nil,
                 captureOrientationRaw: captureOriRaw,
                 useAISemanticFinishing: hdrLabAIFinishing,
@@ -1260,6 +1421,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                 initialBokehIntensity: sessionBokehInt,
                 initialAperture: sessionAperture,
                 initialBokehProfile: sessionProfile,
+                longExposureMode: longExpMode,
                 defaults: defaults
             )
 
@@ -1560,6 +1722,9 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
             // Prefer nominal 0 EV frame (not .first which can be -2.0 EV) when anchorHEIC is absent.
             let nominalHEIC = st.heicFrames.min(by: { abs($0.evBias) < abs($1.evBias) })?.data
             var originalHEIC = st.anchorHEIC ?? nominalHEIC
+            if st.defaults.enableGPSTagging, let origD = originalHEIC {
+                originalHEIC = LocationProvider.embeddingGPS(into: origD, location: LocationProvider.shared.currentLocation)
+            }
             let rawData = st.anchorRAW ?? st.dngFrames.first?.data
             if originalHEIC == nil, let raw = rawData,
                let previewCG = self.hdrEngine.decodeLinearRAW(dngData: raw, draftMode: false, maxLongEdge: 4032, linear: st.effectiveMode == .processZero) {
@@ -1582,6 +1747,18 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                     targetPortraitAspectRatio: targetRatio,
                     bundle: bundle
                 )
+                Task { @MainActor [weak self] in
+                    self?.diagnostics.log(
+                        category: .cameraConfig,
+                        message: "Capture aux summary (\(st.effectiveMode.displayName) \(st.lens.displayLabel))",
+                        details: [
+                            "hasPhoto": "\(st.anchorPhoto != nil)",
+                            "depthSource": auxSummary.depthSource.rawValue,
+                            "portraitMatte": "\(auxSummary.hasPortraitEffectsMatte)",
+                            "semanticMattes": auxSummary.savedSemanticMattes.joined(separator: ",")
+                        ]
+                    )
+                }
             }
 
             let auxInspect = MetadataPreservationManager.inspectAuxiliaryData(in: finalOriginalHEIC)
@@ -1603,7 +1780,19 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
 
             // Save burst frames with global cross-chunk EV calibration anchored to the nominal 0 EV frame!
             var savedManifest: BurstManifest?
-            if hasStreamedBurst {
+            var longExpMergedCount: Int? = nil
+            // Handheld Long Exposure merge (`waterCrowdAvg` / `lightTrailsMax`) when requested!
+            if st.longExposureMode != .off && st.heicFrames.count >= 2 {
+                let longEng = HandheldLongExposureEngine()
+                if let leRes = longEng.merge(frames: st.heicFrames.map(\.data), mode: st.longExposureMode, maxLongEdge: 3024),
+                   let leHEIC = MetadataPreservationManager.encodeHEIC(cgImage: leRes.image, quality: 0.95, stripSpatialAux: true) {
+                    croppedBase = st.defaults.enableGPSTagging
+                        ? LocationProvider.embeddingGPS(into: leHEIC, location: LocationProvider.shared.currentLocation)
+                        : leHEIC
+                    longExpMergedCount = leRes.framesMerged
+                    stages.append("long_exp_merged(\(leRes.framesMerged)f,\(leRes.framesRejected)rej)")
+                }
+            } else if hasStreamedBurst {
                 let manifest = BurstManifest(
                     frames: st.streamedEntries,
                     isNightMode: st.wantsNight,
@@ -1742,7 +1931,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                 hasPortraitEffectsMatte: auxSummary.hasPortraitEffectsMatte,
                 capturedSemanticMattes: auxSummary.savedSemanticMattes,
                 burstFramesCaptured: totalBurst,
-                burstFramesMerged: hasMultiBurst ? 0 : 1,
+                burstFramesMerged: longExpMergedCount ?? (hasMultiBurst ? 0 : 1),
                 burstFramesRejected: 0,
                 appliedStages: stages,
                 alignmentMeanResidual: nil,
@@ -2142,6 +2331,7 @@ private struct MultiPhaseCaptureState {
     let initialBokehIntensity: AutoOrManual<Double>
     let initialAperture: AutoOrManual<Double>
     let initialBokehProfile: OpticalBokehProfile
+    let longExposureMode: LongExposureMode
     let defaults: CameraSettingsProfile
 
     var anchorHEIC: Data?

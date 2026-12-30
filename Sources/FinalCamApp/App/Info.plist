@@ -30,6 +30,8 @@
     <string>FinalCam can read and import photos when you choose to edit or export them.</string>
     <key>NSPhotoLibraryAddUsageDescription</key>
     <string>FinalCam saves exported photographs and optional RAW DNG pairs to your Photo Library when requested.</string>
+    <key>NSLocationWhenInUseUsageDescription</key>
+    <string>When opt-in GPS geotagging is enabled in Settings, FinalCam records capture coordinates in photo EXIF metadata only. Diagnostic reports always strip location.</string>
     <key>UIFileSharingEnabled</key>
     <true/>
     <key>LSSupportsOpeningDocumentsInPlace</key>

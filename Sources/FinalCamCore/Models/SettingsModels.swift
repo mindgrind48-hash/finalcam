@@ -132,6 +132,58 @@ public enum NightCaptureBehavior: String, Codable, CaseIterable, Identifiable, S
     }
 }
 
+public enum CompositionGridMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case off
+    case ruleOfThirds
+    case goldenRatio
+    case square
+
+    public var id: String { rawValue }
+
+    public var displayLabel: String {
+        switch self {
+        case .off: return "Off"
+        case .ruleOfThirds: return "3×3"
+        case .goldenRatio: return "Phi"
+        case .square: return "1:1"
+        }
+    }
+}
+
+public enum LongExposureMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case off
+    case waterCrowdAvg
+    case lightTrailsMax
+
+    public var id: String { rawValue }
+
+    public var displayLabel: String {
+        switch self {
+        case .off: return "Off"
+        case .waterCrowdAvg: return "Smooth (15f)"
+        case .lightTrailsMax: return "Trails (15f)"
+        }
+    }
+}
+
+public enum ExposurePriorityMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case auto
+    case shutterPriority
+    case isoPriority
+    case manual
+
+    public var id: String { rawValue }
+
+    public var displayLabel: String {
+        switch self {
+        case .auto: return "AUTO"
+        case .shutterPriority: return "Tv"
+        case .isoPriority: return "Sv"
+        case .manual: return "MAN"
+        }
+    }
+}
+
 public enum RawCaptureFormatPreference: String, Codable, CaseIterable, Identifiable, Sendable {
     case off
     case bayerDNG
@@ -218,6 +270,18 @@ public struct CameraSettingsProfile: Codable, Equatable, Sendable {
     public var enableDiagnosticsLogging: Bool
     public var stripLocationFromDiagnosticReports: Bool
 
+    // v16 Viewfinder Aids, Remote/Camera Control, Long Exposure & Opt-in GPS
+    public var enableGPSTagging: Bool
+    public var showHistogram: Bool
+    public var showHighlightZebras: Bool
+    public var showFocusPeaking: Bool
+    public var compositionGrid: CompositionGridMode
+    public var showHorizonLevel: Bool
+    public var rotateIconsWithGravity: Bool
+    public var selfTimerSeconds: Int
+    public var longExposureMode: LongExposureMode
+    public var exposurePriorityMode: ExposurePriorityMode
+
     public init(
         version: Int = CameraSettingsProfile.schemaVersion,
         defaultMode: CaptureMode = .photo,
@@ -274,7 +338,17 @@ public struct CameraSettingsProfile: Codable, Equatable, Sendable {
         allowExperimentalEstimatedPeopleForShalielie: Bool = true,
         exportEditedWithMetadata: Bool = true,
         enableDiagnosticsLogging: Bool = true,
-        stripLocationFromDiagnosticReports: Bool = true
+        stripLocationFromDiagnosticReports: Bool = true,
+        enableGPSTagging: Bool = false,
+        showHistogram: Bool = false,
+        showHighlightZebras: Bool = false,
+        showFocusPeaking: Bool = true,
+        compositionGrid: CompositionGridMode = .off,
+        showHorizonLevel: Bool = false,
+        rotateIconsWithGravity: Bool = true,
+        selfTimerSeconds: Int = 0,
+        longExposureMode: LongExposureMode = .off,
+        exposurePriorityMode: ExposurePriorityMode = .auto
     ) {
         self.version = version
         self.defaultMode = defaultMode
@@ -332,6 +406,16 @@ public struct CameraSettingsProfile: Codable, Equatable, Sendable {
         self.exportEditedWithMetadata = exportEditedWithMetadata
         self.enableDiagnosticsLogging = enableDiagnosticsLogging
         self.stripLocationFromDiagnosticReports = stripLocationFromDiagnosticReports
+        self.enableGPSTagging = enableGPSTagging
+        self.showHistogram = showHistogram
+        self.showHighlightZebras = showHighlightZebras
+        self.showFocusPeaking = showFocusPeaking
+        self.compositionGrid = compositionGrid
+        self.showHorizonLevel = showHorizonLevel
+        self.rotateIconsWithGravity = rotateIconsWithGravity
+        self.selfTimerSeconds = selfTimerSeconds
+        self.longExposureMode = longExposureMode
+        self.exposurePriorityMode = exposurePriorityMode
     }
 
     public init(from decoder: Decoder) throws {
@@ -393,6 +477,16 @@ public struct CameraSettingsProfile: Codable, Equatable, Sendable {
         exportEditedWithMetadata = (try? c.decodeIfPresent(Bool.self, forKey: .exportEditedWithMetadata)) ?? d.exportEditedWithMetadata
         enableDiagnosticsLogging = (try? c.decodeIfPresent(Bool.self, forKey: .enableDiagnosticsLogging)) ?? d.enableDiagnosticsLogging
         stripLocationFromDiagnosticReports = (try? c.decodeIfPresent(Bool.self, forKey: .stripLocationFromDiagnosticReports)) ?? d.stripLocationFromDiagnosticReports
+        enableGPSTagging = (try? c.decodeIfPresent(Bool.self, forKey: .enableGPSTagging)) ?? d.enableGPSTagging
+        showHistogram = (try? c.decodeIfPresent(Bool.self, forKey: .showHistogram)) ?? d.showHistogram
+        showHighlightZebras = (try? c.decodeIfPresent(Bool.self, forKey: .showHighlightZebras)) ?? d.showHighlightZebras
+        showFocusPeaking = (try? c.decodeIfPresent(Bool.self, forKey: .showFocusPeaking)) ?? d.showFocusPeaking
+        compositionGrid = (try? c.decodeIfPresent(CompositionGridMode.self, forKey: .compositionGrid)) ?? d.compositionGrid
+        showHorizonLevel = (try? c.decodeIfPresent(Bool.self, forKey: .showHorizonLevel)) ?? d.showHorizonLevel
+        rotateIconsWithGravity = (try? c.decodeIfPresent(Bool.self, forKey: .rotateIconsWithGravity)) ?? d.rotateIconsWithGravity
+        selfTimerSeconds = (try? c.decodeIfPresent(Int.self, forKey: .selfTimerSeconds)) ?? d.selfTimerSeconds
+        longExposureMode = (try? c.decodeIfPresent(LongExposureMode.self, forKey: .longExposureMode)) ?? d.longExposureMode
+        exposurePriorityMode = (try? c.decodeIfPresent(ExposurePriorityMode.self, forKey: .exposurePriorityMode)) ?? d.exposurePriorityMode
     }
 
     public static let factoryDefault = CameraSettingsProfile()

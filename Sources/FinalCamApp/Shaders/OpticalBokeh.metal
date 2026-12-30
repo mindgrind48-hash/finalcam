@@ -107,12 +107,23 @@ kernel void compositeBokehFullRes(
     float blend = smoothstep(0.45f, 2.2f, coc);
     float2 uv = float2(gid) / float2(float(max(1u, w - 1u)), float(max(1u, h - 1u)));
     float4 blurred = sampleBilinearRead(halfBokeh, uv);
-    float3 combined = mix(orig.rgb, blurred.rgb, blend);
-    if (params.profile == 6u && params.flare > 0.01f) {
-        float3 streakAdd = max(float3(0.0f), blurred.rgb - orig.rgb) * (1.0f - blend) * (1.0f - protect * 0.75f);
-        combined = clamp(combined + streakAdd, 0.0f, 1.0f);
+    float3 sharpRGB = orig.rgb;
+    // Preserve horizontal blue anamorphic flare streak smoothly on sharp regions (>1600px exports match preview — Build #31!).
+    if (params.profile == 6u && params.flare > 0.0f && protect < 0.7f && blend < 0.99f) {
+        float spacing = max(1.5f, float(w) * 0.008f);
+        float3 streak = float3(0.0f);
+        float wSum = 0.0f;
+        for (int i = -20; i <= 20; ++i) {
+            int sx = clamp(int(gid.x) + int(rint(float(i) * spacing)), 0, int(w) - 1);
+            float wt = 1.0f - float(abs(i)) / 21.0f;
+            float hot = max(0.0f, rgbLuma(fullRGB.read(uint2(uint(sx), gid.y)).rgb) - 0.78f) * 3.8f;
+            streak += hot * wt * float3(0.25f, 0.52f, 1.0f);
+            wSum += wt;
+        }
+        streak *= (params.flare * (1.0f - protect) * 0.9f) / max(1.0f, wSum);
+        sharpRGB = clamp(sharpRGB + streak, 0.0f, 1.0f);
     }
-    outRGB.write(float4(combined, orig.a), gid);
+    outRGB.write(float4(mix(sharpRGB, blurred.rgb, blend), orig.a), gid);
 }
 
 static inline float apertureWeight(float2 v, uint profile, float rim) {
@@ -238,7 +249,9 @@ kernel void applyOpticalBokeh(
         }
         float3 col = inputRGB.read(sc).rgb;
         float luma = rgbLuma(col);
-        float boost = 1.0f + pow(max(0.0f, luma - 0.55f) / 0.45f, 2.0f) * params.highlightBoost;
+        // Specular orb boost applies strictly to bright highlights above 0.55 (avoiding pow(0,2) NaN risk — Build #31!).
+        float hNorm = max(0.0f, luma - 0.55f) / 0.45f;
+        float boost = 1.0f + (hNorm * hNorm) * params.highlightBoost;
         if (params.fringe > 0.0f && luma > 0.65f && r > 0.72f) {
             float k = 0.12f * params.fringe * smoothstep(0.72f, 0.96f, r);
             col.g *= 1.0f + k;

@@ -10,13 +10,40 @@ public enum ToneMappingMath {
     public static func highlightShoulder(_ x: Double, whitePoint: Double = 4.0) -> Double {
         let v = max(0.0, x)
         if whitePoint <= 1.01 { return min(1.0, v) }
-        let knee = 0.85
+        // Knee at 0.94 keeps pure white SDR bright (`f(1.0) = 0.986`, `f(0.85) = 0.85`, C1-continuous)
+        // instead of greying whites down to 0.945!
+        let knee = whitePoint >= 4.0 ? 0.94 : 0.88
         if v <= knee { return v }
         let headroom = 1.0 - knee
         let u = (v - knee) / headroom
-        // Smooth asymptotic exponential shoulder: C1-continuous at knee (`slope = 1.0`!),
-        // `f(1.0) = 0.945`, `f(2.0) = 0.9999`, never drops below `v` in midtones!
         return min(1.0, knee + headroom * tanh(u))
+    }
+
+    /// Build #31 Crisp Black-Anchored Filmic HDR base curve.
+    /// Keeps true blacks deep & un-hazy, applies gentle midtone contrast fading cleanly above 0.68 perceptual,
+    /// and compresses bright highlights above `knee` (`0.90` SDR -> `0.68` extreme 14.0+ LED bulb) with C1 rational rolloff.
+    public static func compressHDRBase(linearLuma: Double, whiteRef: Double, blackFloor: Double = 0.0, contrast: Double = 0.07) -> Double {
+        let v = max(0.0, linearLuma - max(0.0, blackFloor))
+        let wRef = max(0.90, whiteRef)
+        let excess = max(0.0, log2(max(1.0, wRef)))
+        let hdrT = min(1.0, max(0.0, excess / 3.0))
+        let knee = 0.90 - 0.22 * hdrT
+
+        let mapped: Double
+        if v <= knee {
+            mapped = v
+        } else {
+            let hr = max(0.05, 1.0 - knee)
+            let u = v - knee
+            mapped = knee + hr * (u / (u + hr * 1.08))
+        }
+        var p = pow(min(1.0, max(0.0, mapped)), 1.0 / 2.2)
+        if contrast > 0.001 {
+            let t = min(1.0, max(0.0, (p - 0.68) / 0.24))
+            let sFade = 1.0 - (t * t * (3.0 - 2.0 * t))
+            p = min(1.0, max(0.0, p - (min(0.40, contrast) * 0.35 * sFade) * sin(2.0 * Double.pi * p)))
+        }
+        return min(1.0, max(0.0, pow(p, 2.2)))
     }
 
     /// Computes balanced face-aware exposure lift EV for backlit portraits.

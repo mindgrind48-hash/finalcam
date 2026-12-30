@@ -1,12 +1,15 @@
 import FinalCamCore
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 struct PhotoEditorView: View {
     enum EditorTab: String, CaseIterable, Identifiable {
         case tone = "Tone"
-        case skin = "Skin & Tex"
+        case look = "Look"
+        case skin = "Skin"
         case bokeh = "Bokeh"
+        case crop = "Crop"
         case info = "Data"
         var id: String { rawValue }
     }
@@ -28,6 +31,12 @@ struct PhotoEditorView: View {
     @State private var allowExperimentalShalielieConversion = false
     @State private var showDeleteConfirm = false
     @State private var showEditorHelp = false
+    @State private var showSplitCompare = false
+    @State private var splitPosition: CGFloat = 0.5
+    @State private var showCubeImporter = false
+    @State private var availableLooks: [FilmLookEngine.FilmLookPreset] = FilmLookEngine.listAllPresets()
+    @State private var burstThumbnails: [(index: Int, ev: Float, image: UIImage)] = []
+    @State private var selectedBurstRefIndex: Int? = nil
     @State private var renderTask: Task<Void, Never>?
     @State private var currentLoadedMaxDim: Int = 1200
     @State private var zoomScale: CGFloat = 1.0
@@ -65,6 +74,35 @@ struct PhotoEditorView: View {
                                     .allowedDynamicRange(.high)
                                     .scaledToFit()
                                     .frame(width: geo.size.width, height: geo.size.height)
+
+                                if showSplitCompare && !comparingOriginal, let orig = originalImage {
+                                    Image(uiImage: orig)
+                                        .resizable()
+                                        .allowedDynamicRange(.high)
+                                        .scaledToFit()
+                                        .frame(width: geo.size.width, height: geo.size.height)
+                                        .mask(
+                                            HStack(spacing: 0) {
+                                                Rectangle().frame(width: max(0, geo.size.width * splitPosition))
+                                                Spacer(minLength: 0)
+                                            }
+                                        )
+                                        .allowsHitTesting(false)
+                                    ZStack {
+                                        Color.clear.frame(width: 36, height: geo.size.height)
+                                        Rectangle()
+                                            .fill(Color.yellow)
+                                            .frame(width: 2, height: geo.size.height)
+                                    }
+                                    .contentShape(Rectangle())
+                                    .position(x: geo.size.width * splitPosition, y: geo.size.height * 0.5)
+                                    .gesture(
+                                        DragGesture(minimumDistance: 0)
+                                            .onChanged { v in
+                                                splitPosition = min(0.95, max(0.05, v.location.x / max(1, geo.size.width)))
+                                            }
+                                    )
+                                }
 
                                 if selectedTab == .bokeh && editor.draftRecipe.bokehEnabled && !comparingOriginal {
                                     Circle()
@@ -234,8 +272,10 @@ struct PhotoEditorView: View {
                     VStack(spacing: 12) {
                         switch selectedTab {
                         case .tone: toneControls
+                        case .look: lookControls
                         case .skin: skinControls
                         case .bokeh: bokehControls
+                        case .crop: cropControls
                         case .info: infoAndExportControls
                         }
                     }
@@ -260,6 +300,13 @@ struct PhotoEditorView: View {
                     .disabled(!editor.canRedo)
 
                     Spacer()
+
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.16)) { showSplitCompare.toggle() }
+                    } label: {
+                        Image(systemName: "rectangle.split.2x1")
+                            .foregroundColor(showSplitCompare ? .yellow : .white)
+                    }
 
                     Text("Hold Compare")
                         .font(.caption.weight(.semibold))
@@ -340,7 +387,26 @@ struct PhotoEditorView: View {
             }
             .onAppear {
                 allowExperimentalShalieliePeople = settings.defaults.allowExperimentalEstimatedPeopleForShalielie
+                availableLooks = FilmLookEngine.listAllPresets()
                 loadInitialImages()
+                loadBurstThumbnailsIfPresent()
+            }
+            .fileImporter(isPresented: $showCubeImporter, allowedContentTypes: [.data, .plainText, .item], allowsMultipleSelection: false) { res in
+                switch res {
+                case .success(let urls):
+                    guard let first = urls.first else { return }
+                    do {
+                        let imported = try FilmLookEngine.importCubeFile(from: first)
+                        availableLooks = FilmLookEngine.listAllPresets()
+                        editor.draftRecipe.filmLookID = imported.id
+                        statusMessage = "Imported LUT: \(imported.name) ✓"
+                        renderPreview()
+                    } catch {
+                        statusMessage = "LUT import failed: \(error.localizedDescription)"
+                    }
+                case .failure(let err):
+                    statusMessage = "LUT picker error: \(err.localizedDescription)"
+                }
             }
             .onDisappear {
                 renderTask?.cancel()
@@ -359,14 +425,108 @@ struct PhotoEditorView: View {
             }
             .onChange(of: editor.draftRecipe.toneEnabled) { _, _ in renderPreview() }
 
+            if editor.record.hasOriginalRAW {
+                Toggle(isOn: $editor.draftRecipe.useRAWSource) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Edit Source: Linear RAW DNG").font(.caption.weight(.semibold))
+                        Text("Uses CIRAWFilter for true highlight & white-balance recovery from the original DNG.")
+                            .font(.caption2).foregroundColor(.cyan)
+                    }
+                }
+                .onChange(of: editor.draftRecipe.useRAWSource) { _, _ in renderPreview() }
+            }
+
             if editor.draftRecipe.toneEnabled {
                 sliderRow("Exposure", value: $editor.draftRecipe.exposureEV, range: -2.0...2.0, format: "%+.2f EV")
+                sliderRow("Temp Shift", value: $editor.draftRecipe.whiteBalanceShiftK, range: -2000...2000, format: "%+.0f K")
+                sliderRow("Tint Shift", value: $editor.draftRecipe.tintShift, range: -50...50, format: "%+.1f")
                 sliderRow("HDR Balance", value: $editor.draftRecipe.hdrBalance, range: 0.0...1.0)
                 sliderRow("Highlight Recovery", value: $editor.draftRecipe.highlightRecovery, range: 0.0...1.0)
                 sliderRow("Shadow Lift", value: $editor.draftRecipe.shadowLift, range: 0.0...1.0)
                 sliderRow("Contrast", value: $editor.draftRecipe.contrast, range: -1.0...1.0)
                 sliderRow("Vibrance", value: $editor.draftRecipe.vibrance, range: -1.0...1.0)
             }
+        }
+    }
+
+    private var lookControls: some View {
+        VStack(spacing: 10) {
+            HStack {
+                Text("Film Looks & 3D .cube LUTs").font(.subheadline.weight(.semibold)).foregroundColor(.white)
+                Spacer()
+                Button {
+                    showCubeImporter = true
+                } label: {
+                    Label("Import .cube", systemImage: "square.and.arrow.down")
+                        .font(.caption2.weight(.bold))
+                        .foregroundColor(.black)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(Color.cyan, in: Capsule())
+                }
+            }
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(availableLooks) { preset in
+                        let active = editor.draftRecipe.filmLookID == preset.id
+                        Button {
+                            editor.draftRecipe.filmLookID = preset.id
+                            renderPreview()
+                        } label: {
+                            VStack(spacing: 2) {
+                                Text(preset.name).font(.caption2.weight(.bold))
+                                Text(preset.subtitle).font(.system(size: 9))
+                            }
+                            .foregroundColor(active ? .black : .white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(active ? Color.yellow : Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
+                        }
+                        .contextMenu {
+                            if preset.isUserCube {
+                                Button(role: .destructive) {
+                                    FilmLookEngine.deleteUserLUT(id: preset.id)
+                                    availableLooks = FilmLookEngine.listAllPresets()
+                                    if editor.draftRecipe.filmLookID == preset.id {
+                                        editor.draftRecipe.filmLookID = "natural"
+                                        renderPreview()
+                                    }
+                                } label: {
+                                    Label("Delete LUT", systemImage: "trash")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            sliderRow("Look Intensity", value: $editor.draftRecipe.filmLookIntensity, range: 0.0...1.0)
+            sliderRow("Highlight Halation", value: $editor.draftRecipe.halationIntensity, range: 0.0...1.0)
+        }
+    }
+
+    private var cropControls: some View {
+        VStack(spacing: 10) {
+            Text("Crop, Straighten & Perspective").font(.subheadline.weight(.semibold)).frame(maxWidth: .infinity, alignment: .leading)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(["free", "1:1", "4:3", "3:4", "16:9", "9:16"], id: \.self) { ratio in
+                        let active = editor.draftRecipe.cropAspectPreset == ratio
+                        Button(ratio.uppercased()) {
+                            editor.draftRecipe.cropAspectPreset = ratio
+                            renderPreview()
+                        }
+                        .font(.caption.weight(.bold))
+                        .foregroundColor(active ? .black : .white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(active ? Color.yellow : Color.white.opacity(0.14), in: Capsule())
+                    }
+                }
+            }
+            sliderRow("Straighten", value: $editor.draftRecipe.straightenDegrees, range: -15.0...15.0, format: "%+.1f°")
+            Toggle("Auto Vertical Perspective (0.5× Ultrawide)", isOn: $editor.draftRecipe.autoPerspective)
+                .font(.caption)
+                .onChange(of: editor.draftRecipe.autoPerspective) { _, _ in renderPreview() }
         }
     }
 
@@ -529,6 +689,62 @@ struct PhotoEditorView: View {
                 infoRow("Processing", String(format: "%.0f ms", m.processingDurationMS))
             }
 
+            if !burstThumbnails.isEmpty {
+                Divider().background(Color.white.opacity(0.2))
+                Text("Burst Frame Picker (Pick Sharp / Un-Blinked Frame)").font(.caption.weight(.bold)).foregroundColor(.cyan)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(burstThumbnails, id: \.index) { item in
+                            let picked = (selectedBurstRefIndex == item.index)
+                            Button {
+                                selectedBurstRefIndex = item.index
+                                updateManifestPinnedIndex(item.index)
+                            } label: {
+                                VStack(spacing: 2) {
+                                    Image(uiImage: item.image)
+                                        .resizable()
+                                        .scaledToFill()
+                                        .frame(width: 56, height: 56)
+                                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(picked ? Color.yellow : Color.clear, lineWidth: 2))
+                                    Text(String(format: "F%d %+.1f", item.index + 1, item.ev))
+                                        .font(.system(size: 9, weight: .semibold).monospacedDigit())
+                                        .foregroundColor(picked ? .yellow : .white.opacity(0.8))
+                                }
+                            }
+                        }
+                    }
+                }
+                Button("Merge Using Selected Reference Frame") {
+                    triggerMergeNow()
+                }
+                .buttonStyle(.bordered)
+                .tint(.green)
+                .font(.caption2.weight(.semibold))
+            }
+
+            HStack(spacing: 8) {
+                Button("Copy Recipe") {
+                    if let d = try? JSONEncoder().encode(editor.draftRecipe),
+                       let s = String(data: d, encoding: .utf8) {
+                        UIPasteboard.general.string = "FINALCAM_RECIPE:" + s
+                        statusMessage = "Copied recipe ✓"
+                    }
+                }
+                .buttonStyle(.bordered).font(.caption2)
+                Button("Paste Recipe") {
+                    if let s = UIPasteboard.general.string, s.hasPrefix("FINALCAM_RECIPE:"),
+                       let d = String(s.dropFirst("FINALCAM_RECIPE:".count)).data(using: .utf8),
+                       var r = try? JSONDecoder().decode(EditRecipe.self, from: d) {
+                        r.filmGrainSeed = editor.draftRecipe.filmGrainSeed
+                        editor.draftRecipe = r
+                        renderPreview()
+                        statusMessage = "Pasted recipe ✓"
+                    }
+                }
+                .buttonStyle(.bordered).font(.caption2)
+            }
+
             Divider().background(Color.white.opacity(0.2))
 
             Toggle("Allow SDR Wrap for RAW / Cropped / Merged Photos", isOn: $allowExperimentalShalielieConversion)
@@ -648,6 +864,7 @@ struct PhotoEditorView: View {
         let lay = layout
         let focal = editor.record.metadata.focalLengthMM ?? 24.0
         let depthSrc = editor.record.metadata.depthSource
+        let rawURL = editor.record.hasOriginalRAW ? layout.originalRAWURL : nil
         currentLoadedMaxDim = maxDim
         isRendering = true
 
@@ -665,7 +882,9 @@ struct PhotoEditorView: View {
                 assetLayout: lay,
                 recipe: recipe,
                 focalLengthMM: focal,
-                existingDepthSource: depthSrc
+                existingDepthSource: depthSrc,
+                rawURL: rawURL,
+                maxDimension: maxDim
             )
             guard !Task.isCancelled else { return }
             await MainActor.run {
@@ -699,22 +918,20 @@ struct PhotoEditorView: View {
         let lay = layout
         let focal = editor.record.metadata.focalLengthMM ?? 24.0
         let depthSrc = editor.record.metadata.depthSource
+        let rawURL = editor.record.hasOriginalRAW ? layout.originalRAWURL : nil
         isRendering = true
         statusMessage = "Saving non-destructive recipe…"
 
         Task.detached(priority: .userInitiated) {
-            let baseAux = (try? Data(contentsOf: url)).flatMap { MetadataPreservationManager.inspectAuxiliaryData(in: $0) }
-            var previewData: Data?
-            if let cg = ProcessingPipeline.loadDisplayCGImage(from: url, maxDimension: 2048) {
-                let res = pipeline.render(baseCGImage: cg, assetLayout: lay, recipe: recipe, focalLengthMM: focal, existingDepthSource: depthSrc)
-                previewData = MetadataPreservationManager.encodeHEIC(
-                    cgImage: res.image,
-                    quality: 0.94,
-                    baseProperties: baseAux?.properties,
-                    auxiliaryItems: MetadataPreservationManager.removingGainMaps(baseAux?.auxiliaryItems ?? []),
-                    stripSpatialAux: recipe.hasVisualEdits
-                )
-            }
+            let previewData = pipeline.renderForExport(
+                baseURL: url,
+                assetLayout: lay,
+                recipe: recipe,
+                focalLengthMM: focal,
+                existingDepthSource: depthSrc,
+                rawURL: rawURL,
+                maxDimension: 2048
+            )?.encodedHEICData
             let finalPreviewData = previewData
             await MainActor.run {
                 do {
@@ -746,16 +963,15 @@ struct PhotoEditorView: View {
                     // rather than downscaling to the 2048 px gallery preview cache.
                     let exportURL = FileManager.default.temporaryDirectory.appendingPathComponent("FinalCam_Export_\(editor.record.id.uuidString).heic")
                     let wroteExport = await Task.detached(priority: .userInitiated) { () -> Bool in
-                        let baseAux = (try? Data(contentsOf: base)).flatMap { MetadataPreservationManager.inspectAuxiliaryData(in: $0) }
-                        guard let cg = ProcessingPipeline.loadDisplayCGImage(from: base, maxDimension: 3072) else { return false }
-                        let res = pipeline.render(baseCGImage: cg, assetLayout: lay, recipe: recipe, focalLengthMM: focal, existingDepthSource: depthSrc)
-                        guard let data = MetadataPreservationManager.encodeHEIC(
-                            cgImage: res.image,
-                            quality: 0.95,
-                            baseProperties: baseAux?.properties,
-                            auxiliaryItems: MetadataPreservationManager.removingGainMaps(baseAux?.auxiliaryItems ?? []),
-                            stripSpatialAux: true
-                        ) else { return false }
+                        guard let exp = pipeline.renderForExport(
+                            baseURL: base,
+                            assetLayout: lay,
+                            recipe: recipe,
+                            focalLengthMM: focal,
+                            existingDepthSource: depthSrc,
+                            rawURL: rawURL,
+                            maxDimension: 3072
+                        ), let data = exp.encodedHEICData else { return false }
                         return (try? data.write(to: exportURL, options: [.atomic])) != nil
                     }.value
                     guard wroteExport else {
@@ -776,6 +992,41 @@ struct PhotoEditorView: View {
             } catch {
                 statusMessage = "Export failed: \(error.localizedDescription)"
             }
+        }
+    }
+
+    private func loadBurstThumbnailsIfPresent() {
+        let mURL = layout.burstManifestURL
+        let bDir = layout.burstDirectory
+        Task.detached(priority: .utility) {
+            guard let data = try? Data(contentsOf: mURL),
+                  let manifest = try? JSONDecoder().decode(BurstManifest.self, from: data),
+                  manifest.frames.count >= 2 else { return }
+            var loaded: [(index: Int, ev: Float, image: UIImage)] = []
+            for (idx, entry) in manifest.frames.prefix(12).enumerated() {
+                let u = bDir.appendingPathComponent(entry.filename)
+                if let cg = ProcessingPipeline.loadDisplayCGImage(from: u, maxDimension: 180) {
+                    loaded.append((idx, entry.evBias, UIImage(cgImage: cg)))
+                }
+            }
+            let pin = manifest.pinnedReferenceIndex
+            await MainActor.run {
+                self.burstThumbnails = loaded
+                self.selectedBurstRefIndex = pin
+            }
+        }
+    }
+
+    private func updateManifestPinnedIndex(_ idx: Int) {
+        let mURL = layout.burstManifestURL
+        guard let data = try? Data(contentsOf: mURL),
+              var manifest = try? JSONDecoder().decode(BurstManifest.self, from: data) else { return }
+        manifest.pinnedReferenceIndex = idx
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        if let out = try? enc.encode(manifest) {
+            try? out.write(to: mURL, options: [.atomic])
+            statusMessage = "Pinned F\(idx + 1) as sharp/un-blink reference"
         }
     }
 

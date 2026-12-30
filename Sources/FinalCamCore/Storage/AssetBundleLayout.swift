@@ -100,7 +100,7 @@ public struct BurstManifest: Codable, Equatable, Sendable {
     public let isNightMode: Bool
     public let isoEstimate: Double
     public let hdrStrength: Double
-    public let pinnedReferenceIndex: Int?
+    public var pinnedReferenceIndex: Int?
     public let targetPortraitAspectRatio: Double?
     public let faceBoxes: [NormalizedRect]?
     public let useTrueRadianceHDR: Bool

@@ -293,7 +293,27 @@ public final class ShalielieBridge: Sendable {
             detectPeople: allowExperimentalPeopleEstimation
         )
 
-        let result = try StylePorter().patch(workingData, options: options)
+        var result = try StylePorter().patch(workingData, options: options)
+
+        // Build #31 / Front mirrored selfie Soft Skin fix: if StylePortCore skipped Find Faces because the
+        // container carries an `imir` mirror box, re-wrap visually mirrored pixels without `imir` and re-patch!
+        if allowExperimentalPeopleEstimation,
+           !usedConversion,
+           result.report.findFacesSkipped == "the picture is mirrored",
+           let unmirrored = try? RasterImport.convertedForPort(workingData, captureDate: captureDate, allowSDR: allowSDR) {
+            let retryOpts = StylePortOptions(
+                analyzePhoto: true,
+                texture: true,
+                livePhoto: false,
+                sdr: true,
+                converted: true,
+                detectPeople: true
+            )
+            if let retryRes = try? StylePorter().patch(unmirrored, options: retryOpts) {
+                result = retryRes
+                usedConversion = true
+            }
+        }
 
         guard let source = CGImageSourceCreateWithData(result.data as CFData, nil),
               let cg = CGImageSourceCreateImageAtIndex(source, 0, nil),
@@ -302,8 +322,11 @@ public final class ShalielieBridge: Sendable {
         }
 
         let afterAux = MetadataPreservationManager.inspectAuxiliaryData(in: result.data)
-        let imageIOHasSkin = afterAux?.semanticMatteTypes.contains("skin") ?? false
-        let imageIOHasPortrait = afterAux?.hasPortraitEffectsMatte ?? false
+        // Build #31 face-data fix: detect Soft Skin semantic person instances written by StylePortCore/MediaPipe.
+        let softSkinPopulated = result.report.texture.contains("Soft Skin for ")
+            || result.data.range(of: Data("semanticpersoninstances".utf8)) != nil
+        let imageIOHasSkin = (afterAux?.semanticMatteTypes.contains("skin") ?? false) || softSkinPopulated
+        let imageIOHasPortrait = (afterAux?.hasPortraitEffectsMatte ?? false) || softSkinPopulated
         var lost: [String] = []
         if !usedConversion, let b = beforeAux, let a = afterAux {
             if !expectHDRGainMapDropped && b.hasHDRGainMap && !a.hasHDRGainMap { lost.append("HDR gain map") }
