@@ -1,0 +1,801 @@
+FILE_START: Sources/FinalCamApp/Processing/SkinTextureEngine.swift
+========================================================================
+import CoreGraphics
+import FinalCamCore
+import Foundation
+import Metal
+
+/// FinalCam's independent GPU skin smoothing, texture, detail preservation, and film grain engine (v6).
+/// Runs the separable Fast Guided Filter on a **normalized ~1200 px proxy resolution** so
+/// 1200 px editor preview and 48 MP full-res export match **100% identically** in visual smoothing
+/// radius, while preserving hue via multiplicative luminance ratio scaling in `SkinTexture.metal`.
+public final class SkinTextureEngine: Sendable {
+    private struct BoxBlurParams {
+        var radius: Int32
+    }
+
+    private struct GuidedCoeffParams {
+        var epsilon: Float
+    }
+
+    private struct Params {
+        var smoothing: Float
+        var textureAdjust: Float
+        var fineDetailPreservation: Float
+        var skinDetailRecovery: Float
+        var naturalSkinTone: Float
+        var filmGrainIntensity: Float
+        var grainSeed: UInt32
+    }
+
+    public init() {}
+
+    public func apply(
+        to input: MTLTexture,
+        skinMask: [Float],
+        maskWidth: Int,
+        maskHeight: Int,
+        recipe: EditRecipe
+    ) -> MTLTexture? {
+        let w = input.width
+        let h = input.height
+        // Normalized proxy size ensures identical visual pore/blemish scale at 1200 px preview AND 48 MP export!
+        let proxyLong = min(1200, max(w, h))
+        let scale = Double(proxyLong) / Double(max(1, max(w, h)))
+        let pw = max(32, Int((Double(w) * scale).rounded()))
+        let ph = max(32, Int((Double(h) * scale).rounded()))
+
+        guard let metal = MetalContext.shared,
+              let pipeExtract = try? metal.pipeline(named: "extractLumaAndSquare"),
+              let pipeBoxH = try? metal.pipeline(named: "boxFilterHorizontalR32"),
+              let pipeBoxV = try? metal.pipeline(named: "boxFilterVerticalR32"),
+              let pipeCoeff = try? metal.pipeline(named: "guidedFilterCoeffs"),
+              let pipeApply = try? metal.pipeline(named: "guidedFilterApply"),
+              let pipeSkin = try? metal.pipeline(named: "applyThreeBandSkinAndGrain"),
+              let lumaTex = metal.makeTexture(width: pw, height: ph, pixelFormat: .r32Float),
+              let lumaSqTex = metal.makeTexture(width: pw, height: ph, pixelFormat: .r32Float),
+              let scratch1 = metal.makeTexture(width: pw, height: ph, pixelFormat: .r32Float),
+              let scratch2 = metal.makeTexture(width: pw, height: ph, pixelFormat: .r32Float),
+              let meanI = metal.makeTexture(width: pw, height: ph, pixelFormat: .r32Float),
+              let meanII = metal.makeTexture(width: pw, height: ph, pixelFormat: .r32Float),
+              let coeffA = metal.makeTexture(width: pw, height: ph, pixelFormat: .r32Float),
+              let coeffB = metal.makeTexture(width: pw, height: ph, pixelFormat: .r32Float),
+              let poreBase = metal.makeTexture(width: pw, height: ph, pixelFormat: .r32Float, usage: [.shaderRead, .shaderWrite]),
+              let blemishBase = metal.makeTexture(width: pw, height: ph, pixelFormat: .r32Float, usage: [.shaderRead, .shaderWrite]),
+              let outTex = metal.makeTexture(width: w, height: h, pixelFormat: .rgba32Float),
+              let cmd = metal.commandQueue.makeCommandBuffer() else {
+            return nil
+        }
+
+        // Upload skin mask directly at proxy/mask dimensions (GPU bilinear sampler handles full-res smoothly!).
+        let safeMW = max(1, maskWidth)
+        let safeMH = max(1, maskHeight)
+        let maskBuf = skinMask.count >= safeMW * safeMH ? skinMask : [Float](repeating: 0, count: safeMW * safeMH)
+        guard let maskTex = metal.makeR32FloatTexture(values: maskBuf, width: safeMW, height: safeMH) else {
+            return nil
+        }
+
+        // Proxy-normalized radii: matches ~0.22% and ~1.10% of image width identically at ANY resolution!
+        let rPore = Int32(max(2, min(6, Int((Double(pw) * 0.0022).rounded()))))
+        let rBlemish = Int32(max(6, min(20, Int((Double(pw) * 0.0110).rounded()))))
+        let meanBTarget = meanII
+
+        if let enc = cmd.makeComputeCommandEncoder() {
+            enc.setComputePipelineState(pipeExtract)
+            enc.setTexture(input, index: 0)
+            enc.setTexture(lumaTex, index: 1)
+            enc.setTexture(lumaSqTex, index: 2)
+            metal.dispatch(enc, pipeline: pipeExtract, width: pw, height: ph)
+            enc.endEncoding()
+        }
+
+        func runGuided(radius: Int32, epsilon: Float, dst: MTLTexture) {
+            var bp = BoxBlurParams(radius: radius)
+            var cp = GuidedCoeffParams(epsilon: epsilon)
+
+            func boxBlur(_ src: MTLTexture, _ out: MTLTexture, _ tmp: MTLTexture) {
+                if let e = cmd.makeComputeCommandEncoder() {
+                    e.setComputePipelineState(pipeBoxH)
+                    e.setTexture(src, index: 0)
+                    e.setTexture(tmp, index: 1)
+                    e.setBytes(&bp, length: MemoryLayout<BoxBlurParams>.stride, index: 0)
+                    metal.dispatch(e, pipeline: pipeBoxH, width: pw, height: ph)
+                    e.endEncoding()
+                }
+                if let e = cmd.makeComputeCommandEncoder() {
+                    e.setComputePipelineState(pipeBoxV)
+                    e.setTexture(tmp, index: 0)
+                    e.setTexture(out, index: 1)
+                    e.setBytes(&bp, length: MemoryLayout<BoxBlurParams>.stride, index: 0)
+                    metal.dispatch(e, pipeline: pipeBoxV, width: pw, height: ph)
+                    e.endEncoding()
+                }
+            }
+
+            boxBlur(lumaTex, meanI, scratch1)
+            boxBlur(lumaSqTex, meanII, scratch1)
+
+            if let e = cmd.makeComputeCommandEncoder() {
+                e.setComputePipelineState(pipeCoeff)
+                e.setTexture(meanI, index: 0)
+                e.setTexture(meanII, index: 1)
+                e.setTexture(coeffA, index: 2)
+                e.setTexture(coeffB, index: 3)
+                e.setBytes(&cp, length: MemoryLayout<GuidedCoeffParams>.stride, index: 0)
+                metal.dispatch(e, pipeline: pipeCoeff, width: pw, height: ph)
+                e.endEncoding()
+            }
+
+            boxBlur(coeffA, scratch2, scratch1)
+            boxBlur(coeffB, meanBTarget, scratch1)
+
+            if let e = cmd.makeComputeCommandEncoder() {
+                e.setComputePipelineState(pipeApply)
+                e.setTexture(lumaTex, index: 0)
+                e.setTexture(scratch2, index: 1)
+                e.setTexture(meanBTarget, index: 2)
+                e.setTexture(dst, index: 3)
+                metal.dispatch(e, pipeline: pipeApply, width: pw, height: ph)
+                e.endEncoding()
+            }
+        }
+
+        runGuided(radius: rPore, epsilon: 0.0022, dst: poreBase)
+        runGuided(radius: rBlemish, epsilon: 0.0120, dst: blemishBase)
+
+        if let enc = cmd.makeComputeCommandEncoder() {
+            var params = Params(
+                smoothing: Float(recipe.skinSmoothing),
+                textureAdjust: Float(recipe.textureAdjust),
+                fineDetailPreservation: Float(recipe.fineDetailPreservation),
+                skinDetailRecovery: Float(recipe.skinDetailRecovery),
+                naturalSkinTone: Float(recipe.naturalSkinTone),
+                filmGrainIntensity: Float(recipe.filmGrainIntensity),
+                grainSeed: UInt32(truncatingIfNeeded: recipe.filmGrainSeed)
+            )
+            enc.setComputePipelineState(pipeSkin)
+            enc.setTexture(input, index: 0)
+            enc.setTexture(poreBase, index: 1)
+            enc.setTexture(blemishBase, index: 2)
+            enc.setTexture(maskTex, index: 3)
+            enc.setTexture(outTex, index: 4)
+            enc.setBytes(&params, length: MemoryLayout<Params>.stride, index: 0)
+            metal.dispatch(enc, pipeline: pipeSkin, width: w, height: h)
+            enc.endEncoding()
+        }
+
+        cmd.commit()
+        cmd.waitUntilCompleted()
+        return outTex
+    }
+}
+
+FILE_END: Sources/FinalCamApp/Processing/SkinTextureEngine.swift
+
+FILE_START: Sources/FinalCamApp/Processing/SubjectSegmentationEngine.swift
+========================================================================
+import CoreGraphics
+import CoreVideo
+import FinalCamCore
+import Foundation
+import ImageIO
+import Vision
+
+/// Builds reliable person, skin, hair, teeth, and glasses masks by prioritizing Apple's
+/// captured semantic mattes and falling back to Vision (always explicitly flagging estimated masks).
+public final class SubjectSegmentationEngine: Sendable {
+    public struct SegmentationResult: Sendable {
+        public let width: Int
+        public let height: Int
+        public let personMask: [Float]
+        public let skinMask: [Float]
+        public let hairMask: [Float]?
+        public let teethMask: [Float]?
+        public let glassesMask: [Float]?
+        public let isEstimated: Bool
+    }
+
+    public init() {}
+
+    /// Generates a person silhouette mask using Vision when no native `AVPortraitEffectsMatte` exists.
+    public func estimatePersonMask(from cgImage: CGImage, width: Int, height: Int) -> [Float]? {
+        let req = VNGeneratePersonSegmentationRequest()
+        req.qualityLevel = .accurate
+        req.outputPixelFormat = kCVPixelFormatType_OneComponent8
+        let handler = VNImageRequestHandler(cgImage: cgImage, orientation: .up, options: [:])
+        guard (try? handler.perform([req])) != nil,
+              let pb = req.results?.first?.pixelBuffer else {
+            return nil
+        }
+        return loadResizedGrayFloats(from: pb, width: width, height: height)
+    }
+
+    public func loadMattePNG(from url: URL, width: Int, height: Int) -> [Float]? {
+        guard FileManager.default.fileExists(atPath: url.path),
+              let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
+            return nil
+        }
+        return loadResizedGrayFloats(from: cg, width: width, height: height)
+    }
+
+    /// Combines captured sidecar mattes (if present) or Vision person segmentation + adaptive YCbCr skin model
+    /// + landmark exclusions for eyes, eyebrows, eyelashes, lips, teeth, hair, and glasses.
+    public func buildMasks(
+        for cgImage: CGImage,
+        assetLayout: AssetBundleLayout?,
+        faceAnalysis: FaceDetectionEngine.FaceAnalysis,
+        width: Int,
+        height: Int
+    ) -> SegmentationResult {
+        var isEstimated = false
+
+        let nativePortrait = assetLayout.flatMap { loadMattePNG(from: $0.portraitMatteURL, width: width, height: height) }
+        let nativeSkin = assetLayout.flatMap { loadMattePNG(from: $0.skinMatteURL, width: width, height: height) }
+        let nativeHair = assetLayout.flatMap { loadMattePNG(from: $0.hairMatteURL, width: width, height: height) }
+        let nativeTeeth = assetLayout.flatMap { loadMattePNG(from: $0.teethMatteURL, width: width, height: height) }
+        let nativeGlasses = assetLayout.flatMap { loadMattePNG(from: $0.glassesMatteURL, width: width, height: height) }
+
+        let personMask: [Float]
+        if let np = nativePortrait {
+            personMask = np
+        } else if let est = estimatePersonMask(from: cgImage, width: width, height: height) {
+            personMask = est
+            isEstimated = true
+        } else {
+            personMask = [Float](repeating: 0, count: width * height)
+            isEstimated = true
+        }
+
+        // Build unified exclusion mask (1 = keep crisp, never smooth!).
+        var exclusion = [Float](repeating: 0, count: width * height)
+        if let lmEx = faceAnalysis.landmarkExclusionMask, lmEx.count == width * height {
+            for i in 0..<(width * height) { exclusion[i] = max(exclusion[i], lmEx[i]) }
+        }
+        for protectMatte in [nativeHair, nativeTeeth, nativeGlasses] {
+            if let m = protectMatte, m.count == width * height {
+                for i in 0..<(width * height) { exclusion[i] = max(exclusion[i], m[i]) }
+            }
+        }
+
+        let skinMask: [Float]
+        if let ns = nativeSkin, ns.count == width * height {
+            var refined = [Float](repeating: 0, count: width * height)
+            for i in 0..<(width * height) {
+                refined[i] = ns[i] * (1.0 - exclusion[i])
+            }
+            skinMask = refined
+        } else if let rgb = extractRGBFloats(from: cgImage, width: width, height: height) {
+            skinMask = SkinTextureMath.estimateSkinMask(
+                image: LinearRGBImage(width: width, height: height, pixels: rgb),
+                faceBoxes: faceAnalysis.faceBoxes,
+                personMask: personMask,
+                exclusionMask: exclusion
+            )
+            isEstimated = true
+        } else {
+            skinMask = [Float](repeating: 0, count: width * height)
+            isEstimated = true
+        }
+
+        return SegmentationResult(
+            width: width,
+            height: height,
+            personMask: personMask,
+            skinMask: skinMask,
+            hairMask: nativeHair,
+            teethMask: nativeTeeth,
+            glassesMask: nativeGlasses,
+            isEstimated: isEstimated
+        )
+    }
+
+    private func loadResizedGrayFloats(from pb: CVPixelBuffer, width: Int, height: Int) -> [Float]? {
+        CVPixelBufferLockBaseAddress(pb, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(pb),
+              let ctx = CGContext(
+                data: base,
+                width: CVPixelBufferGetWidth(pb),
+                height: CVPixelBufferGetHeight(pb),
+                bitsPerComponent: 8,
+                bytesPerRow: CVPixelBufferGetBytesPerRow(pb),
+                space: CGColorSpaceCreateDeviceGray(),
+                bitmapInfo: CGImageAlphaInfo.none.rawValue
+              ),
+              let cg = ctx.makeImage() else {
+            return nil
+        }
+        return loadResizedGrayFloats(from: cg, width: width, height: height)
+    }
+
+    private func loadResizedGrayFloats(from cg: CGImage, width: Int, height: Int) -> [Float]? {
+        var bytes = [UInt8](repeating: 0, count: width * height)
+        let ok = bytes.withUnsafeMutableBytes { raw -> Bool in
+            guard let ctx = CGContext(
+                data: raw.baseAddress,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: width,
+                space: CGColorSpaceCreateDeviceGray(),
+                bitmapInfo: CGImageAlphaInfo.none.rawValue
+            ) else { return false }
+            ctx.interpolationQuality = .medium
+            ctx.draw(cg, in: CGRect(x: 0, y: 0, width: width, height: height))
+            return true
+        }
+        return ok ? bytes.map { Float($0) / 255.0 } : nil
+    }
+
+    private func extractRGBFloats(from cg: CGImage, width: Int, height: Int) -> [Float]? {
+        var bytes = [UInt8](repeating: 0, count: width * height * 4)
+        let ok = bytes.withUnsafeMutableBytes { raw -> Bool in
+            guard let space = CGColorSpace(name: CGColorSpace.displayP3),
+                  let ctx = CGContext(
+                    data: raw.baseAddress,
+                    width: width,
+                    height: height,
+                    bitsPerComponent: 8,
+                    bytesPerRow: width * 4,
+                    space: space,
+                    bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+                  ) else { return false }
+            ctx.interpolationQuality = .medium
+            ctx.draw(cg, in: CGRect(x: 0, y: 0, width: width, height: height))
+            return true
+        }
+        guard ok else { return nil }
+        var rgb = [Float](repeating: 0, count: width * height * 3)
+        for i in 0..<(width * height) {
+            let s = i * 4
+            let d = i * 3
+            rgb[d] = Float(bytes[s]) / 255.0
+            rgb[d + 1] = Float(bytes[s + 1]) / 255.0
+            rgb[d + 2] = Float(bytes[s + 2]) / 255.0
+        }
+        return rgb
+    }
+}
+
+FILE_END: Sources/FinalCamApp/Processing/SubjectSegmentationEngine.swift
+
+FILE_START: Sources/FinalCamApp/Processing/ToneMappingEngine.swift
+========================================================================
+import Foundation
+import Metal
+
+/// GPU wrapper for `ToneMapping.metal` (`applyMertensLocalFusion` + `applyBalancedToneMap`).
+public final class ToneMappingEngine: Sendable {
+    private struct Params {
+        var exposureEV: Float
+        var highlightWhitePoint: Float
+        var highlightRecovery: Float
+        var shadowLift: Float
+        var contrast: Float
+        var vibrance: Float
+        var faceLiftEV: Float
+        var hdrBalance: Float
+        var hasFaceMask: UInt32
+    }
+
+    public init() {}
+
+    public func applyMertensLocalFusion(input: MTLTexture, strength: Double) -> MTLTexture? {
+        guard strength > 0.001,
+              let metal = MetalContext.shared,
+              let pipeline = try? metal.pipeline(named: "applyMertensLocalFusion"),
+              let outTex = metal.makeTexture(width: input.width, height: input.height, pixelFormat: .rgba32Float),
+              let cmd = metal.commandQueue.makeCommandBuffer(),
+              let enc = cmd.makeComputeCommandEncoder() else {
+            return nil
+        }
+
+        var amt = Float(min(max(strength, 0.0), 1.0))
+        enc.setComputePipelineState(pipeline)
+        enc.setTexture(input, index: 0)
+        enc.setTexture(outTex, index: 1)
+        enc.setBytes(&amt, length: MemoryLayout<Float>.stride, index: 0)
+        metal.dispatch(enc, pipeline: pipeline, width: input.width, height: input.height)
+        enc.endEncoding()
+        cmd.commit()
+        cmd.waitUntilCompleted()
+        return outTex
+    }
+
+    public func applyToneMap(
+        input: MTLTexture,
+        faceMask: MTLTexture?,
+        exposureEV: Double,
+        highlightRecovery: Double,
+        shadowLift: Double,
+        hdrBalance: Double,
+        contrast: Double,
+        vibrance: Double,
+        faceLiftEV: Double = 0.0,
+        whitePoint: Double = 4.5
+    ) -> MTLTexture? {
+        guard let metal = MetalContext.shared,
+              let pipeline = try? metal.pipeline(named: "applyBalancedToneMap"),
+              let outTex = metal.makeTexture(width: input.width, height: input.height, pixelFormat: .rgba32Float),
+              let cmd = metal.commandQueue.makeCommandBuffer(),
+              let enc = cmd.makeComputeCommandEncoder() else {
+            return nil
+        }
+
+        let maskTex = faceMask ?? metal.makeConstantMaskTexture(value: 0, width: 1, height: 1)
+        guard let safeMask = maskTex else { return nil }
+
+        var params = Params(
+            exposureEV: Float(exposureEV),
+            highlightWhitePoint: Float(whitePoint),
+            highlightRecovery: Float(highlightRecovery),
+            shadowLift: Float(shadowLift),
+            contrast: Float(contrast),
+            vibrance: Float(vibrance),
+            faceLiftEV: Float(faceLiftEV),
+            hdrBalance: Float(hdrBalance),
+            hasFaceMask: faceMask != nil ? 1 : 0
+        )
+
+        enc.setComputePipelineState(pipeline)
+        enc.setTexture(input, index: 0)
+        enc.setTexture(safeMask, index: 1)
+        enc.setTexture(outTex, index: 2)
+        enc.setBytes(&params, length: MemoryLayout<Params>.stride, index: 0)
+        metal.dispatch(enc, pipeline: pipeline, width: input.width, height: input.height)
+        enc.endEncoding()
+        cmd.commit()
+        cmd.waitUntilCompleted()
+        return outTex
+    }
+}
+
+FILE_END: Sources/FinalCamApp/Processing/ToneMappingEngine.swift
+
+FILE_START: Sources/FinalCamApp/Resources/Assets.xcassets/AccentColor.colorset/Contents.json
+========================================================================
+{
+  "colors" : [
+    {
+      "color" : {
+        "color-space" : "srgb",
+        "components" : {
+          "alpha" : "1.000",
+          "blue" : "0.200",
+          "green" : "0.800",
+          "red" : "0.980"
+        }
+      },
+      "idiom" : "universal"
+    }
+  ],
+  "info" : {
+    "author" : "xcode",
+    "version" : 1
+  }
+}
+
+FILE_END: Sources/FinalCamApp/Resources/Assets.xcassets/AccentColor.colorset/Contents.json
+
+FILE_START: Sources/FinalCamApp/Resources/Assets.xcassets/AppIcon.appiconset/Contents.json
+========================================================================
+{
+  "images" : [
+    {
+      "filename" : "AppIcon.png",
+      "idiom" : "universal",
+      "platform" : "ios",
+      "size" : "1024x1024"
+    }
+  ],
+  "info" : {
+    "author" : "xcode",
+    "version" : 1
+  }
+}
+
+FILE_END: Sources/FinalCamApp/Resources/Assets.xcassets/AppIcon.appiconset/Contents.json
+
+FILE_START: Sources/FinalCamApp/Resources/Assets.xcassets/Contents.json
+========================================================================
+{
+  "info" : {
+    "author" : "xcode",
+    "version" : 1
+  }
+}
+
+FILE_END: Sources/FinalCamApp/Resources/Assets.xcassets/Contents.json
+
+FILE_START: Sources/FinalCamApp/Shaders/Demosaic.metal
+========================================================================
+#include <metal_stdlib>
+using namespace metal;
+
+struct DemosaicParams {
+    uint width;
+    uint height;
+    uint pattern; // 0=RGGB, 1=BGGR, 2=GRBG, 3=GBRG
+    float wbR;
+    float wbG;
+    float wbB;
+};
+
+static inline uint bayerChannel(uint x, uint y, uint pattern) {
+    bool evenX = (x & 1u) == 0u;
+    bool evenY = (y & 1u) == 0u;
+    if (pattern == 0u) { // RGGB
+        return evenY ? (evenX ? 0u : 1u) : (evenX ? 1u : 2u);
+    } else if (pattern == 1u) { // BGGR
+        return evenY ? (evenX ? 2u : 1u) : (evenX ? 1u : 0u);
+    } else if (pattern == 2u) { // GRBG
+        return evenY ? (evenX ? 1u : 0u) : (evenX ? 2u : 1u);
+    } else { // GBRG
+        return evenY ? (evenX ? 1u : 2u) : (evenX ? 0u : 1u);
+    }
+}
+
+static inline float readClamped(texture2d<float, access::read> tex, int x, int y, uint w, uint h) {
+    uint cx = uint(clamp(x, 0, int(w) - 1));
+    uint cy = uint(clamp(y, 0, int(h) - 1));
+    return tex.read(uint2(cx, cy)).r;
+}
+
+/// Pass 1: Gradient-directed green plane reconstruction (RCD-inspired).
+kernel void demosaicGreenPass(
+    texture2d<float, access::read> bayer [[texture(0)]],
+    texture2d<float, access::write> greenOut [[texture(1)]],
+    constant DemosaicParams &params [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= params.width || gid.y >= params.height) {
+        return;
+    }
+    int x = int(gid.x);
+    int y = int(gid.y);
+    uint ch = bayerChannel(gid.x, gid.y, params.pattern);
+    if (ch == 1u) {
+        greenOut.write(float4(bayer.read(gid).r, 0.0f, 0.0f, 1.0f), gid);
+        return;
+    }
+
+    float c = readClamped(bayer, x, y, params.width, params.height);
+    float gL = readClamped(bayer, x - 1, y, params.width, params.height);
+    float gR = readClamped(bayer, x + 1, y, params.width, params.height);
+    float gU = readClamped(bayer, x, y - 1, params.width, params.height);
+    float gD = readClamped(bayer, x, y + 1, params.width, params.height);
+    float cL2 = readClamped(bayer, x - 2, y, params.width, params.height);
+    float cR2 = readClamped(bayer, x + 2, y, params.width, params.height);
+    float cU2 = readClamped(bayer, x, y - 2, params.width, params.height);
+    float cD2 = readClamped(bayer, x, y + 2, params.width, params.height);
+
+    float lapH = 2.0f * c - cL2 - cR2;
+    float lapV = 2.0f * c - cU2 - cD2;
+    float gradH = abs(gL - gR) + abs(lapH);
+    float gradV = abs(gU - gD) + abs(lapV);
+
+    float eps = 1e-5f;
+    float wH = 1.0f / (gradH * gradH + eps);
+    float wV = 1.0f / (gradV * gradV + eps);
+    float gEstH = 0.5f * (gL + gR) + 0.25f * lapH;
+    float gEstV = 0.5f * (gU + gD) + 0.25f * lapV;
+
+    float g = clamp((wH * gEstH + wV * gEstV) / (wH + wV), 0.0f, 1.0f);
+    greenOut.write(float4(g, 0.0f, 0.0f, 1.0f), gid);
+}
+
+/// Pass 2: Color-difference (R-G, B-G) interpolation preventing zippering & color fringing.
+kernel void demosaicColorPass(
+    texture2d<float, access::read> bayer [[texture(0)]],
+    texture2d<float, access::read> greenTex [[texture(1)]],
+    texture2d<float, access::write> rgbOut [[texture(2)]],
+    constant DemosaicParams &params [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= params.width || gid.y >= params.height) {
+        return;
+    }
+    int x = int(gid.x);
+    int y = int(gid.y);
+    uint ch = bayerChannel(gid.x, gid.y, params.pattern);
+    float g = greenTex.read(gid).r;
+    float r = g;
+    float b = g;
+
+    if (ch == 0u) { // Red site
+        r = bayer.read(gid).r;
+        float bd = 0.25f * (
+            (readClamped(bayer, x - 1, y - 1, params.width, params.height) - readClamped(greenTex, x - 1, y - 1, params.width, params.height)) +
+            (readClamped(bayer, x + 1, y - 1, params.width, params.height) - readClamped(greenTex, x + 1, y - 1, params.width, params.height)) +
+            (readClamped(bayer, x - 1, y + 1, params.width, params.height) - readClamped(greenTex, x - 1, y + 1, params.width, params.height)) +
+            (readClamped(bayer, x + 1, y + 1, params.width, params.height) - readClamped(greenTex, x + 1, y + 1, params.width, params.height))
+        );
+        b = g + bd;
+    } else if (ch == 2u) { // Blue site
+        b = bayer.read(gid).r;
+        float rd = 0.25f * (
+            (readClamped(bayer, x - 1, y - 1, params.width, params.height) - readClamped(greenTex, x - 1, y - 1, params.width, params.height)) +
+            (readClamped(bayer, x + 1, y - 1, params.width, params.height) - readClamped(greenTex, x + 1, y - 1, params.width, params.height)) +
+            (readClamped(bayer, x - 1, y + 1, params.width, params.height) - readClamped(greenTex, x - 1, y + 1, params.width, params.height)) +
+            (readClamped(bayer, x + 1, y + 1, params.width, params.height) - readClamped(greenTex, x + 1, y + 1, params.width, params.height))
+        );
+        r = g + rd;
+    } else { // Green site
+        uint leftCh = bayerChannel(uint(max(0, x - 1)), gid.y, params.pattern);
+        uint rightCh = bayerChannel(uint(min(int(params.width) - 1, x + 1)), gid.y, params.pattern);
+        bool hIsRed = (leftCh == 0u || rightCh == 0u);
+        float hd = 0.5f * (
+            (readClamped(bayer, x - 1, y, params.width, params.height) - readClamped(greenTex, x - 1, y, params.width, params.height)) +
+            (readClamped(bayer, x + 1, y, params.width, params.height) - readClamped(greenTex, x + 1, y, params.width, params.height))
+        );
+        float vd = 0.5f * (
+            (readClamped(bayer, x, y - 1, params.width, params.height) - readClamped(greenTex, x, y - 1, params.width, params.height)) +
+            (readClamped(bayer, x, y + 1, params.width, params.height) - readClamped(greenTex, x, y + 1, params.width, params.height))
+        );
+        if (hIsRed) {
+            r = g + hd;
+            b = g + vd;
+        } else {
+            b = g + hd;
+            r = g + vd;
+        }
+    }
+
+    r = clamp(r * params.wbR, 0.0f, 4.0f);
+    g = clamp(g * params.wbG, 0.0f, 4.0f);
+    b = clamp(b * params.wbB, 0.0f, 4.0f);
+    rgbOut.write(float4(r, g, b, 1.0f), gid);
+}
+
+FILE_END: Sources/FinalCamApp/Shaders/Demosaic.metal
+
+FILE_START: Sources/FinalCamApp/Shaders/HDRPlus.metal
+========================================================================
+#include <metal_stdlib>
+using namespace metal;
+
+struct BayerNormParams {
+    float blackLevel;
+    float invRange;
+    uint width;
+    uint height;
+};
+
+struct TemporalMergeParams {
+    float shotAlpha;
+    float readBeta;
+    float shrinkageC;
+    float blendWeight;
+    uint width;
+    uint height;
+    uint tileStride;
+    uint tilesX;
+    uint tilesY;
+};
+
+kernel void normalizeBayer(
+    texture2d<float, access::read> rawInput [[texture(0)]],
+    texture2d<float, access::write> normOutput [[texture(1)]],
+    constant BayerNormParams &params [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= params.width || gid.y >= params.height) {
+        return;
+    }
+    float v = rawInput.read(gid).r;
+    float normalized = clamp((v - params.blackLevel) * params.invRange, 0.0f, 1.0f);
+    normOutput.write(float4(normalized, 0.0f, 0.0f, 1.0f), gid);
+}
+
+kernel void buildBayerProxy(
+    texture2d<float, access::read> bayer [[texture(0)]],
+    texture2d<float, access::write> proxy [[texture(1)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint pw = proxy.get_width();
+    uint ph = proxy.get_height();
+    if (gid.x >= pw || gid.y >= ph) {
+        return;
+    }
+    uint bx = gid.x * 2u;
+    uint by = gid.y * 2u;
+    float s00 = bayer.read(uint2(bx, by)).r;
+    float s10 = bayer.read(uint2(min(bx + 1u, bayer.get_width() - 1u), by)).r;
+    float s01 = bayer.read(uint2(bx, min(by + 1u, bayer.get_height() - 1u))).r;
+    float s11 = bayer.read(uint2(min(bx + 1u, bayer.get_width() - 1u), min(by + 1u, bayer.get_height() - 1u))).r;
+    float avg = 0.25f * (s00 + s10 + s01 + s11);
+    proxy.write(float4(avg, 0.0f, 0.0f, 1.0f), gid);
+}
+
+/// Per-tile aligned noise-aware Wiener shrinkage accumulator for HDR+ and Night Sight Bayer bursts.
+/// Reads per-tile `(dx, dy)` displacements from `tileShifts` (RG32Float) and enforces even-parity
+/// Bayer CFA phase preservation when sampling alternate frames so color channels never cross-swap.
+kernel void wienerTemporalAccumulate(
+    texture2d<float, access::read> refTex [[texture(0)]],
+    texture2d<float, access::read> altTex [[texture(1)]],
+    texture2d<float, access::read> prevAccum [[texture(2)]],
+    texture2d<float, access::write> nextAccum [[texture(3)]],
+    texture2d<float, access::read> prevWeight [[texture(4)]],
+    texture2d<float, access::write> nextWeight [[texture(5)]],
+    texture2d<float, access::read> tileShifts [[texture(6)]],
+    constant TemporalMergeParams &params [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= params.width || gid.y >= params.height) {
+        return;
+    }
+
+    uint safeStride = max(1u, params.tileStride);
+    uint tx = params.tilesX > 0u ? min(params.tilesX - 1u, gid.x / safeStride) : 0u;
+    uint ty = params.tilesY > 0u ? min(params.tilesY - 1u, gid.y / safeStride) : 0u;
+    float2 shift = tileShifts.read(uint2(tx, ty)).rg;
+
+    // Snap Bayer offset to an even integer so R aligns with R, G with G, B with B.
+    int dx = int(rint(shift.x * 0.5f)) * 2;
+    int dy = int(rint(shift.y * 0.5f)) * 2;
+
+    int altX = clamp(int(gid.x) + dx, 0, int(params.width) - 1);
+    int altY = clamp(int(gid.y) + dy, 0, int(params.height) - 1);
+    // Preserve exact CFA phase parity even when border clamping hits 0 or width/height - 1.
+    if (((altX ^ int(gid.x)) & 1) != 0 && params.width > 1u) {
+        altX += (altX == 0) ? 1 : -1;
+    }
+    if (((altY ^ int(gid.y)) & 1) != 0 && params.height > 1u) {
+        altY += (altY == 0) ? 1 : -1;
+    }
+
+    float refCenter = refTex.read(gid).r;
+    float altCenter = altTex.read(uint2(uint(altX), uint(altY))).r;
+
+    // Evaluate same-phase 3x3 patch difference (stride 2) against noise model to suppress ghosts.
+    float diffSqSum = 0.0f;
+    float meanSum = 0.0f;
+    for (int py = -2; py <= 2; py += 2) {
+        for (int px = -2; px <= 2; px += 2) {
+            uint rx = uint(clamp(int(gid.x) + px, 0, int(params.width) - 1));
+            uint ry = uint(clamp(int(gid.y) + py, 0, int(params.height) - 1));
+            uint ax = uint(clamp(altX + px, 0, int(params.width) - 1));
+            uint ay = uint(clamp(altY + py, 0, int(params.height) - 1));
+            float rv = refTex.read(uint2(rx, ry)).r;
+            float av = altTex.read(uint2(ax, ay)).r;
+            float d = av - rv;
+            diffSqSum += d * d;
+            meanSum += rv;
+        }
+    }
+
+    float meanPatch = meanSum / 9.0f;
+    float meanDiffSq = diffSqSum / 9.0f;
+    float sigma2 = max(1e-7f, params.shotAlpha * max(0.0f, meanPatch) + params.readBeta);
+    float ghostA = meanDiffSq / (meanDiffSq + params.shrinkageC * sigma2);
+    float keepW = (1.0f - ghostA) * params.blendWeight;
+
+    float mergedVal = prevAccum.read(gid).r + altCenter * keepW;
+    float totalW = prevWeight.read(gid).r + keepW;
+
+    if (totalW < 1e-5f) {
+        mergedVal = refCenter;
+        totalW = 1.0f;
+    }
+
+    nextAccum.write(float4(mergedVal, 0.0f, 0.0f, 1.0f), gid);
+    nextWeight.write(float4(totalW, 0.0f, 0.0f, 1.0f), gid);
+}
+
+kernel void wienerNormalizeOutput(
+    texture2d<float, access::read> accum [[texture(0)]],
+    texture2d<float, access::read> weights [[texture(1)]],
+    texture2d<float, access::write> output [[texture(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= output.get_width() || gid.y >= output.get_height()) {
+        return;
+    }
+    float w = max(1e-5f, weights.read(gid).r);
+    float val = clamp(accum.read(gid).r / w, 0.0f, 1.0f);
+    output.write(float4(val, 0.0f, 0.0f, 1.0f), gid);
+}
+
+FILE_END: Sources/FinalCamApp/Shaders/HDRPlus.metal
+
