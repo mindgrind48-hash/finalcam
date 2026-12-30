@@ -339,19 +339,20 @@ public final class ShalielieBridge: Sendable {
 
         try result.data.write(to: outputURL, options: [.atomic])
 
+        let finalResult = result
         let didConvert = usedConversion
         await MainActor.run {
             CameraDiagnostics.shared.log(
                 category: .shalielie,
-                message: "Patched HEIC via StylePortCore (\(result.report.mode.rawValue)).",
+                message: "Patched HEIC via StylePortCore (\(finalResult.report.mode.rawValue)).",
                 details: [
-                    "texture": result.report.texture,
-                    "estimatedPeople": "\(result.report.estimatedPeople)",
-                    "findFacesSkipped": result.report.findFacesSkipped ?? "none",
+                    "texture": finalResult.report.texture,
+                    "estimatedPeople": "\(finalResult.report.estimatedPeople)",
+                    "findFacesSkipped": finalResult.report.findFacesSkipped ?? "none",
                     "imageIOSkinMatte": "\(imageIOHasSkin)",
                     "imageIOPortraitMatte": "\(imageIOHasPortrait)",
                     "containerConversion": "\(didConvert)",
-                    "warnings": "\(result.report.warnings.count)"
+                    "warnings": "\(finalResult.report.warnings.count)"
                 ]
             )
         }

@@ -1009,9 +1009,10 @@ struct PhotoEditorView: View {
                     loaded.append((idx, entry.evBias, UIImage(cgImage: cg)))
                 }
             }
+            let finalLoaded = loaded
             let pin = manifest.pinnedReferenceIndex
             await MainActor.run {
-                self.burstThumbnails = loaded
+                self.burstThumbnails = finalLoaded
                 self.selectedBurstRefIndex = pin
             }
         }
