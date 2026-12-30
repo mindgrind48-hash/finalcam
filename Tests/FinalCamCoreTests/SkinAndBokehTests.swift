@@ -140,4 +140,41 @@ final class SkinAndBokehTests: XCTestCase {
         XCTAssertEqual(RearZoomPreset.x8.equivalentFocalLength35mm, 200.0)
         XCTAssertFalse(RearZoomPreset.isZoomFactor(8.0, withinDepthRanges: [(min: 1.0, max: 4.5)]))
     }
+
+    func testIndependentSkinControlsAndZEISSDisplayNames() {
+        var r = EditRecipe.original(seed: 12)
+        r.skinTextureEnabled = true
+        XCTAssertFalse(r.hasVisualEdits)
+        r.skinDetailRecovery = 0.6
+        XCTAssertTrue(r.hasVisualEdits)
+        r.skinDetailRecovery = 0.0
+        r.naturalSkinTone = 0.5
+        XCTAssertTrue(r.hasVisualEdits)
+
+        let w = 24, h = 24
+        var px = [Float](repeating: 0, count: w * h * 3)
+        for y in 0..<h {
+            for x in 0..<w {
+                let tex: Float = ((x + y) % 2 == 0) ? 0.06 : -0.06
+                let b = (y * w + x) * 3
+                px[b] = min(1, max(0, 0.76 + tex))
+                px[b + 1] = min(1, max(0, 0.44 + tex * 0.6))
+                px[b + 2] = min(1, max(0, 0.36 + tex * 0.5))
+            }
+        }
+        let img = LinearRGBImage(width: w, height: h, pixels: px)
+        let mask = [Float](repeating: 1.0, count: w * h)
+        let r0 = SkinTextureMath.applySkinAndTexture(image: img, skinMask: mask, smoothing: 0, textureAdjust: 0, fineDetailPreservation: 0.85, detailRecovery: 0, naturalSkinTone: 0, grainIntensity: 0, grainSeed: 1)
+        let r8 = SkinTextureMath.applySkinAndTexture(image: img, skinMask: mask, smoothing: 0, textureAdjust: 0, fineDetailPreservation: 0.85, detailRecovery: 0.8, naturalSkinTone: 0, grainIntensity: 0, grainSeed: 1)
+        XCTAssertGreaterThan(zip(r0.pixels, r8.pixels).map { abs($0 - $1) }.max() ?? 0, 0.01)
+
+        let t8 = SkinTextureMath.applySkinAndTexture(image: img, skinMask: mask, smoothing: 0, textureAdjust: 0, fineDetailPreservation: 0.85, detailRecovery: 0, naturalSkinTone: 0.8, grainIntensity: 0, grainSeed: 1)
+        let idx = (12 * w + 12) * 3
+        XCTAssertLessThan(t8.pixels[idx] - t8.pixels[idx + 1], r0.pixels[idx] - r0.pixels[idx + 1] - 0.01)
+
+        XCTAssertEqual(OpticalBokehProfile.allCases.map(\.displayName), [
+            "ZEISS Planar", "ZEISS Sonnar", "ZEISS Biotar", "ZEISS Distagon",
+            "ZEISS B-Speed", "ZEISS Cinematic", "ZEISS Cine-flare", "ZEISS Mirotar"
+        ])
+    }
 }

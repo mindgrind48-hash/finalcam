@@ -11,7 +11,7 @@ public enum ExposureFusionMath {
         contrastPower: Double = 1.0,
         saturationPower: Double = 0.65,
         exposednessPower: Double = 1.0,
-        exposednessSigma: Double = 0.22
+        exposednessSigma: Double = 0.28
     ) -> [[Float]] {
         guard let first = frames.first else { return [] }
         let w = first.width
@@ -19,6 +19,20 @@ public enum ExposureFusionMath {
         let count = w * h
         let nFrames = frames.count
         guard nFrames > 0, count > 0 else { return [] }
+
+        // Precompute min/max peak channel across all frames per pixel to identify genuine bright emitters (LED bulbs/speculars).
+        var minPeakAcrossFrames = [Float](repeating: 1.0, count: count)
+        var maxPeakAcrossFrames = [Float](repeating: 0.0, count: count)
+        for f in 0..<nFrames {
+            let px = frames[f].pixels
+            guard px.count >= count * 3 else { continue }
+            for i in 0..<count {
+                let b = i * 3
+                let pk = max(px[b], max(px[b + 1], px[b + 2]))
+                if pk < minPeakAcrossFrames[i] { minPeakAcrossFrames[i] = pk }
+                if pk > maxPeakAcrossFrames[i] { maxPeakAcrossFrames[i] = pk }
+            }
+        }
 
         var rawWeights = frames.map { _ in [Float](repeating: 0, count: count) }
         let twoSigma2 = 2.0 * exposednessSigma * exposednessSigma
@@ -53,11 +67,26 @@ public enum ExposureFusionMath {
                     let sat = sqrt(max(0.0, ((r - mean) * (r - mean) + (g - mean) * (g - mean) + (bl - mean) * (bl - mean)) / 3.0))
                     let wS = pow(sat + 0.02, saturationPower)
 
-                    // 3) Well-exposedness Gaussian centered at 0.5
-                    let eR = exp(-pow(r - 0.5, 2.0) / twoSigma2)
-                    let eG = exp(-pow(g - 0.5, 2.0) / twoSigma2)
-                    let eB = exp(-pow(bl - 0.5, 2.0) / twoSigma2)
-                    let wE = pow(max(1e-8, eR * eG * eB), exposednessPower)
+                    // 3) Well-exposedness Gaussian centered at 0.54 (wider sigma keeps pure whites luminous, not grey!)
+                    let eR = exp(-pow(r - 0.54, 2.0) / twoSigma2)
+                    let eG = exp(-pow(g - 0.54, 2.0) / twoSigma2)
+                    let eB = exp(-pow(bl - 0.54, 2.0) / twoSigma2)
+                    var wE = pow(max(1e-8, eR * eG * eB), exposednessPower)
+
+                    // Bright-emitter preservation (C1-smooth): genuine light bulbs/speculars (>0.90 peak, >0.50 even in -EV frames)
+                    // keep clean luminous white instead of letting the eR*eG*eB cube penalty pull them into grey blobs.
+                    let peak = max(r, max(g, bl))
+                    let minP = Double(minPeakAcrossFrames[i])
+                    let maxP = Double(maxPeakAcrossFrames[i])
+                    if minP > 0.50 && maxP > 0.90 {
+                        let tMin = min(1.0, max(0.0, (minP - 0.50) / 0.15))
+                        let tMax = min(1.0, max(0.0, (maxP - 0.90) / 0.06))
+                        let emitStrength = (tMin * tMin * (3.0 - 2.0 * tMin)) * (tMax * tMax * (3.0 - 2.0 * tMax))
+                        let tPeak = min(1.0, max(0.0, (peak - 0.82) / 0.12))
+                        let sPeak = tPeak * tPeak * (3.0 - 2.0 * tPeak)
+                        let desiredE = 0.25 + 0.70 * sPeak
+                        wE = wE + (desiredE - wE) * emitStrength
+                    }
 
                     rawWeights[f][i] = Float(max(1e-12, wC * wS * wE))
                 }

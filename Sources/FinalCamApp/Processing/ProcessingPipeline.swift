@@ -82,6 +82,8 @@ public final class ProcessingPipeline: Sendable {
             recipe.skinSmoothing > 0.001
                 || abs(recipe.textureAdjust) > 0.001
                 || recipe.filmGrainIntensity > 0.001
+                || recipe.naturalSkinTone > 0.001
+                || recipe.skinDetailRecovery > 0.001
         )
 
         var cachedSeg: SubjectSegmentationEngine.SegmentationResult?

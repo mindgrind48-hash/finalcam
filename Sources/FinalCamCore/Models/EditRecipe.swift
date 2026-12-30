@@ -1,7 +1,8 @@
 import Foundation
 
-/// Original FinalCam optical bokeh PSF profiles inspired by classical lens optics.
-/// Uses zero proprietary Vivo or ZEISS trademarks, code, or lens names.
+/// Optical bokeh PSF profiles modeled after classic ZEISS optical styles.
+/// Note: ZEISS is a registered trademark; these display names are requested for personal sideloaded builds.
+/// Internal enum cases and `rawValue`s stay unchanged for full Vault recipe compatibility.
 public enum OpticalBokehProfile: String, Codable, CaseIterable, Identifiable, Sendable {
     case neutralRound
     case creamyClassic
@@ -16,27 +17,27 @@ public enum OpticalBokehProfile: String, Codable, CaseIterable, Identifiable, Se
 
     public var displayName: String {
         switch self {
-        case .neutralRound: return "Classic"
-        case .creamyClassic: return "Creamy"
-        case .swirlyVintage: return "Swirl"
-        case .hexSpatial: return "Wide"
-        case .cineTriangle: return "Triangle"
-        case .cineOval: return "Oval"
-        case .anamorphicFlare: return "Flare"
-        case .mirrorRing: return "Mirror"
+        case .neutralRound: return "ZEISS Planar"
+        case .creamyClassic: return "ZEISS Sonnar"
+        case .swirlyVintage: return "ZEISS Biotar"
+        case .hexSpatial: return "ZEISS Distagon"
+        case .cineTriangle: return "ZEISS B-Speed"
+        case .cineOval: return "ZEISS Cinematic"
+        case .anamorphicFlare: return "ZEISS Cine-flare"
+        case .mirrorRing: return "ZEISS Mirotar"
         }
     }
 
     public var subtitle: String {
         switch self {
-        case .neutralRound: return "Clean circular discs"
-        case .creamyClassic: return "Smooth circular portrait glow"
-        case .swirlyVintage: return "Cat-eye vintage swirl bokeh"
-        case .hexSpatial: return "6-blade structured geometry"
-        case .cineTriangle: return "3-blade arc-triangle highlights"
-        case .cineOval: return "Anamorphic oval highlights"
-        case .anamorphicFlare: return "Oval discs + horizontal flare"
-        case .mirrorRing: return "Hollow donut mirror ring"
+        case .neutralRound: return "Clean symmetrical circular discs"
+        case .creamyClassic: return "Creamy, buttery-soft portrait glow"
+        case .swirlyVintage: return "Swirly cat-eye vintage bokeh"
+        case .hexSpatial: return "6-blade hexagonal wide geometry"
+        case .cineTriangle: return "3-blade arc-triangle cine highlights"
+        case .cineOval: return "Anamorphic oval cine highlights"
+        case .anamorphicFlare: return "Oval discs + blue anamorphic flare"
+        case .mirrorRing: return "Hollow donut mirror-lens ring"
         }
     }
 
@@ -125,21 +126,21 @@ public extension OpticalBokehProfile {
     var plainEnglishHelp: (title: String, body: String, tip: String) {
         switch self {
         case .neutralRound:
-            return ("Classic Round", "Clean, neutral circular background blur with balanced subject separation and zero weird distortion.", "Best default for everyday portraits, indoor shots, and natural-looking backgrounds.")
+            return ("ZEISS Planar", "Clean, neutral circular background blur with balanced subject separation and zero weird distortion.", "Best default for everyday portraits, indoor shots, and natural-looking backgrounds.")
         case .creamyClassic:
-            return ("Creamy Portrait", "Ultra-soft feathered circles that melt busy trees, crowds, and walls smoothly away.", "Best for close-up headshots and flattering skin separation at 85 mm.")
+            return ("ZEISS Sonnar", "Ultra-soft feathered circles that melt busy trees, crowds, and walls smoothly away.", "Best for close-up headshots and flattering skin separation at 85 mm.")
         case .swirlyVintage:
-            return ("Vintage Swirl", "Gently stretches outer background highlights around the center for a dreamy retro-lens look.", "Best with leafy trees, fairy lights, or sunlit foliage behind your subject.")
+            return ("ZEISS Biotar", "Gently stretches outer background highlights around the center for a dreamy retro-lens look.", "Best with leafy trees, fairy lights, or sunlit foliage behind your subject.")
         case .hexSpatial:
-            return ("Wide 6-Blade", "Crisp 6-sided geometric out-of-focus highlights modeled after classic wide-angle lenses.", "Best for 35 mm environmental portraits, streets, and architecture.")
+            return ("ZEISS Distagon", "Crisp 6-sided geometric out-of-focus highlights modeled after classic wide-angle lenses.", "Best for 35 mm environmental portraits, streets, and architecture.")
         case .cineTriangle:
-            return ("Triangle Iris", "Subtle rounded 3-blade cinema triangle highlights with a hint of optical color fringe.", "Best for creative night portraits with city lamps or neon dots.")
+            return ("ZEISS B-Speed", "Subtle rounded 3-blade cinema triangle highlights with a hint of optical color fringe.", "Best for creative night portraits with city lamps or neon dots.")
         case .cineOval:
-            return ("Cinema Oval", "Tall anamorphic-style oval blur discs without horizontal flare streaks.", "Best for moody film-like portraits and golden-hour backlighting.")
+            return ("ZEISS Cinematic", "Tall anamorphic-style oval blur discs without horizontal flare streaks.", "Best for moody film-like portraits and golden-hour backlighting.")
         case .anamorphicFlare:
-            return ("Oval + Blue Flare", "Anamorphic oval discs plus a soft horizontal blue streak radiating from bright lights.", "Best for night streetlights, headlights, and dramatic backlit scenes.")
+            return ("ZEISS Cine-flare", "Anamorphic oval discs plus a soft horizontal blue streak radiating from bright lights.", "Best for night streetlights, headlights, and dramatic backlit scenes.")
         case .mirrorRing:
-            return ("Mirror Ring", "Hollow donut-shaped highlight rings modeled after compact telephoto mirror lenses.", "Best for distant sparkling backgrounds, water reflections, and 100 mm+ portraits.")
+            return ("ZEISS Mirotar", "Hollow donut-shaped highlight rings modeled after compact telephoto mirror lenses.", "Best for distant sparkling backgrounds, water reflections, and 100 mm+ portraits.")
         }
     }
 }
@@ -236,8 +237,8 @@ public struct EditRecipe: Codable, Equatable, Sendable {
         skinSmoothing: Double = 0.0,
         textureAdjust: Double = 0.0,
         fineDetailPreservation: Double = 0.85,
-        skinDetailRecovery: Double = 0.65,
-        naturalSkinTone: Double = 0.4,
+        skinDetailRecovery: Double = 0.0,
+        naturalSkinTone: Double = 0.0,
         filmGrainIntensity: Double = 0.0,
         filmGrainSeed: UInt64 = 1,
         bokehEnabled: Bool = false,
@@ -356,7 +357,7 @@ public struct EditRecipe: Codable, Equatable, Sendable {
             skinSmoothing: 0.30,
             textureAdjust: -0.10,
             fineDetailPreservation: 0.88,
-            skinDetailRecovery: 0.72,
+            skinDetailRecovery: 0.55,
             naturalSkinTone: 0.45,
             filmGrainIntensity: 0.0,
             filmGrainSeed: seed,
@@ -387,6 +388,8 @@ public struct EditRecipe: Codable, Equatable, Sendable {
             skinSmoothing > 0.001
                 || abs(textureAdjust) > 0.001
                 || filmGrainIntensity > 0.001
+                || naturalSkinTone > 0.001
+                || skinDetailRecovery > 0.001
         )
         return hasTone || hasSkin || bokehEnabled
     }

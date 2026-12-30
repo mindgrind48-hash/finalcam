@@ -259,7 +259,12 @@ runTest("v3 Real multi-EV HDR brackets, Night EV offsets & v1->v2 settings migra
     check(burstOnly.strategy == .constantUnderexposedBurst, "explicit burstSameEV failed")
     let dark = SceneAnalyzer.analyzeLuma(luma: [Float](repeating: 0.04, count: w * h), width: w, height: h)
     let nightPlan = MotionMeterMath.planNightBurst(scene: dark, motion: .steady, behavior: .auto, minExposureSeconds: 0.0001, maxExposureSeconds: 1.0, minISO: 32, maxISO: 6400, maxSingleBracketCount: 4, thermal: .nominal, desiredFrameCount: 6, strategyPref: .auto)
-    check(nightPlan.frameCount == 6 && nightPlan.chunkSizes == [4, 2] && nightPlan.evOffsets.contains(-1.5), "night plan ev offsets invalid: \(nightPlan)")
+    check(nightPlan.frameCount == 6 && nightPlan.chunkSizes == [4, 2] && nightPlan.evOffsets.allSatisfy { abs($0) < 1e-4 }, "uniform dark night plan should stay 0.0 EV for Wiener merge: \(nightPlan)")
+    var darkBulbLuma = [Float](repeating: 0.04, count: w * h)
+    for y in 0..<10 { for x in 0..<w { darkBulbLuma[y * w + x] = 0.99 } }
+    let darkWithBulb = SceneAnalyzer.analyzeLuma(luma: darkBulbLuma, width: w, height: h)
+    let nightBulbPlan = MotionMeterMath.planNightBurst(scene: darkWithBulb, motion: .steady, behavior: .auto, minExposureSeconds: 0.0001, maxExposureSeconds: 1.0, minISO: 32, maxISO: 6400, maxSingleBracketCount: 4, thermal: .nominal, desiredFrameCount: 6, strategyPref: .auto)
+    check(nightBulbPlan.frameCount == 6 && nightBulbPlan.chunkSizes == [4, 2] && nightBulbPlan.evOffsets.contains(-1.0), "night plan with bright clipped lights should include -1.0 EV: \(nightBulbPlan)")
     // Legacy v1 JSON (missing v2/v3 fields) must decode cleanly with safe defaults!
     let v1JSON = "{\"version\":1,\"defaultMode\":\"photo\",\"defaultLens\":\"main\"}".data(using: .utf8)!
     let migrated = try JSONDecoder().decode(CameraSettingsProfile.self, from: v1JSON)
@@ -536,6 +541,111 @@ runTest("Run #26 final audit: depth sidecar bounds, path traversal, delete helpe
     check(!CaptureMode.wantsClassicHDREnhanced(mode: .photo, rawPref: .appleProRAW, hdrEnhancedEnabled: true, hdrMethod: .legacyMertens), "ProRAW override must disable Classic HDR-E")
     check(!CaptureMode.wantsClassicHDREnhanced(mode: .photo, rawPref: .off, hdrEnhancedEnabled: false, hdrMethod: .legacyMertens), "disabled HDR-E must return false")
     check(!CaptureMode.wantsClassicHDREnhanced(mode: .photo, rawPref: .off, hdrEnhancedEnabled: true, hdrMethod: .maxHybrid), "non-Classic method must return false")
+}
+
+runTest("Run #29 real-device fixes: rigid shift, flat-tile lock, independent skin controls, ZEISS names & bright whites") {
+    // 1. Rigid global shift preserves exact edge spacing (zero non-rigid stretch/compression).
+    let rw = 32, rh = 32
+    var bars = [Float](repeating: 0, count: rw * rh * 3)
+    for y in 0..<rh {
+        for x in 0..<rw {
+            let v: Float = (x >= 12 && x < 22) ? 0.9 : 0.1
+            let b = (y * rw + x) * 3
+            bars[b] = v; bars[b + 1] = v; bars[b + 2] = v
+        }
+    }
+    let shifted = FrameAlignmentMath.shiftRGBBilinearRigid(image: LinearRGBImage(width: rw, height: rh, pixels: bars), dx: 3.0, dy: 0.0)
+    var brightXs: [Int] = []
+    for x in 0..<rw { if shifted.pixels[(16 * rw + x) * 3] > 0.5 { brightXs.append(x) } }
+    check(brightXs.first == 9 && brightXs.last == 18 && brightXs.count == 10, "rigid shift distorted spacing: \(brightXs.first ?? -1)...\(brightXs.last ?? -1) count=\(brightXs.count)")
+    let zeroShifted = FrameAlignmentMath.shiftRGBBilinearRigid(image: LinearRGBImage(width: rw, height: rh, pixels: bars), dx: 0.0, dy: 0.0)
+    check(zeroShifted.pixels == bars, "zero rigid shift must preserve pixels identically")
+
+    // 2. Hardened alignTiles locks flat low-variance center tiles strictly to the global shift.
+    let fw = 64, fh = 64
+    var ref = [Float](repeating: 0.5, count: fw * fh)
+    for y in 0..<fh {
+        for x in 0..<fw {
+            if x < 16 || x >= 48 || y < 16 || y >= 48 {
+                let fx = Double(x) / 4.0, fy = Double(y) / 4.0
+                ref[y * fw + x] = Float(0.5 + 0.35 * sin(fx) * cos(fy))
+            }
+        }
+    }
+    var tgt = [Float](repeating: 0.5, count: fw * fh)
+    for y in 0..<fh {
+        for x in 0..<fw {
+            tgt[y * fw + x] = FrameAlignmentMath.sampleBilinear(ref, width: fw, height: fh, x: Float(x) - 1.0, y: Float(y))
+        }
+    }
+    // Add tiny noise inside the flat center of target; unguarded tiles would drift randomly.
+    var rng: UInt64 = 1337
+    for y in 18..<46 {
+        for x in 18..<46 {
+            rng = rng &* 6364136223846793005 &+ 1442695040888963407
+            tgt[y * fw + x] += (Float(Double(rng >> 33) / Double(1 << 31)) - 0.5) * 0.008
+        }
+    }
+    let tileRes = FrameAlignmentMath.alignTiles(reference: ref, target: tgt, width: fw, height: fh, tileSize: 16, searchRadius: 2, rejectResidualThreshold: 0.35)
+    let centerTile = tileRes.shifts.first { $0.tileX == tileRes.tilesX / 2 && $0.tileY == tileRes.tilesY / 2 }
+    check(centerTile != nil && abs(centerTile!.dx - 1.0) <= 0.01 && abs(centerTile!.dy) <= 0.01, "flat center tile drifted: \(String(describing: centerTile))")
+
+    // 3. EditRecipe.hasVisualEdits responds independently to naturalSkinTone & skinDetailRecovery (not default fineDetailPreservation).
+    var r = EditRecipe.original(seed: 12)
+    r.skinTextureEnabled = true
+    check(!r.hasVisualEdits, "default fineDetailPreservation=0.85 alone with smoothing=0 must NOT flip hasVisualEdits")
+    r.skinDetailRecovery = 0.6
+    check(r.hasVisualEdits, "skinDetailRecovery alone must trigger hasVisualEdits")
+    r.skinDetailRecovery = 0.0
+    r.naturalSkinTone = 0.5
+    check(r.hasVisualEdits, "naturalSkinTone alone must trigger hasVisualEdits")
+    r.skinTextureEnabled = false
+    r.skinDetailRecovery = 0.9
+    r.naturalSkinTone = 0.9
+    check(!r.hasVisualEdits, "disabled skinTextureEnabled must keep hasVisualEdits false")
+
+    // 4. SkinTextureMath controls act independently (zero cancellation by fineDetailPreservation or smoothing=0).
+    let sw = 32, sh = 32
+    var skinPx = [Float](repeating: 0, count: sw * sh * 3)
+    for y in 0..<sh {
+        for x in 0..<sw {
+            let tex: Float = ((x + y) % 2 == 0) ? 0.06 : -0.06
+            let b = (y * sw + x) * 3
+            skinPx[b] = min(1, max(0, 0.76 + tex))
+            skinPx[b + 1] = min(1, max(0, 0.44 + tex * 0.6))
+            skinPx[b + 2] = min(1, max(0, 0.36 + tex * 0.5))
+        }
+    }
+    let skinImg = LinearRGBImage(width: sw, height: sh, pixels: skinPx)
+    let fullMask = [Float](repeating: 1.0, count: sw * sh)
+    let rec0 = SkinTextureMath.applySkinAndTexture(image: skinImg, skinMask: fullMask, smoothing: 0.0, textureAdjust: 0.0, fineDetailPreservation: 0.85, detailRecovery: 0.0, naturalSkinTone: 0.0, grainIntensity: 0.0, grainSeed: 1)
+    let rec8 = SkinTextureMath.applySkinAndTexture(image: skinImg, skinMask: fullMask, smoothing: 0.0, textureAdjust: 0.0, fineDetailPreservation: 0.85, detailRecovery: 0.8, naturalSkinTone: 0.0, grainIntensity: 0.0, grainSeed: 1)
+    let maxRecDiff = zip(rec0.pixels, rec8.pixels).map { abs($0 - $1) }.max() ?? 0
+    check(maxRecDiff > 0.01, "skinDetailRecovery was canceled by fineDetailPreservation=0.85 (diff=\(maxRecDiff))")
+
+    let tone0 = SkinTextureMath.applySkinAndTexture(image: skinImg, skinMask: fullMask, smoothing: 0.0, textureAdjust: 0.0, fineDetailPreservation: 0.85, detailRecovery: 0.0, naturalSkinTone: 0.0, grainIntensity: 0.0, grainSeed: 1)
+    let tone8 = SkinTextureMath.applySkinAndTexture(image: skinImg, skinMask: fullMask, smoothing: 0.0, textureAdjust: 0.0, fineDetailPreservation: 0.85, detailRecovery: 0.0, naturalSkinTone: 0.8, grainIntensity: 0.0, grainSeed: 1)
+    let cIdx = (16 * sw + 16) * 3
+    let rgBefore = tone0.pixels[cIdx] - tone0.pixels[cIdx + 1]
+    let rgAfter = tone8.pixels[cIdx] - tone8.pixels[cIdx + 1]
+    check(rgAfter < rgBefore - 0.01, "naturalSkinTone failed to calm redness when smoothing=0: before=\(rgBefore) after=\(rgAfter)")
+
+    // 5. Original ZEISS display names with unchanged Vault rawValues.
+    let expectedNames = ["ZEISS Planar", "ZEISS Sonnar", "ZEISS Biotar", "ZEISS Distagon", "ZEISS B-Speed", "ZEISS Cinematic", "ZEISS Cine-flare", "ZEISS Mirotar"]
+    let expectedRaws = ["neutralRound", "creamyClassic", "swirlyVintage", "hexSpatial", "cineTriangle", "cineOval", "anamorphicFlare", "mirrorRing"]
+    check(OpticalBokehProfile.allCases.map(\.displayName) == expectedNames, "ZEISS display names mismatch")
+    check(OpticalBokehProfile.allCases.map(\.rawValue) == expectedRaws, "OpticalBokehProfile rawValues must stay unchanged")
+
+    // 6. Highlight shoulder & bright-emitter preservation keep whites luminous instead of grey.
+    check(ToneMappingMath.highlightShoulder(1.0, whitePoint: 4.0) >= 0.985, "white shoulder greyed: \(ToneMappingMath.highlightShoulder(1.0, whitePoint: 4.0))")
+    let bulbFrames: [LinearRGBImage] = [0.65, 0.96, 1.0].map { v in
+        LinearRGBImage(width: 8, height: 8, pixels: [Float](repeating: v, count: 8 * 8 * 3))
+    }
+    let bWeights = ExposureFusionMath.computeWeights(frames: bulbFrames)
+    let bIdx = 4 * 8 + 4
+    check(bWeights[1][bIdx] > bWeights[0][bIdx] && bWeights[2][bIdx] > bWeights[0][bIdx], "LED emitter should favor bright frames over 0.65 grey: \(bWeights.map { $0[bIdx] })")
+    let bFused = ExposureFusionMath.fuse(frames: bulbFrames, levels: 3)
+    check(bFused.pixels[bIdx * 3] >= 0.90, "fused LED emitter crushed grey: \(bFused.pixels[bIdx * 3])")
 }
 
 print("SUMMARY: \(passed) passed, \(failed) failed")

@@ -291,17 +291,29 @@ public final class HybridHDREngine: Sendable {
             searchRadius: 2,
             rejectResidualThreshold: 0.35
         )
-        let useShiftTex = tileAlign.rejectedTileFraction <= 0.75 && tileAlign.meanResidual <= 0.42
+        let usePerTile = tileAlign.rejectedTileFraction <= 0.35 && tileAlign.meanResidual <= 0.35
+        let rigidShift = usePerTile ? nil : FrameAlignmentMath.estimateGlobalShift(reference: pEdges, target: rEdges, width: pw, height: ph)
+        let useShiftTex = usePerTile || (rigidShift != nil && rigidShift!.residual <= 0.35)
         let shiftTex: MTLTexture?
-        if useShiftTex {
+        let shiftTilesX: Int
+        let shiftTilesY: Int
+        if usePerTile {
             var pairs: [Float] = []
             pairs.reserveCapacity(tileAlign.shifts.count * 2)
             for s in tileAlign.shifts {
                 pairs.append(s.dx)
                 pairs.append(s.dy)
             }
-            shiftTex = metal.makeRG32FloatTexture(xyPairs: pairs, width: tileAlign.tilesX, height: tileAlign.tilesY)
+            shiftTilesX = tileAlign.tilesX
+            shiftTilesY = tileAlign.tilesY
+            shiftTex = metal.makeRG32FloatTexture(xyPairs: pairs, width: shiftTilesX, height: shiftTilesY)
+        } else if let rs = rigidShift, rs.residual <= 0.35 {
+            shiftTilesX = 1
+            shiftTilesY = 1
+            shiftTex = metal.makeRG32FloatTexture(xyPairs: [rs.dx, rs.dy], width: 1, height: 1)
         } else {
+            shiftTilesX = 1
+            shiftTilesY = 1
             shiftTex = metal.makeRG32FloatTexture(xyPairs: [0, 0], width: 1, height: 1)
         }
 
@@ -314,11 +326,11 @@ public final class HybridHDREngine: Sendable {
            let enc = cmd.makeComputeCommandEncoder() {
             var sp = SpliceParams(
                 rescueExposureScale: expScale,
-                clipLow: 0.80,
-                clipHigh: 0.96,
+                clipLow: 0.88,
+                clipHigh: 0.99,
                 hasTileShifts: useShiftTex ? 1 : 0,
-                tilesX: UInt32(useShiftTex ? tileAlign.tilesX : 1),
-                tilesY: UInt32(useShiftTex ? tileAlign.tilesY : 1),
+                tilesX: UInt32(shiftTilesX),
+                tilesY: UInt32(shiftTilesY),
                 scaleX: Float(primaryTex.width) / Float(max(1, pw)),
                 scaleY: Float(primaryTex.height) / Float(max(1, ph))
             )
@@ -429,15 +441,15 @@ public final class HybridHDREngine: Sendable {
             return nil
         }
 
-        // Pass 1: Synthetic exposures (-1.2 EV, 0.0 EV, +2.2 EV) & normalized semantic weights.
+        // Pass 1: Gentler natural synthetic exposures (-0.80 EV, 0.0 EV, +1.35 EV) & crisp white-anchored weights.
         if let enc = cmd.makeComputeCommandEncoder() {
             var sp = SyntheticExposureParams(
-                negEV: isLowLight ? -0.9 : -1.2,
+                negEV: isLowLight ? -0.60 : -0.80,
                 midEV: 0.0,
-                posEV: isLowLight ? 2.4 : 2.1,
-                exposednessSigma: 0.24,
+                posEV: isLowLight ? 1.60 : 1.35,
+                exposednessSigma: 0.30,
                 skinBiasStrength: hasSkin ? 0.55 : 0.0,
-                skyBiasStrength: 0.50,
+                skyBiasStrength: 0.45,
                 hasSkinMask: hasSkin ? 1 : 0,
                 hasSkyMask: hasSky ? 1 : 0
             )
@@ -525,10 +537,10 @@ public final class HybridHDREngine: Sendable {
         if let enc = cmd.makeComputeCommandEncoder() {
             var fp = FinalSDRParams(
                 blendWithOriginal: Float(min(1.0, max(0.35, hdrStrength))),
-                blackAnchor: isLowLight ? 0.025 : 0.032,
-                highlightKnee: 0.84,
+                blackAnchor: isLowLight ? 0.025 : 0.030,
+                highlightKnee: 0.90,
                 ditherStrength: 0.90,
-                saturationKeep: 0.90
+                saturationKeep: 0.98
             )
             enc.setComputePipelineState(pipeFinal)
             enc.setTexture(hdrLinear, index: 0)

@@ -406,9 +406,9 @@ struct PhotoEditorView: View {
                 }
                 sliderRow("Skin Smoothing", value: $editor.draftRecipe.skinSmoothing, range: 0.0...1.0, help: "Evens skin blotches and blemishes while leaving eyes, brows, lashes, and hair sharp.")
                 sliderRow("Texture (-Soft / +Crisp)", value: $editor.draftRecipe.textureAdjust, range: -1.0...1.0, help: "Negative softens detail for a glowing look; positive brings out crisp micro-detail.")
-                sliderRow("Fine Detail Preserve", value: $editor.draftRecipe.fineDetailPreservation, range: 0.0...1.0, help: "Protects fine skin pores and eyelashes from looking plastic or airbrushed.")
-                sliderRow("Skin Detail Recovery", value: $editor.draftRecipe.skinDetailRecovery, range: 0.0...1.0, help: "Adds back subtle natural skin texture after smoothing.")
-                sliderRow("Natural Skin Tone", value: $editor.draftRecipe.naturalSkinTone, range: 0.0...1.0, help: "Gently calms blotchy redness patches inside skin while preserving warm natural tone.")
+                sliderRow("Fine Detail Preserve", value: $editor.draftRecipe.fineDetailPreservation, range: 0.0...1.0, help: "Protects fine skin pores and eyelashes from smoothing (applies when Skin Smoothing > 0).")
+                sliderRow("Skin Detail Recovery", value: $editor.draftRecipe.skinDetailRecovery, range: 0.0...1.0, help: "Independently recovers and sharpens natural skin micro-texture even with smoothing at 0.")
+                sliderRow("Natural Skin Tone", value: $editor.draftRecipe.naturalSkinTone, range: 0.0...1.0, help: "Independently calms patchy redness and evens warm skin tone across all skin shades (even with smoothing at 0).")
                 sliderRow("Film Grain", value: $editor.draftRecipe.filmGrainIntensity, range: 0.0...1.0, help: "Adds deterministic analog-style luminance grain concentrated in midtones.")
             }
         }
@@ -552,7 +552,7 @@ struct PhotoEditorView: View {
                 sliderRow("Swirl", value: $editor.draftRecipe.bokehSwirl, range: 0...1, help: "Tangentially stretches corner highlights around the frame center (vintage swirl effect).")
                 sliderRow("Cat-eye", value: $editor.draftRecipe.catEye, range: 0...1, help: "Squeezes outer bokeh circles into almond shapes like wide-aperture classic lenses.")
                 sliderRow("Colour Fringe", value: $editor.draftRecipe.colorFringe, range: 0...1, help: "Adds subtle green/purple longitudinal optical fringing to bright highlight edges.")
-                sliderRow("Flare (Flare style)", value: $editor.draftRecipe.flareStrength, range: 0...1, help: "Controls the horizontal blue anamorphic streak strength in the Flare style.")
+                sliderRow("Flare (ZEISS Cine-flare)", value: $editor.draftRecipe.flareStrength, range: 0...1, help: "Controls the horizontal blue anamorphic streak strength in ZEISS Cine-flare.")
                 HStack(spacing: 5) {
                     Text("Active depth: \(lastDepthUsed.displayLabel)")
                         .font(.caption2)

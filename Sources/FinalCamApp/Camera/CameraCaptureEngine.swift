@@ -719,13 +719,13 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
             }
             do {
                 try device.lockForConfiguration()
+                defer { device.unlockForConfiguration() }
                 if enabled {
                     let safeMax = min(clampedLevel, AVCaptureDevice.maxAvailableTorchLevel)
                     try device.setTorchModeOn(level: max(0.01, safeMax))
                 } else {
                     device.torchMode = .off
                 }
-                device.unlockForConfiguration()
                 Task { @MainActor [weak self] in
                     self?.isTorchActive = enabled
                 }

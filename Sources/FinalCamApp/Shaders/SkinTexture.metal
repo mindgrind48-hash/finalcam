@@ -203,27 +203,46 @@ kernel void applyThreeBandSkinAndGrain(
 
     float sAmt = clamp(params.smoothing, 0.0f, 1.0f);
     float t = clamp(params.textureAdjust, -1.0f, 1.0f);
-    float keepFine = max(clamp(params.fineDetailPreservation, 0.0f, 1.0f),
-                         clamp(params.skinDetailRecovery, 0.0f, 1.0f));
+    float fineKeep = clamp(params.fineDetailPreservation, 0.0f, 1.0f);
+    float recAmt = clamp(params.skinDetailRecovery, 0.0f, 1.0f);
+    float toneAmt = clamp(params.naturalSkinTone, 0.0f, 1.0f);
 
+    // Independent controls (zero cancellation!):
+    // - fineDetailPreservation resists smoothing on pores/micro-edges.
+    // - skinDetailRecovery independently sharpens/recovers natural skin micro-texture even when smoothing == 0.
     float midAtten = 1.0f - maskW * sAmt * 0.84f;
-    float highAtten = 1.0f - maskW * sAmt * 0.30f * (1.0f - keepFine);
+    float highAtten = 1.0f - maskW * sAmt * 0.82f * (1.0f - fineKeep);
 
     float shadowGuard = clamp(origL * 2.4f, 0.25f, 1.0f);
     float texScale = 1.0f + t * 0.42f * shadowGuard;
+    float highOut = highBand * highAtten * texScale + highBand * maskW * recAmt * 0.75f * shadowGuard;
 
-    float newPerceptualL = baseL + midBand * midAtten * texScale + highBand * highAtten * texScale;
+    float newPerceptualL = baseL + midBand * midAtten * texScale + highOut;
     float newLinearL = perceptualToLinear(newPerceptualL);
 
     // Hue-preserving multiplicative luminance ratio scaling (ZERO gray desaturation or pink/orange shift!).
     float lumRatio = origLinearL > 1e-5f ? (newLinearL / origLinearL) : 1.0f;
-    float3 outRGB = origRGB * clamp(lumRatio, 0.0f, 4.0f);
+    float3 outRGB = clamp(origRGB * clamp(lumRatio, 0.0f, 4.0f), 0.0f, 1.0f);
 
-    // Gentle blotch-saturation damping only on bright redness spikes inside skin (preserves warm natural skin!).
-    float satDamp = maskW * clamp(params.naturalSkinTone, 0.0f, 1.0f) * sAmt * 0.08f;
-    float outL = luminance(outRGB);
-    if (satDamp > 0.001f && outRGB.r > outRGB.g * 1.38f) {
-        outRGB = mix(outRGB, float3(outL), satDamp);
+    // Independent Fitzpatrick-safe perceptual skin-tone balancing & redness calming
+    // (works cleanly even when skinSmoothing == 0!).
+    if (toneAmt > 0.001f && maskW > 0.001f) {
+        float3 pRGB = pow(max(outRGB, float3(0.0f)), float3(1.0f / 2.2f));
+        float pL = max(0.08f, luminance(pRGB));
+        float redRatio = (pRGB.r - pRGB.g) / pL;
+        float excess = max(0.0f, redRatio - 0.18f);
+        if (excess > 0.0f) {
+            float calm = maskW * toneAmt * clamp(excess * 2.2f, 0.0f, 1.0f) * 0.55f;
+            float targetR = pRGB.g + 0.18f * pL;
+            pRGB.r = mix(pRGB.r, targetR, calm);
+            pRGB.g = mix(pRGB.g, pL, calm * 0.15f);
+            pRGB.b = mix(pRGB.b, pL, calm * 0.08f);
+        }
+        // Subtle warm-neutral evenness so sliding 0 -> 1 gives a visible flattering tone balance.
+        float evenAmt = maskW * toneAmt * 0.12f;
+        float3 warmNeutral = float3(pL * 1.06f, pL * 0.99f, pL * 0.92f);
+        pRGB = clamp(mix(pRGB, warmNeutral, evenAmt), 0.0f, 1.0f);
+        outRGB = pow(pRGB, float3(2.2f));
     }
 
     // Deterministic luminance-weighted film grain in perceptual space (hue-preserving ratio applied).

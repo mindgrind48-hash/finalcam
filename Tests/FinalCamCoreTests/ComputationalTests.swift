@@ -218,4 +218,28 @@ final class ComputationalTests: XCTestCase {
         let wb = ToneMappingMath.estimateLowLightWhiteBalance(image: LinearRGBImage(width: w, height: h, pixels: px), blendWithNeutral: 0.7)
         XCTAssertGreaterThan(wb.b, wb.r)
     }
+
+    func testRigidShiftFlatTileLockAndBrightEmitterPreservation() {
+        let w = 32, h = 32
+        var bars = [Float](repeating: 0, count: w * h * 3)
+        for y in 0..<h {
+            for x in 0..<w {
+                let v: Float = (x >= 12 && x < 22) ? 0.9 : 0.1
+                let b = (y * w + x) * 3
+                bars[b] = v; bars[b + 1] = v; bars[b + 2] = v
+            }
+        }
+        let shifted = FrameAlignmentMath.shiftRGBBilinearRigid(image: LinearRGBImage(width: w, height: h, pixels: bars), dx: 3.0, dy: 0.0)
+        let brightXs = (0..<w).filter { shifted.pixels[(16 * w + $0) * 3] > 0.5 }
+        XCTAssertEqual(brightXs.first, 9)
+        XCTAssertEqual(brightXs.last, 18)
+        XCTAssertEqual(brightXs.count, 10)
+
+        XCTAssertGreaterThanOrEqual(ToneMappingMath.highlightShoulder(1.0, whitePoint: 4.0), 0.985)
+        let bulbFrames: [LinearRGBImage] = [0.65, 0.96, 1.0].map { v in
+            LinearRGBImage(width: 8, height: 8, pixels: [Float](repeating: v, count: 8 * 8 * 3))
+        }
+        let bFused = ExposureFusionMath.fuse(frames: bulbFrames, levels: 3)
+        XCTAssertGreaterThanOrEqual(bFused.pixels[(4 * 8 + 4) * 3], 0.90)
+    }
 }

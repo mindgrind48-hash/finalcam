@@ -50,7 +50,8 @@ static inline float softShoulderLinear(float x, float knee) {
 }
 
 static inline float linearToPerceptualLuma(float x) {
-    float compressed = softShoulderLinear(max(0.0f, x), 0.80f);
+    // Smooth C1 monotonic filmic shoulder (knee 0.90) avoids hard clamp kinks & greyed LED halos across 6 pyramid levels.
+    float compressed = softShoulderLinear(max(0.0f, x), 0.90f);
     return pow(clamp(compressed, 0.0f, 1.0f), 1.0f / 2.2f);
 }
 
@@ -173,8 +174,10 @@ kernel void spliceLinearHighlights(
     if (rLuma < pLuma * 0.45f) {
         blend = 0.0f;
     }
-    // Preserve full natural sky/sunset chromaticity without clamping R/G up to 0.85!
-    float3 spliced = mix(pRGB, rRGB, blend);
+    // Preserve true unclipped sky/sunset chromaticity when rescue actually recovered higher HDR luminance;
+    // otherwise forbid darkening below 0 EV primary so LED bulb halos NEVER get crushed into grey rings!
+    float3 mixed = mix(pRGB, rRGB, blend);
+    float3 spliced = (rLuma >= pLuma) ? mixed : max(pRGB, mixed);
     outLinear.write(float4(clamp(spliced, 0.0f, 32.0f), 1.0f), gid);
 }
 
@@ -213,15 +216,22 @@ kernel void buildSyntheticExposuresAndWeights(
     float lMid = linearToPerceptualLuma(baseL * gMid);
     float lPos = linearToPerceptualLuma(baseL * gPos);
 
-    float sig = max(0.08f, params.exposednessSigma);
+    float sig = max(0.10f, params.exposednessSigma);
     float inv2Sig2 = 1.0f / (2.0f * sig * sig);
-    float dNeg = lNeg - 0.50f;
-    float dMid = lMid - 0.50f;
-    float dPos = lPos - 0.50f;
+    float dNeg = lNeg - 0.56f;
+    float dMid = lMid - 0.56f;
+    float dPos = lPos - 0.56f;
 
-    float wNeg = max(1e-4f, exp(-(dNeg * dNeg) * inv2Sig2));
-    float wMid = max(1e-4f, exp(-(dMid * dMid) * inv2Sig2) * 1.15f);
+    // Only ramp the -0.80 EV dark plane strongly above SDR white (baseL > 0.95) so white walls stay crisp white!
+    float hdrOver = smoothstep(0.95f, 2.0f, baseL);
+    float wNeg = max(1e-4f, exp(-(dNeg * dNeg) * inv2Sig2) * (0.20f + 0.80f * hdrOver));
+    float wMid = max(1e-4f, exp(-(dMid * dMid) * inv2Sig2) * 1.30f);
     float wPos = max(1e-4f, exp(-(dPos * dPos) * inv2Sig2));
+
+    // Preserve bright light emitters (LED bulbs / speculars): bias smoothly back toward clean luminous white!
+    float emitterBias = smoothstep(1.2f, 2.8f, baseL);
+    wMid *= (1.0f + emitterBias * 1.5f);
+    wPos *= (1.0f + emitterBias * 2.5f);
 
     float2 uv = (float2(gid) + 0.5f) / float2(float(max(1u, w)), float(max(1u, h)));
     if (params.hasSkinMask != 0u && params.skinBiasStrength > 0.001f) {
@@ -399,12 +409,21 @@ kernel void applyFusedLuminanceToSDR(
     float midP = linearToPerceptualLuma(origL);
     float blendedP = mix(midP, fusedP, clamp(params.blendWithOriginal, 0.0f, 1.0f));
 
-    // Anchor darkest ~2.5% shadows softly to preserve rich true blacks (zero milky HDR floor).
+    // White-point anchor: prevent unclipped SDR brights (white walls/paper <= 1.05) from getting pulled down grey!
+    if (origL <= 1.05f && midP > 0.78f && blendedP < midP) {
+        float keepW = smoothstep(0.78f, 0.94f, midP) * 0.75f;
+        blendedP = mix(blendedP, midP, keepW);
+    }
+
+    // Anchor darkest shadows cleanly to true blacks (zero milky HDR floor).
     float blackAmt = clamp(params.blackAnchor, 0.0f, 0.12f);
     if (blackAmt > 0.001f) {
         float toe = smoothstep(0.0f, 0.08f, blendedP);
         blendedP = max(0.0f, blendedP - blackAmt * (1.0f - toe) * blendedP * 2.5f);
     }
+
+    // Gentle strictly-monotonic perceptual S-curve adds crisp natural contrast (min slope 0.72 > 0!).
+    blendedP = clamp(blendedP - 0.045f * sin(6.2831853f * blendedP), 0.0f, 1.0f);
 
     float targetLinL = perceptualToLinearLuma(blendedP);
     // Hue-preserving multiplicative luminance ratio scaling (fade cleanly to 1.0 near pure black).
@@ -413,14 +432,14 @@ kernel void applyFusedLuminanceToSDR(
     float shadowFade = smoothstep(0.0f, 0.0005f, origL);
     float3 rgb = origLin * mix(1.0f, ratio, shadowFade);
 
-    // Smooth C1 filmic highlight roll-off with mild desaturation to keep bright skies natural.
+    // Smooth C1 filmic highlight roll-off (knee 0.90 -> crisp 252-255 whites) with mild desaturation only > 0.93!
     float outL = lumaP3(rgb);
-    float knee = clamp(params.highlightKnee, 0.72f, 0.92f);
+    float knee = clamp(params.highlightKnee, 0.78f, 0.95f);
     float rolledL = softShoulderLinear(outL, knee);
     if (outL > 1e-5f) {
         rgb *= (rolledL / outL);
     }
-    float desat = clamp((rolledL - 0.80f) * 1.45f, 0.0f, 0.28f) * (1.0f - clamp(params.saturationKeep, 0.0f, 1.0f) * 0.5f);
+    float desat = clamp((rolledL - 0.93f) * 2.2f, 0.0f, 0.22f) * (1.0f - clamp(params.saturationKeep, 0.0f, 1.0f) * 0.5f);
     rgb = clamp(mix(rgb, float3(rolledL), desat), 0.0f, 1.0f);
 
     float dither = (ignNoise(gid, 0.0f) - ignNoise(gid, 17.31f)) * (clamp(params.ditherStrength, 0.0f, 1.5f) / 255.0f);

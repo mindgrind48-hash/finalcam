@@ -412,9 +412,30 @@ public final class PhotoAssetManager: ObservableObject {
         return exportRoot
     }
 
-    private func writeThumbnailJPEG(_ image: CGImage, to url: URL) {
+    private func writeThumbnailJPEG(_ image: CGImage, to url: URL, maxLongEdge: Int = 480) {
+        let thumbImage: CGImage
+        let w = image.width, h = image.height
+        let longest = max(w, h)
+        if longest > maxLongEdge && w > 0 && h > 0 {
+            let scale = Double(maxLongEdge) / Double(longest)
+            let tw = max(1, Int((Double(w) * scale).rounded()))
+            let th = max(1, Int((Double(h) * scale).rounded()))
+            let space = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
+            if let ctx = CGContext(
+                data: nil, width: tw, height: th, bitsPerComponent: 8, bytesPerRow: 0,
+                space: space, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+            ) {
+                ctx.interpolationQuality = .high
+                ctx.draw(image, in: CGRect(x: 0, y: 0, width: tw, height: th))
+                thumbImage = ctx.makeImage() ?? image
+            } else {
+                thumbImage = image
+            }
+        } else {
+            thumbImage = image
+        }
         guard let dest = CGImageDestinationCreateWithURL(url as CFURL, UTType.jpeg.identifier as CFString, 1, nil) else { return }
-        CGImageDestinationAddImage(dest, image, [kCGImageDestinationLossyCompressionQuality: 0.80] as CFDictionary)
+        CGImageDestinationAddImage(dest, thumbImage, [kCGImageDestinationLossyCompressionQuality: 0.80] as CFDictionary)
         CGImageDestinationFinalize(dest)
     }
 }

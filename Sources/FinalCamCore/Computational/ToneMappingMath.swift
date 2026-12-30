@@ -10,12 +10,12 @@ public enum ToneMappingMath {
     public static func highlightShoulder(_ x: Double, whitePoint: Double = 4.0) -> Double {
         let v = max(0.0, x)
         if whitePoint <= 1.01 { return min(1.0, v) }
-        let knee = 0.85
+        // Knee at 0.94 keeps pure white SDR bright (`f(1.0) = 0.986`, `f(0.85) = 0.85`, C1-continuous)
+        // instead of greying whites down to 0.945!
+        let knee = whitePoint >= 4.0 ? 0.94 : 0.88
         if v <= knee { return v }
         let headroom = 1.0 - knee
         let u = (v - knee) / headroom
-        // Smooth asymptotic exponential shoulder: C1-continuous at knee (`slope = 1.0`!),
-        // `f(1.0) = 0.945`, `f(2.0) = 0.9999`, never drops below `v` in midtones!
         return min(1.0, knee + headroom * tanh(u))
     }
 

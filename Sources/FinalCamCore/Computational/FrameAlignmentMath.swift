@@ -218,12 +218,62 @@ public enum FrameAlignmentMath {
 
         var residualSum = 0.0
         var rejected = 0
+        var rawDX = [Float](repeating: Float(baseDX), count: tilesX * tilesY)
+        var rawDY = [Float](repeating: Float(baseDY), count: tilesX * tilesY)
+        var rawRMSE = [Float](repeating: 0, count: tilesX * tilesY)
 
         for ty in 0..<tilesY {
             let y0 = min(height - tileSize, ty * stride)
             for tx in 0..<tilesX {
                 let x0 = min(width - tileSize, tx * stride)
-                var bestSSD = Double.greatestFiniteMagnitude
+                let tIdx = ty * tilesX + tx
+
+                // Measure reference tile variance so flat walls, skies, faces & blown bulbs lock rigidly to global shift.
+                var tMean = 0.0
+                let tileArea = Double(tileSize * tileSize)
+                for y in 0..<tileSize {
+                    let rRow = (y0 + y) * width + x0
+                    for x in 0..<tileSize {
+                        tMean += Double(reference[rRow + x])
+                    }
+                }
+                tMean /= tileArea
+                var tVar = 0.0
+                for y in 0..<tileSize {
+                    let rRow = (y0 + y) * width + x0
+                    for x in 0..<tileSize {
+                        let d = Double(reference[rRow + x]) - tMean
+                        tVar += d * d
+                    }
+                }
+                tVar /= tileArea
+
+                var globalSSD = 0.0
+                var globalSamples = 0
+                for y in 0..<tileSize {
+                    let sy = y0 + y + baseDY
+                    guard sy >= 0 && sy < height else { continue }
+                    let rRow = (y0 + y) * width + x0
+                    let tRow = sy * width
+                    for x in 0..<tileSize {
+                        let sx = x0 + x + baseDX
+                        guard sx >= 0 && sx < width else { continue }
+                        let d = Double(reference[rRow + x] - target[tRow + sx])
+                        globalSSD += d * d
+                        globalSamples += 1
+                    }
+                }
+                let globalMSE = globalSamples > 0 ? (globalSSD / Double(globalSamples)) : Double.greatestFiniteMagnitude
+
+                if tVar < 0.0004 {
+                    let rmse = Float(sqrt(max(0, globalMSE.isFinite ? globalMSE : 0)))
+                    rawDX[tIdx] = Float(baseDX)
+                    rawDY[tIdx] = Float(baseDY)
+                    rawRMSE[tIdx] = rmse
+                    continue
+                }
+
+                var bestSSD = globalMSE
                 var bestDX = baseDX
                 var bestDY = baseDY
 
@@ -260,6 +310,13 @@ public enum FrameAlignmentMath {
                     }
                 }
 
+                // Require >= 12% error reduction over global shift before allowing a local non-zero deviation.
+                if (bestDX != baseDX || bestDY != baseDY) && bestSSD >= globalMSE * 0.88 {
+                    bestDX = baseDX
+                    bestDY = baseDY
+                    bestSSD = globalMSE
+                }
+
                 let gx = bestDX - baseDX + searchRadius
                 let gy = bestDY - baseDY + searchRadius
                 var subX: Float = 0
@@ -279,10 +336,38 @@ public enum FrameAlignmentMath {
                     }
                 }
 
-                let rmse = Float(sqrt(max(0, bestSSD)))
+                // Clamp every tile's deviation from the global seed to [-1.5, +1.5] proxy pixels.
+                let dxClamped = Float(baseDX) + min(1.5, max(-1.5, Float(bestDX - baseDX) + subX))
+                let dyClamped = Float(baseDY) + min(1.5, max(-1.5, Float(bestDY - baseDY) + subY))
+                rawDX[tIdx] = dxClamped
+                rawDY[tIdx] = dyClamped
+                rawRMSE[tIdx] = Float(sqrt(max(0, bestSSD.isFinite ? bestSSD : 0)))
+            }
+        }
+
+        // 3×3 spatial median filter across the tile grid removes isolated outlier shifts that cause stretching.
+        for ty in 0..<tilesY {
+            for tx in 0..<tilesX {
+                let tIdx = ty * tilesX + tx
+                var xs: [Float] = []
+                var ys: [Float] = []
+                xs.reserveCapacity(9)
+                ys.reserveCapacity(9)
+                for ny in max(0, ty - 1)...min(tilesY - 1, ty + 1) {
+                    for nx in max(0, tx - 1)...min(tilesX - 1, tx + 1) {
+                        let nIdx = ny * tilesX + nx
+                        xs.append(rawDX[nIdx])
+                        ys.append(rawDY[nIdx])
+                    }
+                }
+                xs.sort()
+                ys.sort()
+                let medDX = xs[xs.count / 2]
+                let medDY = ys[ys.count / 2]
+                let rmse = rawRMSE[tIdx]
                 residualSum += Double(rmse)
                 if rmse > rejectResidualThreshold { rejected += 1 }
-                shifts.append(TileShift(tileX: tx, tileY: ty, dx: Float(bestDX) + subX, dy: Float(bestDY) + subY, residualError: rmse))
+                shifts.append(TileShift(tileX: tx, tileY: ty, dx: medDX, dy: medDY, residualError: rmse))
             }
         }
 
@@ -338,5 +423,43 @@ public enum FrameAlignmentMath {
         let top = v00 + (v10 - v00) * fx
         let bot = v01 + (v11 - v01) * fx
         return top + (bot - top) * fy
+    }
+
+    /// Applies a strictly rigid global 2D translation `(dx, dy)` using bilinear interpolation
+    /// (constant shift for every pixel — mathematically impossible to stretch or compress any region).
+    public static func shiftRGBBilinearRigid(image: LinearRGBImage, dx: Float, dy: Float) -> LinearRGBImage {
+        let w = image.width, h = image.height
+        guard w > 0, h > 0, image.pixels.count >= w * h * 3 else { return image }
+        var out = [Float](repeating: 0, count: w * h * 3)
+        let maxX = Float(w - 1)
+        let maxY = Float(h - 1)
+        for y in 0..<h {
+            let sy = max(0.0, min(maxY, Float(y) + dy))
+            let y0 = Int(floor(sy))
+            let y1 = min(h - 1, y0 + 1)
+            let fy = sy - Float(y0)
+            let oneMinusFY = 1.0 - fy
+            let row0 = y0 * w
+            let row1 = y1 * w
+            let dstRow = y * w
+            for x in 0..<w {
+                let sx = max(0.0, min(maxX, Float(x) + dx))
+                let x0 = Int(floor(sx))
+                let x1 = min(w - 1, x0 + 1)
+                let fx = sx - Float(x0)
+                let oneMinusFX = 1.0 - fx
+                let i00 = (row0 + x0) * 3
+                let i10 = (row0 + x1) * 3
+                let i01 = (row1 + x0) * 3
+                let i11 = (row1 + x1) * 3
+                let dst = (dstRow + x) * 3
+                for c in 0..<3 {
+                    let top = image.pixels[i00 + c] * oneMinusFX + image.pixels[i10 + c] * fx
+                    let bot = image.pixels[i01 + c] * oneMinusFX + image.pixels[i11 + c] * fx
+                    out[dst + c] = top * oneMinusFY + bot * fy
+                }
+            }
+        }
+        return LinearRGBImage(width: w, height: h, pixels: out)
     }
 }

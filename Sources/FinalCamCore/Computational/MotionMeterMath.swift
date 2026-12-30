@@ -295,19 +295,13 @@ public enum MotionMeterMath {
             }
         } else if strategyPref == .burstSameEV || desiredFrames <= 1 {
             evs = Array(repeating: 0.0, count: desiredFrames)
+        } else if scene.clippedHighlightFraction > 0.08 && desiredFrames >= 2 {
+            // Only add a single -1.0 EV highlight frame when severe streetlights/clipping are detected;
+            // otherwise stay uniform 0.0 EV so Night Sight uses clean 2D FFT Wiener linear merging (zero bulb crush!).
+            evs = Array(repeating: 0.0, count: desiredFrames)
+            evs[1] = -1.0
         } else {
-            // Mix nominal + highlight-protecting (-1.5 EV) + gentle shadow (+0.7 EV) frames!
-            for idx in 0..<desiredFrames {
-                if idx == 1 && desiredFrames >= 2 {
-                    evs.append(-1.5)
-                } else if idx == 2 && desiredFrames >= 3 {
-                    evs.append(0.7)
-                } else if idx % 3 == 1 && desiredFrames >= 6 {
-                    evs.append(-1.0)
-                } else {
-                    evs.append(0.0)
-                }
-            }
+            evs = Array(repeating: 0.0, count: desiredFrames)
         }
 
         return NightBurstPlan(
