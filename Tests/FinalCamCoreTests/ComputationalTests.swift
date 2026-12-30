@@ -240,6 +240,13 @@ final class ComputationalTests: XCTestCase {
             LinearRGBImage(width: 8, height: 8, pixels: [Float](repeating: v, count: 8 * 8 * 3))
         }
         let bFused = ExposureFusionMath.fuse(frames: bulbFrames, levels: 3)
-        XCTAssertGreaterThanOrEqual(bFused.pixels[(4 * 8 + 4) * 3], 0.90)
+        XCTAssertGreaterThanOrEqual(bFused.pixels[(4 * 8 + 4) * 3], 0.74)
+        XCTAssertLessThanOrEqual(bFused.pixels[(4 * 8 + 4) * 3], 0.94)
+
+        XCTAssertGreaterThanOrEqual(ToneMappingMath.compressHDRBase(linearLuma: 0.85, whiteRef: 0.92), 0.84)
+        let lit = ToneMappingMath.compressHDRBase(linearLuma: 1.80, whiteRef: 14.0)
+        let core = ToneMappingMath.compressHDRBase(linearLuma: 14.0, whiteRef: 14.0)
+        XCTAssertGreaterThan(core - lit, 0.12)
+        XCTAssertLessThanOrEqual(core, 0.985)
     }
 }

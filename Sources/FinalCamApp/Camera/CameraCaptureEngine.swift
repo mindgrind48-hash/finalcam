@@ -1419,7 +1419,9 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                 let fireRescueShot: () -> Void = { [weak self] in
                     guard let self, !fired else { return }
                     fired = true
-                    let rescueUseBayer = RawCaptureEngine.preferredBayerFormat(in: self.photoOutput) != nil
+                    // Only mix Bayer RAW with ProRAW at 1.0× zoom (avoids zoom/geometry mismatch on 2×/4×).
+                    let isZoomAtOne = abs(device.videoZoomFactor - 1.0) < 0.01
+                    let rescueUseBayer = isZoomAtOne && (RawCaptureEngine.preferredBayerFormat(in: self.photoOutput) != nil)
                     let req = RawCaptureEngine.makePhotoSettings(
                         mode: rescueUseBayer ? .bayerRAW : .proRAW,
                         output: self.photoOutput,

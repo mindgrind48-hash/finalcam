@@ -170,14 +170,14 @@ kernel void spliceLinearHighlights(
 
     float pLuma = lumaP3(pRGB);
     float rLuma = lumaP3(rRGB);
-    // Ghost guard: if a dark moving object moved across the clipped region in the rescue frame, keep primary!
-    if (rLuma < pLuma * 0.45f) {
+    // Ghost guard anchored at min(pLuma, 1.2) so an unclipped -2.5 EV bulb filament (rLuma=3.2 vs pLuma=8.0)
+    // is NOT falsely rejected as a dark moving object, while real dark occluders (<0.54) are still blocked!
+    if (rLuma < min(pLuma, 1.2f) * 0.45f) {
         blend = 0.0f;
     }
-    // Preserve true unclipped sky/sunset chromaticity when rescue actually recovered higher HDR luminance;
-    // otherwise forbid darkening below 0 EV primary so LED bulb halos NEVER get crushed into grey rings!
-    float3 mixed = mix(pRGB, rRGB, blend);
-    float3 spliced = (rLuma >= pLuma) ? mixed : max(pRGB, mixed);
+    // Trust unclipped -2.5 EV rescue sensor data directly whenever the ghost guard passes — never clamp
+    // recovered wall/bulb highlight detail back up to clipped 0 EV primary white!
+    float3 spliced = mix(pRGB, rRGB, blend);
     outLinear.write(float4(clamp(spliced, 0.0f, 32.0f), 1.0f), gid);
 }
 
@@ -222,16 +222,11 @@ kernel void buildSyntheticExposuresAndWeights(
     float dMid = lMid - 0.56f;
     float dPos = lPos - 0.56f;
 
-    // Only ramp the -0.80 EV dark plane strongly above SDR white (baseL > 0.95) so white walls stay crisp white!
+    // Preserve full highlight headroom in `wNeg` (never force clipped 0 EV / +EV planes over unclipped detail!).
     float hdrOver = smoothstep(0.95f, 2.0f, baseL);
-    float wNeg = max(1e-4f, exp(-(dNeg * dNeg) * inv2Sig2) * (0.20f + 0.80f * hdrOver));
-    float wMid = max(1e-4f, exp(-(dMid * dMid) * inv2Sig2) * 1.30f);
+    float wNeg = max(1e-4f, exp(-(dNeg * dNeg) * inv2Sig2) * (0.25f + 0.75f * hdrOver));
+    float wMid = max(1e-4f, exp(-(dMid * dMid) * inv2Sig2) * 1.15f);
     float wPos = max(1e-4f, exp(-(dPos * dPos) * inv2Sig2));
-
-    // Preserve bright light emitters (LED bulbs / speculars): bias smoothly back toward clean luminous white!
-    float emitterBias = smoothstep(1.2f, 2.8f, baseL);
-    wMid *= (1.0f + emitterBias * 1.5f);
-    wPos *= (1.0f + emitterBias * 2.5f);
 
     float2 uv = (float2(gid) + 0.5f) / float2(float(max(1u, w)), float(max(1u, h)));
     if (params.hasSkinMask != 0u && params.skinBiasStrength > 0.001f) {
@@ -441,6 +436,214 @@ kernel void applyFusedLuminanceToSDR(
     }
     float desat = clamp((rolledL - 0.93f) * 2.2f, 0.0f, 0.22f) * (1.0f - clamp(params.saturationKeep, 0.0f, 1.0f) * 0.5f);
     rgb = clamp(mix(rgb, float3(rolledL), desat), 0.0f, 1.0f);
+
+    float dither = (ignNoise(gid, 0.0f) - ignNoise(gid, 17.31f)) * (clamp(params.ditherStrength, 0.0f, 1.5f) / 255.0f);
+    float rOut = clamp(linearToDisplayP3OETF(rgb.r) + dither, 0.0f, 1.0f);
+    float gOut = clamp(linearToDisplayP3OETF(rgb.g) + dither, 0.0f, 1.0f);
+    float bOut = clamp(linearToDisplayP3OETF(rgb.b) + dither, 0.0f, 1.0f);
+
+    outSDR.write(float4(rOut, gOut, bOut, 1.0f), gid);
+}
+
+// MARK: - Build #30 Scene-Adaptive Log-Bilateral Local Tone Mapping (Durand & Dorsey / GCam HDR+ principle)
+
+struct DurandLTMParams {
+    float whiteRefLinear;   // Subsampled P99.9 linear luminance (<=1.0 SDR, 4..16+ bright LED/sun)
+    float hdrStrength;      // 0.35...1.0 blend strength
+    float shadowLift;       // Asymmetric stop compression for shadows below -1.2 EV
+    float detailGain;       // Local detail preservation multiplier (1.0 = exact micro-contrast)
+    float faceLiftEV;       // Gentle backlit face lift (gated by skinMask)
+    float ditherStrength;   // 1-LSB IGN triangular dithering
+    uint hasSkinMask;
+};
+
+struct BilateralLogParams {
+    int radius;
+    float sigmaSpace;
+    float sigmaRange;
+};
+
+/// Downsamples extended-linear `rgba16Float` (0..32) by 4×4 box average into `log2` luminance (`r16Float`),
+/// preserving 100% of highlight separation above 1.0 (zero pre-clipping!).
+kernel void logLuminanceQuarterR16F(
+    texture2d<float, access::read> hdrLinear [[texture(0)]],
+    texture2d<float, access::write> outLogL [[texture(1)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint dw = outLogL.get_width();
+    uint dh = outLogL.get_height();
+    if (gid.x >= dw || gid.y >= dh) {
+        return;
+    }
+    uint sw = hdrLinear.get_width();
+    uint sh = hdrLinear.get_height();
+    uint xStart = (gid.x * sw) / max(1u, dw);
+    uint xEnd = min(sw, max(xStart + 1u, ((gid.x + 1u) * sw) / max(1u, dw)));
+    uint yStart = (gid.y * sh) / max(1u, dh);
+    uint yEnd = min(sh, max(yStart + 1u, ((gid.y + 1u) * sh) / max(1u, dh)));
+
+    float sumLog = 0.0f;
+    float count = 0.0f;
+    for (uint y = yStart; y < yEnd; ++y) {
+        for (uint x = xStart; x < xEnd; ++x) {
+            float3 rgb = max(float3(0.0f), hdrLinear.read(uint2(x, y)).rgb);
+            if (!isfinite(rgb.r)) rgb.r = 0.0f;
+            if (!isfinite(rgb.g)) rgb.g = 0.0f;
+            if (!isfinite(rgb.b)) rgb.b = 0.0f;
+            float l = max(1e-4f, lumaP3(rgb));
+            sumLog += log2(l);
+            count += 1.0f;
+        }
+    }
+    float avgLog = sumLog / max(1.0f, count);
+    outLogL.write(float4(clamp(avgLog, -14.0f, 6.0f), 0.0f, 0.0f, 1.0f), gid);
+}
+
+/// Horizontal pass of separable edge-preserving bilateral filter in `log2` luminance (zero bulb halos!).
+kernel void bilateralLogBaseHR16F(
+    texture2d<float, access::read> srcLogL [[texture(0)]],
+    texture2d<float, access::write> dstLogL [[texture(1)]],
+    constant BilateralLogParams &params [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint w = dstLogL.get_width();
+    uint h = dstLogL.get_height();
+    if (gid.x >= w || gid.y >= h) {
+        return;
+    }
+    float center = srcLogL.read(gid).r;
+    int r = clamp(params.radius, 1, 20);
+    float inv2S = 1.0f / (2.0f * max(0.5f, params.sigmaSpace * params.sigmaSpace));
+    float inv2R = 1.0f / (2.0f * max(0.04f, params.sigmaRange * params.sigmaRange));
+    float acc = 0.0f;
+    float wSum = 0.0f;
+    int ix = int(gid.x);
+    int maxX = int(w) - 1;
+    for (int dx = -r; dx <= r; ++dx) {
+        int sx = clamp(ix + dx, 0, maxX);
+        float v = srcLogL.read(uint2(uint(sx), gid.y)).r;
+        float diffR = v - center;
+        float wt = exp(-float(dx * dx) * inv2S - (diffR * diffR) * inv2R);
+        acc += v * wt;
+        wSum += wt;
+    }
+    dstLogL.write(float4(acc / max(1e-5f, wSum), 0.0f, 0.0f, 1.0f), gid);
+}
+
+/// Vertical pass of separable edge-preserving bilateral filter in `log2` luminance.
+kernel void bilateralLogBaseVR16F(
+    texture2d<float, access::read> srcLogL [[texture(0)]],
+    texture2d<float, access::write> dstLogL [[texture(1)]],
+    constant BilateralLogParams &params [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint w = dstLogL.get_width();
+    uint h = dstLogL.get_height();
+    if (gid.x >= w || gid.y >= h) {
+        return;
+    }
+    float center = srcLogL.read(gid).r;
+    int r = clamp(params.radius, 1, 20);
+    float inv2S = 1.0f / (2.0f * max(0.5f, params.sigmaSpace * params.sigmaSpace));
+    float inv2R = 1.0f / (2.0f * max(0.04f, params.sigmaRange * params.sigmaRange));
+    float acc = 0.0f;
+    float wSum = 0.0f;
+    int iy = int(gid.y);
+    int maxY = int(h) - 1;
+    for (int dy = -r; dy <= r; ++dy) {
+        int sy = clamp(iy + dy, 0, maxY);
+        float v = srcLogL.read(uint2(gid.x, uint(sy))).r;
+        float diffR = v - center;
+        float wt = exp(-float(dy * dy) * inv2S - (diffR * diffR) * inv2R);
+        acc += v * wt;
+        wSum += wt;
+    }
+    dstLogL.write(float4(acc / max(1e-5f, wSum), 0.0f, 0.0f, 1.0f), gid);
+}
+
+/// Applies scene-adaptive Durand & Dorsey log-bilateral HDR tone mapping directly onto full-res linear RGB:
+/// - Normal SDR scenes (`whiteRef <= 1.05`): keeps crisp `0.85` white walls (~237/255 P3) untouched!
+/// - Extreme LED bulb / sunlight scenes (`whiteRef = 4..16+`): smoothly compresses multi-stop bright base
+///   across `205 -> 225 -> 239 -> 244 -> 253` while retaining 100% of wall glare & bulb-rim detail!
+kernel void applyDurandLocalToneMapToSDR(
+    texture2d<float, access::read> hdrLinear [[texture(0)]],
+    texture2d<float, access::read> baseLogTex [[texture(1)]],
+    texture2d<float, access::read> skinMask [[texture(2)]],
+    texture2d<float, access::write> outSDR [[texture(3)]],
+    constant DurandLTMParams &params [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint w = outSDR.get_width();
+    uint h = outSDR.get_height();
+    if (gid.x >= w || gid.y >= h) {
+        return;
+    }
+
+    float3 origLin = max(float3(0.0f), hdrLinear.read(gid).rgb);
+    if (!isfinite(origLin.r)) origLin.r = 0.0f;
+    if (!isfinite(origLin.g)) origLin.g = 0.0f;
+    if (!isfinite(origLin.b)) origLin.b = 0.0f;
+    float origL = max(1e-5f, lumaP3(origLin));
+
+    float2 uv = (float2(gid) + 0.5f) / float2(float(max(1u, w)), float(max(1u, h)));
+    float fullLog = log2(max(1e-4f, origL));
+    float baseLog = sampleBilinearR(baseLogTex, uv);
+    float detailLog = fullLog - baseLog;
+
+    float whiteRef = max(0.90f, params.whiteRefLinear);
+    float excessStops = max(0.0f, log2(max(1.0f, whiteRef)));
+    float hdrT = clamp(excessStops / 3.0f, 0.0f, 1.0f);
+    float kneeLin = 0.90f - 0.36f * hdrT;
+    float targetPeak = 0.99f - 0.08f * hdrT;
+    float shLift = clamp(params.shadowLift, 0.0f, 0.45f) * (1.0f - 0.15f * hdrT);
+
+    // Optional gentle backlit face lift gated by skin mask (only lifts dark faces, never blows bright skin!).
+    float bc = baseLog;
+    if (params.hasSkinMask != 0u && params.faceLiftEV > 0.001f) {
+        float sk = clamp(sampleBilinearR(skinMask, uv), 0.0f, 1.0f);
+        float needsLift = 1.0f - smoothstep(-2.0f, -0.7f, baseLog);
+        bc += sk * needsLift * params.faceLiftEV;
+    }
+
+    // Smooth shadow stop compression below -1.2 EV (leaves midtones & whites untouched!).
+    if (bc < -1.2f) {
+        bc = -1.2f + (bc + 1.2f) * (1.0f - shLift);
+    }
+
+    float baseLin = exp2(bc);
+    float compLin = baseLin;
+    if (baseLin > kneeLin && excessStops > 0.05f) {
+        float hr = max(0.05f, targetPeak - kneeLin);
+        float st = log2(baseLin / kneeLin);
+        float stMax = max(0.8f, log2(max(kneeLin * 1.5f, whiteRef) / kneeLin));
+        float u = st / stMax;
+        float compNorm = (u / (u + 0.70f)) * 1.70f;
+        compLin = kneeLin + hr * compNorm;
+    }
+
+    // Gently soft-clamp extreme multi-stop edge jumps inside detailLog so bulb rims stay crisp (zero black/white rings!).
+    float dEff = 0.65f * tanh((detailLog * clamp(params.detailGain, 0.4f, 1.5f)) / 0.65f);
+    float mappedLin = compLin * exp2(dEff);
+
+    // Blend with mild raw SDR shoulder according to hdrStrength.
+    float rawShoulder = (origL > 0.90f) ? (0.90f + 0.10f * tanh((origL - 0.90f) / 0.10f)) : origL;
+    float finalL = mix(clamp(rawShoulder, 0.0f, 1.0f), mappedLin, clamp(params.hdrStrength, 0.0f, 1.0f));
+
+    // Ultra-soft final shoulder strictly above 0.88 so LED cores peak smoothly at 252-255 instead of hard flat clipping.
+    if (finalL > 0.88f) {
+        finalL = 0.88f + 0.12f * tanh((finalL - 0.88f) / 0.12f);
+    }
+    finalL = clamp(finalL, 0.0f, 1.0f);
+
+    // Hue-preserving multiplicative luminance ratio scaling (fade cleanly to 1.0 near pure black).
+    float shadowFade = smoothstep(0.0f, 0.0005f, origL);
+    float ratio = clamp(finalL / origL, 0.0f, 6.0f);
+    float3 rgb = origLin * mix(1.0f, ratio, shadowFade);
+
+    // Subtle highlight desaturation only above 0.93 linear preserves natural warm bulb tints & crisp sky blues.
+    float outL = lumaP3(rgb);
+    float desat = clamp((outL - 0.93f) * 2.0f, 0.0f, 0.18f);
+    rgb = clamp(mix(rgb, float3(outL), desat), 0.0f, 1.0f);
 
     float dither = (ignNoise(gid, 0.0f) - ignNoise(gid, 17.31f)) * (clamp(params.ditherStrength, 0.0f, 1.5f) / 255.0f);
     float rOut = clamp(linearToDisplayP3OETF(rgb.r) + dither, 0.0f, 1.0f);

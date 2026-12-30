@@ -19,6 +19,38 @@ public enum ToneMappingMath {
         return min(1.0, knee + headroom * tanh(u))
     }
 
+    /// Scene-adaptive Durand & Dorsey log-domain base compression curve (matches `applyDurandLocalToneMapToSDR`).
+    /// Preserves crisp SDR white walls (`0.85` when `whiteRef <= 1.05`) while smoothly allocating upper
+    /// display range across 4+ stops when bright LED bulbs or sunlight push `whiteRef` to `4..16+`.
+    public static func compressHDRBase(linearLuma: Double, whiteRef: Double, shadowLift: Double = 0.22) -> Double {
+        let safeL = max(1e-4, linearLuma)
+        let wRef = max(0.90, whiteRef)
+        let excess = max(0.0, log2(max(1.0, wRef)))
+        let hdrT = min(1.0, max(0.0, excess / 3.0))
+        let kneeLin = 0.90 - 0.36 * hdrT
+        let targetPeak = 0.99 - 0.08 * hdrT
+        let shLift = min(0.45, max(0.0, shadowLift)) * (1.0 - 0.15 * hdrT)
+
+        var bc = log2(safeL)
+        if bc < -1.2 {
+            bc = -1.2 + (bc + 1.2) * (1.0 - shLift)
+        }
+        let baseLin = pow(2.0, bc)
+        var comp = baseLin
+        if baseLin > kneeLin && excess > 0.05 {
+            let hr = max(0.05, targetPeak - kneeLin)
+            let st = log2(baseLin / kneeLin)
+            let stMax = max(0.8, log2(max(kneeLin * 1.5, wRef) / kneeLin))
+            let u = st / stMax
+            let compNorm = (u / (u + 0.70)) * 1.70
+            comp = kneeLin + hr * compNorm
+        }
+        if comp > 0.88 {
+            comp = 0.88 + 0.12 * tanh((comp - 0.88) / 0.12)
+        }
+        return min(1.0, max(0.0, comp))
+    }
+
     /// Computes balanced face-aware exposure lift EV for backlit portraits.
     /// Never boosts faces aggressively into unnatural flat white or blows sky highlights.
     public static func computeBacklitFaceLiftEV(

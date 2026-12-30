@@ -35,23 +35,20 @@ public final class HybridHDREngine: Sendable {
         var scaleY: Float
     }
 
-    private struct SyntheticExposureParams {
-        var negEV: Float
-        var midEV: Float
-        var posEV: Float
-        var exposednessSigma: Float
-        var skinBiasStrength: Float
-        var skyBiasStrength: Float
-        var hasSkinMask: UInt32
-        var hasSkyMask: UInt32
+    private struct BilateralLogParams {
+        var radius: Int32
+        var sigmaSpace: Float
+        var sigmaRange: Float
     }
 
-    private struct FinalSDRParams {
-        var blendWithOriginal: Float
-        var blackAnchor: Float
-        var highlightKnee: Float
+    private struct DurandLTMParams {
+        var whiteRefLinear: Float
+        var hdrStrength: Float
+        var shadowLift: Float
+        var detailGain: Float
+        var faceLiftEV: Float
         var ditherStrength: Float
-        var saturationKeep: Float
+        var hasSkinMask: UInt32
     }
 
     private static let linearMaskCIContext = CIContext(options: [
@@ -196,7 +193,7 @@ public final class HybridHDREngine: Sendable {
         ) else {
             return nil
         }
-        stages.append("laplacian6_luma_sdr")
+        stages.append(String(format: "durand_log_ltm(w=%.1f)", computeWhiteRefLinear(hdrLinear: primaryTex)))
 
         if let ratio = targetPortraitAspectRatio {
             outCG = MetadataPreservationManager.cropToAspectRatio(outCG, portraitRatio: ratio)
@@ -326,8 +323,8 @@ public final class HybridHDREngine: Sendable {
            let enc = cmd.makeComputeCommandEncoder() {
             var sp = SpliceParams(
                 rescueExposureScale: expScale,
-                clipLow: 0.88,
-                clipHigh: 0.99,
+                clipLow: 0.78,
+                clipHigh: 0.96,
                 hasTileShifts: useShiftTex ? 1 : 0,
                 tilesX: UInt32(shiftTilesX),
                 tilesY: UInt32(shiftTilesY),
@@ -367,7 +364,7 @@ public final class HybridHDREngine: Sendable {
         ) else {
             return nil
         }
-        stages.append("laplacian6_luma_sdr")
+        stages.append(String(format: "durand_log_ltm(w=%.1f)", computeWhiteRefLinear(hdrLinear: hdrToFuse)))
 
         if let ratio = targetPortraitAspectRatio {
             outCG = MetadataPreservationManager.cropToAspectRatio(outCG, portraitRatio: ratio)
@@ -383,8 +380,45 @@ public final class HybridHDREngine: Sendable {
         )
     }
 
-    /// Runs the shared **6-level Luminance-Only Laplacian Exposure Fusion** kernel graph
-    /// directly in `.rgba16Float` / `.r16Float` and outputs a GPU-dithered Display P3 `CGImage`.
+    /// Computes robust P99.9 linear scene peak (`[0.90...32.0]`) so SDR scenes keep crisp white walls
+    /// while extreme LED-bulb / sunlit-window scenes expand smooth log-bilateral highlight compression!
+    public func computeWhiteRefLinear(hdrLinear: MTLTexture) -> Float {
+        let w = hdrLinear.width
+        let h = hdrLinear.height
+        guard w >= 8, h >= 8 else { return 1.0 }
+        let stepY = max(1, h / 64)
+        let stepX = max(1, w / 64)
+        var row = [Float16](repeating: 0, count: w * 4)
+        var samples: [Float] = []
+        samples.reserveCapacity(4200)
+        for y in stride(from: 0, to: h, by: stepY) {
+            row.withUnsafeMutableBytes { raw in
+                hdrLinear.getBytes(
+                    raw.baseAddress!,
+                    bytesPerRow: w * 4 * MemoryLayout<Float16>.size,
+                    from: MTLRegionMake2D(0, y, w, 1),
+                    mipmapLevel: 0
+                )
+            }
+            for x in stride(from: 0, to: w, by: stepX) {
+                let b = x * 4
+                let r = max(0, Float(row[b]))
+                let g = max(0, Float(row[b + 1]))
+                let bl = max(0, Float(row[b + 2]))
+                guard r.isFinite && g.isFinite && bl.isFinite else { continue }
+                let l = 0.2289746 * r + 0.6917385 * g + 0.0792869 * bl
+                samples.append(min(32.0, l))
+            }
+        }
+        guard samples.count >= 64 else { return 1.0 }
+        samples.sort()
+        let idx = min(samples.count - 1, max(0, Int(Float(samples.count - 1) * 0.999)))
+        return max(0.90, min(32.0, samples[idx]))
+    }
+
+    /// Runs **Build #30 Scene-Adaptive Log-Bilateral Local Tone Mapping** (Durand & Dorsey 2002 / GCam HDR+ LTM)
+    /// directly in `.rgba16Float` / `.r16Float`, preserving full multi-stop highlight detail around bright LED
+    /// bulbs & walls while using ~10× less VRAM than the legacy 7-pyramid graph!
     public func compressLinearToSDR(
         hdrLinear: MTLTexture,
         skinMask: [Float]?,
@@ -396,15 +430,18 @@ public final class HybridHDREngine: Sendable {
     ) -> CGImage? {
         let w = hdrLinear.width
         let h = hdrLinear.height
-        let levels = max(2, min(6, Int(floor(log2(Double(max(4, min(w, h)))))) - 1))
+        let qW = max(16, w / 4)
+        let qH = max(16, h / 4)
+        let whiteRef = computeWhiteRefLinear(hdrLinear: hdrLinear)
 
         guard let metal = MetalContext.shared,
-              let pipeSynth = try? metal.pipeline(named: "buildSyntheticExposuresAndWeights"),
-              let pipeDown = try? metal.pipeline(named: "downsampleGaussianR16F"),
-              let pipeFusedLap = try? metal.pipeline(named: "blendLaplacianLevelR16F"),
-              let pipeBlend = try? metal.pipeline(named: "blendPyramidLevelR16F"),
-              let pipeRecon = try? metal.pipeline(named: "reconstructPyramidLevelR16F"),
-              let pipeFinal = try? metal.pipeline(named: "applyFusedLuminanceToSDR"),
+              let pipeLogQ = try? metal.pipeline(named: "logLuminanceQuarterR16F"),
+              let pipeBilH = try? metal.pipeline(named: "bilateralLogBaseHR16F"),
+              let pipeBilV = try? metal.pipeline(named: "bilateralLogBaseVR16F"),
+              let pipeLTM = try? metal.pipeline(named: "applyDurandLocalToneMapToSDR"),
+              let logQ = metal.makeTexture(width: qW, height: qH, pixelFormat: .r16Float),
+              let logH = metal.makeTexture(width: qW, height: qH, pixelFormat: .r16Float),
+              let logBase = metal.makeTexture(width: qW, height: qH, pixelFormat: .r16Float),
               let outSDR = metal.makeTexture(width: w, height: h, pixelFormat: .rgba8Unorm),
               let cmd = metal.commandQueue.makeCommandBuffer() else {
             return nil
@@ -413,141 +450,56 @@ public final class HybridHDREngine: Sendable {
         let safeMW = max(1, maskWidth)
         let safeMH = max(1, maskHeight)
         let hasSkin = (skinMask != nil && skinMask!.count >= safeMW * safeMH)
-        let hasSky = (skyMask != nil && skyMask!.count >= safeMW * safeMH)
-        let skinTex = metal.makeR16FloatTexture(values: hasSkin ? skinMask! : [0], width: hasSkin ? safeMW : 1, height: hasSkin ? safeMH : 1)
-        let skyTex = metal.makeR16FloatTexture(values: hasSky ? skyMask! : [0], width: hasSky ? safeMW : 1, height: hasSky ? safeMH : 1)
-        guard let skT = skinTex, let syT = skyTex else { return nil }
-
-        // Fused 7-pyramid layout (eliminates 3 separate Laplacian pyramids -> ~40% less GPU VRAM!).
-        var dims: [(Int, Int)] = [(w, h)]
-        for _ in 1..<levels {
-            let prev = dims.last!
-            dims.append((max(2, prev.0 / 2), max(2, prev.1 / 2)))
-        }
-
-        func allocPyr() -> [MTLTexture]? {
-            var arr: [MTLTexture] = []
-            arr.reserveCapacity(levels)
-            for (lw, lh) in dims {
-                guard let t = metal.makeTexture(width: lw, height: lh, pixelFormat: .r16Float) else { return nil }
-                arr.append(t)
-            }
-            return arr
-        }
-
-        guard let lNegG = allocPyr(), let lMidG = allocPyr(), let lPosG = allocPyr(),
-              let wNegG = allocPyr(), let wMidG = allocPyr(), let wPosG = allocPyr(),
-              let fusedLap = allocPyr() else {
+        guard let skT = metal.makeR16FloatTexture(values: hasSkin ? skinMask! : [0], width: hasSkin ? safeMW : 1, height: hasSkin ? safeMH : 1) else {
             return nil
         }
 
-        // Pass 1: Gentler natural synthetic exposures (-0.80 EV, 0.0 EV, +1.35 EV) & crisp white-anchored weights.
+        // Pass 1: 4×4 box-averaged log2 luminance (zero clipping across [0, 32] linear).
         if let enc = cmd.makeComputeCommandEncoder() {
-            var sp = SyntheticExposureParams(
-                negEV: isLowLight ? -0.60 : -0.80,
-                midEV: 0.0,
-                posEV: isLowLight ? 1.60 : 1.35,
-                exposednessSigma: 0.30,
-                skinBiasStrength: hasSkin ? 0.55 : 0.0,
-                skyBiasStrength: 0.45,
-                hasSkinMask: hasSkin ? 1 : 0,
-                hasSkyMask: hasSky ? 1 : 0
-            )
-            enc.setComputePipelineState(pipeSynth)
+            enc.setComputePipelineState(pipeLogQ)
             enc.setTexture(hdrLinear, index: 0)
-            enc.setTexture(skT, index: 1)
-            enc.setTexture(syT, index: 2)
-            enc.setTexture(lNegG[0], index: 3)
-            enc.setTexture(lMidG[0], index: 4)
-            enc.setTexture(lPosG[0], index: 5)
-            enc.setTexture(wNegG[0], index: 6)
-            enc.setTexture(wMidG[0], index: 7)
-            enc.setTexture(wPosG[0], index: 8)
-            enc.setBytes(&sp, length: MemoryLayout<SyntheticExposureParams>.stride, index: 0)
-            metal.dispatch(enc, pipeline: pipeSynth, width: w, height: h)
+            enc.setTexture(logQ, index: 1)
+            metal.dispatch(enc, pipeline: pipeLogQ, width: qW, height: qH)
             enc.endEncoding()
         }
 
-        // Pass 2: Build Gaussian pyramids.
-        func encodeDown(_ src: MTLTexture, _ dst: MTLTexture) {
-            if let enc = cmd.makeComputeCommandEncoder() {
-                enc.setComputePipelineState(pipeDown)
-                enc.setTexture(src, index: 0)
-                enc.setTexture(dst, index: 1)
-                metal.dispatch(enc, pipeline: pipeDown, width: dst.width, height: dst.height)
-                enc.endEncoding()
-            }
-        }
-        for lvl in 1..<levels {
-            encodeDown(lNegG[lvl - 1], lNegG[lvl])
-            encodeDown(lMidG[lvl - 1], lMidG[lvl])
-            encodeDown(lPosG[lvl - 1], lPosG[lvl])
-            encodeDown(wNegG[lvl - 1], wNegG[lvl])
-            encodeDown(wMidG[lvl - 1], wMidG[lvl])
-            encodeDown(wPosG[lvl - 1], wPosG[lvl])
-        }
-
-        // Pass 3: Fused Laplacian band + normalized weighted blend directly into `fusedLap`.
-        for lvl in 0..<(levels - 1) {
-            if let enc = cmd.makeComputeCommandEncoder() {
-                enc.setComputePipelineState(pipeFusedLap)
-                enc.setTexture(lNegG[lvl], index: 0)
-                enc.setTexture(lNegG[lvl + 1], index: 1)
-                enc.setTexture(lMidG[lvl], index: 2)
-                enc.setTexture(lMidG[lvl + 1], index: 3)
-                enc.setTexture(lPosG[lvl], index: 4)
-                enc.setTexture(lPosG[lvl + 1], index: 5)
-                enc.setTexture(wNegG[lvl], index: 6)
-                enc.setTexture(wMidG[lvl], index: 7)
-                enc.setTexture(wPosG[lvl], index: 8)
-                enc.setTexture(fusedLap[lvl], index: 9)
-                metal.dispatch(enc, pipeline: pipeFusedLap, width: dims[lvl].0, height: dims[lvl].1)
-                enc.endEncoding()
-            }
-        }
-        let top = levels - 1
+        // Pass 2 & 3: Separable edge-preserving bilateral filter in log2 stops (sigma_r = 0.72 stops).
+        var bp = BilateralLogParams(radius: 12, sigmaSpace: 6.0, sigmaRange: 0.72)
         if let enc = cmd.makeComputeCommandEncoder() {
-            enc.setComputePipelineState(pipeBlend)
-            enc.setTexture(lNegG[top], index: 0)
-            enc.setTexture(lMidG[top], index: 1)
-            enc.setTexture(lPosG[top], index: 2)
-            enc.setTexture(wNegG[top], index: 3)
-            enc.setTexture(wMidG[top], index: 4)
-            enc.setTexture(wPosG[top], index: 5)
-            enc.setTexture(fusedLap[top], index: 6)
-            metal.dispatch(enc, pipeline: pipeBlend, width: dims[top].0, height: dims[top].1)
+            enc.setComputePipelineState(pipeBilH)
+            enc.setTexture(logQ, index: 0)
+            enc.setTexture(logH, index: 1)
+            enc.setBytes(&bp, length: MemoryLayout<BilateralLogParams>.stride, index: 0)
+            metal.dispatch(enc, pipeline: pipeBilH, width: qW, height: qH)
+            enc.endEncoding()
+        }
+        if let enc = cmd.makeComputeCommandEncoder() {
+            enc.setComputePipelineState(pipeBilV)
+            enc.setTexture(logH, index: 0)
+            enc.setTexture(logBase, index: 1)
+            enc.setBytes(&bp, length: MemoryLayout<BilateralLogParams>.stride, index: 0)
+            metal.dispatch(enc, pipeline: pipeBilV, width: qW, height: qH)
             enc.endEncoding()
         }
 
-        // Pass 4: Reconstruct from coarsest level back to full resolution (reuses lNegG as destination to save an 8th pyramid!).
-        var coarseTex = fusedLap[top]
-        for lvl in stride(from: levels - 2, through: 0, by: -1) {
-            if let enc = cmd.makeComputeCommandEncoder() {
-                enc.setComputePipelineState(pipeRecon)
-                enc.setTexture(fusedLap[lvl], index: 0)
-                enc.setTexture(coarseTex, index: 1)
-                enc.setTexture(lNegG[lvl], index: 2)
-                metal.dispatch(enc, pipeline: pipeRecon, width: dims[lvl].0, height: dims[lvl].1)
-                enc.endEncoding()
-            }
-            coarseTex = lNegG[lvl]
-        }
-
-        // Pass 5: Hue-preserving luminance ratio transfer -> Display P3 OETF -> 1-LSB IGN dither.
+        // Pass 4: Scene-adaptive base compression + full local detail + hue-preserving Display P3 OETF + dither.
         if let enc = cmd.makeComputeCommandEncoder() {
-            var fp = FinalSDRParams(
-                blendWithOriginal: Float(min(1.0, max(0.35, hdrStrength))),
-                blackAnchor: isLowLight ? 0.025 : 0.030,
-                highlightKnee: 0.90,
+            var lp = DurandLTMParams(
+                whiteRefLinear: whiteRef,
+                hdrStrength: Float(min(1.0, max(0.35, hdrStrength))),
+                shadowLift: isLowLight ? 0.28 : 0.22,
+                detailGain: 1.0,
+                faceLiftEV: hasSkin ? 0.45 : 0.0,
                 ditherStrength: 0.90,
-                saturationKeep: 0.98
+                hasSkinMask: hasSkin ? 1 : 0
             )
-            enc.setComputePipelineState(pipeFinal)
+            enc.setComputePipelineState(pipeLTM)
             enc.setTexture(hdrLinear, index: 0)
-            enc.setTexture(coarseTex, index: 1)
-            enc.setTexture(outSDR, index: 2)
-            enc.setBytes(&fp, length: MemoryLayout<FinalSDRParams>.stride, index: 0)
-            metal.dispatch(enc, pipeline: pipeFinal, width: w, height: h)
+            enc.setTexture(logBase, index: 1)
+            enc.setTexture(skT, index: 2)
+            enc.setTexture(outSDR, index: 3)
+            enc.setBytes(&lp, length: MemoryLayout<DurandLTMParams>.stride, index: 0)
+            metal.dispatch(enc, pipeline: pipeLTM, width: w, height: h)
             enc.endEncoding()
         }
 

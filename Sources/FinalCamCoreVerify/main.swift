@@ -264,7 +264,7 @@ runTest("v3 Real multi-EV HDR brackets, Night EV offsets & v1->v2 settings migra
     for y in 0..<10 { for x in 0..<w { darkBulbLuma[y * w + x] = 0.99 } }
     let darkWithBulb = SceneAnalyzer.analyzeLuma(luma: darkBulbLuma, width: w, height: h)
     let nightBulbPlan = MotionMeterMath.planNightBurst(scene: darkWithBulb, motion: .steady, behavior: .auto, minExposureSeconds: 0.0001, maxExposureSeconds: 1.0, minISO: 32, maxISO: 6400, maxSingleBracketCount: 4, thermal: .nominal, desiredFrameCount: 6, strategyPref: .auto)
-    check(nightBulbPlan.frameCount == 6 && nightBulbPlan.chunkSizes == [4, 2] && nightBulbPlan.evOffsets.contains(-1.0), "night plan with bright clipped lights should include -1.0 EV: \(nightBulbPlan)")
+    check(nightBulbPlan.frameCount == 6 && nightBulbPlan.chunkSizes == [4, 2] && nightBulbPlan.evOffsets.contains(-2.0) && nightBulbPlan.evOffsets.contains(-1.0), "night plan with bright clipped lights should include -2.0 & -1.0 EV: \(nightBulbPlan)")
     // Legacy v1 JSON (missing v2/v3 fields) must decode cleanly with safe defaults!
     let v1JSON = "{\"version\":1,\"defaultMode\":\"photo\",\"defaultLens\":\"main\"}".data(using: .utf8)!
     let migrated = try JSONDecoder().decode(CameraSettingsProfile.self, from: v1JSON)
@@ -643,9 +643,37 @@ runTest("Run #29 real-device fixes: rigid shift, flat-tile lock, independent ski
     }
     let bWeights = ExposureFusionMath.computeWeights(frames: bulbFrames)
     let bIdx = 4 * 8 + 4
-    check(bWeights[1][bIdx] > bWeights[0][bIdx] && bWeights[2][bIdx] > bWeights[0][bIdx], "LED emitter should favor bright frames over 0.65 grey: \(bWeights.map { $0[bIdx] })")
+    check(bWeights[0][bIdx] > bWeights[2][bIdx], "LED emitter should preserve detailed unclipped frame over clipped 1.0 white: \(bWeights.map { $0[bIdx] })")
     let bFused = ExposureFusionMath.fuse(frames: bulbFrames, levels: 3)
-    check(bFused.pixels[bIdx * 3] >= 0.90, "fused LED emitter crushed grey: \(bFused.pixels[bIdx * 3])")
+    check(bFused.pixels[bIdx * 3] >= 0.74 && bFused.pixels[bIdx * 3] <= 0.94, "fused LED emitter must be luminous AND unclipped: \(bFused.pixels[bIdx * 3])")
+}
+
+runTest("Build #30 LED highlight compression & unclipped detail preservation") {
+    // 1. Normal SDR scene (whiteRef=0.92) keeps white wall (0.85) crisp untouched (>= 0.84 linear).
+    let sdrWhite = ToneMappingMath.compressHDRBase(linearLuma: 0.85, whiteRef: 0.92)
+    check(sdrWhite >= 0.84, "SDR white wall dimmed unexpectedly: \(sdrWhite)")
+
+    // 2. Extreme LED bulb scene (whiteRef=14.0): strict monotonicity + wide separation between wall, glare, rim & core!
+    let w072 = ToneMappingMath.compressHDRBase(linearLuma: 0.72, whiteRef: 14.0)
+    let w180 = ToneMappingMath.compressHDRBase(linearLuma: 1.80, whiteRef: 14.0)
+    let w350 = ToneMappingMath.compressHDRBase(linearLuma: 3.50, whiteRef: 14.0)
+    let w500 = ToneMappingMath.compressHDRBase(linearLuma: 5.00, whiteRef: 14.0)
+    let w140 = ToneMappingMath.compressHDRBase(linearLuma: 14.0, whiteRef: 14.0)
+    check(w072 < w180 && w180 < w350 && w350 < w500 && w500 < w140, "LED highlight curve not strictly monotonic: \(w072), \(w180), \(w350), \(w500), \(w140)")
+    check((w140 - w180) >= 0.12 && w140 <= 0.985, "LED bulb & surrounding lit wall lacked separation or hard-clipped: lit=\(w180) core=\(w140)")
+    check(ToneMappingMath.compressHDRBase(linearLuma: 0.04, whiteRef: 14.0) > 0.04, "deep shadow should receive gentle lift")
+
+    // 3. Night Sight with a realistic ~2% indoor LED bulb triggers -2.0 EV highlight protection.
+    let nw = 32, nh = 32
+    var smallBulb = [Float](repeating: 0.04, count: nw * nh)
+    for i in 0..<22 { smallBulb[i] = 0.99 } // 2.15% clipped bulb
+    let bulbScene = SceneAnalyzer.analyzeLuma(luma: smallBulb, width: nw, height: nh)
+    let plan = MotionMeterMath.planNightBurst(
+        scene: bulbScene, motion: .steady, behavior: .auto,
+        minExposureSeconds: 0.0001, maxExposureSeconds: 1.0, minISO: 32, maxISO: 6400,
+        maxSingleBracketCount: 4, thermal: .nominal, desiredFrameCount: 4, strategyPref: .auto
+    )
+    check(plan.evOffsets.contains(-2.0) && plan.evOffsets.contains(-1.0), "2% LED bulb in Night Sight must trigger -2.0 & -1.0 EV: \(plan)")
 }
 
 print("SUMMARY: \(passed) passed, \(failed) failed")

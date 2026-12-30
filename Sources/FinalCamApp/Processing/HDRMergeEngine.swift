@@ -115,6 +115,10 @@ public final class HDRMergeEngine: Sendable {
         let evList = dngFrames.map { $0.evBias }
         let isMultiExp = ((evList.max() ?? 0) - (evList.min() ?? 0)) >= 0.35 && dngFrames.count >= 2
         let workingEdge = Self.computeSafeWorkingLongEdge(frameCount: dngFrames.count, isMultiExposure: isMultiExp, anchorLongEdge: anchorLongEdge)
+        // Always route multi-frame Bayer/ProRAW DNG bursts through true 16-bit extended-linear float merging
+        // + scene-adaptive Durand log-bilateral tone mapping (prevents Apple's 8-bit `linear: false` tone curve
+        // from clipping bright LED bulbs & nearby walls before our HDR merger even sees a pixel!).
+        let runLinear16F = useLinearLaplacian16F || dngFrames.count >= 2
 
         return mergeStreamingSources(
             frameCount: dngFrames.count,
@@ -128,12 +132,12 @@ public final class HDRMergeEngine: Sendable {
             workingEdge: workingEdge,
             nativeSizeHint: nativeSizeHint,
             anchorHEICData: anchorHEICData,
-            useLinearLaplacian16F: useLinearLaplacian16F,
-            sourceTag: useLinearLaplacian16F ? "ciraw16f_stream_dng(\(workingEdge)px)" : "ciraw_stream_dng(\(workingEdge)px)",
+            useLinearLaplacian16F: runLinear16F,
+            sourceTag: runLinear16F ? "ciraw16f_stream_dng(\(workingEdge)px)" : "ciraw_stream_dng(\(workingEdge)px)",
             decodeFrame: { [self] idx, maxEdge in
                 self.decodeLinearRAW(dngData: dngFrames[idx].data, draftMode: false, maxLongEdge: maxEdge, linear: false)
             },
-            decodeLinearHDR: useLinearLaplacian16F ? { [self] idx, maxEdge in
+            decodeLinearHDR: runLinear16F ? { [self] idx, maxEdge in
                 self.decodeLinearRGBFloats(dngData: dngFrames[idx].data, maxLongEdge: maxEdge)
             } : nil
         )
@@ -613,13 +617,22 @@ public final class HDRMergeEngine: Sendable {
                 let gB = min(1.10, max(0.90, awb.b))
                 let scene = SceneAnalyzer.analyzeLuma(luma: proxies[refSlot], width: pw, height: ph, faceBoxes: faceBoxes)
                 let liftEV = computeNightLiftEV(sceneP50: scene.p50Luma)
-                let liftGain = Float(pow(2.0, liftEV))
                 var px = mergedLin.pixels
                 for i in 0..<(targetW * targetH) {
                     let b = i * 3
-                    let r = px[b] * gR * liftGain
-                    let g = px[b + 1] * liftGain
-                    let bl = px[b + 2] * gB * liftGain
+                    let rBase = px[b] * gR
+                    let gBase = px[b + 1]
+                    let bBase = px[b + 2] * gB
+                    let lBase = 0.2126 * rBase + 0.7152 * gBase + 0.0722 * bBase
+                    // Shadow-weighted Night lift: lifts dark rooms cleanly while tapering to 0 EV
+                    // on bright walls & indoor LED bulbs (lP >= 0.58) so highlights NEVER blow out!
+                    let lP = linearToSRGB(min(1.0, max(0.0, lBase)))
+                    let t = max(0.0, min(1.0, (0.58 - lP) / 0.36))
+                    let shadowWeight = t * t * (3.0 - 2.0 * t)
+                    let liftGain = Float(pow(2.0, liftEV * Double(shadowWeight)))
+                    let r = rBase * liftGain
+                    let g = gBase * liftGain
+                    let bl = bBase * liftGain
                     let lIn = 0.2126 * r + 0.7152 * g + 0.0722 * bl
                     let lOut = Float(ToneMappingMath.highlightShoulder(Double(lIn), whitePoint: 5.0))
                     let sc = lIn > 1e-6 ? (lOut / lIn) : 1.0
@@ -628,7 +641,7 @@ public final class HDRMergeEngine: Sendable {
                     px[b + 2] = min(1.0, max(0.0, bl * sc))
                 }
                 mergedLin.pixels = px
-                stages.append("night_soft_knee_lift(+\(String(format: "%.2f", liftEV))EV)")
+                stages.append("night_shadow_lift(+\(String(format: "%.2f", liftEV))EV)")
             }
 
             let percPixels = mergedLin.pixels.map(linearToSRGB)
@@ -755,9 +768,9 @@ public final class HDRMergeEngine: Sendable {
         let noise = WienerNoiseModel.fromISO(isoEstimate)
         var accum = [Float](repeating: 0, count: w * h * 3)
         var wAcc = [Float](repeating: 0, count: w * h)
-        // Keep rescue eligibility anchored at 0.90 so a single bright lamp/sun specular (> 2.0)
-        // never disables highlight rescue on 1.0–1.8 clipped skies!
-        let refHighlightCeiling: Float = 0.90
+        // Keep rescue eligibility anchored at 0.82 so bright walls near LED bulbs AND clipped skies
+        // seamlessly merge unclipped data from darker -1..-2.5 EV frames!
+        let refHighlightCeiling: Float = 0.82
 
         // Seed accumulator with reference frame (lower weight on highlight pixels so darker frames rescue highlights).
         for i in 0..<(w * h) {
@@ -823,9 +836,9 @@ public final class HDRMergeEngine: Sendable {
                         let rescueEligible = refIsHighlight && gain > 1.1
                         let diff = abs(altL - refL)
                         let sigma = Float(sqrt(max(1e-6, noise.variance(at: Double(min(1.0, refL))) * 12.0)))
-                        // Suppress ghosts in non-rescue regions; allow darker rescue frames to restore clipped skies/highlights!
+                        // Suppress ghosts in non-rescue regions; allow darker rescue frames to restore clipped skies/bulbs!
                         if !rescueEligible && diff > max(0.08, sigma * 4.0) { continue }
-                        if rescueEligible && altL < refL * 0.45 { continue }
+                        if rescueEligible && altL < min(refL, 1.2) * 0.45 { continue }
                         let wt: Float = rescueEligible ? 3.0 : (refIsHighlight ? 0.2 : (1.0 / max(0.25, gain)))
                         accum[b] += rA * wt
                         accum[b + 1] += gA * wt
@@ -887,11 +900,13 @@ public final class HDRMergeEngine: Sendable {
         let fmH = isPortrait ? 256 : 192
         let faceMask = HybridHDREngine.makeFeatheredFaceMask(faceBoxes: faceBoxes, width: fmW, height: fmH)
 
+        let hybridHDR = HybridHDREngine()
+        let whiteRef = hybridHDR.computeWhiteRefLinear(hdrLinear: hdrTex)
         rejectedCount = linRejected
         mergedCount = linMergedCount
         stages.append("linear16f_bayer_merge(\(linMergedCount)f)")
-        stages.append("laplacian6_luma_sdr")
-        return HybridHDREngine().compressLinearToSDR(
+        stages.append(String(format: "durand_log_ltm(w=%.1f)", whiteRef))
+        return hybridHDR.compressLinearToSDR(
             hdrLinear: hdrTex,
             skinMask: faceMask,
             skyMask: nil,
@@ -928,11 +943,13 @@ public final class HDRMergeEngine: Sendable {
         let pIdx = min(refLumas.count - 1, max(0, Int(Float(refLumas.count - 1) * 0.995)))
         let refP995 = refLumas[pIdx]
         let fusedP995 = fusedLumas[pIdx]
-        guard refP995 > 0.80 && fusedP995 > 0.45 && fusedP995 < refP995 - 0.015 else {
+        // Only restore mild white-point lift if Mertens actually dragged whites dull (<0.84) — never push
+        // already-bright Apple Smart HDR HEIC walls near LED bulbs into 255/255 washout!
+        guard refP995 > 0.80 && refP995 < 0.94 && fusedP995 > 0.45 && fusedP995 < 0.84 && fusedP995 < refP995 - 0.03 else {
             return (fused, false)
         }
-        let targetWhite = min(0.995, refP995)
-        let maxGain = min(1.22, targetWhite / max(0.01, fusedP995))
+        let targetWhite = min(0.92, refP995)
+        let maxGain = min(1.10, targetWhite / max(0.01, fusedP995))
         guard maxGain > 1.015 else { return (fused, false) }
 
         var out = fused.pixels
@@ -940,15 +957,19 @@ public final class HDRMergeEngine: Sendable {
             let b = i * 3
             let r = out[b], g = out[b + 1], bl = out[b + 2]
             let l = 0.2126 * r + 0.7152 * g + 0.0722 * bl
-            let t = max(0.0, min(1.0, (l - 0.20) / 0.65))
-            let s = t * t * (3.0 - 2.0 * t)
+            // Taper lift smoothly across 0.20..0.78 and back down above 0.78 so bright walls never wash out.
+            let tUp = max(0.0, min(1.0, (l - 0.20) / 0.40))
+            let tDown = max(0.0, min(1.0, (0.94 - l) / 0.16))
+            let s = (tUp * tUp * (3.0 - 2.0 * tUp)) * (tDown * tDown * (3.0 - 2.0 * tDown))
             guard s > 1e-4 else { continue }
             let desiredGain = 1.0 + (maxGain - 1.0) * s
             let peak = max(r, max(g, bl))
-            let safeGain = peak > 1e-4 ? min(desiredGain, 1.0 / peak) : 1.0
-            out[b] = min(1.0, r * safeGain)
-            out[b + 1] = min(1.0, g * safeGain)
-            out[b + 2] = min(1.0, bl * safeGain)
+            let safeGain = peak > 1e-4 ? min(desiredGain, 0.96 / peak) : 1.0
+            if safeGain > 1.0 {
+                out[b] = min(1.0, r * safeGain)
+                out[b + 1] = min(1.0, g * safeGain)
+                out[b + 2] = min(1.0, bl * safeGain)
+            }
         }
         return (LinearRGBImage(width: fused.width, height: fused.height, pixels: out), true)
     }
@@ -964,14 +985,21 @@ public final class HDRMergeEngine: Sendable {
     }
 
     private func applyNaturalNightLift(perceptualRGB: LinearRGBImage, liftEV: Double) -> LinearRGBImage {
-        let gain = Float(pow(2.0, liftEV))
         var out = perceptualRGB.pixels
         let n = perceptualRGB.width * perceptualRGB.height
         for i in 0..<n {
             let b = i * 3
-            let rL = srgbToLinear(out[b]) * gain
-            let gL = srgbToLinear(out[b + 1]) * gain
-            let bL = srgbToLinear(out[b + 2]) * gain
+            let rP = out[b], gP = out[b + 1], bP = out[b + 2]
+            let lP = 0.2126 * rP + 0.7152 * gP + 0.0722 * bP
+            // Shadow-weighted lift: brightens dark rooms clearly while tapering to 0 EV above 0.58 perceptual
+            // so indoor LED bulbs and brightly lit nearby walls NEVER blow out to flat 255 white!
+            let t = max(0.0, min(1.0, (0.58 - lP) / 0.36))
+            let shadowWeight = t * t * (3.0 - 2.0 * t)
+            guard shadowWeight > 0.001 else { continue }
+            let gain = Float(pow(2.0, liftEV * Double(shadowWeight)))
+            let rL = srgbToLinear(rP) * gain
+            let gL = srgbToLinear(gP) * gain
+            let bL = srgbToLinear(bP) * gain
             let lIn = 0.2126 * rL + 0.7152 * gL + 0.0722 * bL
             let lOut = Float(ToneMappingMath.highlightShoulder(Double(lIn), whitePoint: 5.0))
             let sc = lIn > 1e-6 ? (lOut / lIn) : 1.0
@@ -1065,7 +1093,9 @@ public final class HDRMergeEngine: Sendable {
                     let diff = abs(tCompL - refL)
                     if diff <= ghostLow {
                         out[dIdx] = tR; out[dIdx + 1] = tG; out[dIdx + 2] = tB
-                    } else if diff >= ghostHigh || (refL > 0.78 && tCompL < refL - ghostLow) {
+                    } else if diff >= ghostHigh {
+                        // Fall back to untouched reference ONLY on large motion mismatch — never throw away
+                        // genuine -EV unclipped bulb/wall highlights!
                         out[dIdx] = rR; out[dIdx + 1] = rG; out[dIdx + 2] = rB
                     } else {
                         let tBlend = (diff - ghostLow) / (ghostHigh - ghostLow)

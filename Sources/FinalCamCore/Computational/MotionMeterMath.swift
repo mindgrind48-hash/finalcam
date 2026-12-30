@@ -295,11 +295,12 @@ public enum MotionMeterMath {
             }
         } else if strategyPref == .burstSameEV || desiredFrames <= 1 {
             evs = Array(repeating: 0.0, count: desiredFrames)
-        } else if scene.clippedHighlightFraction > 0.08 && desiredFrames >= 2 {
-            // Only add a single -1.0 EV highlight frame when severe streetlights/clipping are detected;
-            // otherwise stay uniform 0.0 EV so Night Sight uses clean 2D FFT Wiener linear merging (zero bulb crush!).
+        } else if scene.clippedHighlightFraction > 0.015 && desiredFrames >= 2 {
+            // Even a single indoor LED bulb or streetlight is typically 1.5%-5% of the frame!
+            // Inject -2.0 EV (and -1.0 EV for >=4f bursts) so Night Sight captures unclipped bulb/wall detail.
             evs = Array(repeating: 0.0, count: desiredFrames)
-            evs[1] = -1.0
+            evs[1] = -2.0
+            if desiredFrames >= 4 { evs[3] = -1.0 }
         } else {
             evs = Array(repeating: 0.0, count: desiredFrames)
         }

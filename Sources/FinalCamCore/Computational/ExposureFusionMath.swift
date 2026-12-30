@@ -73,8 +73,8 @@ public enum ExposureFusionMath {
                     let eB = exp(-pow(bl - 0.54, 2.0) / twoSigma2)
                     var wE = pow(max(1e-8, eR * eG * eB), exposednessPower)
 
-                    // Bright-emitter preservation (C1-smooth): genuine light bulbs/speculars (>0.90 peak, >0.50 even in -EV frames)
-                    // keep clean luminous white instead of letting the eR*eG*eB cube penalty pull them into grey blobs.
+                    // Bright-emitter highlight detail balance (C1-smooth): prevents BOTH grey blob collapse
+                    // AND clipped white blowout by keeping natural luminous weight across detailed (-EV) and bright (0/+EV) frames.
                     let peak = max(r, max(g, bl))
                     let minP = Double(minPeakAcrossFrames[i])
                     let maxP = Double(maxPeakAcrossFrames[i])
@@ -82,9 +82,10 @@ public enum ExposureFusionMath {
                         let tMin = min(1.0, max(0.0, (minP - 0.50) / 0.15))
                         let tMax = min(1.0, max(0.0, (maxP - 0.90) / 0.06))
                         let emitStrength = (tMin * tMin * (3.0 - 2.0 * tMin)) * (tMax * tMax * (3.0 - 2.0 * tMax))
-                        let tPeak = min(1.0, max(0.0, (peak - 0.82) / 0.12))
-                        let sPeak = tPeak * tPeak * (3.0 - 2.0 * tPeak)
-                        let desiredE = 0.25 + 0.70 * sPeak
+                        // Favor detailed unclipped highlights (0.60..0.90) over clipped 1.0 white while keeping luminous brightness (~0.80..0.92).
+                        let tClip = min(1.0, max(0.0, (peak - 0.88) / 0.12))
+                        let sClip = tClip * tClip * (3.0 - 2.0 * tClip)
+                        let desiredE = 0.78 - 0.36 * sClip
                         wE = wE + (desiredE - wE) * emitStrength
                     }
 
