@@ -71,7 +71,7 @@ public final class HDRLabEngine: Sendable {
         orientation: CGImagePropertyOrientation = .up,
         pinnedReferenceIndex: Int? = nil
     ) -> LabResult? {
-        guard !frames.isEmpty, let metal = MetalContext.shared else { return nil }
+        guard !frames.isEmpty, MetalContext.shared != nil else { return nil }
         let resolvedTone = toneMapperChoice.resolved(for: engine)
         var stages: [String] = ["hdrlab:\(engine.shortLabel)", "tone:\(resolvedTone.rawValue)"]
 
