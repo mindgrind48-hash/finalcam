@@ -485,7 +485,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
             let depthZoomSupported: Bool = {
                 if #available(iOS 17.2, *) {
                     let ranges = bestFmt.supportedVideoZoomRangesForDepthDataDelivery.map {
-                        (min: Double($0.minZoomFactor), max: Double($0.maxZoomFactor))
+                        (min: Double($0.lowerBound), max: Double($0.upperBound))
                     }
                     if ranges.isEmpty { return true }
                     return RearZoomPreset.isZoomFactor(Double(plannedTargetZoom), withinDepthRanges: ranges)
@@ -1199,7 +1199,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                 let depthZoomOKNow: Bool = {
                     if #available(iOS 17.2, *), let dev = self.activeDevice {
                         let ranges = dev.activeFormat.supportedVideoZoomRangesForDepthDataDelivery.map {
-                            (min: Double($0.minZoomFactor), max: Double($0.maxZoomFactor))
+                            (min: Double($0.lowerBound), max: Double($0.upperBound))
                         }
                         if ranges.isEmpty { return true }
                         return RearZoomPreset.isZoomFactor(Double(dev.videoZoomFactor), withinDepthRanges: ranges)
