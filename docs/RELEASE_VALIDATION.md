@@ -1,6 +1,6 @@
-# FinalCam Release Validation Report (`v15` Multi-Engine HDR Lab + AI Router + MFSR 1.5× — Build #43)
+# FinalCam Release Validation Report (`v15.1` Large HDR Control Deck + Multi-Engine HDR Lab + MFSR 1.5× — Build #44)
 
-> **Date (UTC):** 2026-12-30T12:22Z  
+> **Date (UTC):** 2026-12-30T12:45Z  
 > **Branch:** `rebuild/v13-from-v91` (branched cleanly from `v9.1` commit `9c1dde55c90a6594d960f605f64a9f7d56568098`; `main`, `dev/initial-implementation`, and `audit/finalcam-run26-final-fixes` left untouched)  
 > **Status:** CI Green — **0 Errors, 0 FinalCam/StylePortCore Swift Warnings, 0 Metal `-Wall` Warnings (14/14 logs = 0 B), `FinalCamCoreVerify` 18/18 Passed**, Unsigned IPA Verified; **Physical iPhone 17 Pro Max Runtime Verification Pending (`NOT VERIFIED`)**
 
@@ -14,15 +14,15 @@
 | Application Display Name | `FinalCam` |
 | Bundle Identifier | `com.mindgrind.freshcam` |
 | Branch | `rebuild/v13-from-v91` |
-| Verified Build Commit SHA (`v15`) | `e9ca78da9349ca623ccce1d8df967403f5097254` |
-| GitHub Actions Run URL | `https://github.com/mindgrind48-hash/finalcam/actions/runs/52747854612` |
-| Build Number | `43` |
-| Build Duration | `7m20s` (all 12 build/verify/package steps green) |
+| Verified Build Commit SHA (`v15.1`) | `0faedfd471b207a94dd5280719f2e6152f442a5f` |
+| GitHub Actions Run URL | `https://github.com/mindgrind48-hash/finalcam/actions/runs/52751640061` |
+| Build Number | `44` |
+| Build Duration | `7m19s` (all build/verify/package steps green) |
 | Runner / Toolchain | `ubuntu-24.04-arm` (`aarch64`), `owngoal-dev/xcodebuild-linux-action-arm64@v1.3.0`, `Xcode 27.3` (`27C47`), `iOS 27.3 -sdk iphoneos27.3`, XcodeGen `2.48.0` |
 | Target Architecture | `arm64` |
 | Minimum iOS Version | `17.0` (`UIRequiredDeviceCapabilities`: `arm64`, `metal`) |
-| IPA Filename / Size | `FinalCam.ipa` — `90,735,618` bytes (~86.5 MiB, `testzip(): None`, 137 entries) |
-| IPA SHA-256 | `7a349c7dc8303d137c579a74c0c959b69d4f2640062290df5839692ac9363cd8` (matches `FinalCam.ipa.sha256`) |
+| IPA Filename / Size | `FinalCam.ipa` — `90,817,082` bytes (~86.6 MiB, `testzip(): None`, 137 entries) |
+| IPA SHA-256 | `b8ea1584e44cbaeeb91e623288f947eff0c0ad185c94a7eec44a32e6154af477` (matches `FinalCam.ipa.sha256`) |
 | Signing Status | **UNSIGNED** — requires signing via AltStore, SideStore, Sideloadly, or Xcode before installation |
 
 ---
@@ -38,6 +38,7 @@
 | **#41** (`v14.5`) | `562054e` | `52745740058` | FAILED | `18/18` tests & `14/14` Metal `-Wall` passed; caught `else` before `else if` in `SettingsView.swift:101`. |
 | **#42** (`v14.6`) | `e2751dd` | `52746927613` | CANCELLED | Superseded by `v15` real-detail upgrade. |
 | **#43** (`v15`) | `e9ca78d` | `52747854612` | **SUCCESS** (`7m20s`) | **12 HDR Lab engines + AI Scene Router + `<=256 px` semantic masks + Bradford `XYZ D50 → P3` matrix + Wronski MFSR `1.5×` (27 MP) + `48→24 MP` Lanczos-2 + damped RL deconv — `18/18` tests, 0 Swift warnings, 0 Metal `-Wall` warnings.** |
+| **#44** (`v15.1`) | `0faedfd` | `52751640061` | **SUCCESS** (`7m19s`) | **Replaced cramped 11-pill viewfinder row with large `HDR` button + `PRO`/`FX`/`EV` (`36 pt` tall) and collapsible upper `HDR & Night Controls` deck (AI Auto-Route, 12-engine Lab + `/100` Guide, ToneLM, HDR-E, HDR+/Night/Frames, Detail toggles, Turn Off All) — `18/18` tests, 0 Swift warnings, 0 Metal `-Wall` warnings.** |
 
 ---
 
@@ -74,14 +75,14 @@ Ranked inside **Settings → HDR Engine Lab → `ⓘ` Guide**:
 
 ---
 
-## 4. Automated Verification Results (Build #43, Run `52747854612`)
+## 4. Automated Verification Results (Build #44, Run `52751640061`)
 
 - **Executed Tests (`FinalCamCoreVerify`):** **`18 passed, 0 failed`**
 - **Compiled-Only XCTest Targets:** `FinalCamCoreTests` (`swift build --build-tests`: **Build complete!**)
 - **Metal Shaders (`-Wall`, `iphoneos` & `iphonesimulator`):** All **7** shaders (**14** `.log` files) = **`0` bytes** (zero warnings, zero errors).
 - **`default.metallib`:** `266,156` B — all **15/15** checked `v14`–`v15`/demosaic kernels present.
-- **Swift Warnings (`build.log`):** **`0`** FinalCam/StylePortCore warnings.
-- **Mach-O Binary Verification:** `mfsr_1.5x_splat`, `downsampleLanczos2`, `richardsonLucyStep`, `supersample_48to24`, `proraw_rescue_merge`, `bayer_indigo_stack`, `bayer_aurahdr_stops`, `hdrlab_out`, `neutralizeTmapItems=False`, `disabled:hdrgainmap=True`, `MPPFaceLandmarker=True`.
+- **Swift Warnings (`build.log`):** **`0`** FinalCam/StylePortCore warnings (`882` lines).
+- **Mach-O Binary Verification:** `HDR & Night Controls`, `Enable Manual Engine Lab`, `Turn Off All HDR & Night Overrides`, `AI Subject-Priority Metering`, `mfsr_1.5x_splat`, `supersample_48to24`, `proraw_rescue_merge`, `bayer_indigo_stack`, `bayer_aurahdr_stops`, `bayer_ntire_tiers`, `bayer_poisson_strict`, `bayer_esd4d_quad`, `bayer_hdrplus_wiener`, `neutralizeTmapItems=False`, `disabled:hdrgainmap=True`, `MPPFaceLandmarker=True`.
 - **License & Models:** `StylePortCore.framework/LICENSE` (`MITNC-1.0`) intact; **5/5** model SHA-256 checksums verified.
 
 ---
