@@ -11,7 +11,8 @@ FinalCam incorporates the following third-party open-source/source-available com
 - **Modifications:**
   1. Restored upstream `MediaPipeFaces.swift` verbatim (SHA-256 matched to `v0.7.5-swift` commit `657e4ea`).
   2. In `Texture.swift` (`addTexture`) and `StylePorter.swift`, forwarded `options.detectPeople` into `softSkinPeople(..., detect: detect, skipped:)` so native iPhone 16/17 `add-texture` photos lacking Apple MWG face/matte data can also use on-device Find Faces Soft Skin estimation when explicitly opted in (and surface `skippedNote`).
-  3. Added `TileSwap.swift` (and `StylePorter.replacePrimaryPixels(in:with:dropHDRGainMap:)` wrapper) to graft Anchor-aligned merged HDR+/Night tiles & thumbnail into a native Anchor HEIC container while preserving Depth, Portrait matte, Semantic mattes, XMP sidecars, Exif, and MakerNote face metadata. All other `StylePortCore` Swift files remain unmodified.
+  3. Added `TileSwap.swift` (and `StylePorter.replacePrimaryPixels(in:with:dropHDRGainMap:)` wrapper) to graft Anchor-aligned merged HDR+/Night tiles & thumbnail into a native Anchor HEIC container while preserving Depth, Portrait matte, Semantic mattes, XMP sidecars, Exif, and MakerNote face metadata (including `neutralizeTmapItems`, bounds guard, and `ipco` cache pre-seeding).
+  4. Added a 1-line `CVPixelBufferLockBaseAddress(...) == kCVReturnSuccess` safety guard in `PeopleDetection.swift` (`grayPixels`) before `defer` unlocking. All other `StylePortCore` Swift files remain unmodified.
 - **License:** **MIT + NO CLAUDE License (`MITNC-1.0`, `SPDX-License-Identifier: LicenseRef-MITNC-1.0`)**
 - **Full License Text:** Included verbatim at [`Vendor/StylePortCore/LICENSE`](Vendor/StylePortCore/LICENSE) and bundled inside `StylePortCore.framework/LICENSE`.
 

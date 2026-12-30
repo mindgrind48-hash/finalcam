@@ -54,6 +54,12 @@ public final class HybridHDREngine: Sendable {
         var saturationKeep: Float
     }
 
+    private static let linearMaskCIContext = CIContext(options: [
+        .workingColorSpace: NSNull(),
+        .outputColorSpace: NSNull(),
+        .useSoftwareRenderer: false
+    ])
+
     public init() {}
 
     /// Decodes a DNG / Apple ProRAW file directly into **Extended Linear Display P3 (`rgba16Float`)**,
@@ -326,9 +332,13 @@ public final class HybridHDREngine: Sendable {
             enc.endEncoding()
             cmd.commit()
             cmd.waitUntilCompleted()
-            hdrToFuse = outSplice
-            didSplice = true
-            stages.append(String(format: "highlight_splice(scale=%.2f,res=%.3f)", expScale, tileAlign.meanResidual))
+            if cmd.status == .completed && cmd.error == nil {
+                hdrToFuse = outSplice
+                didSplice = true
+                stages.append(String(format: "highlight_splice(scale=%.2f,res=%.3f)", expScale, tileAlign.meanResidual))
+            } else {
+                hdrToFuse = primaryTex
+            }
         } else {
             hdrToFuse = primaryTex
         }
@@ -531,6 +541,7 @@ public final class HybridHDREngine: Sendable {
 
         cmd.commit()
         cmd.waitUntilCompleted()
+        guard cmd.status == .completed, cmd.error == nil else { return nil }
         return metal.makeCGImageFromRGBA8SRGB(texture: outSDR)
     }
 
@@ -616,7 +627,7 @@ public final class HybridHDREngine: Sendable {
         let isPortrait = targetHeight > targetWidth
         let mwOut = isPortrait ? 192 : 256
         let mhOut = isPortrait ? 256 : 192
-        let linearCtx = CIContext(options: [.workingColorSpace: NSNull(), .outputColorSpace: NSNull(), .useSoftwareRenderer: false])
+        let graySpace = CGColorSpaceCreateDeviceGray()
 
         var skin: [Float]? = nil
         var sky: [Float]? = nil
@@ -630,42 +641,60 @@ public final class HybridHDREngine: Sendable {
                       let mw = (desc[kCGImagePropertyWidth] as? NSNumber)?.intValue,
                       let mh = (desc[kCGImagePropertyHeight] as? NSNumber)?.intValue,
                       let bpr = (desc[kCGImagePropertyBytesPerRow] as? NSNumber)?.intValue,
-                      mw > 0, mh > 0, bpr >= mw, dataRef.count >= mh * bpr else {
+                      mw > 0, mh > 0, bpr >= mw else {
                     return nil
                 }
-                let rawCI = CIImage(
-                    bitmapData: dataRef,
-                    bytesPerRow: bpr,
-                    size: CGSize(width: mw, height: mh),
-                    format: .L8,
-                    colorSpace: nil
-                ).oriented(forExifOrientation: ori)
-                let ex = rawCI.extent
+                let (expectedBytes, ov) = mh.multipliedReportingOverflow(by: bpr)
+                guard !ov, dataRef.count >= expectedBytes,
+                      let provider = CGDataProvider(data: dataRef as CFData),
+                      let rawCG = CGImage(
+                        width: mw,
+                        height: mh,
+                        bitsPerComponent: 8,
+                        bitsPerPixel: 8,
+                        bytesPerRow: bpr,
+                        space: graySpace,
+                        bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue),
+                        provider: provider,
+                        decode: nil,
+                        shouldInterpolate: true,
+                        intent: .defaultIntent
+                      ) else {
+                    return nil
+                }
+                // `CIImage(cgImage:)` handles top-left -> bottom-left automatically so EXIF orientation
+                // never mirrors portrait (`ori == 6`) or flips landscape (`ori == 1`) masks!
+                let orientedCI = CIImage(cgImage: rawCG).oriented(forExifOrientation: ori)
+                let ex = orientedCI.extent
                 guard ex.width > 0, ex.height > 0 else { return nil }
-                let scaled = rawCI
+                let scaled = orientedCI
                     .transformed(by: CGAffineTransform(translationX: -ex.origin.x, y: -ex.origin.y))
                     .transformed(by: CGAffineTransform(scaleX: CGFloat(mwOut) / ex.width, y: CGFloat(mhOut) / ex.height))
+                guard let orientedCG = Self.linearMaskCIContext.createCGImage(
+                    scaled,
+                    from: CGRect(x: 0, y: 0, width: mwOut, height: mhOut),
+                    format: .L8,
+                    colorSpace: graySpace
+                ) else {
+                    return nil
+                }
                 var bytes = [UInt8](repeating: 0, count: mwOut * mhOut)
-                bytes.withUnsafeMutableBytes { raw in
-                    linearCtx.render(
-                        scaled,
-                        toBitmap: raw.baseAddress!,
-                        rowBytes: mwOut,
-                        bounds: CGRect(x: 0, y: 0, width: mwOut, height: mhOut),
-                        format: .L8,
-                        colorSpace: nil
-                    )
+                let drawn = bytes.withUnsafeMutableBytes { raw -> Bool in
+                    guard let ctx = CGContext(
+                        data: raw.baseAddress,
+                        width: mwOut,
+                        height: mhOut,
+                        bitsPerComponent: 8,
+                        bytesPerRow: mwOut,
+                        space: graySpace,
+                        bitmapInfo: CGImageAlphaInfo.none.rawValue
+                    ) else { return false }
+                    ctx.interpolationQuality = .medium
+                    ctx.draw(orientedCG, in: CGRect(x: 0, y: 0, width: mwOut, height: mhOut))
+                    return true
                 }
-                // Flip Core Image bottom-up bitmap rows to top-down Metal texture rows!
-                var out = [Float](repeating: 0, count: mwOut * mhOut)
-                for y in 0..<mhOut {
-                    let srcRow = (mhOut - 1 - y) * mwOut
-                    let dstRow = y * mwOut
-                    for x in 0..<mwOut {
-                        out[dstRow + x] = Float(bytes[srcRow + x]) / 255.0
-                    }
-                }
-                return out
+                guard drawn else { return nil }
+                return bytes.map { Float($0) / 255.0 }
             }
             skin = loadOrientedMatte(kCGImageAuxiliaryDataTypeSemanticSegmentationSkinMatte)
             sky = loadOrientedMatte(kCGImageAuxiliaryDataTypeSemanticSegmentationSkyMatte)

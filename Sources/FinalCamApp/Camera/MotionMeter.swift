@@ -131,7 +131,7 @@ public final class MotionMeter: @unchecked Sendable {
     }
 
     private func extractFloatMask(from pb: CVPixelBuffer, outW: Int, outH: Int) -> [Float]? {
-        CVPixelBufferLockBaseAddress(pb, .readOnly)
+        guard CVPixelBufferLockBaseAddress(pb, .readOnly) == kCVReturnSuccess else { return nil }
         defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
         guard let base = CVPixelBufferGetBaseAddress(pb) else { return nil }
         let srcW = CVPixelBufferGetWidth(pb)
@@ -165,7 +165,7 @@ public final class MotionMeter: @unchecked Sendable {
     }
 
     private func extractDownsampledLuma(from pb: CVPixelBuffer, outW: Int, outH: Int) -> [Float]? {
-        CVPixelBufferLockBaseAddress(pb, .readOnly)
+        guard CVPixelBufferLockBaseAddress(pb, .readOnly) == kCVReturnSuccess else { return nil }
         defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
 
         let format = CVPixelBufferGetPixelFormatType(pb)

@@ -225,6 +225,26 @@ public enum RearZoomPreset: String, Codable, CaseIterable, Identifiable, Sendabl
     }
 }
 
+/// Safe lock helper guaranteeing `body` and `unlock` only execute when `lock` succeeds.
+public enum DeviceLockHelper {
+    @discardableResult
+    public static func withLock<T>(
+        lock: () throws -> Void,
+        unlock: () -> Void,
+        onLockFailure: ((Error) -> Void)? = nil,
+        _ body: () throws -> T
+    ) rethrows -> T? {
+        do {
+            try lock()
+        } catch {
+            onLockFailure?(error)
+            return nil
+        }
+        defer { unlock() }
+        return try body()
+    }
+}
+
 /// Supported resolution tiers. Actual pixel dimensions come from `activeFormat.supportedMaxPhotoDimensions`.
 public enum ResolutionPreset: String, Codable, CaseIterable, Identifiable, Sendable {
     case auto

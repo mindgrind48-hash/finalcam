@@ -4,6 +4,13 @@ import FinalCamCore
 private var passed = 0
 private var failed = 0
 
+private final class FailingRemoveFM: FileManager {
+    override func fileExists(atPath path: String) -> Bool { true }
+    override func removeItem(at url: URL) throws {
+        throw NSError(domain: "TestFS", code: 13, userInfo: [NSLocalizedDescriptionKey: "permission denied"])
+    }
+}
+
 private func check(_ condition: @autoclosure () -> Bool, _ message: String) {
     if !condition() {
         fputs("  FAIL: \(message)\n", stderr)
@@ -462,6 +469,73 @@ runTest("v12 Auto depth preservation, HDR-E Classic guard & topology routing") {
     check(rBayer.effectiveMode == .hdrPlus && rBayer.hdrEnhancedActive, "HDR Enhanced Bayer+ must route to (.hdrPlus, true)")
     let rPortrait = CaptureMode.resolveEffectiveTopology(mode: .portrait, rawPref: .off, hdrToggle: .auto, nightToggle: .auto, hdrEnhancedEnabled: true, hdrMethod: .maxHybrid)
     check(rPortrait.effectiveMode == .portrait && !rPortrait.hdrEnhancedActive, "Portrait must keep virtual depth topology even with HDR Enhanced ON")
+}
+
+runTest("Run #26 final audit: depth sidecar bounds, path traversal, delete helper, device lock & Classic HDR-E") {
+    // 1. Depth sidecar validation: negative, zero, overflow, >64M cap, truncated, oversized, valid.
+    func hdr(_ w: Int, _ h: Int) -> DepthSidecarHeader {
+        DepthSidecarHeader(width: w, height: h, isDisparity: false, source: .capturedStereoDisparity, minValue: 0.5, maxValue: 5.0)
+    }
+    check(hdr(-4, 4).validatedByteCount(availableBytes: 1024) == nil, "negative width must fail")
+    check(hdr(4, -4).validatedByteCount(availableBytes: 1024) == nil, "negative height must fail")
+    check(hdr(0, 10).validatedByteCount(availableBytes: 1024) == nil, "zero width must fail")
+    check(hdr(Int.max, 2).validatedByteCount(availableBytes: 1024) == nil, "overflow dims must fail")
+    check(hdr(10_000, 10_000).validatedByteCount(availableBytes: 400_000_000) == nil, ">64M cap must fail")
+    check(hdr(4, 4).validatedByteCount(availableBytes: 63) == nil, "truncated payload must fail")
+    check(hdr(4, 4).validatedByteCount(availableBytes: 1_000_000) == nil, "oversized corrupt payload must fail")
+    check(hdr(4, 4).validatedByteCount(availableBytes: 64) == 64, "valid 4x4 float32 payload must return 64 bytes")
+    check(hdr(4032, 3024).validatedByteCount(availableBytes: 4032 * 3024 * 4) == 4032 * 3024 * 4, "valid 12MP payload must pass")
+
+    // 2. BurstManifest filename path-traversal rejection.
+    for bad in ["", ".", "..", "../original.heic", "sub/frame_00.dng", "sub\\frame_00.dng", "a:b.dng", "foo..bar.dng", "bad\0name.dng"] {
+        check(!BurstManifest.isSafeFrameFilename(bad), "unsafe filename accepted: \(bad)")
+    }
+    check(BurstManifest.isSafeFrameFilename("frame_00.dng") && BurstManifest.isSafeFrameFilename("frame_01.heic"), "valid burst filenames rejected")
+
+    // 3. AssetVaultFileOps deletion success, absent, and failure path (works even as root on Linux CI!).
+    let tmpRoot = FileManager.default.temporaryDirectory.appendingPathComponent("FinalCamAuditDel_\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: tmpRoot, withIntermediateDirectories: true)
+    let delOK = AssetVaultFileOps.removeDirectoryIfPresent(at: tmpRoot)
+    if case .success = delOK {
+        check(!FileManager.default.fileExists(atPath: tmpRoot.path), "directory still exists after success")
+    } else {
+        check(false, "expected delete success on existing temp dir")
+    }
+    let delAbsent = AssetVaultFileOps.removeDirectoryIfPresent(at: tmpRoot)
+    if case .failure = delAbsent { check(false, "expected success when dir already absent") }
+    let delFail = AssetVaultFileOps.removeDirectoryIfPresent(at: tmpRoot, fileManager: FailingRemoveFM())
+    if case .failure = delFail {
+        // Expected failure preserved!
+    } else {
+        check(false, "expected failure when removeItem throws")
+    }
+
+    // 4. DeviceLockHelper contract: lock failure skips body & unlock; lock success pairs unlock.
+    var bodyRan = false
+    var unlockRan = false
+    var caughtFail = false
+    let resFail: Int? = DeviceLockHelper.withLock(
+        lock: { throw NSError(domain: "CamLock", code: -1) },
+        unlock: { unlockRan = true },
+        onLockFailure: { _ in caughtFail = true }
+    ) {
+        bodyRan = true
+        return 42
+    }
+    check(resFail == nil && !bodyRan && !unlockRan && caughtFail, "lock failure must skip body and unlock")
+    var unlockCount = 0
+    let resOK = DeviceLockHelper.withLock(
+        lock: {},
+        unlock: { unlockCount += 1 }
+    ) { 99 }
+    check(resOK == 99 && unlockCount == 1, "lock success must run body and unlock once")
+
+    // 5. HDR Enhanced #5 Classic Merge triggers merge in Photo/HDR+ (and respects RAW override).
+    check(CaptureMode.wantsClassicHDREnhanced(mode: .photo, rawPref: .off, hdrEnhancedEnabled: true, hdrMethod: .legacyMertens), "Classic HDR-E must enable merge in Photo")
+    check(CaptureMode.wantsClassicHDREnhanced(mode: .hdrPlus, rawPref: .off, hdrEnhancedEnabled: true, hdrMethod: .legacyMertens), "Classic HDR-E must enable merge in HDR+")
+    check(!CaptureMode.wantsClassicHDREnhanced(mode: .photo, rawPref: .appleProRAW, hdrEnhancedEnabled: true, hdrMethod: .legacyMertens), "ProRAW override must disable Classic HDR-E")
+    check(!CaptureMode.wantsClassicHDREnhanced(mode: .photo, rawPref: .off, hdrEnhancedEnabled: false, hdrMethod: .legacyMertens), "disabled HDR-E must return false")
+    check(!CaptureMode.wantsClassicHDREnhanced(mode: .photo, rawPref: .off, hdrEnhancedEnabled: true, hdrMethod: .maxHybrid), "non-Classic method must return false")
 }
 
 print("SUMMARY: \(passed) passed, \(failed) failed")

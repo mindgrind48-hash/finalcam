@@ -179,13 +179,13 @@ struct CameraView: View {
                         settings.sessionResolution = preset
                         engine.reconfigure(mode: settings.sessionMode, lens: settings.sessionLens, resolution: preset)
                     } label: {
-                        Label(preset.displayLabel, systemImage: settings.sessionResolution == preset ? "checkmark" : "")
+                        Label(preset.displayLabel, systemImage: engine.activeResolutionPreset == preset ? "checkmark" : "")
                     }
                 }
             } label: {
                 Text(resolutionShortLabel)
                     .font(.caption2.monospacedDigit().weight(.bold))
-                    .foregroundColor(settings.sessionResolution == .mp48 ? .yellow : .white)
+                    .foregroundColor(engine.activeResolutionPreset == .mp48 ? .yellow : .white)
                     .padding(.horizontal, 8)
                     .frame(height: 26)
                     .background(Color.white.opacity(0.14), in: Capsule())
@@ -867,10 +867,7 @@ struct CameraView: View {
 
     private var resolutionShortLabel: String {
         if engine.isZoomLockedToOneX || engine.isHDREnhancedActive { return "12MP" }
-        let clamped: ResolutionPreset = engine.activeSupportedMPs.contains(settings.sessionResolution)
-            ? settings.sessionResolution
-            : (engine.activeSupportedMPs.first ?? .mp12)
-        switch clamped {
+        switch engine.activeResolutionPreset {
         case .auto: return "AUTO"
         case .mp12: return "12MP"
         case .mp24: return "24MP"

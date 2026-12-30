@@ -86,21 +86,30 @@ public enum CameraCapabilityDetector {
         ).devices.first
     }
 
+    /// Safely acquires `AVCaptureDevice` configuration lock before running `body`;
+    /// never calls `unlockForConfiguration()` or modifies hardware properties if locking fails.
+    @discardableResult
+    public static func withDeviceLock<T>(_ device: AVCaptureDevice, _ body: () throws -> T) rethrows -> T? {
+        try DeviceLockHelper.withLock(
+            lock: { try device.lockForConfiguration() },
+            unlock: { device.unlockForConfiguration() },
+            onLockFailure: { error in
+                let msg = "Device lockForConfiguration failed on \(device.localizedName): \(error.localizedDescription)"
+                Task { @MainActor in
+                    CameraDiagnostics.shared.log(category: .cameraConfig, severity: .warning, message: msg)
+                }
+            },
+            body
+        )
+    }
+
     /// Probes a specific camera device using a temporary photo-preset session to accurately query
     /// `AVCapturePhotoOutput` flags (Bayer RAW, ProRAW, Depth, Mattes, Bracket count).
     private static func probeDevice(_ device: AVCaptureDevice, lens: CameraLens) -> LensCapability {
-        let format = bestPhotoFormat(for: device)
-        let dims = format.supportedMaxPhotoDimensions.map {
-            PhotoDimension(width: Int($0.width), height: Int($0.height))
-        }
-        let maxDim = dims.max { ($0.width * $0.height) < ($1.width * $1.height) }
-
+        let preferredFormat = bestPhotoFormat(for: device)
+        var format = preferredFormat
         var dynamicRatios: [String] = []
         var smartFraming = false
-        if #available(iOS 26.0, *) {
-            dynamicRatios = format.supportedDynamicAspectRatios.map { "\($0.rawValue)" }
-            smartFraming = format.isSmartFramingSupported
-        }
 
         var supportsBayer = false
         var bayerFormats: [UInt32] = []
@@ -116,9 +125,12 @@ public enum CameraCapabilityDetector {
         tempSession.sessionPreset = .inputPriority
         if let input = try? AVCaptureDeviceInput(device: device), tempSession.canAddInput(input) {
             tempSession.addInput(input)
-            try? device.lockForConfiguration()
-            device.activeFormat = format
-            device.unlockForConfiguration()
+            let lockedInitial = withDeviceLock(device) {
+                device.activeFormat = preferredFormat
+            } != nil
+            if !lockedInitial {
+                format = device.activeFormat
+            }
             let photoOut = AVCapturePhotoOutput()
             if tempSession.canAddOutput(photoOut) {
                 tempSession.addOutput(photoOut)
@@ -151,9 +163,16 @@ public enum CameraCapabilityDetector {
                         }
                     }
                     tempSession.sessionPreset = .inputPriority
-                    try? device.lockForConfiguration()
-                    device.activeFormat = format
-                    device.unlockForConfiguration()
+                    if lockedInitial {
+                        let restored = withDeviceLock(device) {
+                            device.activeFormat = preferredFormat
+                        } != nil
+                        if !restored {
+                            format = device.activeFormat
+                        }
+                    } else {
+                        format = device.activeFormat
+                    }
                 }
 
                 // 2) Now switch to max dimensions (48 MP if supported) to inspect Apple ProRAW.
@@ -186,6 +205,15 @@ public enum CameraCapabilityDetector {
             }
         }
         tempSession.commitConfiguration()
+
+        let dims = format.supportedMaxPhotoDimensions.map {
+            PhotoDimension(width: Int($0.width), height: Int($0.height))
+        }
+        let maxDim = dims.max { ($0.width * $0.height) < ($1.width * $1.height) }
+        if #available(iOS 26.0, *) {
+            dynamicRatios = format.supportedDynamicAspectRatios.map { "\($0.rawValue)" }
+            smartFraming = format.isSmartFramingSupported
+        }
 
         let switchFactors = device.isVirtualDevice
             ? device.virtualDeviceSwitchOverVideoZoomFactors.map { $0.doubleValue }

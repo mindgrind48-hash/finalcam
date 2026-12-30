@@ -44,7 +44,9 @@ final class AIDepthEstimator: @unchecked Sendable {
 
     func depth(for image: CGImage, key: String) -> Depth? {
         lock.lock(); defer { lock.unlock() }
-        let cacheKey = "\(key)_\(image.width)x\(image.height)"
+        // Key by asset path + rounded aspect ratio so preview/zoom/export reuse 1 Core ML run while crops invalidate cleanly.
+        let aspectBucket = Int((Double(image.width) / Double(max(1, image.height)) * 100.0).rounded())
+        let cacheKey = "\(key)_\(aspectBucket)"
         if let hit = cache[cacheKey] { return hit }
         guard let model = loadModel() else { return nil }
         let request = VNCoreMLRequest(model: model)
@@ -56,7 +58,7 @@ final class AIDepthEstimator: @unchecked Sendable {
         guard w * h >= 100 else { return nil }
 
         // Read CVPixelBuffer directly in top-down order (avoids CIContext bottom-up vertical flip!).
-        CVPixelBufferLockBaseAddress(buffer, .readOnly)
+        guard CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return nil }
         defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
         guard let base = CVPixelBufferGetBaseAddress(buffer) else { return nil }
         let bytesPerRow = CVPixelBufferGetBytesPerRow(buffer)

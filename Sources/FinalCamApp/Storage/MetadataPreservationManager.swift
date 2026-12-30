@@ -282,13 +282,17 @@ public enum MetadataPreservationManager {
         var converted = depthData.converting(toDepthDataType: kCVPixelFormatType_DepthFloat32)
         var isDisparity = false
         var pb = converted.depthDataMap
-        CVPixelBufferLockBaseAddress(pb, .readOnly)
 
-        func scanBuffer(_ buf: CVPixelBuffer) -> (vals: [Float], minV: Float, maxV: Float, validCount: Int)? {
+        func lockAndScan(_ buf: CVPixelBuffer) throws -> (vals: [Float], minV: Float, maxV: Float, validCount: Int)? {
+            guard CVPixelBufferLockBaseAddress(buf, .readOnly) == kCVReturnSuccess else {
+                throw NSError(domain: "FinalCam.Depth", code: -2, userInfo: [NSLocalizedDescriptionKey: "Failed to lock depth pixel buffer"])
+            }
+            defer { CVPixelBufferUnlockBaseAddress(buf, .readOnly) }
             let w = CVPixelBufferGetWidth(buf)
             let h = CVPixelBufferGetHeight(buf)
             let bpr = CVPixelBufferGetBytesPerRow(buf)
-            guard let base = CVPixelBufferGetBaseAddress(buf) else { return nil }
+            guard w > 0, h > 0, bpr >= w * MemoryLayout<Float>.stride,
+                  let base = CVPixelBufferGetBaseAddress(buf) else { return nil }
             var out = [Float](repeating: 0, count: w * h)
             var mn: Float = .greatestFiniteMagnitude
             var mx: Float = -.greatestFiniteMagnitude
@@ -309,17 +313,14 @@ public enum MetadataPreservationManager {
             return (out, mn, mx, valid)
         }
 
-        var scanned = scanBuffer(pb)
-        CVPixelBufferUnlockBaseAddress(pb, .readOnly)
+        var scanned = try lockAndScan(pb)
 
         // Stereo Portrait disparity buffers without metric calibration may convert to all-zeros in DepthFloat32.
         if (scanned?.validCount ?? 0) < 16 {
             converted = depthData.converting(toDepthDataType: kCVPixelFormatType_DisparityFloat32)
             pb = converted.depthDataMap
             isDisparity = true
-            CVPixelBufferLockBaseAddress(pb, .readOnly)
-            scanned = scanBuffer(pb)
-            CVPixelBufferUnlockBaseAddress(pb, .readOnly)
+            scanned = try lockAndScan(pb)
         }
 
         guard let finalScan = scanned else {
@@ -377,9 +378,10 @@ public enum MetadataPreservationManager {
               let raw = try? Data(contentsOf: dataURL) else {
             return nil
         }
-        let count = header.width * header.height
-        let byteCount = count * MemoryLayout<Float>.size
-        guard raw.count >= byteCount else { return nil }
+        guard let byteCount = header.validatedByteCount(availableBytes: raw.count) else {
+            return nil
+        }
+        let count = byteCount / MemoryLayout<Float>.size
         var floats = [Float](repeating: 0, count: count)
         _ = floats.withUnsafeMutableBytes { dst in
             raw.copyBytes(to: dst, count: byteCount)

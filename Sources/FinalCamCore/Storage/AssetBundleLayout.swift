@@ -80,6 +80,21 @@ public struct DepthSidecarHeader: Codable, Equatable, Sendable {
         self.referenceWidth = referenceWidth
         self.referenceHeight = referenceHeight
     }
+
+    public static let maxAllowedPixelCount = 64_000_000
+
+    /// Validates dimensions, overflow-safe byte count, absurd allocation cap, and payload bounds.
+    public func validatedByteCount(availableBytes: Int) -> Int? {
+        guard width > 0, height > 0, availableBytes >= 0 else { return nil }
+        let (count, countOverflow) = width.multipliedReportingOverflow(by: height)
+        guard !countOverflow, count > 0, count <= Self.maxAllowedPixelCount else { return nil }
+        let (byteCount, bytesOverflow) = count.multipliedReportingOverflow(by: MemoryLayout<Float>.size)
+        guard !bytesOverflow, byteCount > 0, availableBytes >= byteCount else { return nil }
+        let maxReasonable = max(byteCount, min(Int.max / 2, byteCount) * 2)
+        let (padded, padOverflow) = byteCount.addingReportingOverflow(65_536)
+        guard availableBytes <= max(maxReasonable, padOverflow ? Int.max : padded) else { return nil }
+        return byteCount
+    }
 }
 
 /// Persisted manifest describing unmerged or mergeable burst frames saved on disk.
@@ -126,6 +141,30 @@ public struct BurstManifest: Codable, Equatable, Sendable {
         self.faceBoxes = faceBoxes
         self.hdrMethodRaw = hdrMethodRaw
         self.isMerged = isMerged
+    }
+
+    /// Rejects empty strings, path separators, parent traversals, colons, and control chars.
+    public static func isSafeFrameFilename(_ name: String) -> Bool {
+        guard !name.isEmpty, name != ".", name != ".." else { return false }
+        if name.contains("/") || name.contains("\\") || name.contains(":") || name.contains("..") {
+            return false
+        }
+        return !name.unicodeScalars.contains { $0.value < 0x20 || $0.value == 0x7F }
+    }
+}
+
+/// Safe bundle removal helper returning success only after confirmed removal or confirmed absence.
+public enum AssetVaultFileOps {
+    public static func removeDirectoryIfPresent(at url: URL, fileManager: FileManager = .default) -> Result<Void, Error> {
+        guard fileManager.fileExists(atPath: url.path) else {
+            return .success(())
+        }
+        do {
+            try fileManager.removeItem(at: url)
+            return .success(())
+        } catch {
+            return .failure(error)
+        }
     }
 }
 

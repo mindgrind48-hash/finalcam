@@ -5,6 +5,7 @@ struct SettingsView: View {
     @EnvironmentObject private var settings: SettingsManager
     @Environment(\.dismiss) private var dismiss
     @State private var showHDREnhancedGuide = false
+    @State private var hasAppliedChanges = false
     let onApplyToSession: () -> Void
 
     var body: some View {
@@ -187,9 +188,16 @@ struct SettingsView: View {
             .onChange(of: settings.defaults) { _, _ in
                 settings.syncSessionFromDefaults()
             }
+            .onDisappear {
+                if !hasAppliedChanges {
+                    settings.syncSessionFromDefaults()
+                    onApplyToSession()
+                }
+            }
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Done") {
+                        hasAppliedChanges = true
                         settings.syncSessionFromDefaults()
                         onApplyToSession()
                         dismiss()

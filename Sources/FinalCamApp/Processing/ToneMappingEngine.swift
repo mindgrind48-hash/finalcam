@@ -36,6 +36,7 @@ public final class ToneMappingEngine: Sendable {
         enc.endEncoding()
         cmd.commit()
         cmd.waitUntilCompleted()
+        guard cmd.status == .completed, cmd.error == nil else { return nil }
         return outTex
     }
 
@@ -83,6 +84,7 @@ public final class ToneMappingEngine: Sendable {
         enc.endEncoding()
         cmd.commit()
         cmd.waitUntilCompleted()
+        guard cmd.status == .completed, cmd.error == nil else { return nil }
         return outTex
     }
 }

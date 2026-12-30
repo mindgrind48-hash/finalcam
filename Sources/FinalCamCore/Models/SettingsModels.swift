@@ -383,4 +383,17 @@ public extension CaptureMode {
         }
         return (mode, false)
     }
+
+    /// True when HDR Enhanced `#5 Classic Merge` is enabled in Photo or HDR+ mode with no RAW override.
+    static func wantsClassicHDREnhanced(
+        mode: CaptureMode,
+        rawPref: RawCaptureFormatPreference,
+        hdrEnhancedEnabled: Bool,
+        hdrMethod: HDRMethod
+    ) -> Bool {
+        hdrEnhancedEnabled
+            && hdrMethod == .legacyMertens
+            && (mode == .photo || mode == .hdrPlus)
+            && rawPref == .off
+    }
 }

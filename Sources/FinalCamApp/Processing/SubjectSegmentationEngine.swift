@@ -128,7 +128,7 @@ public final class SubjectSegmentationEngine: Sendable {
     }
 
     private func loadResizedGrayFloats(from pb: CVPixelBuffer, width: Int, height: Int) -> [Float]? {
-        CVPixelBufferLockBaseAddress(pb, .readOnly)
+        guard CVPixelBufferLockBaseAddress(pb, .readOnly) == kCVReturnSuccess else { return nil }
         defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
         guard let base = CVPixelBufferGetBaseAddress(pb) else { return nil }
         let srcW = CVPixelBufferGetWidth(pb)

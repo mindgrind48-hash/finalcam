@@ -234,9 +234,12 @@ public final class HDRMergeEngine: Sendable {
         }
         var dngs: [(data: Data, evBias: Float)] = []
         var heics: [(data: Data, evBias: Float)] = []
+        let burstRootPrefix = bundle.burstDirectory.standardizedFileURL.path + "/"
         for entry in manifest.frames {
+            guard BurstManifest.isSafeFrameFilename(entry.filename) else { continue }
             let url = bundle.burstDirectory.appendingPathComponent(entry.filename)
-            guard let data = try? Data(contentsOf: url) else { continue }
+            guard url.standardizedFileURL.path.hasPrefix(burstRootPrefix),
+                  let data = try? Data(contentsOf: url) else { continue }
             if entry.isDNG { dngs.append((data, entry.evBias)) } else { heics.append((data, entry.evBias)) }
         }
         let useLaplacian16F = (manifest.hdrMethodRaw == HDRMethod.bayerHDRPlus.rawValue)
@@ -752,16 +755,16 @@ public final class HDRMergeEngine: Sendable {
         let noise = WienerNoiseModel.fromISO(isoEstimate)
         var accum = [Float](repeating: 0, count: w * h * 3)
         var wAcc = [Float](repeating: 0, count: w * h)
-        var refMaxVal: Float = 1.0
-        for v in refLinear.pixels { if v > refMaxVal { refMaxVal = v } }
-        let refClipCeiling: Float = refMaxVal <= 1.05 ? 0.90 : max(0.985, refMaxVal * 0.98)
+        // Keep rescue eligibility anchored at 0.90 so a single bright lamp/sun specular (> 2.0)
+        // never disables highlight rescue on 1.0–1.8 clipped skies!
+        let refHighlightCeiling: Float = 0.90
 
-        // Seed accumulator with reference frame (lower weight on clipped pixels so darker frames rescue highlights).
+        // Seed accumulator with reference frame (lower weight on highlight pixels so darker frames rescue highlights).
         for i in 0..<(w * h) {
             let b = i * 3
             let r = refLinear.pixels[b], g = refLinear.pixels[b + 1], bl = refLinear.pixels[b + 2]
             let mx = max(r, max(g, bl))
-            let wt: Float = mx > refClipCeiling ? 0.15 : 1.0
+            let wt: Float = mx > refHighlightCeiling ? 0.15 : 1.0
             accum[b] = r * wt; accum[b + 1] = g * wt; accum[b + 2] = bl * wt
             wAcc[i] = wt
         }
@@ -816,13 +819,14 @@ public final class HDRMergeEngine: Sendable {
                         let rA = rRaw * gain, gA = gRaw * gain, bA = bRaw * gain
                         let refL = 0.229 * rRef + 0.692 * gRef + 0.079 * bRef
                         let altL = 0.229 * rA + 0.692 * gA + 0.079 * bA
-                        let refClipped = max(rRef, max(gRef, bRef)) > refClipCeiling
+                        let refIsHighlight = max(rRef, max(gRef, bRef)) > refHighlightCeiling
+                        let rescueEligible = refIsHighlight && gain > 1.1
                         let diff = abs(altL - refL)
                         let sigma = Float(sqrt(max(1e-6, noise.variance(at: Double(min(1.0, refL))) * 12.0)))
-                        // Suppress ghosts in non-clipped regions; allow darker rescue frames to restore clipped highlights!
-                        if !refClipped && diff > max(0.08, sigma * 4.0) { continue }
-                        if refClipped && altL < refL * 0.45 { continue }
-                        let wt: Float = refClipped ? (gain > 1.1 ? 3.0 : 0.2) : (1.0 / max(0.25, gain))
+                        // Suppress ghosts in non-rescue regions; allow darker rescue frames to restore clipped skies/highlights!
+                        if !rescueEligible && diff > max(0.08, sigma * 4.0) { continue }
+                        if rescueEligible && altL < refL * 0.45 { continue }
+                        let wt: Float = rescueEligible ? 3.0 : (refIsHighlight ? 0.2 : (1.0 / max(0.25, gain)))
                         accum[b] += rA * wt
                         accum[b + 1] += gA * wt
                         accum[b + 2] += bA * wt

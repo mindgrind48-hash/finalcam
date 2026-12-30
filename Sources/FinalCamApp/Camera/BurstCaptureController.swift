@@ -81,7 +81,8 @@ public enum BurstCaptureController {
             let ev = idx < evOffsets.count ? Double(evOffsets[idx]) : 0.0
             let scaledDur = exposureDurationSeconds * pow(2.0, ev)
             let clampedDur = min(max(scaledDur, minDur), maxDur)
-            let cmDur = CMTimeMakeWithSeconds(clampedDur, preferredTimescale: 1_000_000)
+            let rawCM = CMTimeMakeWithSeconds(clampedDur, preferredTimescale: 1_000_000_000)
+            let cmDur = CMTimeMaximum(format.minExposureDuration, CMTimeMinimum(format.maxExposureDuration, rawCM))
             return AVCaptureManualExposureBracketedStillImageSettings.manualExposureSettings(
                 exposureDuration: cmDur,
                 iso: clampedISO

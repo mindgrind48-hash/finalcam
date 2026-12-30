@@ -101,4 +101,29 @@ final class PersistenceAndModelsTests: XCTestCase {
         XCTAssertFalse(CaptureMode.resolveEffectiveTopology(mode: .photo, rawPref: .off, hdrToggle: .off, nightToggle: .off, hdrEnhancedEnabled: true, hdrMethod: .legacyMertens).hdrEnhancedActive)
         XCTAssertEqual(CaptureMode.resolveEffectiveTopology(mode: .portrait, rawPref: .off, hdrToggle: .auto, nightToggle: .auto, hdrEnhancedEnabled: true, hdrMethod: .maxHybrid).effectiveMode, .portrait)
     }
+
+    func testRun26AuditGuardsAndClassicHDREnhanced() throws {
+        let valid = DepthSidecarHeader(width: 4, height: 4, isDisparity: false, source: .capturedStereoDisparity, minValue: 0.5, maxValue: 5.0)
+        XCTAssertEqual(valid.validatedByteCount(availableBytes: 64), 64)
+        XCTAssertNil(valid.validatedByteCount(availableBytes: 63))
+        XCTAssertNil(valid.validatedByteCount(availableBytes: 1_000_000))
+        XCTAssertNil(DepthSidecarHeader(width: -1, height: 4, isDisparity: false, source: .none, minValue: 0, maxValue: 1).validatedByteCount(availableBytes: 64))
+        XCTAssertNil(DepthSidecarHeader(width: Int.max, height: 2, isDisparity: false, source: .none, minValue: 0, maxValue: 1).validatedByteCount(availableBytes: 64))
+
+        XCTAssertFalse(BurstManifest.isSafeFrameFilename("../original.heic"))
+        XCTAssertFalse(BurstManifest.isSafeFrameFilename("a/b.dng"))
+        XCTAssertFalse(BurstManifest.isSafeFrameFilename("a\\b.dng"))
+        XCTAssertTrue(BurstManifest.isSafeFrameFilename("frame_00.dng"))
+
+        var unlocked = false
+        let failedLock: Int? = DeviceLockHelper.withLock(
+            lock: { throw NSError(domain: "Lock", code: -1) },
+            unlock: { unlocked = true }
+        ) { 1 }
+        XCTAssertNil(failedLock)
+        XCTAssertFalse(unlocked)
+
+        XCTAssertTrue(CaptureMode.wantsClassicHDREnhanced(mode: .photo, rawPref: .off, hdrEnhancedEnabled: true, hdrMethod: .legacyMertens))
+        XCTAssertFalse(CaptureMode.wantsClassicHDREnhanced(mode: .photo, rawPref: .appleProRAW, hdrEnhancedEnabled: true, hdrMethod: .legacyMertens))
+    }
 }

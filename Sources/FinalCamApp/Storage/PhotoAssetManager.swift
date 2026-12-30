@@ -16,6 +16,7 @@ public final class PhotoAssetManager: ObservableObject {
 
     nonisolated public let containerURL: URL
     nonisolated private let mergeQueue = DispatchQueue(label: "com.mindgrind.freshcam.merge", qos: .utility)
+    private var pendingMergeCompletions: [UUID: [(Result<CaptureMetadataRecord, Error>) -> Void]] = [:]
     private let fm = FileManager.default
     private let encoder: JSONEncoder = {
         let e = JSONEncoder()
@@ -157,10 +158,21 @@ public final class PhotoAssetManager: ObservableObject {
         }
     }
 
-    public func deleteAsset(_ id: UUID) {
+    @discardableResult
+    public func deleteAsset(_ id: UUID) -> Bool {
         let bundle = layout(for: id)
-        try? fm.removeItem(at: bundle.rootDirectory)
-        assets.removeAll { $0.id == id }
+        switch AssetVaultFileOps.removeDirectoryIfPresent(at: bundle.rootDirectory, fileManager: fm) {
+        case .success:
+            assets.removeAll { $0.id == id }
+            return true
+        case .failure(let error):
+            CameraDiagnostics.shared.log(
+                category: .imageSave,
+                severity: .error,
+                message: "Delete failed for \(id.uuidString): \(error.localizedDescription)"
+            )
+            return false
+        }
     }
 
     /// Saves captured burst frames to disk so the shutter unlocks immediately and
@@ -213,12 +225,12 @@ public final class PhotoAssetManager: ObservableObject {
         return try? JSONDecoder().decode(BurstManifest.self, from: data)
     }
 
-    nonisolated public static func markBurstMerged(bundle: AssetBundleLayout) {
+    nonisolated public static func markBurstMerged(bundle: AssetBundleLayout) throws {
         guard var manifest = loadBurstManifest(bundle: bundle) else { return }
         manifest.isMerged = true
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try? enc.encode(manifest).write(to: bundle.burstManifestURL, options: [.atomic])
+        try enc.encode(manifest).write(to: bundle.burstManifestURL, options: [.atomic])
     }
 
     public func updateMergedBase(
@@ -233,7 +245,7 @@ public final class PhotoAssetManager: ObservableObject {
         if let thumb = thumbnailCGImage {
             writeThumbnailJPEG(thumb, to: bundle.thumbnailURL)
         }
-        Self.markBurstMerged(bundle: bundle)
+        try Self.markBurstMerged(bundle: bundle)
         try encoder.encode(metadata).write(to: bundle.metadataURL, options: [.atomic])
         if let idx = assets.firstIndex(where: { $0.id == assetID }) {
             assets[idx].metadata = metadata
@@ -242,13 +254,32 @@ public final class PhotoAssetManager: ObservableObject {
         }
     }
 
+    private func finishPendingMerges(for assetID: UUID, result: Result<CaptureMetadataRecord, Error>) {
+        mergingAssetIDs.remove(assetID)
+        let callbacks = pendingMergeCompletions.removeValue(forKey: assetID) ?? []
+        for cb in callbacks {
+            cb(result)
+        }
+    }
+
     /// Runs `HDRMergeEngine.mergeBurstFromDisk` on a background serial utility queue
     /// (safe for both immediate auto-merge and battery-saving "Merge Later" from Gallery/Editor).
     public func mergePendingBurst(assetID: UUID, onComplete: ((Result<CaptureMetadataRecord, Error>) -> Void)? = nil) {
+        if let cb = onComplete {
+            pendingMergeCompletions[assetID, default: []].append(cb)
+        }
         guard !mergingAssetIDs.contains(assetID) else { return }
-        guard let existing = assets.first(where: { $0.id == assetID }) else { return }
+        guard let existing = assets.first(where: { $0.id == assetID }) else {
+            let err = NSError(domain: "FinalCam.Merge", code: -3, userInfo: [NSLocalizedDescriptionKey: "Asset not found in Vault."])
+            finishPendingMerges(for: assetID, result: .failure(err))
+            return
+        }
         let bundle = layout(for: assetID)
-        guard let manifest = Self.loadBurstManifest(bundle: bundle) else { return }
+        guard let manifest = Self.loadBurstManifest(bundle: bundle) else {
+            let err = NSError(domain: "FinalCam.Merge", code: -4, userInfo: [NSLocalizedDescriptionKey: "Burst manifest missing or unreadable."])
+            finishPendingMerges(for: assetID, result: .failure(err))
+            return
+        }
 
         mergingAssetIDs.insert(assetID)
         let originalHEICURL = bundle.originalImageURL
@@ -259,10 +290,10 @@ public final class PhotoAssetManager: ObservableObject {
             let merger = HDRMergeEngine()
             guard let merged = merger.mergeBurstFromDisk(bundle: bundle, manifest: manifest, anchorHEICURL: originalHEICURL) else {
                 Task { @MainActor [weak self] in
-                    self?.mergingAssetIDs.remove(assetID)
+                    guard let self else { return }
                     let err = NSError(domain: "FinalCam.Merge", code: -1, userInfo: [NSLocalizedDescriptionKey: "Failed to merge saved burst frames."])
                     CameraDiagnostics.shared.log(category: .hdrMerge, severity: .error, message: err.localizedDescription)
-                    onComplete?(.failure(err))
+                    self.finishPendingMerges(for: assetID, result: .failure(err))
                 }
                 return
             }
@@ -289,9 +320,9 @@ public final class PhotoAssetManager: ObservableObject {
                 stripSpatialAux: stripSpatial
             ) else {
                 Task { @MainActor [weak self] in
-                    self?.mergingAssetIDs.remove(assetID)
+                    guard let self else { return }
                     let err = NSError(domain: "FinalCam.Merge", code: -2, userInfo: [NSLocalizedDescriptionKey: "Failed to encode merged Display P3 HEIC."])
-                    onComplete?(.failure(err))
+                    self.finishPendingMerges(for: assetID, result: .failure(err))
                 }
                 return
             }
@@ -340,16 +371,14 @@ public final class PhotoAssetManager: ObservableObject {
                         thumbnailCGImage: merged.image,
                         metadata: updatedMeta
                     )
-                    self.mergingAssetIDs.remove(assetID)
                     CameraDiagnostics.shared.log(
                         category: manifest.isNightMode ? .nightProcessing : .hdrMerge,
                         message: "Merged \(merged.framesMerged)/\(manifest.frames.count) frames in \(String(format: "%.0f", procMS)) ms.",
                         details: ["stages": merged.appliedStages.joined(separator: ", ")]
                     )
-                    onComplete?(.success(updatedMeta))
+                    self.finishPendingMerges(for: assetID, result: .success(updatedMeta))
                 } catch {
-                    self.mergingAssetIDs.remove(assetID)
-                    onComplete?(.failure(error))
+                    self.finishPendingMerges(for: assetID, result: .failure(error))
                 }
             }
         }

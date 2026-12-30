@@ -312,8 +312,11 @@ struct PhotoEditorView: View {
             }
             .confirmationDialog("Delete this capture and all sidecars?", isPresented: $showDeleteConfirm, titleVisibility: .visible) {
                 Button("Delete Permanently", role: .destructive) {
-                    assetManager.deleteAsset(editor.record.id)
-                    dismiss()
+                    if assetManager.deleteAsset(editor.record.id) {
+                        dismiss()
+                    } else {
+                        statusMessage = "Delete failed — original kept in Vault."
+                    }
                 }
             }
             .onAppear {
@@ -380,8 +383,22 @@ struct PhotoEditorView: View {
                 HStack {
                     Spacer()
                     Button("Apply Natural Portrait Preset") {
-                        let seed = editor.draftRecipe.filmGrainSeed
-                        editor.draftRecipe = .naturalPortrait(seed: seed, enableBokeh: editor.draftRecipe.bokehEnabled)
+                        let preset = EditRecipe.naturalPortrait(seed: editor.draftRecipe.filmGrainSeed, enableBokeh: editor.draftRecipe.bokehEnabled)
+                        // Update only Tone + Skin fields while preserving user's Bokeh focus/style/focal length!
+                        editor.draftRecipe.toneEnabled = preset.toneEnabled
+                        editor.draftRecipe.exposureEV = preset.exposureEV
+                        editor.draftRecipe.hdrBalance = preset.hdrBalance
+                        editor.draftRecipe.highlightRecovery = preset.highlightRecovery
+                        editor.draftRecipe.shadowLift = preset.shadowLift
+                        editor.draftRecipe.contrast = preset.contrast
+                        editor.draftRecipe.vibrance = preset.vibrance
+                        editor.draftRecipe.skinTextureEnabled = preset.skinTextureEnabled
+                        editor.draftRecipe.skinSmoothing = preset.skinSmoothing
+                        editor.draftRecipe.textureAdjust = preset.textureAdjust
+                        editor.draftRecipe.fineDetailPreservation = preset.fineDetailPreservation
+                        editor.draftRecipe.skinDetailRecovery = preset.skinDetailRecovery
+                        editor.draftRecipe.naturalSkinTone = preset.naturalSkinTone
+                        editor.draftRecipe.filmGrainIntensity = preset.filmGrainIntensity
                         renderPreview()
                     }
                     .font(.caption2.weight(.bold))
@@ -869,8 +886,11 @@ struct PhotoEditorView: View {
                 exportAlertMessage = "Saved untouched original (+ Portrait & Styles 3).\nMode: \(outcome.mode)\(outcome.usedContainerConversion ? " [SDR wrap]" : "")\nSkin matte: \(outcome.hasSkinMatte ? "Yes" : "No") · Portrait matte: \(outcome.hasPortraitMatte ? "Yes" : "No")\n\(outcome.textureSummary)"
                 showExportAlert = true
                 if settings.defaults.autoDeleteAfterExport && !editor.record.hasPendingBurstMerge {
-                    assetManager.deleteAsset(editor.record.id)
-                    dismiss()
+                    if assetManager.deleteAsset(editor.record.id) {
+                        dismiss()
+                        return
+                    }
+                    statusMessage = "Saved to Photos (Vault delete failed — original kept)"
                     return
                 }
                 statusMessage = "Saved Real Original (+ Portrait & Styles 3) ✓"
@@ -972,8 +992,11 @@ struct PhotoEditorView: View {
                 exportAlertMessage = "Saved merged\(wantEdits ? " + Gallery edits" : "") to Apple Photos.\nMode: \(outcome.mode)\nSkin matte: \(outcome.hasSkinMatte ? "Yes" : "No") · Portrait matte: \(outcome.hasPortraitMatte ? "Yes" : "No")\(note)\n\(outcome.textureSummary)"
                 showExportAlert = true
                 if settings.defaults.autoDeleteAfterExport && !editor.record.hasPendingBurstMerge {
-                    assetManager.deleteAsset(editor.record.id)
-                    dismiss()
+                    if assetManager.deleteAsset(editor.record.id) {
+                        dismiss()
+                        return
+                    }
+                    statusMessage = "Saved to Photos (Vault delete failed — original kept)"
                     return
                 }
                 statusMessage = "Saved HDR Merged (+ Portrait & Styles 3) ✓"
@@ -1044,8 +1067,11 @@ struct PhotoEditorView: View {
                 exportAlertMessage = "Saved clean HDR merged\(recipe.hasVisualEdits ? " + edited" : "") Display P3 HEIC to Apple Photos with zero Portrait or Styles 3 metadata (fastest save, zero color shift)."
                 showExportAlert = true
                 if settings.defaults.autoDeleteAfterExport && !editor.record.hasPendingBurstMerge {
-                    assetManager.deleteAsset(editor.record.id)
-                    dismiss()
+                    if assetManager.deleteAsset(editor.record.id) {
+                        dismiss()
+                        return
+                    }
+                    statusMessage = "Saved to Photos (Vault delete failed — original kept)"
                     return
                 }
                 statusMessage = "Saved Clean Merged Photo ✓"
@@ -1124,8 +1150,11 @@ struct PhotoEditorView: View {
                     try await assetManager.exportToPhotosLibrary(fileURL: base, rawURL: rawURL)
                 }
                 if settings.defaults.autoDeleteAfterExport && !editor.record.hasPendingBurstMerge {
-                    assetManager.deleteAsset(editor.record.id)
-                    dismiss()
+                    if assetManager.deleteAsset(editor.record.id) {
+                        dismiss()
+                        return
+                    }
+                    statusMessage = "Saved to Photos (Vault delete failed — original kept)"
                     return
                 }
                 statusMessage = editor.record.hasPendingBurstMerge
@@ -1324,8 +1353,11 @@ struct PhotoEditorView: View {
                 try assetManager.updateRecord(editor.record)
                 try await assetManager.exportToPhotosLibrary(fileURL: dst)
                 if settings.defaults.autoDeleteAfterExport && !editor.record.hasPendingBurstMerge {
-                    assetManager.deleteAsset(editor.record.id)
-                    dismiss()
+                    if assetManager.deleteAsset(editor.record.id) {
+                        dismiss()
+                        return
+                    }
+                    statusMessage = "Saved to Photos (Vault delete failed — original kept)"
                     return
                 }
                 statusMessage = outcome.usedContainerConversion

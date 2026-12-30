@@ -224,6 +224,7 @@ public final class MetalContext: @unchecked Sendable {
         ciContext.render(flipped, to: tex, commandBuffer: cmd, bounds: bounds, colorSpace: extP3)
         cmd.commit()
         cmd.waitUntilCompleted()
+        guard cmd.status == .completed, cmd.error == nil else { return nil }
         return tex
     }
 
