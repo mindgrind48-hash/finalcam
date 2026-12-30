@@ -818,9 +818,6 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
         let rawPref = settings.sessionRawFormat
         let resChoice = settings.sessionResolution
         let hdrToggle = settings.sessionHDRToggle
-        let hdrEnhancedOn = settings.sessionHDREnhancedEnabled
-            && (effectiveMode == .photo || effectiveMode == .hdrPlus || effectiveMode == .nightSight || effectiveMode == .portrait)
-        let hdrEnhancedMethod = settings.sessionHDREnhancedMethod
         let aiHDREnabled = settings.sessionAIHDR
         let nightToggle = settings.sessionNightToggle
         let framePref = settings.sessionFrameCount
@@ -849,6 +846,9 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
             if mode == .photo && rawPref == .bayerDNG { return .bayerRAW }
             return mode
         }()
+        let hdrEnhancedOn = settings.sessionHDREnhancedEnabled
+            && (effectiveMode == .photo || effectiveMode == .hdrPlus || effectiveMode == .nightSight || effectiveMode == .portrait)
+        let hdrEnhancedMethod = settings.sessionHDREnhancedMethod
 
         let wantsNight: Bool = {
             if effectiveMode == .processZero || (effectiveMode == .pro && isManualExposureActive) { return false }
