@@ -19,36 +19,32 @@ public enum ToneMappingMath {
         return min(1.0, knee + headroom * tanh(u))
     }
 
-    /// Scene-adaptive Durand & Dorsey log-domain base compression curve (matches `applyDurandLocalToneMapToSDR`).
-    /// Preserves crisp SDR white walls (`0.85` when `whiteRef <= 1.05`) while smoothly allocating upper
-    /// display range across 4+ stops when bright LED bulbs or sunlight push `whiteRef` to `4..16+`.
-    public static func compressHDRBase(linearLuma: Double, whiteRef: Double, shadowLift: Double = 0.22) -> Double {
-        let safeL = max(1e-4, linearLuma)
+    /// Build #31 Crisp Black-Anchored Filmic HDR base curve (matches `applyDurandLocalToneMapToSDR`).
+    /// Keeps true blacks deep & un-hazy (ZERO shadow compression!), applies gentle midtone contrast
+    /// fading cleanly above 0.68 perceptual, and compresses ONLY bright highlights above `knee`
+    /// (`0.90` SDR -> `0.68` extreme 14.0+ LED bulb) with C1-continuous rational rolloff.
+    public static func compressHDRBase(linearLuma: Double, whiteRef: Double, blackFloor: Double = 0.0, contrast: Double = 0.07) -> Double {
+        let v = max(0.0, linearLuma - max(0.0, blackFloor))
         let wRef = max(0.90, whiteRef)
         let excess = max(0.0, log2(max(1.0, wRef)))
         let hdrT = min(1.0, max(0.0, excess / 3.0))
-        let kneeLin = 0.90 - 0.36 * hdrT
-        let targetPeak = 0.99 - 0.08 * hdrT
-        let shLift = min(0.45, max(0.0, shadowLift)) * (1.0 - 0.15 * hdrT)
+        let knee = 0.90 - 0.22 * hdrT
 
-        var bc = log2(safeL)
-        if bc < -1.2 {
-            bc = -1.2 + (bc + 1.2) * (1.0 - shLift)
+        let mapped: Double
+        if v <= knee {
+            mapped = v
+        } else {
+            let hr = max(0.05, 1.0 - knee)
+            let u = v - knee
+            mapped = knee + hr * (u / (u + hr * 1.08))
         }
-        let baseLin = pow(2.0, bc)
-        var comp = baseLin
-        if baseLin > kneeLin && excess > 0.05 {
-            let hr = max(0.05, targetPeak - kneeLin)
-            let st = log2(baseLin / kneeLin)
-            let stMax = max(0.8, log2(max(kneeLin * 1.5, wRef) / kneeLin))
-            let u = st / stMax
-            let compNorm = (u / (u + 0.70)) * 1.70
-            comp = kneeLin + hr * compNorm
+        var p = pow(min(1.0, max(0.0, mapped)), 1.0 / 2.2)
+        if contrast > 0.001 {
+            let t = min(1.0, max(0.0, (p - 0.68) / 0.24))
+            let sFade = 1.0 - (t * t * (3.0 - 2.0 * t))
+            p = min(1.0, max(0.0, p - (min(0.40, contrast) * 0.35 * sFade) * sin(2.0 * Double.pi * p)))
         }
-        if comp > 0.88 {
-            comp = 0.88 + 0.12 * tanh((comp - 0.88) / 0.12)
-        }
-        return min(1.0, max(0.0, comp))
+        return min(1.0, max(0.0, pow(p, 2.2)))
     }
 
     /// Computes balanced face-aware exposure lift EV for backlit portraits.

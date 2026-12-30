@@ -450,9 +450,11 @@ kernel void applyFusedLuminanceToSDR(
 struct DurandLTMParams {
     float whiteRefLinear;   // Subsampled P99.9 linear luminance (<=1.0 SDR, 4..16+ bright LED/sun)
     float hdrStrength;      // 0.35...1.0 blend strength
-    float shadowLift;       // Asymmetric stop compression for shadows below -1.2 EV
-    float detailGain;       // Local detail preservation multiplier (1.0 = exact micro-contrast)
-    float faceLiftEV;       // Gentle backlit face lift (gated by skinMask)
+    float blackFloor;       // Subtle lens-flare veil subtraction (keeps blacks deep & crisp, zero haze!)
+    float exposureGain;     // Safe linear exposure anchor for raw boost=0 DNGs (1.0 for Apple-boosted ProRAW)
+    float contrast;         // Gentle midtone S-curve (0.07 linear DNG, 0.0 when Apple already boosted)
+    float detailGain;       // Highlight-only local detail multiplier (0.0 on shadows/faces/dark walls!)
+    float faceLiftEV;       // Skin-mask-only backlit face lift (0.0 when Apple already boosted)
     float ditherStrength;   // 1-LSB IGN triangular dithering
     uint hasSkinMask;
 };
@@ -561,10 +563,11 @@ kernel void bilateralLogBaseVR16F(
     dstLogL.write(float4(acc / max(1e-5f, wSum), 0.0f, 0.0f, 1.0f), gid);
 }
 
-/// Applies scene-adaptive Durand & Dorsey log-bilateral HDR tone mapping directly onto full-res linear RGB:
-/// - Normal SDR scenes (`whiteRef <= 1.05`): keeps crisp `0.85` white walls (~237/255 P3) untouched!
-/// - Extreme LED bulb / sunlight scenes (`whiteRef = 4..16+`): smoothly compresses multi-stop bright base
-///   across `205 -> 225 -> 239 -> 244 -> 253` while retaining 100% of wall glare & bulb-rim detail!
+/// Applies Build #31 Crisp Black-Anchored Filmic HDR + Highlight-Only Local Detail:
+/// - ZERO shadow compression (deep crisp blacks, dimensional faces, zero hazy milky fog!).
+/// - Highlight-only C1 rational filmic shoulder (`knee = 0.90 -> 0.68`) preserving vivid sunset orange/gold hues.
+/// - Local log-bilateral detail applied ONLY inside bright highlights (`> 0.65` linear) so LED bulbs &
+///   surrounding lit walls retain crisp texture with zero dark-wall halos or flat face flattening!
 kernel void applyDurandLocalToneMapToSDR(
     texture2d<float, access::read> hdrLinear [[texture(0)]],
     texture2d<float, access::read> baseLogTex [[texture(1)]],
@@ -583,66 +586,72 @@ kernel void applyDurandLocalToneMapToSDR(
     if (!isfinite(origLin.r)) origLin.r = 0.0f;
     if (!isfinite(origLin.g)) origLin.g = 0.0f;
     if (!isfinite(origLin.b)) origLin.b = 0.0f;
-    float origL = max(1e-5f, lumaP3(origLin));
+
+    float rawL = max(0.0f, lumaP3(origLin));
+    // Subtract subtle lens-flare haze veil (prevents milky blacks around bright LED bulbs!)
+    float veil = max(0.0f, params.blackFloor);
+    float anchoredL = max(0.0f, rawL - veil);
+    float gain = max(0.25f, params.exposureGain);
+    float origL = anchoredL * gain;
+    if (rawL > 1e-5f) {
+        origLin *= (origL / rawL);
+    } else {
+        origLin = float3(0.0f);
+    }
 
     float2 uv = (float2(gid) + 0.5f) / float2(float(max(1u, w)), float(max(1u, h)));
-    float fullLog = log2(max(1e-4f, origL));
-    float baseLog = sampleBilinearR(baseLogTex, uv);
-    float detailLog = fullLog - baseLog;
 
-    float whiteRef = max(0.90f, params.whiteRefLinear);
+    // Optional gentle backlit face lift gated STRICTLY by skinMask (never lifts walls/blacks/skies!).
+    if (params.hasSkinMask != 0u && params.faceLiftEV > 0.001f && origL > 1e-4f) {
+        float sk = clamp(sampleBilinearR(skinMask, uv), 0.0f, 1.0f);
+        float faceLog = log2(origL);
+        float needsLift = 1.0f - smoothstep(-2.6f, -1.2f, faceLog);
+        float fGain = exp2(sk * needsLift * params.faceLiftEV);
+        origL *= fGain;
+        origLin *= fGain;
+    }
+
+    // Highlight-only smooth C1 filmic rational shoulder (zero compression on shadows/midtones/faces!).
+    float whiteRef = max(0.90f, params.whiteRefLinear * gain);
     float excessStops = max(0.0f, log2(max(1.0f, whiteRef)));
     float hdrT = clamp(excessStops / 3.0f, 0.0f, 1.0f);
-    float kneeLin = 0.90f - 0.36f * hdrT;
-    float targetPeak = 0.99f - 0.08f * hdrT;
-    float shLift = clamp(params.shadowLift, 0.0f, 0.45f) * (1.0f - 0.15f * hdrT);
-
-    // Optional gentle backlit face lift gated by skin mask (only lifts dark faces, never blows bright skin!).
-    float bc = baseLog;
-    if (params.hasSkinMask != 0u && params.faceLiftEV > 0.001f) {
-        float sk = clamp(sampleBilinearR(skinMask, uv), 0.0f, 1.0f);
-        float needsLift = 1.0f - smoothstep(-2.0f, -0.7f, baseLog);
-        bc += sk * needsLift * params.faceLiftEV;
+    float knee = 0.90f - 0.22f * hdrT; // 0.90 (SDR) -> 0.68 (extreme 14.0+ LED bulb)
+    float mapped = origL;
+    if (origL > knee) {
+        float hr = max(0.05f, 1.0f - knee);
+        float u = origL - knee;
+        mapped = knee + hr * (u / (u + hr * 1.08f));
     }
 
-    // Smooth shadow stop compression below -1.2 EV (leaves midtones & whites untouched!).
-    if (bc < -1.2f) {
-        bc = -1.2f + (bc + 1.2f) * (1.0f - shLift);
+    // Highlight-only local bilateral clarity (strictly 0 on shadows/faces/dark walls -> ZERO halos or haze!).
+    float hlMask = smoothstep(0.65f, 1.35f, origL);
+    if (hlMask > 0.001f && params.detailGain > 0.001f && rawL > 1e-4f) {
+        float fullLog = log2(rawL);
+        float baseLog = sampleBilinearR(baseLogTex, uv);
+        float detailLog = clamp(fullLog - baseLog, -0.55f, 0.55f);
+        mapped = clamp(mapped * exp2(detailLog * params.detailGain * hlMask * 0.65f), 0.0f, 1.0f);
     }
 
-    float baseLin = exp2(bc);
-    float compLin = baseLin;
-    if (baseLin > kneeLin && excessStops > 0.05f) {
-        float hr = max(0.05f, targetPeak - kneeLin);
-        float st = log2(baseLin / kneeLin);
-        float stMax = max(0.8f, log2(max(kneeLin * 1.5f, whiteRef) / kneeLin));
-        float u = st / stMax;
-        float compNorm = (u / (u + 0.70f)) * 1.70f;
-        compLin = kneeLin + hr * compNorm;
+    // Gentle crisp photographic S-curve in perceptual domain (tapers cleanly off above 0.68 -> highlights stay open!).
+    float p = pow(clamp(mapped, 0.0f, 1.0f), 1.0f / 2.2f);
+    if (params.contrast > 0.001f) {
+        float sFade = 1.0f - smoothstep(0.68f, 0.92f, p);
+        p = clamp(p - (clamp(params.contrast, 0.0f, 0.40f) * 0.35f * sFade) * sin(6.2831853f * p), 0.0f, 1.0f);
     }
+    float crispL = pow(p, 2.2f);
 
-    // Gently soft-clamp extreme multi-stop edge jumps inside detailLog so bulb rims stay crisp (zero black/white rings!).
-    float dEff = 0.65f * tanh((detailLog * clamp(params.detailGain, 0.4f, 1.5f)) / 0.65f);
-    float mappedLin = compLin * exp2(dEff);
-
-    // Blend with mild raw SDR shoulder according to hdrStrength.
+    // Blend gently by hdrStrength against a clean raw shoulder.
     float rawShoulder = (origL > 0.90f) ? (0.90f + 0.10f * tanh((origL - 0.90f) / 0.10f)) : origL;
-    float finalL = mix(clamp(rawShoulder, 0.0f, 1.0f), mappedLin, clamp(params.hdrStrength, 0.0f, 1.0f));
+    float finalL = clamp(mix(clamp(rawShoulder, 0.0f, 1.0f), crispL, clamp(params.hdrStrength, 0.0f, 1.0f)), 0.0f, 1.0f);
 
-    // Ultra-soft final shoulder strictly above 0.88 so LED cores peak smoothly at 252-255 instead of hard flat clipping.
-    if (finalL > 0.88f) {
-        finalL = 0.88f + 0.12f * tanh((finalL - 0.88f) / 0.12f);
-    }
-    finalL = clamp(finalL, 0.0f, 1.0f);
-
-    // Hue-preserving multiplicative luminance ratio scaling (fade cleanly to 1.0 near pure black).
+    // Hue-preserving multiplicative luminance ratio scaling (keeps sunset skies rich orange/gold, NEVER grey!).
     float shadowFade = smoothstep(0.0f, 0.0005f, origL);
-    float ratio = clamp(finalL / origL, 0.0f, 6.0f);
+    float ratio = origL > 1e-5f ? clamp(finalL / origL, 0.0f, 6.0f) : 1.0f;
     float3 rgb = origLin * mix(1.0f, ratio, shadowFade);
 
-    // Subtle highlight desaturation only above 0.93 linear preserves natural warm bulb tints & crisp sky blues.
+    // Minimal highlight desaturation ONLY above 0.95 linear (preserves vibrant sunsets & warm bulb tint!).
     float outL = lumaP3(rgb);
-    float desat = clamp((outL - 0.93f) * 2.0f, 0.0f, 0.18f);
+    float desat = clamp((outL - 0.95f) * 2.5f, 0.0f, 0.16f);
     rgb = clamp(mix(rgb, float3(outL), desat), 0.0f, 1.0f);
 
     float dither = (ignNoise(gid, 0.0f) - ignNoise(gid, 17.31f)) * (clamp(params.ditherStrength, 0.0f, 1.5f) / 255.0f);

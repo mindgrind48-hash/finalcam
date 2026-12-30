@@ -44,7 +44,9 @@ public final class HybridHDREngine: Sendable {
     private struct DurandLTMParams {
         var whiteRefLinear: Float
         var hdrStrength: Float
-        var shadowLift: Float
+        var blackFloor: Float
+        var exposureGain: Float
+        var contrast: Float
         var detailGain: Float
         var faceLiftEV: Float
         var ditherStrength: Float
@@ -61,18 +63,21 @@ public final class HybridHDREngine: Sendable {
 
     /// Decodes a DNG / Apple ProRAW file directly into **Extended Linear Display P3 (`rgba16Float`)**,
     /// retaining linear highlight headroom `> 1.0` without early 8-bit clipping.
+    /// Pass `appleBoosted: true` on single-frame ProRAW Fusion so Apple's Photonic Engine face lighting
+    /// and crisp calibrated blacks stay intact (never flattened!). Keep `false` for multi-frame linear merges.
     public func decodeLinearRAWToTexture(
         dngData: Data,
-        maxLongEdge: Int = 4096
+        maxLongEdge: Int = 4096,
+        appleBoosted: Bool = false
     ) -> (texture: MTLTexture, exifExposureProduct: Double?)? {
         guard let metal = MetalContext.shared,
               let filter = CIRAWFilter(imageData: dngData, identifierHint: nil) else {
             return nil
         }
         filter.isDraftModeEnabled = false
-        filter.boostAmount = 0.0
+        filter.boostAmount = appleBoosted ? 0.90 : 0.0
         if filter.isLocalToneMapSupported {
-            filter.localToneMapAmount = 0.0
+            filter.localToneMapAmount = appleBoosted ? 0.85 : 0.0
         }
         filter.extendedDynamicRangeAmount = 0.0
         filter.isGamutMappingEnabled = true
@@ -168,14 +173,17 @@ public final class HybridHDREngine: Sendable {
         let safeEdge = Self.safeWorkingLongEdge(requestedMax: maxLongEdge)
         var stages: [String] = []
         let primaryTex: MTLTexture
-        if let dng = dngData, let decoded = decodeLinearRAWToTexture(dngData: dng, maxLongEdge: safeEdge) {
+        let isAppleToneMapped: Bool
+        if let dng = dngData, let decoded = decodeLinearRAWToTexture(dngData: dng, maxLongEdge: safeEdge, appleBoosted: true) {
             primaryTex = decoded.texture
-            stages.append("\(tagPrefix)_linear16f(\(primaryTex.width)x\(primaryTex.height))")
+            isAppleToneMapped = true
+            stages.append("\(tagPrefix)_proraw_boost16f(\(primaryTex.width)x\(primaryTex.height))")
         } else if let heic = heicData,
                   let cg = HDRMergeEngine.decodeUprightData(heic, maxLongEdge: safeEdge),
                   let metal = MetalContext.shared,
                   let tex = metal.makeLinearRGBA16FTexture(from: cg, maxLongEdge: safeEdge) {
             primaryTex = tex
+            isAppleToneMapped = true
             stages.append("\(tagPrefix)_heic16f(\(tex.width)x\(tex.height))")
         } else {
             return nil
@@ -189,11 +197,12 @@ public final class HybridHDREngine: Sendable {
             maskWidth: masks.width,
             maskHeight: masks.height,
             hdrStrength: hdrStrength,
-            isLowLight: isLowLight
+            isLowLight: isLowLight,
+            isAppleToneMapped: isAppleToneMapped
         ) else {
             return nil
         }
-        stages.append(String(format: "durand_log_ltm(w=%.1f)", computeWhiteRefLinear(hdrLinear: primaryTex)))
+        stages.append(String(format: "crisp_filmic_hdr(w=%.1f,apple=%d)", computeWhiteRefLinear(hdrLinear: primaryTex), isAppleToneMapped ? 1 : 0))
 
         if let ratio = targetPortraitAspectRatio {
             outCG = MetadataPreservationManager.cropToAspectRatio(outCG, portraitRatio: ratio)
@@ -353,6 +362,7 @@ public final class HybridHDREngine: Sendable {
         }
 
         let masks = extractSemanticMasks(from: primaryHEIC, targetWidth: hdrToFuse.width, targetHeight: hdrToFuse.height, faceBoxes: faceBoxes)
+        let isHEICDual = (primaryDNG == nil || rescueDNG == nil)
         guard var outCG = compressLinearToSDR(
             hdrLinear: hdrToFuse,
             skinMask: masks.skin,
@@ -360,11 +370,12 @@ public final class HybridHDREngine: Sendable {
             maskWidth: masks.width,
             maskHeight: masks.height,
             hdrStrength: hdrStrength,
-            isLowLight: isLowLight
+            isLowLight: isLowLight,
+            isAppleToneMapped: isHEICDual
         ) else {
             return nil
         }
-        stages.append(String(format: "durand_log_ltm(w=%.1f)", computeWhiteRefLinear(hdrLinear: hdrToFuse)))
+        stages.append(String(format: "crisp_filmic_hdr(w=%.1f,apple=%d)", computeWhiteRefLinear(hdrLinear: hdrToFuse), isHEICDual ? 1 : 0))
 
         if let ratio = targetPortraitAspectRatio {
             outCG = MetadataPreservationManager.cropToAspectRatio(outCG, portraitRatio: ratio)
@@ -380,12 +391,11 @@ public final class HybridHDREngine: Sendable {
         )
     }
 
-    /// Computes robust P99.9 linear scene peak (`[0.90...32.0]`) so SDR scenes keep crisp white walls
-    /// while extreme LED-bulb / sunlit-window scenes expand smooth log-bilateral highlight compression!
-    public func computeWhiteRefLinear(hdrLinear: MTLTexture) -> Float {
+    /// Computes robust linear scene luminance quantiles `(whiteRef P99.9, p01, p50)` in one pass.
+    public func computeSceneStats(hdrLinear: MTLTexture) -> (whiteRef: Float, p01: Float, p50: Float) {
         let w = hdrLinear.width
         let h = hdrLinear.height
-        guard w >= 8, h >= 8 else { return 1.0 }
+        guard w >= 8, h >= 8 else { return (1.0, 0.0, 0.18) }
         let stepY = max(1, h / 64)
         let stepX = max(1, w / 64)
         var row = [Float16](repeating: 0, count: w * 4)
@@ -410,15 +420,21 @@ public final class HybridHDREngine: Sendable {
                 samples.append(min(32.0, l))
             }
         }
-        guard samples.count >= 64 else { return 1.0 }
+        guard samples.count >= 64 else { return (1.0, 0.0, 0.18) }
         samples.sort()
-        let idx = min(samples.count - 1, max(0, Int(Float(samples.count - 1) * 0.999)))
-        return max(0.90, min(32.0, samples[idx]))
+        let p01 = samples[min(samples.count - 1, max(0, Int(Float(samples.count - 1) * 0.01)))]
+        let p50 = samples[samples.count / 2]
+        let wRef = max(0.90, min(32.0, samples[min(samples.count - 1, max(0, Int(Float(samples.count - 1) * 0.999)))]))
+        return (wRef, p01, p50)
     }
 
-    /// Runs **Build #30 Scene-Adaptive Log-Bilateral Local Tone Mapping** (Durand & Dorsey 2002 / GCam HDR+ LTM)
-    /// directly in `.rgba16Float` / `.r16Float`, preserving full multi-stop highlight detail around bright LED
-    /// bulbs & walls while using ~10× less VRAM than the legacy 7-pyramid graph!
+    public func computeWhiteRefLinear(hdrLinear: MTLTexture) -> Float {
+        computeSceneStats(hdrLinear: hdrLinear).whiteRef
+    }
+
+    /// Runs **Build #31 Crisp Black-Anchored Filmic HDR + Highlight-Only Local Detail** directly in
+    /// `.rgba16Float` / `.r16Float`: deep un-hazy blacks, natural contrast, vivid sunsets, and crisp
+    /// highlight detail around LED bulbs without flattening shadows or faces!
     public func compressLinearToSDR(
         hdrLinear: MTLTexture,
         skinMask: [Float]?,
@@ -426,13 +442,21 @@ public final class HybridHDREngine: Sendable {
         maskWidth: Int,
         maskHeight: Int,
         hdrStrength: Double,
-        isLowLight: Bool
+        isLowLight: Bool,
+        isAppleToneMapped: Bool = false
     ) -> CGImage? {
         let w = hdrLinear.width
         let h = hdrLinear.height
         let qW = max(16, w / 4)
         let qH = max(16, h / 4)
-        let whiteRef = computeWhiteRefLinear(hdrLinear: hdrLinear)
+        let stats = computeSceneStats(hdrLinear: hdrLinear)
+        let blackFloor: Float = isAppleToneMapped ? 0.0 : min(0.004, stats.p01 * 0.45)
+        let exposureGain: Float = {
+            if isAppleToneMapped { return 1.0 }
+            let targetP50: Float = isLowLight ? 0.16 : 0.20
+            guard stats.p50 > 0.01 && stats.p50 < targetP50 else { return 1.0 }
+            return min(isLowLight ? 3.0 : 1.8, max(1.0, targetP50 / stats.p50))
+        }()
 
         guard let metal = MetalContext.shared,
               let pipeLogQ = try? metal.pipeline(named: "logLuminanceQuarterR16F"),
@@ -482,14 +506,16 @@ public final class HybridHDREngine: Sendable {
             enc.endEncoding()
         }
 
-        // Pass 4: Scene-adaptive base compression + full local detail + hue-preserving Display P3 OETF + dither.
+        // Pass 4: Crisp black-anchored filmic curve + highlight-only detail + Display P3 OETF + dither.
         if let enc = cmd.makeComputeCommandEncoder() {
             var lp = DurandLTMParams(
-                whiteRefLinear: whiteRef,
+                whiteRefLinear: stats.whiteRef,
                 hdrStrength: Float(min(1.0, max(0.35, hdrStrength))),
-                shadowLift: isLowLight ? 0.28 : 0.22,
-                detailGain: 1.0,
-                faceLiftEV: hasSkin ? 0.45 : 0.0,
+                blackFloor: blackFloor,
+                exposureGain: exposureGain,
+                contrast: isAppleToneMapped ? 0.0 : 0.07,
+                detailGain: isAppleToneMapped ? 0.45 : 1.0,
+                faceLiftEV: isAppleToneMapped ? 0.0 : (hasSkin ? 0.35 : 0.0),
                 ditherStrength: 0.90,
                 hasSkinMask: hasSkin ? 1 : 0
             )

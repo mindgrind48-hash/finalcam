@@ -65,6 +65,7 @@ struct PhotoEditorView: View {
                             let zoomCanvas = ZStack {
                                 Image(uiImage: display)
                                     .resizable()
+                                    .allowedDynamicRange(.high)
                                     .scaledToFit()
                                     .frame(width: geo.size.width, height: geo.size.height)
 

@@ -50,6 +50,7 @@ struct CameraView: View {
                             CameraPreviewView(
                                 session: engine.session,
                                 device: engine.activeCaptureDevice,
+                                isReconfiguring: engine.state == .configuring,
                                 currentZoom: engine.zoomFactor,
                                 isFrontMirrored: settings.sessionMirrorFront,
                                 liveFXOverlay: settings.sessionLiveFX ? engine.liveFXOverlayImage : nil,

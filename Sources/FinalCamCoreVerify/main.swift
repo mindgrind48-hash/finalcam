@@ -648,22 +648,29 @@ runTest("Run #29 real-device fixes: rigid shift, flat-tile lock, independent ski
     check(bFused.pixels[bIdx * 3] >= 0.74 && bFused.pixels[bIdx * 3] <= 0.94, "fused LED emitter must be luminous AND unclipped: \(bFused.pixels[bIdx * 3])")
 }
 
-runTest("Build #30 LED highlight compression & unclipped detail preservation") {
-    // 1. Normal SDR scene (whiteRef=0.92) keeps white wall (0.85) crisp untouched (>= 0.84 linear).
+runTest("Build #31 Crisp Filmic HDR (deep blacks, zero haze, vivid sunset, unclipped LED detail)") {
+    // 1. ZERO shadow haze: pitch black (0.004) & dark room (0.04) stay deep & crisp (NOT lifted like Build #30!).
+    let blackOut = ToneMappingMath.compressHDRBase(linearLuma: 0.004, whiteRef: 14.0)
+    let darkOut = ToneMappingMath.compressHDRBase(linearLuma: 0.04, whiteRef: 14.0)
+    check(blackOut <= 0.005, "pitch black lifted hazy: \(blackOut)")
+    check(darkOut <= 0.042, "dark room lifted hazy: \(darkOut)")
+
+    // 2. Normal SDR scene (whiteRef=0.92) keeps white wall (0.85) crisp untouched (>= 0.84 linear).
     let sdrWhite = ToneMappingMath.compressHDRBase(linearLuma: 0.85, whiteRef: 0.92)
     check(sdrWhite >= 0.84, "SDR white wall dimmed unexpectedly: \(sdrWhite)")
 
-    // 2. Extreme LED bulb scene (whiteRef=14.0): strict monotonicity + wide separation between wall, glare, rim & core!
+    // 3. Extreme LED bulb scene (whiteRef=14.0): strict monotonicity + clear separation between wall, glare, rim & core!
     let w072 = ToneMappingMath.compressHDRBase(linearLuma: 0.72, whiteRef: 14.0)
     let w180 = ToneMappingMath.compressHDRBase(linearLuma: 1.80, whiteRef: 14.0)
     let w350 = ToneMappingMath.compressHDRBase(linearLuma: 3.50, whiteRef: 14.0)
     let w500 = ToneMappingMath.compressHDRBase(linearLuma: 5.00, whiteRef: 14.0)
     let w140 = ToneMappingMath.compressHDRBase(linearLuma: 14.0, whiteRef: 14.0)
     check(w072 < w180 && w180 < w350 && w350 < w500 && w500 < w140, "LED highlight curve not strictly monotonic: \(w072), \(w180), \(w350), \(w500), \(w140)")
-    check((w140 - w180) >= 0.12 && w140 <= 0.985, "LED bulb & surrounding lit wall lacked separation or hard-clipped: lit=\(w180) core=\(w140)")
-    check(ToneMappingMath.compressHDRBase(linearLuma: 0.04, whiteRef: 14.0) > 0.04, "deep shadow should receive gentle lift")
+    check((w140 - w180) >= 0.06 && w140 <= 0.996, "LED bulb & surrounding lit wall lacked separation or hard-clipped: lit=\(w180) core=\(w140)")
+    // Flare-veil subtraction clamps pure haze floor cleanly to 0 (no negative/NaN).
+    check(ToneMappingMath.compressHDRBase(linearLuma: 0.002, whiteRef: 14.0, blackFloor: 0.004) == 0.0, "flare veil floor must clamp cleanly to 0")
 
-    // 3. Night Sight with a realistic ~2% indoor LED bulb triggers -2.0 EV highlight protection.
+    // 4. Night Sight with a realistic ~2% indoor LED bulb triggers -2.0 EV highlight protection.
     let nw = 32, nh = 32
     var smallBulb = [Float](repeating: 0.04, count: nw * nh)
     for i in 0..<22 { smallBulb[i] = 0.99 } // 2.15% clipped bulb

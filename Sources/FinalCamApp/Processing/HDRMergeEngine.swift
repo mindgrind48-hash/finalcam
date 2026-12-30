@@ -138,7 +138,7 @@ public final class HDRMergeEngine: Sendable {
                 self.decodeLinearRAW(dngData: dngFrames[idx].data, draftMode: false, maxLongEdge: maxEdge, linear: false)
             },
             decodeLinearHDR: runLinear16F ? { [self] idx, maxEdge in
-                self.decodeLinearRGBFloats(dngData: dngFrames[idx].data, maxLongEdge: maxEdge)
+                self.decodeLinearRGBFloatsWithEXIF(dngData: dngFrames[idx].data, maxLongEdge: maxEdge)
             } : nil
         )
     }
@@ -323,7 +323,7 @@ public final class HDRMergeEngine: Sendable {
         useLinearLaplacian16F: Bool = false,
         sourceTag: String,
         decodeFrame: (Int, Int) -> CGImage?,
-        decodeLinearHDR: ((Int, Int) -> LinearRGBImage?)? = nil
+        decodeLinearHDR: ((Int, Int) -> (image: LinearRGBImage, exifExposureProduct: Double?)?)? = nil
     ) -> MergeResult? {
         let minEV = evList.min() ?? 0
         let maxEV = evList.max() ?? 0
@@ -400,7 +400,8 @@ public final class HDRMergeEngine: Sendable {
         // merge + 6-level Luminance-Only Laplacian Exposure Fusion (skipping redundant 8-bit Mertens/Wiener!).
         if useLinearLaplacian16F, let linRef = decodeLinearHDR?(refSourceIdx, workingEdge),
            var fusedCG = mergeLinear16FAndCompress(
-               refLinear: linRef,
+               refLinear: linRef.image,
+               refEXIFProd: linRef.exifExposureProduct,
                validIndices: validIndices,
                refSlot: refSlot,
                evList: evList,
@@ -707,9 +708,9 @@ public final class HDRMergeEngine: Sendable {
     // MARK: - 16-bit Linear Float Helpers (Bayer HDR+ & Anchor Alignment)
 
     /// Decodes a Bayer/ProRAW DNG directly into scene-referred **Extended Linear Display P3** floats
-    /// (retaining highlights `> 1.0` without early 8-bit truncation!).
-    public func decodeLinearRGBFloats(dngData: Data, maxLongEdge: Int = 4096) -> LinearRGBImage? {
-        guard let decoded = HybridHDREngine().decodeLinearRAWToTexture(dngData: dngData, maxLongEdge: maxLongEdge) else {
+    /// alongside actual EXIF `ExposureTime * ISO` (prevents requested-EV overshoot when AVFoundation clamps!).
+    public func decodeLinearRGBFloatsWithEXIF(dngData: Data, maxLongEdge: Int = 4096) -> (image: LinearRGBImage, exifExposureProduct: Double?)? {
+        guard let decoded = HybridHDREngine().decodeLinearRAWToTexture(dngData: dngData, maxLongEdge: maxLongEdge, appleBoosted: false) else {
             return nil
         }
         let tex = decoded.texture
@@ -736,13 +737,18 @@ public final class HDRMergeEngine: Sendable {
                 rgb[d + 2] = b.isFinite ? max(0, b) : 0
             }
         }
-        return LinearRGBImage(width: w, height: h, pixels: rgb)
+        return (LinearRGBImage(width: w, height: h, pixels: rgb), decoded.exifExposureProduct)
     }
 
-    /// True 16-bit linear multi-frame Bayer merge (exposure-normalized highlight rescue + shadow SNR averaging)
+    public func decodeLinearRGBFloats(dngData: Data, maxLongEdge: Int = 4096) -> LinearRGBImage? {
+        decodeLinearRGBFloatsWithEXIF(dngData: dngData, maxLongEdge: maxLongEdge)?.image
+    }
+
+    /// True 16-bit linear multi-frame Bayer merge (EXIF-verified highlight rescue + shadow SNR averaging)
     /// feeding directly into `HybridHDREngine.compressLinearToSDR(...)` (zero 8-bit quantization!).
     private func mergeLinear16FAndCompress(
         refLinear: LinearRGBImage,
+        refEXIFProd: Double?,
         validIndices: [Int],
         refSlot: Int,
         evList: [Float],
@@ -755,7 +761,7 @@ public final class HDRMergeEngine: Sendable {
         hdrStrength: Double,
         faceBoxes: [FinalCamCore.NormalizedRect],
         anchorHEICData: Data?,
-        decodeLinearHDR: ((Int, Int) -> LinearRGBImage?)?,
+        decodeLinearHDR: ((Int, Int) -> (image: LinearRGBImage, exifExposureProduct: Double?)?)?,
         stages: inout [String],
         residuals: inout [Double],
         rejectedCount: inout Int,
@@ -806,11 +812,20 @@ public final class HDRMergeEngine: Sendable {
                     linRejected += 1
                     return
                 }
-                guard let altLin = decodeAlt(srcIdx, workingEdge), altLin.width == w, altLin.height == h else {
+                guard let altDecoded = decodeAlt(srcIdx, workingEdge), altDecoded.image.width == w, altDecoded.image.height == h else {
                     linRejected += 1
                     return
                 }
-                let gain = Float(pow(2.0, Double(refEV - evList[srcIdx])))
+                let altLin = altDecoded.image
+                let reqGain = Float(pow(2.0, Double(refEV - evList[srcIdx])))
+                // Prefer actual EXIF ExposureTime * ISO ratio so AVFoundation clamping never blows out highlights!
+                let gain: Float = {
+                    guard let rp = refEXIFProd, let ap = altDecoded.exifExposureProduct, rp > 0, ap > 0 else {
+                        return reqGain
+                    }
+                    let exifRatio = Float(min(16.0, max(0.0625, rp / ap)))
+                    return min(reqGain * 1.55, max(reqGain * 0.65, exifRatio))
+                }()
                 var altFrameMax: Float = 1.0
                 for v in altLin.pixels { if v > altFrameMax { altFrameMax = v } }
                 let altHardUnitCap = altFrameMax <= 1.05
@@ -901,11 +916,11 @@ public final class HDRMergeEngine: Sendable {
         let faceMask = HybridHDREngine.makeFeatheredFaceMask(faceBoxes: faceBoxes, width: fmW, height: fmH)
 
         let hybridHDR = HybridHDREngine()
-        let whiteRef = hybridHDR.computeWhiteRefLinear(hdrLinear: hdrTex)
+        let stats = hybridHDR.computeSceneStats(hdrLinear: hdrTex)
         rejectedCount = linRejected
         mergedCount = linMergedCount
         stages.append("linear16f_bayer_merge(\(linMergedCount)f)")
-        stages.append(String(format: "durand_log_ltm(w=%.1f)", whiteRef))
+        stages.append(String(format: "crisp_filmic_hdr(w=%.1f,p50=%.2f)", stats.whiteRef, stats.p50))
         return hybridHDR.compressLinearToSDR(
             hdrLinear: hdrTex,
             skinMask: faceMask,
@@ -913,7 +928,8 @@ public final class HDRMergeEngine: Sendable {
             maskWidth: faceMask != nil ? fmW : 0,
             maskHeight: faceMask != nil ? fmH : 0,
             hdrStrength: hdrStrength,
-            isLowLight: isNightMode
+            isLowLight: isNightMode,
+            isAppleToneMapped: false
         )
     }
 

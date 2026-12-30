@@ -145,43 +145,16 @@ enum TileSwap {
         try repointIfNeeded(itemID: thumbID, type: "colr", newBox: encodedThumb.colr)
         try repointIfNeeded(itemID: thumbID, type: "pixi", newBox: encodedThumb.pixi)
 
-        // Neutralize mismatched unmerged HDRGainMap on hdrGrid AND hide/retype any ISO 21496-1 `tmap`
-        // item inside `meta/iinf` so Apple Photos never applies the unmerged anchor's ISO gain map
-        // over merged HDR+/Night pixels (and `Graft`/`Texture` stop targeting the stale `tmap`).
-        if dropHDRGainMap {
-            if let hdrID = discovery.hdrGrid {
-                let inertAux = HEIF.auxiliaryTypeBox(disabledHDRURI)
-                try repointIfNeeded(itemID: hdrID, type: "auxC", newBox: inertAux)
-            }
-            meta = try neutralizeTmapItems(in: meta)
+        // Neutralize mismatched unmerged HDRGainMap ONLY on hdrGrid (matching verified v8 behavior!).
+        // Do NOT rewrite `tmap` to unknown type `"void"` with hidden flags — leaving dangling `auxl`/`cdsc`
+        // item references pointing to a `"void"` item can break iOS 27 Photos Styles 3 / Soft Skin loading.
+        if dropHDRGainMap, let hdrID = discovery.hdrGrid {
+            let inertAux = HEIF.auxiliaryTypeBox(disabledHDRURI)
+            try repointIfNeeded(itemID: hdrID, type: "auxC", newBox: inertAux)
         }
 
         let rebuilt = try Graft.rebuild(data, discovery: discovery, ftyp: ftypBytes, meta: meta, payloads: payloads)
         return rebuilt.stylePortData
-    }
-
-    /// Rewrites `infe` entries whose 4-byte item type is `"tmap"` to `"void"` and sets the
-    /// ISO 14496-12 hidden flag (`flags |= 1`) in place (exact same byte length — zero offset shift).
-    private static func neutralizeTmapItems(in meta: Bytes) throws -> Bytes {
-        let metaBox = try topBox(meta, type: "meta")
-        let children = try metaChildren(meta, meta: metaBox)
-        guard let iinf = children.first(where: { $0.type == "iinf" }) else { return meta }
-        var out = meta
-        let iinfVersion = Int(out[iinf.offset + iinf.headerSize])
-        let start = iinf.offset + iinf.headerSize + 4 + (iinfVersion == 0 ? 2 : 4)
-        for entry in try siblingBoxes(out, from: start, to: iinf.offset + iinf.size) where entry.type == "infe" {
-            let body = entry.offset + entry.headerSize
-            guard body + 4 <= entry.offset + entry.size else { continue }
-            let itemVersion = Int(out[body])
-            guard itemVersion == 2 || itemVersion == 3 else { continue }
-            let typePos = body + 4 + (itemVersion == 2 ? 2 : 4) + 2
-            guard typePos + 4 <= entry.offset + entry.size else { continue }
-            if try fourCC(out, at: typePos) == "tmap" {
-                try writeBytes(Bytes("void".utf8), into: &out, at: typePos)
-                out[body + 3] |= 0x01 // ISO-BMFF item_is_hidden flag
-            }
-        }
-        return out
     }
 
     private static func drawScaled(_ image: CGImage, width: Int, height: Int, colorSpace: CGColorSpace) -> CGImage? {

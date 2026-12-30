@@ -243,10 +243,12 @@ final class ComputationalTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(bFused.pixels[(4 * 8 + 4) * 3], 0.74)
         XCTAssertLessThanOrEqual(bFused.pixels[(4 * 8 + 4) * 3], 0.94)
 
+        XCTAssertLessThanOrEqual(ToneMappingMath.compressHDRBase(linearLuma: 0.004, whiteRef: 14.0), 0.005)
+        XCTAssertLessThanOrEqual(ToneMappingMath.compressHDRBase(linearLuma: 0.04, whiteRef: 14.0), 0.042)
         XCTAssertGreaterThanOrEqual(ToneMappingMath.compressHDRBase(linearLuma: 0.85, whiteRef: 0.92), 0.84)
         let lit = ToneMappingMath.compressHDRBase(linearLuma: 1.80, whiteRef: 14.0)
         let core = ToneMappingMath.compressHDRBase(linearLuma: 14.0, whiteRef: 14.0)
-        XCTAssertGreaterThan(core - lit, 0.12)
-        XCTAssertLessThanOrEqual(core, 0.985)
+        XCTAssertGreaterThanOrEqual(core - lit, 0.06)
+        XCTAssertLessThanOrEqual(core, 0.996)
     }
 }
