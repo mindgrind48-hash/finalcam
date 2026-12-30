@@ -10,7 +10,8 @@ FinalCam incorporates the following third-party open-source/source-available com
 - **Bundled Components:** Pure-Swift `StylePortCore` HEIC ISO-BMFF item-graph interoperability code (including unmodified upstream `MediaPipeFaces.swift`), donor/template profile data under `Resources/Profiles/{45-15,48-12,live-photo-video}`, and the two pinned Find Faces models fetched at build time into `Resources/Models/`.
 - **Modifications:**
   1. Restored upstream `MediaPipeFaces.swift` verbatim (SHA-256 matched to `v0.7.5-swift` commit `657e4ea`).
-  2. In `Texture.swift` (`addTexture`) and `StylePorter.swift`, forwarded `options.detectPeople` into `softSkinPeople(..., detect: detect, skipped:)` so native iPhone 16/17 `add-texture` photos lacking Apple MWG face/matte data can also use on-device Find Faces Soft Skin estimation when explicitly opted in (and surface `skippedNote`). All other `StylePortCore` Swift files remain unmodified.
+  2. In `Texture.swift` (`addTexture`) and `StylePorter.swift`, forwarded `options.detectPeople` into `softSkinPeople(..., detect: detect, skipped:)` so native iPhone 16/17 `add-texture` photos lacking Apple MWG face/matte data can also use on-device Find Faces Soft Skin estimation when explicitly opted in (and surface `skippedNote`).
+  3. Added `TileSwap.swift` (and `StylePorter.replacePrimaryPixels(in:with:dropHDRGainMap:)` wrapper) to graft Anchor-aligned merged HDR+/Night tiles & thumbnail into a native Anchor HEIC container while preserving Depth, Portrait matte, Semantic mattes, XMP sidecars, Exif, and MakerNote face metadata. All other `StylePortCore` Swift files remain unmodified.
 - **License:** **MIT + NO CLAUDE License (`MITNC-1.0`, `SPDX-License-Identifier: LicenseRef-MITNC-1.0`)**
 - **Full License Text:** Included verbatim at [`Vendor/StylePortCore/LICENSE`](Vendor/StylePortCore/LICENSE) and bundled inside `StylePortCore.framework/LICENSE`.
 

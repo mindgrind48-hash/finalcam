@@ -15,6 +15,8 @@ public final class MotionMeter: @unchecked Sendable {
     private var lastMotion: MotionEstimate = .steady
     private var lastScene: SceneMetrics = SceneAnalyzer.analyzeLuma(luma: [], width: 0, height: 0)
     private var lastFaceBoxes: [FinalCamCore.NormalizedRect] = []
+    private var lastSubjectMask: [Float]? = nil
+    private var lastAIHDR: AIHDRDecision = SceneAnalyzer.planAIHDR(luma: [], width: 0, height: 0)
     private var frameCounter: Int = 0
     private var gyroSamples: [Double] = []
     private let maxGyroSamples = 8
@@ -45,10 +47,10 @@ public final class MotionMeter: @unchecked Sendable {
         }
     }
 
-    public var currentSnapshot: (motion: MotionEstimate, scene: SceneMetrics, faces: [FinalCamCore.NormalizedRect]) {
+    public var currentSnapshot: (motion: MotionEstimate, scene: SceneMetrics, faces: [FinalCamCore.NormalizedRect], aiHDR: AIHDRDecision) {
         lock.lock()
         defer { lock.unlock() }
-        return (lastMotion, lastScene, lastFaceBoxes)
+        return (lastMotion, lastScene, lastFaceBoxes, lastAIHDR)
     }
 
     public func processSampleBuffer(_ sampleBuffer: CMSampleBuffer) {
@@ -62,6 +64,7 @@ public final class MotionMeter: @unchecked Sendable {
         guard let luma = extractDownsampledLuma(from: pb, outW: targetW, outH: targetH) else { return }
 
         var faceBoxes = lastFaceBoxes
+        var fgMask = lastSubjectMask
         if frameCounter % 3 == 0 {
             let req = VNDetectFaceRectanglesRequest()
             // videoDataOutput connection now applies videoRotationAngle, so buffers arrive upright (.up).
@@ -72,9 +75,21 @@ public final class MotionMeter: @unchecked Sendable {
                     return FinalCamCore.NormalizedRect(x: bb.origin.x, y: 1.0 - bb.origin.y - bb.height, width: bb.width, height: bb.height)
                 }
             }
+            if faceBoxes.isEmpty && frameCounter % 6 == 0 {
+                let fgReq = VNGenerateForegroundInstanceMaskRequest()
+                if (try? handler.perform([fgReq])) != nil,
+                   let obs = fgReq.results?.first,
+                   !obs.allInstances.isEmpty,
+                   let scaled = try? obs.generateScaledMaskForImage(forInstances: obs.allInstances, from: handler) {
+                    fgMask = extractFloatMask(from: scaled, outW: targetW, outH: targetH)
+                } else {
+                    fgMask = nil
+                }
+            }
         }
 
         let scene = SceneAnalyzer.analyzeLuma(luma: luma, width: targetW, height: targetH, faceBoxes: faceBoxes)
+        let aiHDR = SceneAnalyzer.planAIHDR(luma: luma, width: targetW, height: targetH, faceBoxes: faceBoxes, foregroundMask: fgMask)
         var motion = MotionEstimate.steady
         if let prev = previousLuma {
             let optical = MotionMeterMath.estimateMotion(previous: prev, current: luma, width: targetW, height: targetH)
@@ -110,7 +125,43 @@ public final class MotionMeter: @unchecked Sendable {
         lastMotion = motion
         lastScene = scene
         lastFaceBoxes = faceBoxes
+        lastSubjectMask = fgMask
+        lastAIHDR = aiHDR
         lock.unlock()
+    }
+
+    private func extractFloatMask(from pb: CVPixelBuffer, outW: Int, outH: Int) -> [Float]? {
+        CVPixelBufferLockBaseAddress(pb, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(pb) else { return nil }
+        let srcW = CVPixelBufferGetWidth(pb)
+        let srcH = CVPixelBufferGetHeight(pb)
+        let stride = CVPixelBufferGetBytesPerRow(pb)
+        let fmt = CVPixelBufferGetPixelFormatType(pb)
+        var out = [Float](repeating: 0, count: outW * outH)
+        if fmt == kCVPixelFormatType_OneComponent32Float {
+            let ptr = base.assumingMemoryBound(to: Float.self)
+            let fStride = stride / MemoryLayout<Float>.stride
+            for y in 0..<outH {
+                let sy = (y * srcH) / outH
+                for x in 0..<outW {
+                    let sx = (x * srcW) / outW
+                    out[y * outW + x] = ptr[sy * fStride + sx]
+                }
+            }
+            return out
+        } else if fmt == kCVPixelFormatType_OneComponent8 {
+            let ptr = base.assumingMemoryBound(to: UInt8.self)
+            for y in 0..<outH {
+                let sy = (y * srcH) / outH
+                for x in 0..<outW {
+                    let sx = (x * srcW) / outW
+                    out[y * outW + x] = Float(ptr[sy * stride + sx]) / 255.0
+                }
+            }
+            return out
+        }
+        return nil
     }
 
     private func extractDownsampledLuma(from pb: CVPixelBuffer, outW: Int, outH: Int) -> [Float]? {

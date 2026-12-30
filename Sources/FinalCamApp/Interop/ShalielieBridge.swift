@@ -97,6 +97,37 @@ public final class ShalielieBridge: Sendable {
         )
     }
 
+    /// **Hybrid Tile Swap**: Grafts an Anchor-aligned merged HDR+/Night image's pixels into the
+    /// Anchor HEIC's intact ISO-BMFF item graph (preserving Depth, Disparity, Portrait matte,
+    /// Semantic mattes, XMP sidecars, Exif, and MakerNote face metadata), drops the mismatched
+    /// unmerged `HDRGainMap`, recomputes Styles 3 linear scene stats from the new merged thumbnail,
+    /// and patches with `StylePorter` (`sdr: true`, `converted: false`).
+    public func exportMergedWithAnchorMetadata(
+        anchorURL: URL,
+        mergedURL: URL,
+        to outputURL: URL,
+        allowExperimentalPeopleEstimation: Bool = true
+    ) async throws -> ExportOutcome {
+        let anchorData = try Data(contentsOf: anchorURL)
+        guard let mergedCG = ProcessingPipeline.loadDisplayCGImage(from: mergedURL, maxDimension: 8064) else {
+            throw BridgeError.decodeValidationFailed
+        }
+        let swappedData = try StylePorter.replacePrimaryPixels(
+            in: anchorData,
+            with: mergedCG,
+            dropHDRGainMap: true
+        )
+        return try await patchAndWrite(
+            rawSourceData: swappedData,
+            to: outputURL,
+            captureDate: Date(),
+            allowSDR: true,
+            allowContainerConversion: false,
+            allowExperimentalPeopleEstimation: allowExperimentalPeopleEstimation,
+            expectHDRGainMapDropped: true
+        )
+    }
+
     /// Reads untouched original bytes from an Apple Photos `PHAsset` via `PHAssetResourceManager`
     /// (identical to Palettify's `PhotoLibraryService`), patches with `StylePortCore` (including
     /// **Soft Skin + Glow + Grain**), and saves a new `_PhotographicStyle.HEIC` preserving date,
@@ -211,7 +242,8 @@ public final class ShalielieBridge: Sendable {
         captureDate: Date,
         allowSDR: Bool,
         allowContainerConversion: Bool,
-        allowExperimentalPeopleEstimation: Bool
+        allowExperimentalPeopleEstimation: Bool,
+        expectHDRGainMapDropped: Bool = false
     ) async throws -> ExportOutcome {
         var workingData = rawSourceData
         var usedConversion = false
@@ -259,7 +291,7 @@ public final class ShalielieBridge: Sendable {
         let imageIOHasPortrait = afterAux?.hasPortraitEffectsMatte ?? false
         var lost: [String] = []
         if !usedConversion, let b = beforeAux, let a = afterAux {
-            if b.hasHDRGainMap && !a.hasHDRGainMap { lost.append("HDR gain map") }
+            if !expectHDRGainMapDropped && b.hasHDRGainMap && !a.hasHDRGainMap { lost.append("HDR gain map") }
             if b.hasDepthData && !a.hasDepthData { lost.append("depth map") }
             if b.hasPortraitEffectsMatte && !a.hasPortraitEffectsMatte { lost.append("Portrait matte") }
         }

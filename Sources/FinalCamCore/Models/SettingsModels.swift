@@ -163,6 +163,7 @@ public struct CameraSettingsProfile: Codable, Equatable, Sendable {
 
     // Independent computational toggles (usable in Photo, Portrait, RAW, ProRAW)
     public var hdrToggle: ComputationalToggle
+    public var aiHDREnabled: Bool
     public var nightToggle: ComputationalToggle
     public var frameCountPreference: FrameCountPreference
     public var exposureStrategy: ExposureStrategyPreference
@@ -174,6 +175,8 @@ public struct CameraSettingsProfile: Codable, Equatable, Sendable {
     public var applyViewfinderPresetToGallery: Bool
     public var liveViewfinderFX: Bool
     public var photosExportMode: PhotosExportMode
+    public var torchEnabled: Bool
+    public var torchLevel: Float
 
     // Computational defaults (Auto = real scene-dependent computation)
     public var hdrStrength: AutoOrManual<Double>             // 0.0 ... 1.0
@@ -185,6 +188,8 @@ public struct CameraSettingsProfile: Codable, Equatable, Sendable {
     public var bokehIntensity: AutoOrManual<Double>          // 0.0 ... 1.0
     public var simulatedAperture: AutoOrManual<Double>       // 1.4 ... 16.0
     public var bokehProfile: OpticalBokehProfile
+    public var rememberLastBokehSettings: Bool
+    public var lastUsedBokehRecipe: EditRecipe?
 
     // Manual camera controls
     public var whiteBalanceKelvin: AutoOrManual<Double>      // 2500 ... 9000
@@ -193,6 +198,7 @@ public struct CameraSettingsProfile: Codable, Equatable, Sendable {
     // Workflow & Preservation preferences
     public var alwaysKeepOriginalCopy: Bool
     public var saveCopyToPhotosLibrary: Bool
+    public var autoDeleteAfterExport: Bool
     public var preferThermalSafeBursts: Bool
     public var enableShalielieCompatibilityExport: Bool
     public var allowExperimentalEstimatedPeopleForShalielie: Bool
@@ -208,6 +214,7 @@ public struct CameraSettingsProfile: Codable, Equatable, Sendable {
         flash: FlashPreference = .off,
         frontAspectRatio: FrontAspectRatioChoice = .ratio4x3,
         hdrToggle: ComputationalToggle = .off,
+        aiHDREnabled: Bool = true,
         nightToggle: ComputationalToggle = .off,
         frameCountPreference: FrameCountPreference = .auto,
         exposureStrategy: ExposureStrategyPreference = .auto,
@@ -219,19 +226,24 @@ public struct CameraSettingsProfile: Codable, Equatable, Sendable {
         applyViewfinderPresetToGallery: Bool = false,
         liveViewfinderFX: Bool = false,
         photosExportMode: PhotosExportMode = .styles3Native,
+        torchEnabled: Bool = false,
+        torchLevel: Float = 0.5,
         hdrStrength: AutoOrManual<Double> = .auto(fallback: 0.72),
         nightBehavior: NightCaptureBehavior = .auto,
         textureIntensity: AutoOrManual<Double> = .auto(fallback: 0.0),
         skinSmoothingIntensity: AutoOrManual<Double> = .auto(fallback: 0.25),
         grainIntensity: AutoOrManual<Double> = .manual(0.0),
         depthStrength: AutoOrManual<Double> = .auto(fallback: 1.0),
-        bokehIntensity: AutoOrManual<Double> = .auto(fallback: 0.60),
+        bokehIntensity: AutoOrManual<Double> = .auto(fallback: 0.45),
         simulatedAperture: AutoOrManual<Double> = .auto(fallback: 2.8),
         bokehProfile: OpticalBokehProfile = .creamyClassic,
+        rememberLastBokehSettings: Bool = true,
+        lastUsedBokehRecipe: EditRecipe? = nil,
         whiteBalanceKelvin: AutoOrManual<Double> = .auto(fallback: 5500.0),
         exposureCompensationEV: Double = 0.0,
         alwaysKeepOriginalCopy: Bool = true,
         saveCopyToPhotosLibrary: Bool = false,
+        autoDeleteAfterExport: Bool = false,
         preferThermalSafeBursts: Bool = true,
         enableShalielieCompatibilityExport: Bool = true,
         allowExperimentalEstimatedPeopleForShalielie: Bool = true,
@@ -246,6 +258,7 @@ public struct CameraSettingsProfile: Codable, Equatable, Sendable {
         self.flash = flash
         self.frontAspectRatio = frontAspectRatio
         self.hdrToggle = hdrToggle
+        self.aiHDREnabled = aiHDREnabled
         self.nightToggle = nightToggle
         self.frameCountPreference = frameCountPreference
         self.exposureStrategy = exposureStrategy
@@ -257,6 +270,8 @@ public struct CameraSettingsProfile: Codable, Equatable, Sendable {
         self.applyViewfinderPresetToGallery = applyViewfinderPresetToGallery
         self.liveViewfinderFX = liveViewfinderFX
         self.photosExportMode = photosExportMode
+        self.torchEnabled = torchEnabled
+        self.torchLevel = torchLevel
         self.hdrStrength = hdrStrength
         self.nightBehavior = nightBehavior
         self.textureIntensity = textureIntensity
@@ -266,10 +281,13 @@ public struct CameraSettingsProfile: Codable, Equatable, Sendable {
         self.bokehIntensity = bokehIntensity
         self.simulatedAperture = simulatedAperture
         self.bokehProfile = bokehProfile
+        self.rememberLastBokehSettings = rememberLastBokehSettings
+        self.lastUsedBokehRecipe = lastUsedBokehRecipe
         self.whiteBalanceKelvin = whiteBalanceKelvin
         self.exposureCompensationEV = exposureCompensationEV
         self.alwaysKeepOriginalCopy = alwaysKeepOriginalCopy
         self.saveCopyToPhotosLibrary = saveCopyToPhotosLibrary
+        self.autoDeleteAfterExport = autoDeleteAfterExport
         self.preferThermalSafeBursts = preferThermalSafeBursts
         self.enableShalielieCompatibilityExport = enableShalielieCompatibilityExport
         self.allowExperimentalEstimatedPeopleForShalielie = allowExperimentalEstimatedPeopleForShalielie
@@ -288,6 +306,7 @@ public struct CameraSettingsProfile: Codable, Equatable, Sendable {
         flash = (try? c.decodeIfPresent(FlashPreference.self, forKey: .flash)) ?? d.flash
         frontAspectRatio = (try? c.decodeIfPresent(FrontAspectRatioChoice.self, forKey: .frontAspectRatio)) ?? d.frontAspectRatio
         hdrToggle = (try? c.decodeIfPresent(ComputationalToggle.self, forKey: .hdrToggle)) ?? d.hdrToggle
+        aiHDREnabled = (try? c.decodeIfPresent(Bool.self, forKey: .aiHDREnabled)) ?? d.aiHDREnabled
         nightToggle = (try? c.decodeIfPresent(ComputationalToggle.self, forKey: .nightToggle)) ?? d.nightToggle
         frameCountPreference = (try? c.decodeIfPresent(FrameCountPreference.self, forKey: .frameCountPreference)) ?? d.frameCountPreference
         exposureStrategy = (try? c.decodeIfPresent(ExposureStrategyPreference.self, forKey: .exposureStrategy)) ?? d.exposureStrategy
@@ -299,6 +318,8 @@ public struct CameraSettingsProfile: Codable, Equatable, Sendable {
         applyViewfinderPresetToGallery = (try? c.decodeIfPresent(Bool.self, forKey: .applyViewfinderPresetToGallery)) ?? d.applyViewfinderPresetToGallery
         liveViewfinderFX = (try? c.decodeIfPresent(Bool.self, forKey: .liveViewfinderFX)) ?? d.liveViewfinderFX
         photosExportMode = (try? c.decodeIfPresent(PhotosExportMode.self, forKey: .photosExportMode)) ?? d.photosExportMode
+        torchEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .torchEnabled)) ?? d.torchEnabled
+        torchLevel = (try? c.decodeIfPresent(Float.self, forKey: .torchLevel)) ?? d.torchLevel
         hdrStrength = (try? c.decodeIfPresent(AutoOrManual<Double>.self, forKey: .hdrStrength)) ?? d.hdrStrength
         nightBehavior = (try? c.decodeIfPresent(NightCaptureBehavior.self, forKey: .nightBehavior)) ?? d.nightBehavior
         textureIntensity = (try? c.decodeIfPresent(AutoOrManual<Double>.self, forKey: .textureIntensity)) ?? d.textureIntensity
@@ -308,10 +329,13 @@ public struct CameraSettingsProfile: Codable, Equatable, Sendable {
         bokehIntensity = (try? c.decodeIfPresent(AutoOrManual<Double>.self, forKey: .bokehIntensity)) ?? d.bokehIntensity
         simulatedAperture = (try? c.decodeIfPresent(AutoOrManual<Double>.self, forKey: .simulatedAperture)) ?? d.simulatedAperture
         bokehProfile = (try? c.decodeIfPresent(OpticalBokehProfile.self, forKey: .bokehProfile)) ?? d.bokehProfile
+        rememberLastBokehSettings = (try? c.decodeIfPresent(Bool.self, forKey: .rememberLastBokehSettings)) ?? d.rememberLastBokehSettings
+        lastUsedBokehRecipe = try? c.decodeIfPresent(EditRecipe.self, forKey: .lastUsedBokehRecipe)
         whiteBalanceKelvin = (try? c.decodeIfPresent(AutoOrManual<Double>.self, forKey: .whiteBalanceKelvin)) ?? d.whiteBalanceKelvin
         exposureCompensationEV = (try? c.decodeIfPresent(Double.self, forKey: .exposureCompensationEV)) ?? d.exposureCompensationEV
         alwaysKeepOriginalCopy = (try? c.decodeIfPresent(Bool.self, forKey: .alwaysKeepOriginalCopy)) ?? d.alwaysKeepOriginalCopy
         saveCopyToPhotosLibrary = (try? c.decodeIfPresent(Bool.self, forKey: .saveCopyToPhotosLibrary)) ?? d.saveCopyToPhotosLibrary
+        autoDeleteAfterExport = (try? c.decodeIfPresent(Bool.self, forKey: .autoDeleteAfterExport)) ?? d.autoDeleteAfterExport
         preferThermalSafeBursts = (try? c.decodeIfPresent(Bool.self, forKey: .preferThermalSafeBursts)) ?? d.preferThermalSafeBursts
         enableShalielieCompatibilityExport = (try? c.decodeIfPresent(Bool.self, forKey: .enableShalielieCompatibilityExport)) ?? d.enableShalielieCompatibilityExport
         allowExperimentalEstimatedPeopleForShalielie = (try? c.decodeIfPresent(Bool.self, forKey: .allowExperimentalEstimatedPeopleForShalielie)) ?? d.allowExperimentalEstimatedPeopleForShalielie

@@ -78,9 +78,190 @@ public struct HDRCapturePlan: Codable, Equatable, Sendable {
     }
 }
 
+public enum SubjectTargetKind: String, Codable, Equatable, Sendable {
+    case face
+    case foregroundObject
+    case scene
+
+    public var badgeLabel: String {
+        switch self {
+        case .face: return "FACE"
+        case .foregroundObject: return "OBJ"
+        case .scene: return "SCENE"
+        }
+    }
+}
+
+public struct AIHDRDecision: Codable, Equatable, Sendable {
+    public let targetKind: SubjectTargetKind
+    public let subjectMeanLuma: Double
+    public let backgroundP50Luma: Double
+    public let backgroundP95Luma: Double
+    public let backgroundClippedFraction: Double
+    public let anchorExposureBiasEV: Float
+    public let evBiases: [Float]          // Already shifted around `anchorExposureBiasEV`!
+    public let pinnedMainIndex: Int
+    public let summaryTag: String
+
+    public init(
+        targetKind: SubjectTargetKind,
+        subjectMeanLuma: Double,
+        backgroundP50Luma: Double,
+        backgroundP95Luma: Double,
+        backgroundClippedFraction: Double,
+        anchorExposureBiasEV: Float,
+        evBiases: [Float],
+        pinnedMainIndex: Int,
+        summaryTag: String
+    ) {
+        self.targetKind = targetKind
+        self.subjectMeanLuma = subjectMeanLuma
+        self.backgroundP50Luma = backgroundP50Luma
+        self.backgroundP95Luma = backgroundP95Luma
+        self.backgroundClippedFraction = backgroundClippedFraction
+        self.anchorExposureBiasEV = anchorExposureBiasEV
+        self.evBiases = evBiases
+        self.pinnedMainIndex = pinnedMainIndex
+        self.summaryTag = summaryTag
+    }
+}
+
 /// Evaluates scene brightness, clipping risk, dynamic range, and backlit portraits
 /// to make intelligent, scene-dependent HDR+ capture decisions.
 public enum SceneAnalyzer {
+    /// **AI HDR Dual-Zone Subject-Priority Metering**:
+    /// Anchors the main frame's exposure directly on the detected face or salient foreground object
+    /// so the subject is clearly exposed, then chooses asymmetric EV frames based on the background:
+    /// - Bright / sun / window background -> strong negative EVs (up to -3.5 EV) so highlights never clip!
+    /// - Dark / black background -> strong positive EVs (up to +2.5 EV) so dark background emerges clearly!
+    /// - Mixed high-DR -> wide symmetric bracket around the subject anchor.
+    public static func planAIHDR(
+        luma: [Float],
+        width: Int,
+        height: Int,
+        faceBoxes: [NormalizedRect] = [],
+        foregroundMask: [Float]? = nil,
+        maxFrames: Int = 4
+    ) -> AIHDRDecision {
+        let count = width * height
+        guard count > 0, luma.count >= count else {
+            return AIHDRDecision(
+                targetKind: .scene, subjectMeanLuma: 0.42, backgroundP50Luma: 0.42,
+                backgroundP95Luma: 0.72, backgroundClippedFraction: 0.0,
+                anchorExposureBiasEV: 0.0, evBiases: [-1.0, 0.0, 0.7], pinnedMainIndex: 1,
+                summaryTag: "SCENE BAL"
+            )
+        }
+
+        // Priority: 1) primary face box, 2) Vision salient foreground object mask, 3) center-weighted scene.
+        var isSubject = [Bool](repeating: false, count: count)
+        var targetKind: SubjectTargetKind = .scene
+        var subjCount = 0
+
+        if let face = faceBoxes.max(by: { ($0.width * $0.height) < ($1.width * $1.height) }) {
+            let x0 = max(0, Int(face.x * Double(width)))
+            let y0 = max(0, Int(face.y * Double(height)))
+            let x1 = min(width, Int((face.x + face.width) * Double(width)))
+            let y1 = min(height, Int((face.y + face.height) * Double(height)))
+            if x1 > x0 && y1 > y0 {
+                for y in y0..<y1 {
+                    let row = y * width
+                    for x in x0..<x1 { isSubject[row + x] = true; subjCount += 1 }
+                }
+            }
+            if subjCount > 0 { targetKind = .face }
+        }
+        if subjCount == 0, let fg = foregroundMask, fg.count >= count {
+            for i in 0..<count where fg[i] > 0.45 {
+                isSubject[i] = true
+                subjCount += 1
+            }
+            if subjCount >= max(8, count / 100) && subjCount <= (count * 88) / 100 {
+                targetKind = .foregroundObject
+            } else {
+                isSubject = [Bool](repeating: false, count: count)
+                subjCount = 0
+            }
+        }
+        if subjCount == 0 {
+            let x0 = width / 4, x1 = (width * 3) / 4
+            let y0 = height / 4, y1 = (height * 3) / 4
+            for y in y0..<y1 {
+                let row = y * width
+                for x in x0..<x1 { isSubject[row + x] = true; subjCount += 1 }
+            }
+        }
+
+        var subjSum = 0.0
+        var bgLumas: [Double] = []
+        bgLumas.reserveCapacity(max(1, count - subjCount))
+        var bgClipped = 0
+        for i in 0..<count {
+            let v = min(max(Double(luma[i]), 0.0), 1.0)
+            if isSubject[i] {
+                subjSum += v
+            } else {
+                bgLumas.append(v)
+                if v >= 0.94 { bgClipped += 1 }
+            }
+        }
+        let subjMean = subjSum / Double(max(1, subjCount))
+        if bgLumas.isEmpty { bgLumas = [subjMean] }
+        bgLumas.sort()
+        let bgP50 = bgLumas[bgLumas.count / 2]
+        let bgP95 = bgLumas[min(bgLumas.count - 1, Int(Double(bgLumas.count - 1) * 0.95))]
+        let bgClipFrac = Double(bgClipped) / Double(bgLumas.count)
+
+        // Anchor EV keeps main subject / face at ideal mid-tone (0.42–0.46 perceptual luma).
+        let targetSubj: Double = (targetKind == .face) ? 0.46 : 0.42
+        let rawAnchorEV = log2(targetSubj / max(0.05, subjMean)) * 0.72
+        let anchorEV = Float(min(1.5, max(-1.5, (rawAnchorEV * 10.0).rounded() / 10.0)))
+
+        let brightBG = bgP95 >= 0.78 || bgClipFrac >= 0.06
+        let darkBG = bgP50 <= 0.14 && bgP95 <= 0.45
+
+        let rawOffsets: [Float]
+        let tagKind: String
+        let mainSlot: Int
+        if brightBG && darkBG {
+            rawOffsets = [-2.2, -0.7, 0.0, 1.5]
+            tagKind = "HDR"
+            mainSlot = 2
+        } else if brightBG {
+            let deepDrop: Float = bgClipFrac >= 0.14 || bgP95 >= 0.96 ? -3.2 : -2.4
+            rawOffsets = [deepDrop, deepDrop * 0.5, 0.0]
+            tagKind = String(format: "SUN %.1f", deepDrop)
+            mainSlot = 2
+        } else if darkBG {
+            let bgLift: Float = bgP50 <= 0.07 ? 2.4 : 1.7
+            rawOffsets = [0.0, bgLift * 0.55, bgLift]
+            tagKind = String(format: "DARK +%.1f", bgLift)
+            mainSlot = 0
+        } else {
+            rawOffsets = [-1.0, 0.0, 0.7]
+            tagKind = "BAL"
+            mainSlot = 1
+        }
+
+        let safeMax = max(2, min(4, maxFrames))
+        var offsets = Array(rawOffsets.prefix(safeMax))
+        if !offsets.contains(0.0) { offsets[min(mainSlot, offsets.count - 1)] = 0.0 }
+        let shifted = offsets.map { Float(min(3.0, max(-3.5, Double($0 + anchorEV)))) }
+        let pin = offsets.firstIndex(of: 0.0) ?? 0
+
+        return AIHDRDecision(
+            targetKind: targetKind,
+            subjectMeanLuma: subjMean,
+            backgroundP50Luma: bgP50,
+            backgroundP95Luma: bgP95,
+            backgroundClippedFraction: bgClipFrac,
+            anchorExposureBiasEV: anchorEV,
+            evBiases: shifted,
+            pinnedMainIndex: pin,
+            summaryTag: "\(targetKind.badgeLabel) \(tagKind)"
+        )
+    }
+
     public static func analyzeLuma(
         luma: [Float],
         width: Int,

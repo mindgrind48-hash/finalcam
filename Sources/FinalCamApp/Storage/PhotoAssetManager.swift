@@ -255,7 +255,7 @@ public final class PhotoAssetManager: ObservableObject {
         mergeQueue.async { [weak self] in
             let procStart = CFAbsoluteTimeGetCurrent()
             let merger = HDRMergeEngine()
-            guard let merged = merger.mergeBurstFromDisk(bundle: bundle, manifest: manifest) else {
+            guard let merged = merger.mergeBurstFromDisk(bundle: bundle, manifest: manifest, anchorHEICURL: originalHEICURL) else {
                 Task { @MainActor [weak self] in
                     self?.mergingAssetIDs.remove(assetID)
                     let err = NSError(domain: "FinalCam.Merge", code: -1, userInfo: [NSLocalizedDescriptionKey: "Failed to merge saved burst frames."])

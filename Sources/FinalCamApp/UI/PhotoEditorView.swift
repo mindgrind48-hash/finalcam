@@ -383,9 +383,44 @@ struct PhotoEditorView: View {
                         .font(.caption2).foregroundColor(.orange)
                 }
             }
-            .onChange(of: editor.draftRecipe.bokehEnabled) { _, _ in renderPreview() }
+            .onChange(of: editor.draftRecipe.bokehEnabled) { _, on in
+                if on, settings.defaults.rememberLastBokehSettings, let last = settings.defaults.lastUsedBokehRecipe {
+                    editor.draftRecipe.bokehProfile = last.bokehProfile
+                    editor.draftRecipe.simulatedApertureFStop = last.simulatedApertureFStop
+                    editor.draftRecipe.bokehIntensity = last.bokehIntensity
+                    editor.draftRecipe.foregroundBlur = last.foregroundBlur
+                    editor.draftRecipe.blurFalloff = last.blurFalloff
+                    editor.draftRecipe.depthStrength = last.depthStrength
+                    editor.draftRecipe.subjectEdgeRefinement = last.subjectEdgeRefinement
+                    editor.draftRecipe.virtualFocalLengthMM = last.virtualFocalLengthMM
+                    editor.draftRecipe.focusRange = last.focusRange
+                    editor.draftRecipe.highlightBoost = last.highlightBoost
+                    editor.draftRecipe.bokehRim = last.bokehRim
+                    editor.draftRecipe.bokehSwirl = last.bokehSwirl
+                    editor.draftRecipe.catEye = last.catEye
+                    editor.draftRecipe.colorFringe = last.colorFringe
+                    editor.draftRecipe.flareStrength = last.flareStrength
+                } else if on {
+                    editor.draftRecipe.applyBokehStyle(settings.defaults.bokehProfile)
+                }
+                renderPreview()
+            }
 
             if editor.draftRecipe.bokehEnabled {
+                HStack(spacing: 8) {
+                    Button("Save Bokeh Default") {
+                        settings.saveLastBokehSettings(from: editor.draftRecipe)
+                        statusMessage = "Saved current bokeh as default ✓"
+                    }
+                    .buttonStyle(.bordered).font(.caption2)
+                    Button("Reset Natural") {
+                        settings.resetBokehToNaturalDefaults()
+                        editor.draftRecipe.applyBokehStyle(.creamyClassic)
+                        renderPreview()
+                    }
+                    .buttonStyle(.bordered).tint(.orange).font(.caption2)
+                    Spacer()
+                }
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
                         ForEach(OpticalBokehProfile.allCases) { profile in
@@ -640,6 +675,7 @@ struct PhotoEditorView: View {
             await MainActor.run {
                 do {
                     try editor.commit(label: selectedTab.rawValue, renderedPreviewData: finalPreviewData)
+                    if recipe.bokehEnabled { settings.saveLastBokehSettings(from: recipe) }
                     statusMessage = "Saved (Original preserved)"
                 } catch {
                     statusMessage = "Save failed: \(error.localizedDescription)"
@@ -687,6 +723,11 @@ struct PhotoEditorView: View {
                 } else {
                     try await assetManager.exportToPhotosLibrary(fileURL: base, rawURL: rawURL)
                 }
+                if settings.defaults.autoDeleteAfterExport {
+                    assetManager.deleteAsset(editor.record.id)
+                    dismiss()
+                    return
+                }
                 statusMessage = "Exported copy to Apple Photos"
             } catch {
                 statusMessage = "Export failed: \(error.localizedDescription)"
@@ -705,23 +746,34 @@ struct PhotoEditorView: View {
         let assetID = editor.record.id
         Task {
             do {
-                var patchURL = src
-                var tempURL: URL? = nil
-                if textureOnly, let rawData = try? Data(contentsOf: src),
-                   let stripped = MetadataPreservationManager.stripDepthAuxiliary(from: rawData) {
-                    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("FinalCam_TexOnly_\(assetID.uuidString).heic")
-                    try stripped.write(to: tmp, options: [.atomic])
-                    patchURL = tmp
-                    tempURL = tmp
+                let outcome: ShalielieBridge.ExportOutcome
+                if !textureOnly && editor.record.hasProcessedBase,
+                   let grafted = try? await shalielieBridge.exportMergedWithAnchorMetadata(
+                       anchorURL: layout.originalImageURL,
+                       mergedURL: layout.processedBaseURL,
+                       to: dst,
+                       allowExperimentalPeopleEstimation: allowEst
+                   ) {
+                    outcome = grafted
+                } else {
+                    var patchURL = src
+                    var tempURL: URL? = nil
+                    if textureOnly, let rawData = try? Data(contentsOf: src),
+                       let stripped = MetadataPreservationManager.stripDepthAuxiliary(from: rawData) {
+                        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("FinalCam_TexOnly_\(assetID.uuidString).heic")
+                        try stripped.write(to: tmp, options: [.atomic])
+                        patchURL = tmp
+                        tempURL = tmp
+                    }
+                    outcome = try await shalielieBridge.exportCompatibleCopy(
+                        from: patchURL,
+                        to: dst,
+                        allowSDR: true,
+                        allowContainerConversion: allowConv,
+                        allowExperimentalPeopleEstimation: allowEst
+                    )
+                    if let tmp = tempURL { try? FileManager.default.removeItem(at: tmp) }
                 }
-                let outcome = try await shalielieBridge.exportCompatibleCopy(
-                    from: patchURL,
-                    to: dst,
-                    allowSDR: true,
-                    allowContainerConversion: allowConv,
-                    allowExperimentalPeopleEstimation: allowEst
-                )
-                if let tmp = tempURL { try? FileManager.default.removeItem(at: tmp) }
                 editor.record.hasShalielieCompatCopy = true
                 let m = editor.record.metadata
                 editor.record.metadata = CaptureMetadataRecord(
@@ -758,6 +810,11 @@ struct PhotoEditorView: View {
                 )
                 try assetManager.updateRecord(editor.record)
                 try await assetManager.exportToPhotosLibrary(fileURL: dst)
+                if settings.defaults.autoDeleteAfterExport {
+                    assetManager.deleteAsset(editor.record.id)
+                    dismiss()
+                    return
+                }
                 statusMessage = outcome.usedContainerConversion
                     ? "Saved Styles 3 copy (SDR wrapped — no HDR/depth in Photos)\n\(outcome.textureSummary)"
                     : "Saved Styles 3 copy\n\(outcome.textureSummary)"

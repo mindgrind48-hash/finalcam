@@ -42,7 +42,7 @@ public final class HDRMergeEngine: Sendable {
     public init() {}
 
     /// Computes a Jetsam-safe working long edge from `os_proc_available_memory()` and frame count.
-    public static func computeSafeWorkingLongEdge(frameCount: Int, isMultiExposure: Bool) -> Int {
+    public static func computeSafeWorkingLongEdge(frameCount: Int, isMultiExposure: Bool, anchorLongEdge: Int? = nil) -> Int {
         let availBytes = Int64(os_proc_available_memory())
         let availMB = availBytes > 0 ? (availBytes / (1024 * 1024)) : 1200
         // Leave >= 280 MB safety headroom for AVFoundation, Metal, and iOS system buffers.
@@ -53,7 +53,10 @@ public final class HDRMergeEngine: Sendable {
         let maxPixels = (Double(usableMB) * 1024.0 * 1024.0) / bytesPerPixelPeak
         // For 4:3 frames, longEdge ≈ sqrt(maxPixels * 4/3).
         let rawLongEdge = Int(sqrt(max(1.0, maxPixels) * (4.0 / 3.0)))
-        let ceiling = frameCount >= 8 ? 2400 : (frameCount >= 5 ? 2800 : 3200)
+        // Allow up to exact 12 MP Anchor size (4032 px) when available RAM safely fits streaming merge,
+        // so Hybrid Tile Swap preserves 100% of Apple's Depth/Portrait/Semantic mattes without downscaling!
+        let defaultCap = frameCount >= 8 ? 2400 : (frameCount >= 5 ? 2800 : 3200)
+        let ceiling = (anchorLongEdge.map { $0 <= 4096 } ?? false) && availMB >= 950 ? max(defaultCap, anchorLongEdge!) : defaultCap
         return max(1280, min(ceiling, rawLongEdge))
     }
 
@@ -101,12 +104,13 @@ public final class HDRMergeEngine: Sendable {
         hdrStrength: Double,
         faceBoxes: [FinalCamCore.NormalizedRect] = [],
         targetPortraitAspectRatio: Double? = nil,
-        pinnedReferenceIndex: Int? = nil
+        pinnedReferenceIndex: Int? = nil,
+        anchorLongEdge: Int? = nil
     ) -> MergeResult? {
         guard !dngFrames.isEmpty else { return nil }
         let evList = dngFrames.map { $0.evBias }
         let isMultiExp = ((evList.max() ?? 0) - (evList.min() ?? 0)) >= 0.35 && dngFrames.count >= 2
-        let workingEdge = Self.computeSafeWorkingLongEdge(frameCount: dngFrames.count, isMultiExposure: isMultiExp)
+        let workingEdge = Self.computeSafeWorkingLongEdge(frameCount: dngFrames.count, isMultiExposure: isMultiExp, anchorLongEdge: anchorLongEdge)
 
         return mergeStreamingSources(
             frameCount: dngFrames.count,
@@ -134,12 +138,13 @@ public final class HDRMergeEngine: Sendable {
         faceBoxes: [FinalCamCore.NormalizedRect] = [],
         targetPortraitAspectRatio: Double? = nil,
         pinnedReferenceIndex: Int? = nil,
+        anchorLongEdge: Int? = nil,
         sourceTag: String = "heic_stream"
     ) -> MergeResult? {
         guard !heicFrames.isEmpty else { return nil }
         let evList = heicFrames.map { $0.evBias }
         let isMultiExp = ((evList.max() ?? 0) - (evList.min() ?? 0)) >= 0.35 && heicFrames.count >= 2
-        let workingEdge = Self.computeSafeWorkingLongEdge(frameCount: heicFrames.count, isMultiExposure: isMultiExp)
+        let workingEdge = Self.computeSafeWorkingLongEdge(frameCount: heicFrames.count, isMultiExposure: isMultiExp, anchorLongEdge: anchorLongEdge)
 
         return mergeStreamingSources(
             frameCount: heicFrames.count,
@@ -190,7 +195,15 @@ public final class HDRMergeEngine: Sendable {
     }
 
     /// Merges a saved `burst/` directory on disk (used by Capture-First / Battery Saver "Merge Now").
-    public func mergeBurstFromDisk(bundle: AssetBundleLayout, manifest: BurstManifest) -> MergeResult? {
+    public func mergeBurstFromDisk(bundle: AssetBundleLayout, manifest: BurstManifest, anchorHEICURL: URL? = nil) -> MergeResult? {
+        var anchorLongEdge: Int? = nil
+        if let aURL = anchorHEICURL,
+           let src = CGImageSourceCreateWithURL(aURL as CFURL, nil),
+           let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+           let w = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
+           let h = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue {
+            anchorLongEdge = max(w, h)
+        }
         var dngs: [(data: Data, evBias: Float)] = []
         var heics: [(data: Data, evBias: Float)] = []
         for entry in manifest.frames {
@@ -206,7 +219,8 @@ public final class HDRMergeEngine: Sendable {
                 hdrStrength: manifest.hdrStrength,
                 faceBoxes: manifest.faceBoxes ?? [],
                 targetPortraitAspectRatio: manifest.targetPortraitAspectRatio,
-                pinnedReferenceIndex: manifest.pinnedReferenceIndex
+                pinnedReferenceIndex: manifest.pinnedReferenceIndex,
+                anchorLongEdge: anchorLongEdge
             )
         }
         if !heics.isEmpty {
@@ -218,6 +232,7 @@ public final class HDRMergeEngine: Sendable {
                 faceBoxes: manifest.faceBoxes ?? [],
                 targetPortraitAspectRatio: manifest.targetPortraitAspectRatio,
                 pinnedReferenceIndex: manifest.pinnedReferenceIndex,
+                anchorLongEdge: anchorLongEdge,
                 sourceTag: "disk_burst_heic"
             )
         }

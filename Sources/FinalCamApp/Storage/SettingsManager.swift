@@ -21,7 +21,10 @@ public final class SettingsManager: ObservableObject {
     @Published public var sessionWhiteBalance: AutoOrManual<Double>
     @Published public var sessionFrontAspectRatio: FrontAspectRatioChoice
     @Published public var sessionHDRToggle: ComputationalToggle
+    @Published public var sessionAIHDR: Bool
     @Published public var sessionNightToggle: ComputationalToggle
+    @Published public var sessionTorchEnabled: Bool
+    @Published public var sessionTorchLevel: Float
     @Published public var sessionFrameCount: FrameCountPreference
     @Published public var sessionExposureStrategy: ExposureStrategyPreference
     @Published public var sessionAutoMerge: Bool
@@ -59,7 +62,10 @@ public final class SettingsManager: ObservableObject {
         self.sessionWhiteBalance = loaded.whiteBalanceKelvin
         self.sessionFrontAspectRatio = loaded.frontAspectRatio
         self.sessionHDRToggle = loaded.hdrToggle
+        self.sessionAIHDR = loaded.aiHDREnabled
         self.sessionNightToggle = loaded.nightToggle
+        self.sessionTorchEnabled = loaded.torchEnabled
+        self.sessionTorchLevel = loaded.torchLevel
         self.sessionFrameCount = loaded.frameCountPreference
         self.sessionExposureStrategy = loaded.exposureStrategy
         self.sessionAutoMerge = loaded.autoMergeAfterCapture
@@ -89,7 +95,10 @@ public final class SettingsManager: ObservableObject {
         next.whiteBalanceKelvin = sessionWhiteBalance
         next.frontAspectRatio = sessionFrontAspectRatio
         next.hdrToggle = sessionHDRToggle
+        next.aiHDREnabled = sessionAIHDR
         next.nightToggle = sessionNightToggle
+        next.torchEnabled = sessionTorchEnabled
+        next.torchLevel = sessionTorchLevel
         next.frameCountPreference = sessionFrameCount
         next.exposureStrategy = sessionExposureStrategy
         next.autoMergeAfterCapture = sessionAutoMerge
@@ -128,7 +137,10 @@ public final class SettingsManager: ObservableObject {
         sessionWhiteBalance = defaults.whiteBalanceKelvin
         sessionFrontAspectRatio = defaults.frontAspectRatio
         sessionHDRToggle = defaults.hdrToggle
+        sessionAIHDR = defaults.aiHDREnabled
         sessionNightToggle = defaults.nightToggle
+        sessionTorchEnabled = defaults.torchEnabled
+        sessionTorchLevel = defaults.torchLevel
         sessionFrameCount = defaults.frameCountPreference
         sessionExposureStrategy = defaults.exposureStrategy
         sessionAutoMerge = defaults.autoMergeAfterCapture
@@ -145,6 +157,29 @@ public final class SettingsManager: ObservableObject {
         sessionBokehIntensity = defaults.bokehIntensity
         sessionSimulatedAperture = defaults.simulatedAperture
         sessionBokehProfile = defaults.bokehProfile
+    }
+
+    public func saveLastBokehSettings(from recipe: EditRecipe) {
+        guard defaults.rememberLastBokehSettings else { return }
+        defaults.lastUsedBokehRecipe = recipe
+        defaults.bokehProfile = recipe.bokehProfile
+        defaults.bokehIntensity = .manual(recipe.bokehIntensity)
+        defaults.simulatedAperture = .manual(recipe.simulatedApertureFStop)
+        sessionBokehProfile = recipe.bokehProfile
+        sessionBokehIntensity = .manual(recipe.bokehIntensity)
+        sessionSimulatedAperture = .manual(recipe.simulatedApertureFStop)
+    }
+
+    public func resetBokehToNaturalDefaults() {
+        let d = CameraSettingsProfile.factoryDefault
+        defaults.bokehProfile = d.bokehProfile
+        defaults.bokehIntensity = d.bokehIntensity
+        defaults.simulatedAperture = d.simulatedAperture
+        defaults.depthStrength = d.depthStrength
+        defaults.lastUsedBokehRecipe = nil
+        sessionBokehProfile = d.bokehProfile
+        sessionBokehIntensity = d.bokehIntensity
+        sessionSimulatedAperture = d.simulatedAperture
     }
 
     public func resetAllToFactoryDefaults() {

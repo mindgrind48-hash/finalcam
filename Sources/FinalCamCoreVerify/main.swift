@@ -207,7 +207,7 @@ runTest("OpticalBokeh CoC, 5 PSF kernels & joint bilateral edge") {
     }
     var styleRec = EditRecipe.original()
     styleRec.applyBokehStyle(.anamorphicFlare)
-    check(styleRec.flareStrength == 0.6 && styleRec.highlightBoost == 4.5, "applyBokehStyle flare failed")
+    check(styleRec.flareStrength == 0.48 && styleRec.highlightBoost == 3.8, "applyBokehStyle flare failed")
     styleRec.applyBokehStyle(.mirrorRing)
     check(styleRec.bokehRim == 0.85, "applyBokehStyle mirrorRing failed")
     let legacyRecipe = try JSONDecoder().decode(EditRecipe.self, from: "{\"bokehProfile\":\"swirlyVintage\",\"bokehEnabled\":true}".data(using: .utf8)!)
@@ -323,6 +323,32 @@ runTest("v4 Unit-preserving shoulder, Night AE anchor, non-RAW burstSameEV, manu
     let mat = HardwareCapabilityMatrix(deviceModelIdentifier: "iPhone18,2", osVersion: "27.0", physicalCapabilities: [.front: frontCap], virtualBackDepthCapability: nil, hasLiDARSupport: false)
     check(mat.modeAvailability(mode: .processZero, lens: .front).available, "Zero mode must be available on front camera as min-processing HEIC")
     check(!mat.modeAvailability(mode: .bayerRAW, lens: .front).available, "RAW mode must remain honestly unavailable on front camera")
+}
+
+runTest("v8 AI HDR subject-priority exposure (sun vs dark BG vs object mask) & natural bokeh defaults") {
+    let w = 32, h = 32
+    // 1. Face standing in front of bright sun -> anchor lifts face, negative EVs preserve sun!
+    var sunScene = [Float](repeating: 0.99, count: w * h)
+    for y in 10..<22 { for x in 10..<22 { sunScene[y * w + x] = 0.22 } }
+    let face = NormalizedRect(x: 10.0 / 32.0, y: 10.0 / 32.0, width: 12.0 / 32.0, height: 12.0 / 32.0)
+    let sunPlan = SceneAnalyzer.planAIHDR(luma: sunScene, width: w, height: h, faceBoxes: [face])
+    check(sunPlan.targetKind == .face && sunPlan.anchorExposureBiasEV > 0.2, "expected face lift anchor > +0.2 EV, got \(sunPlan.anchorExposureBiasEV)")
+    check((sunPlan.evBiases.min() ?? 0) <= -1.5, "expected negative sun-protecting EV bracket, got \(sunPlan.evBiases)")
+
+    // 2. Object on pitch-black background -> positive EVs lift dark background!
+    var darkScene = [Float](repeating: 0.04, count: w * h)
+    var fgMask = [Float](repeating: 0.0, count: w * h)
+    for y in 10..<22 { for x in 10..<22 { darkScene[y * w + x] = 0.45; fgMask[y * w + x] = 1.0 } }
+    let darkPlan = SceneAnalyzer.planAIHDR(luma: darkScene, width: w, height: h, faceBoxes: [], foregroundMask: fgMask)
+    check(darkPlan.targetKind == .foregroundObject && (darkPlan.evBiases.max() ?? 0) >= 1.5, "expected dark-BG lift >= +1.5 EV, got \(darkPlan)")
+
+    // 3. Natural bokeh defaults + v8 settings defaults (AI HDR ON, auto-delete OFF, remember bokeh ON).
+    let d = CameraSettingsProfile.factoryDefault
+    check(d.aiHDREnabled && !d.autoDeleteAfterExport && d.rememberLastBokehSettings, "v8 settings defaults mismatch")
+    var natural = EditRecipe.naturalBokehDefault(profile: .swirlyVintage)
+    check(natural.bokehEnabled && natural.bokehIntensity <= 0.5 && natural.bokehSwirl <= 0.55, "natural swirl default too strong")
+    natural.applyBokehStyle(.creamyClassic)
+    check(natural.bokehRim == 0.0 && natural.bokehIntensity == 0.45, "natural creamy default mismatch")
 }
 
 print("SUMMARY: \(passed) passed, \(failed) failed")

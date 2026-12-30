@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(CoreGraphics)
+import CoreGraphics
+#endif
 
 public struct StylePortOptions: Sendable {
     /// Measure the photo for target scene statistics and light maps instead of keeping the
@@ -126,6 +129,19 @@ public struct StylePorter: Sendable {
         }
         return .port
     }
+
+    #if canImport(ImageIO)
+    /// FinalCam Hybrid Tile Swap: grafts an Anchor-aligned merged image's pixels into the
+    /// Anchor HEIC's intact ISO-BMFF item graph (preserving Depth, Portrait matte, Semantic mattes,
+    /// Exif, and MakerNote face regions while neutralizing any mismatched unmerged HDRGainMap).
+    public static func replacePrimaryPixels(
+        in anchorData: Data,
+        with mergedUpright: CGImage,
+        dropHDRGainMap: Bool = true
+    ) throws -> Data {
+        try TileSwap.replacePrimaryPixels(in: anchorData, with: mergedUpright, dropHDRGainMap: dropHDRGainMap)
+    }
+    #endif
 
     /// No HDR gain map: older iPhones, and photos re-saved or edited elsewhere.
     static func isSDR(_ discovery: HEIF.Discovery) -> Bool {

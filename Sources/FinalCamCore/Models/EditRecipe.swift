@@ -30,8 +30,8 @@ public enum OpticalBokehProfile: String, Codable, CaseIterable, Identifiable, Se
     public var subtitle: String {
         switch self {
         case .neutralRound: return "Clean circular discs"
-        case .creamyClassic: return "Gaussian-soft transitions"
-        case .swirlyVintage: return "Peripheral cat-eye swirl"
+        case .creamyClassic: return "Smooth circular portrait glow"
+        case .swirlyVintage: return "Cat-eye vintage swirl bokeh"
         case .hexSpatial: return "6-blade structured geometry"
         case .cineTriangle: return "3-blade arc-triangle highlights"
         case .cineOval: return "Anamorphic oval highlights"
@@ -327,18 +327,41 @@ public struct EditRecipe: Codable, Equatable, Sendable {
 public extension EditRecipe {
     mutating func applyBokehStyle(_ style: OpticalBokehProfile) {
         bokehProfile = style
-        bokehRim = 0.3; bokehSwirl = 0; catEye = 0; colorFringe = 0
-        flareStrength = 0; highlightBoost = 3.4
+        simulatedApertureFStop = 2.8
+        bokehIntensity = 0.48
+        foregroundBlur = 0.25
+        blurFalloff = 1.0
+        depthStrength = 1.0
+        subjectEdgeRefinement = 0.80
+        focusRange = 0.0
+        bokehRim = 0.20; bokehSwirl = 0; catEye = 0; colorFringe = 0
+        flareStrength = 0; highlightBoost = 2.6
         switch style {
-        case .neutralRound: bokehRim = 0.15
-        case .creamyClassic: bokehRim = 0; highlightBoost = 2
-        case .swirlyVintage: bokehSwirl = 0.8; catEye = 0.3
-        case .hexSpatial: bokehRim = 0.25
-        case .cineTriangle: bokehRim = 0.45; colorFringe = 0.5
-        case .cineOval: catEye = 0.2
-        case .anamorphicFlare: flareStrength = 0.6; highlightBoost = 4.5
-        case .mirrorRing: bokehRim = 0.85; highlightBoost = 4.2
+        case .neutralRound:
+            bokehRim = 0.12; highlightBoost = 2.2
+        case .creamyClassic:
+            bokehRim = 0.0; bokehIntensity = 0.45; highlightBoost = 2.0
+        case .swirlyVintage:
+            bokehSwirl = 0.48; catEye = 0.22; bokehIntensity = 0.48; highlightBoost = 2.6
+        case .hexSpatial:
+            bokehRim = 0.22; highlightBoost = 2.6
+        case .cineTriangle:
+            bokehRim = 0.40; colorFringe = 0.35; highlightBoost = 3.2
+        case .cineOval:
+            catEye = 0.18; highlightBoost = 2.8
+        case .anamorphicFlare:
+            flareStrength = 0.48; highlightBoost = 3.8
+        case .mirrorRing:
+            bokehRim = 0.85; highlightBoost = 3.8
         }
+    }
+
+    /// Natural default bokeh configuration matching classic portrait & vintage swirl glass.
+    static func naturalBokehDefault(profile: OpticalBokehProfile = .creamyClassic) -> EditRecipe {
+        var r = EditRecipe.original()
+        r.bokehEnabled = true
+        r.applyBokehStyle(profile)
+        return r
     }
 }
 

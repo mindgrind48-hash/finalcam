@@ -28,9 +28,18 @@ struct SettingsView: View {
                     Picker("Bokeh Profile", selection: $settings.defaults.bokehProfile) {
                         ForEach(OpticalBokehProfile.allCases) { p in Text(p.displayName).tag(p) }
                     }
+                    Toggle("Remember Last Used Bokeh Settings", isOn: $settings.defaults.rememberLastBokehSettings)
+                    Button("Reset Bokeh to Natural Default") {
+                        settings.resetBokehToNaturalDefaults()
+                    }
+                    .font(.caption)
                 }
 
-                Section("HDR+ & Night Sight Multi-Frame") {
+                Section("HDR+, AI HDR & Night Sight") {
+                    Toggle("AI HDR (Subject-Priority Exposure)", isOn: $settings.defaults.aiHDREnabled)
+                    Text("Exposes faces or the main foreground object cleanly, then drops EV (-2.4 to -3.2) for bright sun/sky or lifts EV (+1.7 to +2.4) for dark backgrounds.")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
                     Picker("Fresh Launch HDR+ Mode", selection: $settings.defaults.hdrToggle) {
                         ForEach(ComputationalToggle.allCases) { t in Text(t.displayLabel).tag(t) }
                     }
@@ -60,6 +69,17 @@ struct SettingsView: View {
                     autoManualSlider("Grain", binding: $settings.defaults.grainIntensity, range: 0...1)
                     autoManualSlider("Bokeh Intensity", binding: $settings.defaults.bokehIntensity, range: 0...1)
                     autoManualSlider("White Balance (K)", binding: $settings.defaults.whiteBalanceKelvin, range: 2800...7800, format: "%.0f K")
+                    Button("Reset Processing Auto/Manual to Factory") {
+                        let d = CameraSettingsProfile.factoryDefault
+                        settings.defaults.hdrStrength = d.hdrStrength
+                        settings.defaults.skinSmoothingIntensity = d.skinSmoothingIntensity
+                        settings.defaults.textureIntensity = d.textureIntensity
+                        settings.defaults.grainIntensity = d.grainIntensity
+                        settings.defaults.bokehIntensity = d.bokehIntensity
+                        settings.defaults.whiteBalanceKelvin = d.whiteBalanceKelvin
+                        settings.defaults.exposureCompensationEV = d.exposureCompensationEV
+                    }
+                    .font(.caption)
                 }
 
                 Section("Apple Photos Export & Preservation") {
@@ -71,6 +91,10 @@ struct SettingsView: View {
                         .foregroundColor(.secondary)
                     Toggle("Always Keep Immutable Original", isOn: $settings.defaults.alwaysKeepOriginalCopy)
                     Toggle("Auto-Save Copy to Apple Photos", isOn: $settings.defaults.saveCopyToPhotosLibrary)
+                    Toggle("Auto-Delete from Vault After Export", isOn: $settings.defaults.autoDeleteAfterExport)
+                    Text("OFF = Keep all photos in FinalCam Gallery. When ON, deletes from FinalCam ONLY after Apple Photos save succeeds.")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
                     Toggle("Thermal-Safe Burst Limits", isOn: $settings.defaults.preferThermalSafeBursts)
                     Toggle("Auto-Export Shalielie Styles 3 Copy", isOn: $settings.defaults.enableShalielieCompatibilityExport)
                     Toggle("Allow MediaPipe/Vision People Data", isOn: $settings.defaults.allowExperimentalEstimatedPeopleForShalielie)

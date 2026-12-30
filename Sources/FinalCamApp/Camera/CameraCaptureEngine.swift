@@ -57,6 +57,9 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
     @Published public private(set) var isLowLightDetected: Bool = false
     @Published public private(set) var currentMotionClass: MotionClass = .handheldSteady
     @Published public private(set) var isThermalConstrained: Bool = false
+    @Published public private(set) var aiHDRSummaryTag: String = ""
+    @Published public private(set) var hasTorch: Bool = false
+    @Published public private(set) var isTorchActive: Bool = false
     @Published public private(set) var lastCaptureBanner: String?
     @Published public private(set) var lastSavedAssetID: UUID?
     @Published public private(set) var focusIndicatorPoint: CGPoint?
@@ -156,6 +159,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                     self.isBacklitDetected = snap.scene.isBacklitPortrait
                     self.isLowLightDetected = snap.scene.isLowLight
                     self.currentMotionClass = snap.motion.classification
+                    self.aiHDRSummaryTag = self.settings.sessionAIHDR ? snap.aiHDR.summaryTag : ""
                     let thermal = CameraDiagnostics.currentThermalLevel()
                     self.isThermalConstrained = (thermal == .serious || thermal == .critical)
                     if let dev = self.activeCaptureDevice {
@@ -450,6 +454,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
             let fmtMinDur = max(1e-6, CMTimeGetSeconds(bestFmt.minExposureDuration))
             let fmtMaxDur = max(fmtMinDur, CMTimeGetSeconds(bestFmt.maxExposureDuration))
             let customOK = !device.isVirtualDevice && device.isExposureModeSupported(.custom)
+            let deviceHasTorch = device.hasTorch && !lens.isFront
             let curISO = device.iso
             let curDur = max(fmtMinDur, CMTimeGetSeconds(device.exposureDuration))
             let sensorRatio: Double = {
@@ -471,6 +476,8 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                 self.minSupportedExposureSeconds = fmtMinDur
                 self.maxSupportedExposureSeconds = fmtMaxDur
                 self.supportsCustomExposure = customOK
+                self.hasTorch = deviceHasTorch
+                if !deviceHasTorch { self.isTorchActive = false }
                 self.liveISO = curISO
                 self.liveExposureSeconds = curDur
                 if effectiveMode == .pro {
@@ -528,6 +535,39 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                     self?.zoomFactor = clamped
                 }
             } catch {}
+        }
+    }
+
+    public func setTorch(enabled: Bool, level: Float) {
+        let clampedLevel = min(max(level, 0.01), 1.0)
+        sessionQueue.async { [weak self] in
+            guard let device = self?.activeDevice, device.hasTorch, device.isTorchAvailable else {
+                Task { @MainActor [weak self] in
+                    self?.isTorchActive = false
+                    if enabled {
+                        self?.lastCaptureBanner = "Continuous torch unavailable on this camera (rear LED only)."
+                    }
+                }
+                return
+            }
+            do {
+                try device.lockForConfiguration()
+                if enabled {
+                    let safeMax = min(clampedLevel, AVCaptureDevice.maxAvailableTorchLevel)
+                    try device.setTorchModeOn(level: max(0.01, safeMax))
+                } else {
+                    device.torchMode = .off
+                }
+                device.unlockForConfiguration()
+                Task { @MainActor [weak self] in
+                    self?.isTorchActive = enabled
+                }
+            } catch {
+                Task { @MainActor [weak self] in
+                    self?.isTorchActive = false
+                    self?.lastCaptureBanner = "Torch error: \(error.localizedDescription)"
+                }
+            }
         }
     }
 
@@ -748,6 +788,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
         let rawPref = settings.sessionRawFormat
         let resChoice = settings.sessionResolution
         let hdrToggle = settings.sessionHDRToggle
+        let aiHDREnabled = settings.sessionAIHDR
         let nightToggle = settings.sessionNightToggle
         let framePref = settings.sessionFrameCount
         let strategyPref = settings.sessionExposureStrategy
@@ -886,16 +927,34 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                         }
                     }
                 } else if wantsHDR {
-                    let plan = SceneAnalyzer.planHDRCapture(
-                        scene: motionSnap.scene,
-                        motionMagnitudePX: max(motionSnap.motion.globalHandshakePX, motionSnap.motion.localSubjectMotionPX),
-                        supportsBayerRAW: useBayerForBracket,
-                        maxBracketCount: maxBracket,
-                        thermalConstrained: isThermalCap,
-                        desiredFrameCount: framePref.rawValue,
-                        strategyPref: strategyPref,
-                        manualEVOffsets: manualEVMode ? manualEVs : nil
-                    )
+                    let aiOn = aiHDREnabled && !manualEVMode && !captureIsManual
+                    let plan: HDRCapturePlan
+                    var aiPin: Int? = nil
+                    if aiOn {
+                        let ai = motionSnap.aiHDR
+                        let biases = ai.evBiases.map {
+                            max(device.minExposureTargetBias, min(device.maxExposureTargetBias, $0))
+                        }
+                        plan = HDRCapturePlan(
+                            strategy: .hybridExposureBracket,
+                            evBiases: biases,
+                            frameCount: biases.count,
+                            rationale: "AI HDR \(ai.summaryTag)"
+                        )
+                        aiPin = ai.pinnedMainIndex
+                        stageTags.append("ai_hdr:\(ai.summaryTag)")
+                    } else {
+                        plan = SceneAnalyzer.planHDRCapture(
+                            scene: motionSnap.scene,
+                            motionMagnitudePX: max(motionSnap.motion.globalHandshakePX, motionSnap.motion.localSubjectMotionPX),
+                            supportsBayerRAW: useBayerForBracket,
+                            maxBracketCount: maxBracket,
+                            thermalConstrained: isThermalCap,
+                            desiredFrameCount: framePref.rawValue,
+                            strategyPref: strategyPref,
+                            manualEVOffsets: manualEVMode ? manualEVs : nil
+                        )
+                    }
                     if plan.evBiases.count >= 2 {
                         var remaining = plan.evBiases
                         while !remaining.isEmpty {
@@ -904,6 +963,9 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                             remaining.removeFirst(take)
                         }
                         stageTags.append("hdr:\(plan.evBiases.count)f")
+                        if let pin = aiPin {
+                            stageTags.append("ai_pin:\(pin)")
+                        }
                     }
                 }
             } else if isProRAWActive && (wantsHDR || wantsNight) {
@@ -1353,25 +1415,37 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
 
             if wantStyles3 {
                 do {
-                    let isMergedExport = (st.exportMode == .styles3ExperimentalMerged && isMergedNow)
-                    var sourceForPatch = isMergedExport ? bundle.processedBaseURL : bundle.originalImageURL
-                    var tempNoDepthURL: URL? = nil
-                    if st.exportMode == .styles3TextureOnly,
-                       let rawBytes = try? Data(contentsOf: bundle.originalImageURL),
-                       let stripped = MetadataPreservationManager.stripDepthAuxiliary(from: rawBytes) {
-                        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("FinalCam_NoDepth_\(saved.id.uuidString).heic")
-                        try stripped.write(to: tmp, options: [.atomic])
-                        sourceForPatch = tmp
-                        tempNoDepthURL = tmp
+                    let hasMergedBase = isMergedNow && FileManager.default.fileExists(atPath: bundle.processedBaseURL.path)
+                    let compat: ShalielieBridge.ExportOutcome
+                    if hasMergedBase && st.exportMode != .styles3TextureOnly,
+                       let grafted = try? await self.shalielieBridge.exportMergedWithAnchorMetadata(
+                           anchorURL: bundle.originalImageURL,
+                           mergedURL: bundle.processedBaseURL,
+                           to: bundle.photosCompatExportURL,
+                           allowExperimentalPeopleEstimation: st.defaults.allowExperimentalEstimatedPeopleForShalielie
+                       ) {
+                        compat = grafted
+                    } else {
+                        let isMergedExport = (st.exportMode == .styles3ExperimentalMerged && hasMergedBase)
+                        var sourceForPatch = isMergedExport ? bundle.processedBaseURL : bundle.originalImageURL
+                        var tempNoDepthURL: URL? = nil
+                        if st.exportMode == .styles3TextureOnly,
+                           let rawBytes = try? Data(contentsOf: bundle.originalImageURL),
+                           let stripped = MetadataPreservationManager.stripDepthAuxiliary(from: rawBytes) {
+                            let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("FinalCam_NoDepth_\(saved.id.uuidString).heic")
+                            try stripped.write(to: tmp, options: [.atomic])
+                            sourceForPatch = tmp
+                            tempNoDepthURL = tmp
+                        }
+                        compat = try await self.shalielieBridge.exportCompatibleCopy(
+                            from: sourceForPatch,
+                            to: bundle.photosCompatExportURL,
+                            allowSDR: true,
+                            allowContainerConversion: isMergedExport || st.exportMode == .styles3TextureOnly || st.defaults.allowExperimentalEstimatedPeopleForShalielie,
+                            allowExperimentalPeopleEstimation: st.defaults.allowExperimentalEstimatedPeopleForShalielie
+                        )
+                        if let tmp = tempNoDepthURL { try? FileManager.default.removeItem(at: tmp) }
                     }
-                    let compat = try await self.shalielieBridge.exportCompatibleCopy(
-                        from: sourceForPatch,
-                        to: bundle.photosCompatExportURL,
-                        allowSDR: true,
-                        allowContainerConversion: isMergedExport || st.exportMode == .styles3TextureOnly || st.defaults.allowExperimentalEstimatedPeopleForShalielie,
-                        allowExperimentalPeopleEstimation: st.defaults.allowExperimentalEstimatedPeopleForShalielie
-                    )
-                    if let tmp = tempNoDepthURL { try? FileManager.default.removeItem(at: tmp) }
                     compatReady = true
                     currentRecord.hasShalielieCompatCopy = true
                     let m = currentRecord.metadata
@@ -1424,7 +1498,12 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                 }
                 do {
                     try await self.assetManager.exportToPhotosLibrary(fileURL: exportURL, rawURL: exportRAW)
-                    self.lastCaptureBanner = (self.lastCaptureBanner ?? "Saved") + " · Photos ✓"
+                    var banner = (self.lastCaptureBanner ?? "Saved") + " · Photos ✓"
+                    if st.defaults.autoDeleteAfterExport {
+                        self.assetManager.deleteAsset(saved.id)
+                        banner += " (Removed from Vault)"
+                    }
+                    self.lastCaptureBanner = banner
                 } catch {
                     self.lastCaptureBanner = "Photos export failed: \(error.localizedDescription)"
                     self.diagnostics.log(category: .imageSave, severity: .error, message: "PhotoKit export error: \(error.localizedDescription)")

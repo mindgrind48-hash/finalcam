@@ -23,6 +23,15 @@ public enum CameraCapabilityDetector {
         }
 
         // Front: prefer TrueDepth (provides hardware depth + Portrait mattes), else wide front camera.
+        // Log custom exposure capability on ALL front camera devices for diagnostics.
+        for ft in [AVCaptureDevice.DeviceType.builtInTrueDepthCamera, .builtInWideAngleCamera] {
+            if let fDev = findDevice(type: ft, position: .front) {
+                let msg = "Front probe: \(fDev.localizedName) type=\(ft.rawValue) customExp=\(fDev.isExposureModeSupported(.custom)) formats=\(fDev.formats.count)"
+                Task { @MainActor in
+                    CameraDiagnostics.shared.log(category: .cameraConfig, message: msg)
+                }
+            }
+        }
         if let frontTrueDepth = findDevice(type: .builtInTrueDepthCamera, position: .front) {
             physical[.front] = probeDevice(frontTrueDepth, lens: .front)
         } else if let frontWide = findDevice(type: .builtInWideAngleCamera, position: .front) {
@@ -95,19 +104,43 @@ public enum CameraCapabilityDetector {
             if tempSession.canAddOutput(photoOut) {
                 tempSession.addOutput(photoOut)
                 photoOut.maxPhotoQualityPrioritization = .quality
-                if let maxD = format.supportedMaxPhotoDimensions.max(by: { (Int($0.width) * Int($0.height)) < (Int($1.width) * Int($1.height)) }) {
-                    photoOut.maxPhotoDimensions = maxD
-                }
 
-                // 1) Inspect Bayer RAW formats before enabling ProRAW.
+                // 1) CRITICAL FIX: On iPhone 15/16/17 Pro 48 MP Fusion sensors, Apple exposes Bayer RAW
+                // ONLY at 12 MP (4032×3024), NOT at 48 MP (8064×6048) — and `availableRawPhotoPixelFormatTypes`
+                // is filtered dynamically by `photoOut.maxPhotoDimensions`! Probe at 12 MP FIRST.
+                let bayerDim = format.supportedMaxPhotoDimensions
+                    .filter { Int($0.width) * Int($0.height) <= 13_000_000 }
+                    .max(by: { (Int($0.width) * Int($0.height)) < (Int($1.width) * Int($1.height)) })
+                    ?? format.supportedMaxPhotoDimensions.min(by: { (Int($0.width) * Int($0.height)) < (Int($1.width) * Int($1.height)) })
+                if let bd = bayerDim {
+                    photoOut.maxPhotoDimensions = bd
+                }
                 for fmt in photoOut.availableRawPhotoPixelFormatTypes {
                     if AVCapturePhotoOutput.isBayerRAWPixelFormat(fmt) {
                         supportsBayer = true
-                        bayerFormats.append(fmt)
+                        if !bayerFormats.contains(fmt) { bayerFormats.append(fmt) }
                     }
                 }
+                // Secondary fallback: probe `.photo` preset if `.inputPriority` hid Bayer RAW.
+                if !supportsBayer && !lens.isFront {
+                    tempSession.sessionPreset = .photo
+                    if let bd = bayerDim { photoOut.maxPhotoDimensions = bd }
+                    for fmt in photoOut.availableRawPhotoPixelFormatTypes {
+                        if AVCapturePhotoOutput.isBayerRAWPixelFormat(fmt) {
+                            supportsBayer = true
+                            if !bayerFormats.contains(fmt) { bayerFormats.append(fmt) }
+                        }
+                    }
+                    tempSession.sessionPreset = .inputPriority
+                    try? device.lockForConfiguration()
+                    device.activeFormat = format
+                    device.unlockForConfiguration()
+                }
 
-                // 2) Inspect Apple ProRAW support & formats.
+                // 2) Now switch to max dimensions (48 MP if supported) to inspect Apple ProRAW.
+                if let maxD = format.supportedMaxPhotoDimensions.max(by: { (Int($0.width) * Int($0.height)) < (Int($1.width) * Int($1.height)) }) {
+                    photoOut.maxPhotoDimensions = maxD
+                }
                 if photoOut.isAppleProRAWSupported {
                     supportsProRAW = true
                     photoOut.isAppleProRAWEnabled = true

@@ -265,6 +265,10 @@ struct CameraView: View {
                     engine.syncLiveFXParams()
                 }
             }
+            cyclePill(title: "AI", value: settings.sessionAIHDR ? "ON" : "OFF", activeColor: .mint, isOn: settings.sessionAIHDR) {
+                settings.sessionAIHDR.toggle()
+                settings.defaults.aiHDREnabled = settings.sessionAIHDR
+            }
             cyclePill(title: "Frames", value: settings.sessionFrameCount.displayLabel, activeColor: .cyan, isOn: settings.sessionFrameCount != .auto) {
                 let all = FrameCountPreference.allCases
                 if let i = all.firstIndex(of: settings.sessionFrameCount) {
@@ -333,6 +337,12 @@ struct CameraView: View {
                 Text("HW: \(formatShutter(engine.maxSupportedExposureSeconds)) · ISO \(Int(engine.maxSupportedISO))")
                     .font(.system(size: 9, design: .monospaced))
                     .foregroundColor(.white.opacity(0.65))
+            }
+            if !engine.supportsCustomExposure {
+                Text("Custom Shutter/ISO unavailable on this active device/format (see Diagnostics for Front probe).")
+                    .font(.system(size: 9))
+                    .foregroundColor(.orange)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
 
             // Shutter Speed (logarithmic slider bounded strictly to activeFormat!)
@@ -472,6 +482,43 @@ struct CameraView: View {
                 .pickerStyle(.menu)
                 .tint(.yellow)
             }
+            HStack {
+                Toggle("Continuous Torch", isOn: Binding(
+                    get: { engine.isTorchActive },
+                    set: { on in
+                        settings.sessionTorchEnabled = on
+                        engine.setTorch(enabled: on, level: settings.sessionTorchLevel)
+                    }
+                ))
+                .font(.caption2.weight(.semibold))
+                .foregroundColor(.white)
+                .disabled(!engine.hasTorch)
+                Spacer()
+                if engine.hasTorch {
+                    Slider(
+                        value: Binding(
+                            get: { Double(settings.sessionTorchLevel) },
+                            set: { val in
+                                settings.sessionTorchLevel = Float(val)
+                                if engine.isTorchActive {
+                                    engine.setTorch(enabled: true, level: Float(val))
+                                }
+                            }
+                        ),
+                        in: 0.05...1.0
+                    )
+                    .frame(width: 110)
+                    .tint(.yellow)
+                    Text("\(Int((settings.sessionTorchLevel * 100).rounded()))%")
+                        .font(.system(size: 9, weight: .bold).monospacedDigit())
+                        .foregroundColor(.yellow)
+                        .frame(width: 32, alignment: .trailing)
+                } else {
+                    Text("Rear LED only")
+                        .font(.system(size: 9))
+                        .foregroundColor(.gray)
+                }
+            }
             autoSliderRow("Skin", binding: $settings.sessionSkinSmoothing, range: 0...1) { engine.syncLiveFXParams() }
             autoSliderRow("Tex", binding: $settings.sessionTexture, range: -1...1) { engine.syncLiveFXParams() }
             autoSliderRow("Grain", binding: $settings.sessionGrain, range: 0...1) { engine.syncLiveFXParams() }
@@ -561,6 +608,7 @@ struct CameraView: View {
             }
             Spacer()
             if engine.isZoomLockedToOneX { badge("1× RAW", color: .yellow) }
+            if settings.sessionAIHDR && !engine.aiHDRSummaryTag.isEmpty { badge(engine.aiHDRSummaryTag, color: .mint) }
             if engine.isThermalConstrained { badge("THERMAL", color: .red) }
             if engine.isBacklitDetected && settings.sessionHDRToggle != .off { badge("HDR", color: .orange) }
             if engine.isLowLightDetected && settings.sessionNightToggle != .off { badge("NGT:\(motionLabel)", color: .indigo) }
