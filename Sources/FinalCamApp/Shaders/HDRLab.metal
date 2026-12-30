@@ -51,6 +51,14 @@ struct HDRLabRenderParams {
     float faceLiftEV;
 };
 
+struct ProRAWRescueParams {
+    float rescueExposureRatio;
+    float shiftDX;
+    float shiftDY;
+    float rampStart;
+    float rampEnd;
+};
+
 static inline float lumaP3(float3 c) {
     return dot(c, float3(0.2126f, 0.7152f, 0.0722f));
 }
@@ -450,4 +458,33 @@ kernel void renderHDRLabDual(
         hdrFinal = liftedLin * (targetL / max(1e-5f, hL));
     }
     hdrOut.write(float4(clamp(safeFinite4(float4(hdrFinal, 1.0f)).rgb, float3(0.0f), float3(xdrCap)), 1.0f), gid);
+}
+
+/// Clipped-pixel-gated linear ProRAW highlight rescue (`0 EV` primary + `-2.5 EV` rescue).
+/// Strictly leaves shadows/midtones untouched from `0 EV` ProRAW and blends `max(primary, rescue / expRatio)`
+/// smoothly across `rampStart...rampEnd` (`0.86...0.94`) so halos NEVER darken to gray!
+kernel void proRAWHighlightRescueMerge(
+    texture2d<float, access::read> primaryTex [[texture(0)]],
+    texture2d<float, access::read> rescueTex [[texture(1)]],
+    texture2d<float, access::write> outTex [[texture(2)]],
+    constant ProRAWRescueParams &params [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint w = outTex.get_width();
+    uint h = outTex.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+
+    float3 prim = safeFinite4(primaryTex.read(gid)).rgb;
+    float pMax = max(prim.r, max(prim.g, prim.b));
+    if (pMax <= params.rampStart) {
+        outTex.write(float4(prim, 1.0f), gid);
+        return;
+    }
+
+    float3 resc = readQuadRigid(rescueTex, float2(gid) + float2(params.shiftDX, params.shiftDY)).rgb;
+    float relE = clamp(params.rescueExposureRatio, 0.03f, 0.95f);
+    float3 rRad = resc / relE;
+    float wClip = smoothstep(params.rampStart, params.rampEnd, pMax);
+    float3 merged = mix(prim, max(prim, rRad), wClip);
+    outTex.write(float4(clamp(safeFinite4(float4(merged, 1.0f)).rgb, float3(0.0f), float3(32.0f)), 1.0f), gid);
 }

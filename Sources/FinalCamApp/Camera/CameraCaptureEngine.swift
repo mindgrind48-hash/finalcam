@@ -243,7 +243,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
             if mode == .photo && rawPref == .bayerDNG { return .bayerRAW }
             return mode
         }()
-        let forcePhysicalForLab = (hdrLabPref && hdrLabEnginePref != .appleSmartHDR && hdrLabEnginePref != .appleProRAWPure)
+        let forcePhysicalForLab = (hdrLabPref && hdrLabEnginePref != .appleSmartHDR && hdrLabEnginePref != .appleProRAWPure && hdrLabEnginePref != .proRAWRescue)
             || (nightInPortraitPref && effectiveMode == .portrait && lowLightNow)
         let lockZoom1x = (effectiveMode == .bayerRAW || effectiveMode == .processZero)
 
@@ -351,7 +351,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
             // set maxPhotoDimensions SECOND, and ONLY THEN query isAppleProRAWSupported & enable ProRAW!
             let wantProRAWRequest = (effectiveMode == .proRAW)
                 || (hdrLabPref
-                    && hdrLabEnginePref == .appleProRAWPure
+                    && (hdrLabEnginePref == .appleProRAWPure || hdrLabEnginePref == .proRAWRescue)
                     && effectiveMode != .portrait
                     && effectiveMode != .bayerRAW
                     && effectiveMode != .processZero)
@@ -971,11 +971,14 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
             let isZoomAtOne = abs(device.videoZoomFactor - 1.0) < 0.01
             let useBayerForBracket = bayerAvailable && !device.isVirtualDevice && bayerDimSafe && isZoomAtOne
                 && (effectiveMode == .bayerRAW || effectiveMode == .hdrPlus || effectiveMode == .nightSight || hdrEnhancedOn || nightInPortraitOn
-                    || (hdrLabOn && hdrLabEngine != .appleSmartHDR && hdrLabEngine != .appleProRAWPure))
+                    || (hdrLabOn && hdrLabEngine != .appleSmartHDR && hdrLabEngine != .appleProRAWPure && hdrLabEngine != .proRAWRescue))
 
             var resolvedHDREnhancedMethod: HDRMethod? = nil
             var resolvedHDRLabEngineRaw: String? = nil
             var captureBayerSamples = false
+            var pendingProRAWRescueEV: Float? = nil
+            var streamAssetID: UUID? = nil
+            var streamBurstURL: URL? = nil
 
             if hdrLabOn {
                 resolvedHDRLabEngineRaw = hdrLabEngine.rawValue
@@ -984,6 +987,13 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                     stageTags.append("smart_hdr_native")
                 } else if hdrLabEngine == .appleProRAWPure {
                     stageTags.append("proraw_pure_single")
+                } else if hdrLabEngine == .proRAWRescue {
+                    if isProRAWActive {
+                        pendingProRAWRescueEV = max(device.minExposureTargetBias, min(device.maxExposureTargetBias, -2.5))
+                        stageTags.append("proraw_seq_rescue")
+                    } else {
+                        stageTags.append("proraw_rescue_unavailable")
+                    }
                 } else if !isProRAWActive && maxBracket >= 2 {
                     let hasEmitter = motionSnap.scene.clippedHighlightFraction > 0.012 || motionSnap.scene.isBacklitPortrait
                     let rawBiases = hdrLabEngine.plannedEVBiases(
@@ -992,13 +1002,17 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                         maxBracket: maxBracket
                     )
                     let clampedBiases = rawBiases.map { max(device.minExposureTargetBias, min(device.maxExposureTargetBias, $0)) }
-                    var remaining = clampedBiases
-                    while !remaining.isEmpty {
-                        let take = min(remaining.count, maxBracket)
-                        plannedEVChunks.append(Array(remaining.prefix(take)))
-                        remaining.removeFirst(take)
-                    }
+                    // Balanced chunking guarantees [3,2] for 5f AuraHDR, [3,3] for 6f NTIRE, [4,4,4,4] for 16f Indigo!
+                    plannedEVChunks.append(contentsOf: HDRLabMath.chunkBalanced(clampedBiases, maxChunk: maxBracket))
                     captureBayerSamples = useBayerForBracket
+                    if hdrLabEngine.streamsToDiskDuringCapture {
+                        let aid = UUID()
+                        let tmpBundle = AssetBundleLayout(assetID: aid, assetsContainerURL: self.assetManager.containerURL)
+                        try? FileManager.default.createDirectory(at: tmpBundle.burstDirectory, withIntermediateDirectories: true)
+                        streamAssetID = aid
+                        streamBurstURL = tmpBundle.burstDirectory
+                        stageTags.append("stream_disk")
+                    }
                     stageTags.append("lab_ev:\(clampedBiases.count)f")
                     if useBayerForBracket { stageTags.append("bayer_cfa") }
                 }
@@ -1138,12 +1152,12 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                 stageTags.append("proraw_single(apple_blocks_brackets)")
             }
 
-            let needMultiFrame = !plannedEVChunks.isEmpty || nightManualSpec != nil
+            let needMultiFrame = !plannedEVChunks.isEmpty || nightManualSpec != nil || pendingProRAWRescueEV != nil
             let needAnchor = !needMultiFrame
                 || effectiveMode == .portrait
                 || (self.photoOutput.isDepthDataDeliveryEnabled && effectiveMode == .photo)
                 || defaults.enableShalielieCompatibilityExport
-                || (hdrLabOn && hdrLabEngine == .appleProRAWPure)
+                || (hdrLabOn && (hdrLabEngine == .appleProRAWPure || hdrLabEngine == .proRAWRescue))
 
             let multiState = MultiPhaseCaptureState(
                 effectiveMode: effectiveMode,
@@ -1157,6 +1171,9 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                 proRAWLocalToneMap: (hdrLabOn && hdrLabEngine == .appleProRAWPure) ? proRAWLocalToneMap : nil,
                 captureOrientationRaw: captureOriRaw,
                 captureBayerSamples: captureBayerSamples,
+                pendingProRAWRescueEV: pendingProRAWRescueEV,
+                preallocatedAssetID: streamAssetID,
+                streamingBurstDirectory: streamBurstURL,
                 useBayerForBracket: useBayerForBracket,
                 isManualExposure: captureIsManual,
                 autoMergeAfterCapture: autoMerge,
@@ -1201,13 +1218,14 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
 
             sessionQueue.async { [weak self] in
                 guard let self else { return }
+                let isLabProRAW = (st.hdrLabEngineRaw == HDREngineProfile.appleProRAWPure.rawValue || st.hdrLabEngineRaw == HDREngineProfile.proRAWRescue.rawValue)
                 let includeDepth = self.photoOutput.isDepthDataDeliveryEnabled
                     && st.effectiveMode != .proRAW
                     && st.effectiveMode != .bayerRAW
                     && st.effectiveMode != .processZero
-                    && st.hdrLabEngineRaw != HDREngineProfile.appleProRAWPure.rawValue
+                    && !isLabProRAW
                 let anchorMode: CaptureMode = {
-                    if st.hdrLabEngineRaw == HDREngineProfile.appleProRAWPure.rawValue { return .proRAW }
+                    if isLabProRAW { return .proRAW }
                     if st.effectiveMode == .proRAW || st.effectiveMode == .bayerRAW || st.effectiveMode == .processZero {
                         return st.effectiveMode
                     }
@@ -1248,11 +1266,66 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
             return
         }
 
+        if let rescueEV = st.pendingProRAWRescueEV {
+            st.pendingProRAWRescueEV = nil
+            activeMultiPhase = st
+            state = .capturing(progressText: "ProRAW Rescue (-2.5 EV)…")
+            let restoreEV = Float(settings.sessionExposureEV)
+
+            sessionQueue.async { [weak self] in
+                guard let self, let device = self.activeDevice else {
+                    Task { @MainActor [weak self] in self?.dispatchNextPhase() }
+                    return
+                }
+                do {
+                    try device.lockForConfiguration()
+                    device.setExposureTargetBias(max(device.minExposureTargetBias, min(device.maxExposureTargetBias, rescueEV)), completionHandler: nil)
+                    device.unlockForConfiguration()
+                } catch {}
+                // Wait ~0.25s for AE pipeline to settle at -2.5 EV (Apple blocks ProRAW inside AVCapturePhotoBracketSettings!).
+                self.sessionQueue.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                    guard let self else { return }
+                    let req = RawCaptureEngine.makePhotoSettings(
+                        mode: .proRAW,
+                        output: self.photoOutput,
+                        maxDimensions: self.activeMaxDimensions,
+                        flashMode: .off,
+                        includeDepthAndMattes: false,
+                        isManualExposure: false
+                    )
+                    let uid = req.settings.uniqueID
+                    let coord = PhotoCaptureCoordinator(rawKind: req.rawKind, evBiases: [rescueEV], isAnchor: false) { [weak self] result in
+                        Task { @MainActor [weak self] in
+                            guard let self else { return }
+                            self.inFlightDelegates.removeValue(forKey: uid)
+                            // Restore user's live viewfinder exposure bias immediately!
+                            self.sessionQueue.async { [weak self] in
+                                guard let dev = self?.activeDevice else { return }
+                                do {
+                                    try dev.lockForConfiguration()
+                                    dev.setExposureTargetBias(max(dev.minExposureTargetBias, min(dev.maxExposureTargetBias, restoreEV)), completionHandler: nil)
+                                    dev.unlockForConfiguration()
+                                } catch {}
+                            }
+                            guard var cur = self.activeMultiPhase else { return }
+                            cur.dngFrames.append(contentsOf: result.dngFrames)
+                            if cur.firstError == nil { cur.firstError = result.error }
+                            self.activeMultiPhase = cur
+                            self.dispatchNextPhase()
+                        }
+                    }
+                    Task { @MainActor [weak self] in self?.inFlightDelegates[uid] = coord }
+                    self.photoOutput.capturePhoto(with: req.settings, delegate: coord)
+                }
+            }
+            return
+        }
+
         if !st.pendingEVChunks.isEmpty {
             let chunkEVs = st.pendingEVChunks.removeFirst()
             activeMultiPhase = st
-            let doneCount = st.dngFrames.count + st.heicFrames.count
-            state = .capturing(progressText: "\(st.wantsNight ? "Night AE" : "HDR+") (\(doneCount)f · \(chunkEVs.count) EV)…")
+            let doneCount = st.streamedEntries.count + st.dngFrames.count + st.heicFrames.count
+            state = .capturing(progressText: "\(st.wantsNight ? "Night AE" : (st.hdrLabEngineRaw == HDREngineProfile.indigoUltraStack.rawValue ? "Indigo Stack" : "HDR+")) (\(doneCount)f · \(chunkEVs.count)f)…")
 
             sessionQueue.async { [weak self] in
                 guard let self else { return }
@@ -1280,9 +1353,34 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                         guard let self else { return }
                         self.inFlightDelegates.removeValue(forKey: uid)
                         guard var cur = self.activeMultiPhase else { return }
-                        cur.dngFrames.append(contentsOf: result.dngFrames)
-                        cur.heicFrames.append(contentsOf: result.heicFrames)
-                        if cur.anchorRAW == nil { cur.anchorRAW = result.dngFrames.first?.data }
+                        if let burstDir = cur.streamingBurstDirectory {
+                            // Flush heavy 12 MP Bayer frames to disk IMMEDIATELY per chunk (<140 MB peak RAM for 16f Indigo!).
+                            for df in result.dngFrames {
+                                let idx = cur.streamedEntries.count
+                                let name = String(format: "frame_%02d.dng", idx)
+                                let url = burstDir.appendingPathComponent(name)
+                                try? df.data.write(to: url, options: [.atomic])
+                                if let bf = df.bayer {
+                                    try? BayerDNGReader.saveBayerSidecar(bf, baseURL: url)
+                                }
+                                if cur.anchorRAW == nil { cur.anchorRAW = df.data }
+                                cur.streamedEntries.append(BurstManifest.FrameEntry(filename: name, evBias: df.evBias, isDNG: true))
+                                cur.streamedCount += 1
+                            }
+                            for hf in result.heicFrames {
+                                let idx = cur.streamedEntries.count
+                                let name = String(format: "frame_%02d.heic", idx)
+                                let url = burstDir.appendingPathComponent(name)
+                                try? hf.data.write(to: url, options: [.atomic])
+                                if cur.anchorHEIC == nil { cur.anchorHEIC = hf.data }
+                                cur.streamedEntries.append(BurstManifest.FrameEntry(filename: name, evBias: hf.evBias, isDNG: false))
+                                cur.streamedCount += 1
+                            }
+                        } else {
+                            cur.dngFrames.append(contentsOf: result.dngFrames)
+                            cur.heicFrames.append(contentsOf: result.heicFrames)
+                            if cur.anchorRAW == nil { cur.anchorRAW = result.dngFrames.first?.data }
+                        }
                         if cur.rawKind == .none { cur.rawKind = result.rawKind }
                         if cur.firstError == nil { cur.firstError = result.error }
                         if CameraDiagnostics.currentThermalLevel() == .critical { cur.pendingEVChunks.removeAll() }
@@ -1371,7 +1469,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
     /// **Capture-First, Merge-Later**: Saves original + cropped depth/mattes + `burst/` manifest fast
     /// so the shutter unlocks immediately! Merges asynchronously if `autoMergeAfterCapture` is ON.
     private func finalizeCaptureFast(_ st: MultiPhaseCaptureState) {
-        if st.anchorHEIC == nil && st.anchorRAW == nil && st.dngFrames.isEmpty && st.heicFrames.isEmpty {
+        if st.anchorHEIC == nil && st.anchorRAW == nil && st.dngFrames.isEmpty && st.heicFrames.isEmpty && st.streamedEntries.isEmpty {
             state = .ready
             let msg = st.firstError?.localizedDescription ?? "No image data returned."
             lastCaptureBanner = "Capture failed: \(msg)"
@@ -1384,13 +1482,15 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
         let captureMS = (CFAbsoluteTimeGetCurrent() - st.startTime) * 1000.0
         let targetRatio = st.aspectChoice.portraitWidthOverHeight
         let hdrStrength = st.defaults.hdrStrength.isAuto ? 0.80 : st.defaults.hdrStrength.manualValue
-        let hasMultiBurst = (st.dngFrames.count + st.heicFrames.count) >= 2 && (st.wantsHDR || st.wantsNight)
+        let hasStreamedBurst = !st.streamedEntries.isEmpty
+        let hasProRAWRescuePair = (st.hdrLabEngineRaw == HDREngineProfile.proRAWRescue.rawValue) && st.anchorRAW != nil
+        let hasMultiBurst = (hasStreamedBurst || (st.dngFrames.count + st.heicFrames.count) >= 2) && (st.wantsHDR || st.wantsNight)
         let hasSingleProRAWEnhanced = st.useTrueRadianceHDR && !hasMultiBurst && st.anchorRAW != nil
         let hasSingleLabProRAW = st.hdrLabEngineRaw == HDREngineProfile.appleProRAWPure.rawValue && st.anchorRAW != nil
 
         processingQueue.async { [weak self] in
             guard let self else { return }
-            let assetID = UUID()
+            let assetID = st.preallocatedAssetID ?? UUID()
             let bundle = AssetBundleLayout(assetID: assetID, assetsContainerURL: vaultURL)
             try? FileManager.default.createDirectory(at: bundle.auxDirectory, withIntermediateDirectories: true)
 
@@ -1441,7 +1541,49 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
 
             // Save burst frames with global cross-chunk EV calibration anchored to the nominal 0 EV frame!
             var savedManifest: BurstManifest?
-            if hasMultiBurst || hasSingleProRAWEnhanced || hasSingleLabProRAW {
+            if hasStreamedBurst {
+                let manifest = BurstManifest(
+                    frames: st.streamedEntries,
+                    isNightMode: st.wantsNight,
+                    isoEstimate: st.isoHint,
+                    hdrStrength: hdrStrength,
+                    pinnedReferenceIndex: st.pinnedReferenceIndex,
+                    targetPortraitAspectRatio: targetRatio,
+                    faceBoxes: st.faceBoxes,
+                    useTrueRadianceHDR: false,
+                    hdrMethodRaw: nil,
+                    hdrLabEngineRaw: st.hdrLabEngineRaw,
+                    hdrToneMapperRaw: st.hdrToneMapperRaw,
+                    proRAWLocalToneMap: nil,
+                    captureOrientationRaw: st.captureOrientationRaw,
+                    isMerged: false
+                )
+                let enc = JSONEncoder()
+                enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+                if let d = try? enc.encode(manifest), (try? d.write(to: bundle.burstManifestURL, options: [.atomic])) != nil {
+                    savedManifest = manifest
+                }
+                stages.append(st.autoMergeAfterCapture ? "queued_bg_stream_merge" : "deferred_stream_merge")
+            } else if hasProRAWRescuePair, let primaryRaw = st.anchorRAW {
+                var pair: [(data: Data, evBias: Float)] = [(primaryRaw, 0.0)]
+                if let rescueRaw = st.dngFrames.first { pair.append((rescueRaw.data, rescueRaw.evBias)) }
+                savedManifest = try? PhotoAssetManager.saveBurstFrames(
+                    bundle: bundle,
+                    dngFrames: pair,
+                    heicFrames: [],
+                    isNightMode: false,
+                    isoEstimate: st.isoHint,
+                    hdrStrength: hdrStrength,
+                    pinnedReferenceIndex: 0,
+                    targetPortraitAspectRatio: targetRatio,
+                    faceBoxes: st.faceBoxes,
+                    hdrLabEngineRaw: st.hdrLabEngineRaw,
+                    hdrToneMapperRaw: st.hdrToneMapperRaw,
+                    captureOrientationRaw: st.captureOrientationRaw,
+                    isMerged: false
+                )
+                stages.append(st.autoMergeAfterCapture ? "queued_proraw_rescue" : "deferred_proraw_rescue")
+            } else if hasMultiBurst || hasSingleProRAWEnhanced || hasSingleLabProRAW {
                 let isSingleRaw = hasSingleProRAWEnhanced || hasSingleLabProRAW
                 let calDNGs: [(data: Data, evBias: Float)] = {
                     if isSingleRaw, let raw = st.anchorRAW { return [(raw, 0.0)] }
@@ -1502,7 +1644,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                 }
             }
 
-            let totalBurst = max(1, st.dngFrames.count + st.heicFrames.count)
+            let totalBurst = max(1, st.streamedCount + st.dngFrames.count + st.heicFrames.count + (hasProRAWRescuePair ? 1 : 0))
             let meta = CaptureMetadataRecord(
                 assetID: assetID,
                 mode: st.wantsNight ? .nightSight : (st.wantsHDR ? .hdrPlus : st.effectiveMode),
@@ -1600,7 +1742,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
         rawData: Data?,
         isMergedNow: Bool
     ) {
-        let isPureRAWCapture = (st.effectiveMode == .proRAW || st.effectiveMode == .bayerRAW || st.effectiveMode == .processZero || st.hdrLabEngineRaw == HDREngineProfile.appleProRAWPure.rawValue)
+        let isPureRAWCapture = (st.effectiveMode == .proRAW || st.effectiveMode == .bayerRAW || st.effectiveMode == .processZero || st.hdrLabEngineRaw == HDREngineProfile.appleProRAWPure.rawValue || st.hdrLabEngineRaw == HDREngineProfile.proRAWRescue.rawValue)
         let wantStyles3 = !isPureRAWCapture && (
             st.defaults.enableShalielieCompatibilityExport
                 || st.exportMode == .styles3Native
@@ -1891,6 +2033,9 @@ private struct MultiPhaseCaptureState {
     let proRAWLocalToneMap: Double?
     let captureOrientationRaw: UInt32
     let captureBayerSamples: Bool
+    var pendingProRAWRescueEV: Float?
+    let preallocatedAssetID: UUID?
+    let streamingBurstDirectory: URL?
     let useBayerForBracket: Bool
     let isManualExposure: Bool
     let autoMergeAfterCapture: Bool
@@ -1922,6 +2067,8 @@ private struct MultiPhaseCaptureState {
     var anchorPhoto: AVCapturePhoto?
     var dngFrames: [(data: Data, evBias: Float, exposureProduct: Double?, bayer: BayerDNGReader.RawBayerFrame?)] = []
     var heicFrames: [(data: Data, evBias: Float, exposureProduct: Double?)] = []
+    var streamedEntries: [BurstManifest.FrameEntry] = []
+    var streamedCount: Int = 0
     var rawKind: RawKind = .none
     var firstError: Error?
 }

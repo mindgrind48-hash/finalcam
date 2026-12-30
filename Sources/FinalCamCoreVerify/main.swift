@@ -421,14 +421,30 @@ runTest("v13 independent skin controls, ZEISS display names & rawValues") {
     check(OpticalBokehProfile.allCases.allSatisfy { $0.displayName.hasPrefix("ZEISS ") }, "all 8 bokeh names must use ZEISS display names")
 }
 
-runTest("v14 HDR Engine Lab (8 engines, Sigmoid, AgX 60% hue, Poisson, NTIRE tiers, hot-pixel)") {
-    check(HDREngineProfile.allCases.count == 8, "expected 8 HDR Lab engines")
+runTest("v14.2 HDR Engine Lab (11 engines, Indigo 16f, AuraHDR 5f, ProRAW Rescue, ratings)") {
+    check(HDREngineProfile.allCases.count == 11, "expected 11 HDR Lab engines")
+    check(HDREngineProfile.allCases.allSatisfy { (80...100).contains($0.scoreOutOf100) }, "ratings must be 80..100")
+    check(HDREngineProfile.rankedAll.first == .auraHDRBracket, "top DR engine should rank first")
     check(!HDREngineProfile.appleSmartHDR.requires12MP && !HDREngineProfile.appleProRAWPure.requires12MP, "Apple native engines must allow 48MP")
-    check(HDREngineProfile.googleHDRPlus.requires12MP && HDREngineProfile.ntireTierFusion.requires12MP, "Bayer/multi-EV Lab engines must require 12MP")
+    check(HDREngineProfile.proRAWRescue.requires12MP && HDREngineProfile.proRAWRescue.usesSequentialProRAWRescue, "ProRAW Rescue must lock 12MP & use sequential shots")
+    check(HDREngineProfile.indigoUltraStack.streamsToDiskDuringCapture, "Indigo 16f stack must stream to disk")
+    let indigo = HDREngineProfile.indigoUltraStack.plannedEVBiases(isLowLight: false, hasBrightEmitter: true, maxBracket: 4)
+    check(indigo.count == 16 && Set(indigo).count == 1, "Indigo must plan 16 same-EV underexposed frames: \(indigo)")
+    let aura = HDREngineProfile.auraHDRBracket.plannedEVBiases(isLowLight: false, hasBrightEmitter: true, maxBracket: 4)
+    let auraChunks = HDRLabMath.chunkBalanced(aura, maxChunk: 4)
+    check(aura.count == 5 && auraChunks.map(\.count) == [3, 2], "AuraHDR 5f must chunk evenly [3,2]: \(auraChunks)")
+    let ntireChunks = HDRLabMath.chunkBalanced(HDREngineProfile.ntireTierFusion.plannedEVBiases(isLowLight: false, hasBrightEmitter: true, maxBracket: 4), maxChunk: 4)
+    check(ntireChunks.map(\.count) == [3, 3], "NTIRE 6f must chunk evenly [3,3]: \(ntireChunks)")
     let gPlus = HDREngineProfile.googleHDRPlus.plannedEVBiases(isLowLight: false, hasBrightEmitter: true, maxBracket: 4)
     check(gPlus.count == 6 && Set(gPlus).count == 1, "Google HDR+ must shoot 6 same-EV underexposed frames: \(gPlus)")
-    let ntire = HDREngineProfile.ntireTierFusion.plannedEVBiases(isLowLight: false, hasBrightEmitter: true, maxBracket: 4)
-    check(ntire.count == 6 && Set(ntire).count == 3, "NTIRE tier fusion must plan 3 tiers x 2f = 6f: \(ntire)")
+
+    // ProRAW clipped-pixel-gated max(primary, rescue/expRatio): untouched shadows + rescued highlights!
+    let shOut = HDRLabMath.proRAWHighlightRescuePixel(primary: (0.12, 0.10, 0.08), rescue: (0.40, 0.40, 0.40), rescueExposureRatio: 0.177)
+    check(abs(shOut.r - 0.12) < 1e-6, "shadow must stay untouched from 0 EV ProRAW: \(shOut)")
+    let hiOut = HDRLabMath.proRAWHighlightRescuePixel(primary: (0.98, 0.96, 0.95), rescue: (0.62, 0.50, 0.30), rescueExposureRatio: 0.177)
+    check(hiOut.r > 3.2 && hiOut.r > hiOut.g && hiOut.g > hiOut.b, "clipped sun must be rescued cleanly with max(): \(hiOut)")
+    let noGray = HDRLabMath.proRAWHighlightRescuePixel(primary: (0.97, 0.97, 0.97), rescue: (0.12, 0.12, 0.12), rescueExposureRatio: 0.177)
+    check(noGray.r >= 0.97, "rescue max() must never darken clipped halo into gray: \(noGray)")
 
     // 1. darktable Log-Logistic Sigmoid: pinned 0.18 middle grey, deep black, crisp monotonic highlights
     let sMid = HDRLabMath.logLogisticSigmoid(0.18, contrast: 1.55, skew: -0.25)

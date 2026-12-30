@@ -242,9 +242,19 @@ final class ComputationalTests: XCTestCase {
     }
 
     func testV14HDRLabEnginesAndMath() throws {
-        XCTAssertEqual(HDREngineProfile.allCases.count, 8)
+        XCTAssertEqual(HDREngineProfile.allCases.count, 11)
+        XCTAssertEqual(HDREngineProfile.rankedAll.first, .auraHDRBracket)
+        XCTAssertTrue(HDREngineProfile.indigoUltraStack.streamsToDiskDuringCapture)
+        XCTAssertTrue(HDREngineProfile.proRAWRescue.usesSequentialProRAWRescue)
+        XCTAssertEqual(HDRLabMath.chunkBalanced([-3, -1.5, 0, 1, 2], maxChunk: 4).map(\.count), [3, 2])
         XCTAssertFalse(HDREngineProfile.appleSmartHDR.requires12MP)
         XCTAssertTrue(HDREngineProfile.googleHDRPlus.requires12MP)
+        let shOut = HDRLabMath.proRAWHighlightRescuePixel(primary: (0.12, 0.10, 0.08), rescue: (0.40, 0.40, 0.40), rescueExposureRatio: 0.177)
+        XCTAssertEqual(shOut.r, 0.12, accuracy: 1e-6)
+        let hiOut = HDRLabMath.proRAWHighlightRescuePixel(primary: (0.98, 0.96, 0.95), rescue: (0.62, 0.50, 0.30), rescueExposureRatio: 0.177)
+        XCTAssertGreaterThan(hiOut.r, 3.2)
+        let noGray = HDRLabMath.proRAWHighlightRescuePixel(primary: (0.97, 0.97, 0.97), rescue: (0.12, 0.12, 0.12), rescueExposureRatio: 0.177)
+        XCTAssertGreaterThanOrEqual(noGray.r, 0.97)
         let gPlus = HDREngineProfile.googleHDRPlus.plannedEVBiases(isLowLight: false, hasBrightEmitter: true, maxBracket: 4)
         XCTAssertEqual(gPlus.count, 6)
         XCTAssertEqual(Set(gPlus).count, 1)

@@ -42,14 +42,25 @@ struct SettingsView: View {
                     if settings.defaults.hdrLabEnabled {
                         HStack {
                             Picker("HDR Engine", selection: $settings.defaults.hdrLabEngine) {
-                                ForEach(HDREngineProfile.allCases) { eng in
-                                    Text(eng.displayName).tag(eng)
+                                ForEach(HDREngineProfile.rankedAll) { eng in
+                                    Text("\(eng.scoreOutOf100)/100 · \(eng.displayName)").tag(eng)
                                 }
                             }
                             Button { showLabHelp = true } label: {
                                 Image(systemName: "info.circle").foregroundColor(.cyan)
                             }
                             .buttonStyle(.plain)
+                        }
+                        HStack(spacing: 8) {
+                            Text("\(settings.defaults.hdrLabEngine.scoreOutOf100)/100")
+                                .font(.caption.weight(.bold).monospacedDigit())
+                                .foregroundColor(.black)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(Color.green, in: Capsule())
+                            Text(settings.defaults.hdrLabEngine.bestUseCase)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundColor(.primary)
                         }
                         Text(settings.defaults.hdrLabEngine.appleConstraintNote)
                             .font(.caption2)
@@ -204,16 +215,38 @@ struct SettingsView: View {
             .sheet(isPresented: $showLabHelp) {
                 NavigationStack {
                     List {
-                        ForEach(HDREngineProfile.allCases) { eng in
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(eng.categoryGroup).font(.caption2.weight(.bold)).foregroundColor(.cyan)
-                                Text(eng.displayName).font(.subheadline.weight(.bold))
-                                Text(eng.plainEnglishSummary).font(.caption).foregroundColor(.secondary)
-                                Text("iOS Limit: \(eng.appleConstraintNote)").font(.caption2).foregroundColor(.orange)
-                            }
-                            .padding(.vertical, 4)
+                        Section("Quick Winner Guide (When to Beat Apple)") {
+                            Text("• Extreme Sun / Windows / LEDs -> AuraHDR Max Stops (95/100)\n• Cleanest DSLR Shadows & Natural Texture -> Adobe Project Indigo Stack (94/100)\n• Best Everyday High-DR Balance (Fast & Cool) -> ProRAW + -2.5 EV Rescue (92/100)\n• Moving Kids / Pets / 24–48 MP / Native Depth -> Apple Smart HDR (86/100)")
+                                .font(.caption)
                         }
-                        Text("All open-source engines are clean-room Swift/Metal implementations of published math (zero GPL code copied). On iOS 17–27, Apple blocks continuous ZSL RAW ring buffers, so Google HDR+ runs post-shutter (PSL).")
+                        Section("All 11 Engines Ranked (/100)") {
+                            ForEach(HDREngineProfile.rankedAll) { eng in
+                                VStack(alignment: .leading, spacing: 5) {
+                                    HStack {
+                                        Text("\(eng.scoreOutOf100)/100")
+                                            .font(.caption2.weight(.bold).monospacedDigit())
+                                            .foregroundColor(.black)
+                                            .padding(.horizontal, 6).padding(.vertical, 2)
+                                            .background(eng.scoreOutOf100 >= 92 ? Color.green : (eng.scoreOutOf100 >= 89 ? Color.yellow : Color.orange), in: Capsule())
+                                        Text(eng.categoryGroup).font(.caption2.weight(.semibold)).foregroundColor(.cyan)
+                                    }
+                                    Text(eng.displayName).font(.subheadline.weight(.bold))
+                                    Text("Best for: \(eng.bestUseCase)").font(.caption.weight(.medium))
+                                    HStack(spacing: 6) {
+                                        ForEach(eng.situationScores, id: \.label) { item in
+                                            Text("\(item.label) \(item.score)")
+                                                .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                                                .padding(.horizontal, 5).padding(.vertical, 2)
+                                                .background(Color.secondary.opacity(0.16), in: RoundedRectangle(cornerRadius: 4))
+                                        }
+                                    }
+                                    Text(eng.plainEnglishSummary).font(.caption).foregroundColor(.secondary)
+                                    Text("iOS Limit: \(eng.appleConstraintNote)").font(.caption2).foregroundColor(.orange)
+                                }
+                                .padding(.vertical, 4)
+                            }
+                        }
+                        Text("Ratings compare dynamic range stops, shadow cleanliness, highlight roll-off, speed & thermals on iPhone 17 Pro Max. All open-source algorithms are clean-room Swift/Metal implementations of published math (zero GPL code copied). Apple forbids ProRAW inside bracket settings, so ProRAW + -2.5 EV Rescue runs two sequential single-shot DNGs.")
                             .font(.caption2).foregroundColor(.secondary)
                     }
                     .navigationTitle("HDR Engine Lab Guide")

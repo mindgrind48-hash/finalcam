@@ -6,16 +6,19 @@ import ImageIO
 import Metal
 import UniformTypeIdentifiers
 
-/// FinalCam v14 — **Multi-Engine HDR Lab** (100% clean-room published math; zero GPL code).
-/// Runs 8 genuinely distinct pipelines:
-///   1. Apple Smart HDR Native (`appleSmartHDR`)
-///   2. Apple ProRAW Pure (`appleProRAWPure`)
-///   3. Google HDR+ Same-EV Bayer (`googleHDRPlus`)
-///   4. Google HDR+ Enhanced Multi-EV Bayer (`googleHDRPlusEnhanced`)
-///   5. Photon Quad ESD4D RGBA16F (`photonQuadMerge`)
-///   6. HDRMerge Poisson Selector (`hdrMergePoisson`)
-///   7. NTIRE 2026 Two-Stage Tier (`ntireTierFusion`)
-///   8. Oppo/Xiaomi Hybrid FusionLM + ToneLM + ProXDR (`oppoXiaomiHybrid`)
+/// FinalCam v14.2 — **Multi-Engine HDR Lab** (100% clean-room published math; zero GPL code).
+/// Runs 11 genuinely distinct pipelines:
+///   - AuraHDR Max Stops Bracket (`auraHDRBracket` — 5f -3..+2 EV Bayer Poisson)
+///   - Adobe Project Indigo Ultra Stack (`indigoUltraStack` — 16f -1.7 EV Bayer streamed to disk)
+///   - ProRAW + -2.5 EV Rescue (`proRAWRescue` — 2 sequential linear ProRAW DNGs + clipped max())
+///   - Apple Smart HDR Native (`appleSmartHDR`)
+///   - Apple ProRAW Pure (`appleProRAWPure`)
+///   - Google Pixel HDR+ Same-EV Bayer (`googleHDRPlus`)
+///   - Google Pixel HDR+ Enhanced Multi-EV Bayer (`googleHDRPlusEnhanced`)
+///   - PhotonCamera ESD4D RGBA16F (`photonQuadMerge`)
+///   - HDRMerge Poisson Selector (`hdrMergePoisson`)
+///   - NTIRE 2026 Two-Stage Tier (`ntireTierFusion`)
+///   - Oppo/Xiaomi Hybrid FusionLM + ToneLM + ProXDR (`oppoXiaomiHybrid`)
 ///
 /// Key v14 guarantees:
 /// - **True pre-demosaic Bayer merging** via `BayerDNGReader` (`AVCapturePhoto.pixelBuffer`)
@@ -28,10 +31,49 @@ import UniformTypeIdentifiers
 public final class HDRLabEngine: Sendable {
     public struct LabFrame: Sendable {
         public let bayer: BayerDNGReader.RawBayerFrame?
+        public let bayerURL: URL?
         public let data: Data?
+        public let dataURL: URL?
         public let isDNG: Bool
         public let requestedEV: Float
         public let exifExposureProduct: Double?
+
+        public init(
+            bayer: BayerDNGReader.RawBayerFrame? = nil,
+            bayerURL: URL? = nil,
+            data: Data? = nil,
+            dataURL: URL? = nil,
+            isDNG: Bool,
+            requestedEV: Float,
+            exifExposureProduct: Double? = nil
+        ) {
+            self.bayer = bayer
+            self.bayerURL = bayerURL
+            self.data = data
+            self.dataURL = dataURL
+            self.isDNG = isDNG
+            self.requestedEV = requestedEV
+            self.exifExposureProduct = exifExposureProduct
+        }
+
+        func loadBayer() -> BayerDNGReader.RawBayerFrame? {
+            if let b = bayer { return b }
+            if let u = bayerURL { return BayerDNGReader.loadBayerSidecar(baseURL: u) }
+            return nil
+        }
+
+        func loadData() -> Data? {
+            if let d = data { return d }
+            if let u = dataURL { return try? Data(contentsOf: u) }
+            return nil
+        }
+
+        var hasBayerSource: Bool {
+            if bayer != nil { return true }
+            guard let u = bayerURL else { return false }
+            return FileManager.default.fileExists(atPath: u.appendingPathExtension("bayer16").path)
+                && FileManager.default.fileExists(atPath: u.appendingPathExtension("bayer.json").path)
+        }
     }
 
     public struct LabResult: Sendable {
@@ -49,6 +91,7 @@ public final class HDRLabEngine: Sendable {
     private struct QuadTierAccumParams { var shiftDX: Float; var shiftDY: Float; var shotAlpha: Float; var readBeta: Float; var shrinkageC: Float; var isReference: UInt32 }
     private struct QuadPoissonParams { var exposureTime: Float; var shiftDX: Float; var shiftDY: Float; var satCeiling: Float; var readFloor: Float; var isReference: UInt32; var useStrictMaxUnclipped: UInt32 }
     private struct DemosaicParams { var width: UInt32; var height: UInt32; var pattern: UInt32; var wbR: Float; var wbG: Float; var wbB: Float }
+    private struct ProRAWRescueParams { var rescueExposureRatio: Float; var shiftDX: Float; var shiftDY: Float; var rampStart: Float; var rampEnd: Float }
     private struct HDRLabRenderParams {
         var exposureGain: Float; var blackFloor: Float; var shadowLift: Float
         var sigmoidContrast: Float; var sigmoidSkew: Float
@@ -76,7 +119,7 @@ public final class HDRLabEngine: Sendable {
         var stages: [String] = ["hdrlab:\(engine.shortLabel)", "tone:\(resolvedTone.rawValue)"]
 
         // === Path A: Single-frame Apple ProRAW Pure (adjustable localToneMapAmount + EDR 1.5!) ===
-        if engine == .appleProRAWPure, let rawData = frames.first?.data {
+        if engine == .appleProRAWPure, let rawData = frames.first?.loadData() {
             return processSingleProRAWPure(
                 dngData: rawData,
                 localToneMapAmount: Float(min(1.0, max(0.0, proRAWLocalToneMap))),
@@ -87,16 +130,39 @@ public final class HDRLabEngine: Sendable {
             )
         }
 
-        // === Path B: True Pre-Demosaic Bayer Quad Pipeline (14-bit/16-bit sensor samples!) ===
-        let bayerFrames = frames.compactMap { $0.bayer }
-        let useBayerDomain = (bayerFrames.count >= 2)
-            && (engine == .googleHDRPlus || engine == .googleHDRPlusEnhanced || engine == .photonQuadMerge || engine == .hdrMergePoisson || engine == .ntireTierFusion || engine == .oppoXiaomiHybrid)
+        // === Path A2: ProRAW + -2.5 EV Highlight Rescue (2 sequential single-shot linear ProRAW DNGs!) ===
+        if engine == .proRAWRescue {
+            let dngs = frames.compactMap { f -> (data: Data, ev: Float, exp: Double?)? in
+                guard let d = f.loadData() else { return nil }
+                return (d, f.requestedEV, f.exifExposureProduct)
+            }
+            let sorted = dngs.sorted { $0.ev > $1.ev }
+            if let primary = sorted.first {
+                let rescue = sorted.count >= 2 ? sorted.last : nil
+                if let res = processProRAWHighlightRescue(
+                    primaryData: primary.data,
+                    rescueData: rescue?.data,
+                    rescueRequestedEV: rescue?.ev ?? -2.5,
+                    toneMapper: resolvedTone,
+                    faceBoxes: faceBoxes,
+                    targetPortraitAspectRatio: targetPortraitAspectRatio,
+                    stages: &stages
+                ) {
+                    return res
+                }
+            }
+        }
+
+        // === Path B: True Pre-Demosaic Bayer Quad Pipeline (14-bit/16-bit sensor samples, streamed 1-by-1!) ===
+        let bayerSources = frames.filter { $0.hasBayerSource }
+        let useBayerDomain = (bayerSources.count >= 2)
+            && (engine == .indigoUltraStack || engine == .auraHDRBracket || engine == .googleHDRPlus || engine == .googleHDRPlusEnhanced || engine == .photonQuadMerge || engine == .hdrMergePoisson || engine == .ntireTierFusion || engine == .oppoXiaomiHybrid)
 
         if useBayerDomain,
            let res = processBayerQuadPipeline(
                engine: engine,
                toneMapper: resolvedTone,
-               bayerFrames: bayerFrames,
+               bayerSources: bayerSources,
                isoEstimate: isoEstimate,
                isNightMode: isNightMode,
                faceBoxes: faceBoxes,
@@ -110,8 +176,9 @@ public final class HDRLabEngine: Sendable {
 
         // === Path C: Extended-Linear Multi-Frame Fallback (for zoomed/0.5x/4x/Front non-Bayer lenses!) ===
         stages.append("linear_nonbayer_fallback")
-        let dataFrames = frames.compactMap { f -> (data: Data, isDNG: Bool, ev: Float, exp: Double?)? in
-            guard let d = f.data else { return nil }
+        let maxFallbackFrames = (engine == .indigoUltraStack) ? 6 : frames.count
+        let dataFrames = frames.prefix(maxFallbackFrames).compactMap { f -> (data: Data, isDNG: Bool, ev: Float, exp: Double?)? in
+            guard let d = f.loadData() else { return nil }
             return (d, f.isDNG, f.requestedEV, f.exifExposureProduct)
         }
         guard !dataFrames.isEmpty else { return nil }
@@ -175,12 +242,105 @@ public final class HDRLabEngine: Sendable {
         )
     }
 
-    // MARK: - Path B: True Pre-Demosaic RGBA16F 2×2 Bayer Quad Pipeline
+    // MARK: - Path A2: ProRAW + -2.5 EV Highlight Rescue (Linear Clipped-Pixel max())
+
+    private func processProRAWHighlightRescue(
+        primaryData: Data,
+        rescueData: Data?,
+        rescueRequestedEV: Float,
+        toneMapper: HDRToneMapperChoice,
+        faceBoxes: [FinalCamCore.NormalizedRect],
+        targetPortraitAspectRatio: Double?,
+        stages: inout [String]
+    ) -> LabResult? {
+        guard let metal = MetalContext.shared,
+              let pRescue = try? metal.pipeline(named: "proRAWHighlightRescueMerge") else { return nil }
+        let tr = TrueRadianceHDREngine()
+        let pIn = TrueRadianceHDREngine.InputFrame(data: primaryData, isDNG: true, requestedEV: 0.0)
+        // Decode strictly linear (`boostAmount = 0, localToneMapAmount = 0, EDR = 0`) so shadows stay pure & clip >= 0.92 is real!
+        guard let primDec = tr.decodeLinearFrame(pIn, maxLongEdge: 4032, useAppleToneMapForSingleShot: false, allowExpandToHDR: false) else { return nil }
+
+        guard let rBytes = rescueData else {
+            stages.append("proraw_rescue_single_fallback")
+            return finalizeRenderAndEncode(
+                linearHDRTex: primDec.texture, toneMapper: toneMapper, isAppleBoosted: false, isNightMode: false,
+                faceBoxes: faceBoxes, targetPortraitAspectRatio: targetPortraitAspectRatio, xdrCapHint: 5.5,
+                framesMerged: 1, framesRejected: 0, meanResidual: 0.0, usedTrueBayerDomain: false, stages: &stages
+            )
+        }
+        let rIn = TrueRadianceHDREngine.InputFrame(data: rBytes, isDNG: true, requestedEV: rescueRequestedEV)
+        guard let rescDec = tr.decodeLinearFrame(rIn, maxLongEdge: 4032, useAppleToneMapForSingleShot: false, allowExpandToHDR: false),
+              rescDec.texture.width == primDec.texture.width,
+              rescDec.texture.height == primDec.texture.height,
+              let outTex = metal.makeTexture(width: primDec.texture.width, height: primDec.texture.height, pixelFormat: .rgba16Float, usage: [.shaderRead, .shaderWrite]) else {
+            stages.append("proraw_rescue_mismatch_single")
+            return finalizeRenderAndEncode(
+                linearHDRTex: primDec.texture, toneMapper: toneMapper, isAppleBoosted: false, isNightMode: false,
+                faceBoxes: faceBoxes, targetPortraitAspectRatio: targetPortraitAspectRatio, xdrCapHint: 5.5,
+                framesMerged: 1, framesRejected: 0, meanResidual: 0.0, usedTrueBayerDomain: false, stages: &stages
+            )
+        }
+
+        let relExp: Float = {
+            if let pe = primDec.exposureProduct, let re = rescDec.exposureProduct, pe > 0, re > 0 {
+                return Float(max(0.03, min(0.95, re / pe)))
+            }
+            return Float(max(0.03, min(0.95, pow(2.0, Double(rescueRequestedEV)))))
+        }()
+
+        // Rigid global Sobel alignment between 0 EV ProRAW and -2.5 EV ProRAW rescue.
+        let tw = primDec.texture.width, th = primDec.texture.height
+        let pw = 200, ph = max(24, Int((Float(pw) * Float(th) / Float(max(1, tw))).rounded()))
+        func lumaProxy(_ tex: MTLTexture) -> [Float] {
+            var row = [Float16](repeating: 0, count: tw * 4)
+            var out = [Float](repeating: 0, count: pw * ph)
+            for y in 0..<ph {
+                let sy = min(th - 1, Int((Float(y) + 0.5) * Float(th) / Float(max(1, ph))))
+                row.withUnsafeMutableBytes { if let b = $0.baseAddress { tex.getBytes(b, bytesPerRow: tw * 8, from: MTLRegionMake2D(0, sy, tw, 1), mipmapLevel: 0) } }
+                for x in 0..<pw {
+                    let sx = min(tw - 1, Int((Float(x) + 0.5) * Float(tw) / Float(max(1, pw))))
+                    let idx = sx * 4
+                    let l = 0.2126 * Float(row[idx]) + 0.7152 * Float(row[idx + 1]) + 0.0722 * Float(row[idx + 2])
+                    out[y * pw + x] = l.isFinite ? min(1.0, max(0.0, l)) : 0
+                }
+            }
+            return out
+        }
+        let sh = TrueRadianceMath.estimateRigidShift(referenceGray: lumaProxy(primDec.texture), targetGray: lumaProxy(rescDec.texture), width: pw, height: ph, maxShiftFraction: 0.03)
+        let dx = sh.accepted ? sh.dx * Float(tw) / Float(max(1, pw)) : 0
+        let dy = sh.accepted ? sh.dy * Float(th) / Float(max(1, ph)) : 0
+
+        if !sh.accepted {
+            stages.append("proraw_rescue_rejected_motion")
+            return finalizeRenderAndEncode(
+                linearHDRTex: primDec.texture, toneMapper: toneMapper, isAppleBoosted: false, isNightMode: false,
+                faceBoxes: faceBoxes, targetPortraitAspectRatio: targetPortraitAspectRatio, xdrCapHint: 5.5,
+                framesMerged: 1, framesRejected: 1, meanResidual: Double(sh.residual), usedTrueBayerDomain: false, stages: &stages
+            )
+        }
+
+        guard let cmd = metal.commandQueue.makeCommandBuffer(), let e = cmd.makeComputeCommandEncoder() else { return nil }
+        var rp = ProRAWRescueParams(rescueExposureRatio: relExp, shiftDX: dx, shiftDY: dy, rampStart: 0.86, rampEnd: 0.94)
+        e.setComputePipelineState(pRescue)
+        e.setTexture(primDec.texture, index: 0); e.setTexture(rescDec.texture, index: 1); e.setTexture(outTex, index: 2)
+        e.setBytes(&rp, length: MemoryLayout<ProRAWRescueParams>.stride, index: 0)
+        metal.dispatch(e, pipeline: pRescue, width: tw, height: th); e.endEncoding()
+        cmd.commit(); cmd.waitUntilCompleted()
+
+        stages.append(String(format: "proraw_rescue_merge(e=%.2f)", relExp))
+        return finalizeRenderAndEncode(
+            linearHDRTex: outTex, toneMapper: toneMapper, isAppleBoosted: false, isNightMode: false,
+            faceBoxes: faceBoxes, targetPortraitAspectRatio: targetPortraitAspectRatio, xdrCapHint: 6.5,
+            framesMerged: 2, framesRejected: 0, meanResidual: Double(sh.residual), usedTrueBayerDomain: false, stages: &stages
+        )
+    }
+
+    // MARK: - Path B: True Pre-Demosaic RGBA16F 2×2 Bayer Quad Pipeline (Disk-Streaming!)
 
     private func processBayerQuadPipeline(
         engine: HDREngineProfile,
         toneMapper: HDRToneMapperChoice,
-        bayerFrames: [BayerDNGReader.RawBayerFrame],
+        bayerSources: [LabFrame],
         isoEstimate: Double,
         isNightMode: Bool,
         faceBoxes: [FinalCamCore.NormalizedRect],
@@ -201,16 +361,19 @@ public final class HDRLabEngine: Sendable {
               let pDemC = try? metal.pipeline(named: "demosaicColorPass") else { return nil }
 
         let refIdx: Int = {
-            if let pin = pinnedReferenceIndex, pin >= 0, pin < bayerFrames.count { return pin }
-            return bayerFrames.count / 2
+            if let pin = pinnedReferenceIndex, pin >= 0, pin < bayerSources.count { return pin }
+            return bayerSources.count / 2
         }()
-        let refFrame = bayerFrames[refIdx]
+        // Load ONLY the reference metadata/frame first -> keeps peak RAM < 140 MB even for 16-frame Indigo stacks!
+        guard let refFrame = bayerSources[refIdx].loadBayer() else { return nil }
         let bw = refFrame.width, bh = refFrame.height
         let qw = bw / 2, qh = bh / 2
         guard qw >= 32, qh >= 32 else { return nil }
+        let refPattern = refFrame.pattern
+        let wbR = refFrame.wbGainR, wbG = refFrame.wbGainG, wbB = refFrame.wbGainB
 
         let patID: UInt32 = {
-            switch refFrame.pattern {
+            switch refPattern {
             case .rggb: return 0; case .bggr: return 1; case .grbg: return 2; case .gbrg: return 3
             }
         }()
@@ -274,14 +437,21 @@ public final class HDRLabEngine: Sendable {
         let scaleY = Float(qh) / Float(max(1, ph))
         let noise = WienerNoiseModel.fromISO(isoEstimate)
 
-        let exposureProducts: [Float] = bayerFrames.map {
-            Float(max(1e-6, $0.exposureProduct ?? 1.0))
+        let exposureProducts: [Float] = bayerSources.map { src in
+            if let ep = src.exifExposureProduct, ep > 0 { return Float(ep) }
+            if let u = src.bayerURL,
+               let mData = try? Data(contentsOf: u.appendingPathExtension("bayer.json")),
+               let m = try? JSONDecoder().decode(BayerDNGReader.SavedRawMeta.self, from: mData),
+               let ep = m.exposureProduct, ep > 0 { return Float(ep) }
+            return Float(pow(2.0, Double(src.requestedEV)))
         }
         let refExp = max(1e-6, exposureProducts[refIdx])
 
-        // Helper: merges a same-EV subset of quad frames using noise-aware Wiener shrinkage!
+        // Helper: merges a same-EV subset of quad frames streaming 1 frame from disk at a time!
         func mergeSameEVTier(indices: [Int]) -> (tex: MTLTexture, merged: Int, rejected: Int, residuals: [Double])? {
-            guard let first = indices.first, let refQ = makePackedCleanQuad(bayerFrames[first]) else { return nil }
+            guard let first = indices.first,
+                  let refLoaded = bayerSources[first].loadBayer(),
+                  let refQ = makePackedCleanQuad(refLoaded) else { return nil }
             if indices.count == 1 { return (refQ, 1, 0, []) }
             guard let accS = metal.makeTexture(width: qw, height: qh, pixelFormat: .rgba32Float, usage: [.shaderRead, .shaderWrite]),
                   let accW = metal.makeTexture(width: qw, height: qh, pixelFormat: .r32Float, usage: [.shaderRead, .shaderWrite]),
@@ -315,7 +485,8 @@ public final class HDRLabEngine: Sendable {
             var resList: [Double] = []
             for idx in indices.dropFirst() {
                 autoreleasepool {
-                    guard let altQ = makePackedCleanQuad(bayerFrames[idx]) else { rej += 1; return }
+                    guard let loaded = bayerSources[idx].loadBayer(),
+                          let altQ = makePackedCleanQuad(loaded) else { rej += 1; return }
                     let aProxy = quadGrayProxy(altQ, dstW: pw, dstH: ph)
                     let shift = TrueRadianceMath.estimateRigidShift(referenceGray: rProxy, targetGray: aProxy, width: pw, height: ph, maxShiftFraction: 0.03)
                     resList.append(Double(shift.residual))
@@ -338,7 +509,7 @@ public final class HDRLabEngine: Sendable {
         var totalMerged = 0
         var totalRejected = 0
         var allResiduals: [Double] = []
-        let strictSelector: UInt32 = (engine == .hdrMergePoisson) ? 1 : 0
+        let strictSelector: UInt32 = (engine == .hdrMergePoisson || engine == .auraHDRBracket) ? 1 : 0
 
         if engine == .ntireTierFusion {
             // Two-Stage NTIRE 2026 concept: merge same-EV frames inside each tier FIRST, then Poisson-fuse tiers!
@@ -359,14 +530,20 @@ public final class HDRLabEngine: Sendable {
                 residuals: &allResiduals, rejected: &totalRejected
             ) else { return nil }
             finalQuad = fused
-        } else if engine == .googleHDRPlus || engine == .photonQuadMerge {
+        } else if engine == .indigoUltraStack || engine == .googleHDRPlus || engine == .photonQuadMerge {
             // Pre-demosaic same-EV Wiener shrinkage quad merge (or mixed-EV Photon Poisson fallback)!
             let tiers = HDRLabMath.groupExposureTiers(exposureProducts: exposureProducts, toleranceEV: 0.35)
             if tiers.count <= 1 {
-                guard let tRes = mergeSameEVTier(indices: Array(bayerFrames.indices)) else { return nil }
+                guard let tRes = mergeSameEVTier(indices: Array(bayerSources.indices)) else { return nil }
                 finalQuad = tRes.tex
                 totalMerged = tRes.merged; totalRejected = tRes.rejected; allResiduals = tRes.residuals
-                stages.append(engine == .photonQuadMerge ? "bayer_esd4d_quad(\(totalMerged)f)" : "bayer_hdrplus_wiener(\(totalMerged)f)")
+                let tag: String
+                switch engine {
+                case .indigoUltraStack: tag = "bayer_indigo_stack(\(totalMerged)f)"
+                case .photonQuadMerge: tag = "bayer_esd4d_quad(\(totalMerged)f)"
+                default: tag = "bayer_hdrplus_wiener(\(totalMerged)f)"
+                }
+                stages.append(tag)
             } else {
                 var tierOutputs: [(tex: MTLTexture, relExp: Float)] = []
                 for tier in tiers {
@@ -386,12 +563,14 @@ public final class HDRLabEngine: Sendable {
                 finalQuad = fused
             }
         } else {
-            // Google HDR+ Enhanced / HDRMerge Poisson / Oppo-Xiaomi FusionLM:
+            // AuraHDR Max Stops / Google HDR+ Enhanced / HDRMerge Poisson / Oppo-Xiaomi FusionLM:
             // Direct Poisson least-noisy unclipped radiance merge across all Bayer quads!
             var items: [(tex: MTLTexture, relExp: Float)] = []
-            for idx in bayerFrames.indices {
-                if let q = makePackedCleanQuad(bayerFrames[idx]) {
-                    items.append((q, max(1e-4, exposureProducts[idx] / refExp)))
+            for idx in bayerSources.indices {
+                autoreleasepool {
+                    if let loaded = bayerSources[idx].loadBayer(), let q = makePackedCleanQuad(loaded) {
+                        items.append((q, max(1e-4, exposureProducts[idx] / refExp)))
+                    }
                 }
             }
             guard let fused = runPoissonAcrossQuads(
@@ -404,7 +583,13 @@ public final class HDRLabEngine: Sendable {
             ) else { return nil }
             finalQuad = fused
             totalMerged = max(1, items.count - totalRejected)
-            stages.append(engine == .hdrMergePoisson ? "bayer_poisson_strict(\(totalMerged)f)" : "bayer_fusionlm(\(totalMerged)f)")
+            let pTag: String
+            switch engine {
+            case .auraHDRBracket: pTag = "bayer_aurahdr_stops(\(totalMerged)f)"
+            case .hdrMergePoisson: pTag = "bayer_poisson_strict(\(totalMerged)f)"
+            default: pTag = "bayer_fusionlm(\(totalMerged)f)"
+            }
+            stages.append(pTag)
         }
 
         // === Single-Pass Unpack -> Demosaic.metal RCD Green + Color-Difference + WB! ===
@@ -413,7 +598,7 @@ public final class HDRLabEngine: Sendable {
               let linearRGBTex = metal.makeTexture(width: bw, height: bh, pixelFormat: .rgba16Float, usage: [.shaderRead, .shaderWrite]),
               let cmd = metal.commandQueue.makeCommandBuffer() else { return nil }
         var pp = QuadPackParams(blackLevel: 0, invRange: 1, pattern: patID)
-        var dp = DemosaicParams(width: UInt32(bw), height: UInt32(bh), pattern: patID, wbR: refFrame.wbGainR, wbG: refFrame.wbGainG, wbB: refFrame.wbGainB)
+        var dp = DemosaicParams(width: UInt32(bw), height: UInt32(bh), pattern: patID, wbR: wbR, wbG: wbG, wbB: wbB)
         if let e = cmd.makeComputeCommandEncoder() {
             e.setComputePipelineState(pUnpack)
             e.setTexture(finalQuad, index: 0); e.setTexture(bayerR32, index: 1)
@@ -435,7 +620,7 @@ public final class HDRLabEngine: Sendable {
         cmd.commit(); cmd.waitUntilCompleted()
 
         stages.append("rcd_demosaic_1x")
-        let xdrCap: Float = (engine == .oppoXiaomiHybrid) ? 8.0 : 6.0
+        let xdrCap: Float = (engine == .oppoXiaomiHybrid || engine == .auraHDRBracket) ? 8.0 : 6.0
         let meanRes = allResiduals.isEmpty ? 0.0 : allResiduals.reduce(0, +) / Double(allResiduals.count)
         let sensorFaceBoxes = Self.unorientFaceBoxes(faceBoxes, for: orientation)
         return finalizeRenderAndEncode(

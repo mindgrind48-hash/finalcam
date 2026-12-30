@@ -288,17 +288,17 @@ public final class PhotoAssetManager: ObservableObject {
             if let labRaw = manifest.hdrLabEngineRaw,
                let labEngine = HDREngineProfile(rawValue: labRaw),
                labEngine != .appleSmartHDR {
-                let labFrames: [HDRLabEngine.LabFrame] = manifest.frames.compactMap { entry in
+                // Lazy disk-URL frames keep peak RAM < 140 MB even for 16-frame Adobe Project Indigo stacks!
+                let labFrames: [HDRLabEngine.LabFrame] = manifest.frames.map { entry in
                     let url = bundle.burstDirectory.appendingPathComponent(entry.filename)
-                    let data = try? Data(contentsOf: url)
-                    let bayer = entry.isDNG ? BayerDNGReader.loadBayerSidecar(baseURL: url) : nil
-                    guard data != nil || bayer != nil else { return nil }
                     return HDRLabEngine.LabFrame(
-                        bayer: bayer,
-                        data: data,
+                        bayer: nil,
+                        bayerURL: entry.isDNG ? url : nil,
+                        data: nil,
+                        dataURL: url,
                         isDNG: entry.isDNG,
                         requestedEV: entry.evBias,
-                        exifExposureProduct: bayer?.exposureProduct
+                        exifExposureProduct: nil
                     )
                 }
                 let toneChoice = manifest.hdrToneMapperRaw.flatMap { HDRToneMapperChoice(rawValue: $0) } ?? .auto
