@@ -1,6 +1,6 @@
-# FinalCam Release Validation Report (`v15.1` Large HDR Control Deck + Multi-Engine HDR Lab + MFSR 1.5× — Build #44)
+# FinalCam Release Validation Report (`v16.1` Build #31 Ports + Depth/Face Fixes + Camera Control + Film LUTs + XDR Export — Build #46)
 
-> **Date (UTC):** 2026-12-30T12:45Z  
+> **Date (UTC):** 2026-12-30T14:21Z  
 > **Branch:** `rebuild/v13-from-v91` (branched cleanly from `v9.1` commit `9c1dde55c90a6594d960f605f64a9f7d56568098`; `main`, `dev/initial-implementation`, and `audit/finalcam-run26-final-fixes` left untouched)  
 > **Status:** CI Green — **0 Errors, 0 FinalCam/StylePortCore Swift Warnings, 0 Metal `-Wall` Warnings (14/14 logs = 0 B), `FinalCamCoreVerify` 18/18 Passed**, Unsigned IPA Verified; **Physical iPhone 17 Pro Max Runtime Verification Pending (`NOT VERIFIED`)**
 
@@ -14,15 +14,15 @@
 | Application Display Name | `FinalCam` |
 | Bundle Identifier | `com.mindgrind.freshcam` |
 | Branch | `rebuild/v13-from-v91` |
-| Verified Build Commit SHA (`v15.1`) | `0faedfd471b207a94dd5280719f2e6152f442a5f` |
-| GitHub Actions Run URL | `https://github.com/mindgrind48-hash/finalcam/actions/runs/52751640061` |
-| Build Number | `44` |
-| Build Duration | `7m19s` (all build/verify/package steps green) |
+| Verified Build Commit SHA (`v16.1`) | `804ba2f9692511007edfccbf92b1c3634341bf36` |
+| GitHub Actions Run URL | `https://github.com/mindgrind48-hash/finalcam/actions/runs/52767576175` |
+| Build Number | `46` |
+| Build Duration | `7m36s` (all build/verify/package steps green) |
 | Runner / Toolchain | `ubuntu-24.04-arm` (`aarch64`), `owngoal-dev/xcodebuild-linux-action-arm64@v1.3.0`, `Xcode 27.3` (`27C47`), `iOS 27.3 -sdk iphoneos27.3`, XcodeGen `2.48.0` |
 | Target Architecture | `arm64` |
 | Minimum iOS Version | `17.0` (`UIRequiredDeviceCapabilities`: `arm64`, `metal`) |
-| IPA Filename / Size | `FinalCam.ipa` — `90,817,082` bytes (~86.6 MiB, `testzip(): None`, 137 entries) |
-| IPA SHA-256 | `b8ea1584e44cbaeeb91e623288f947eff0c0ad185c94a7eec44a32e6154af477` (matches `FinalCam.ipa.sha256`) |
+| IPA Filename / Size | `FinalCam.ipa` — `91,046,945` bytes (~86.8 MiB, `testzip(): None`, 137 entries) |
+| IPA SHA-256 | `6da7da08dc5572e1c91b302c8ad2e40e7735fb1d50b1bba71c88e1d36be787cf` (matches `FinalCam.ipa.sha256`) |
 | Signing Status | **UNSIGNED** — requires signing via AltStore, SideStore, Sideloadly, or Xcode before installation |
 
 ---
@@ -39,6 +39,8 @@
 | **#42** (`v14.6`) | `e2751dd` | `52746927613` | CANCELLED | Superseded by `v15` real-detail upgrade. |
 | **#43** (`v15`) | `e9ca78d` | `52747854612` | **SUCCESS** (`7m20s`) | **12 HDR Lab engines + AI Scene Router + `<=256 px` semantic masks + Bradford `XYZ D50 → P3` matrix + Wronski MFSR `1.5×` (27 MP) + `48→24 MP` Lanczos-2 + damped RL deconv — `18/18` tests, 0 Swift warnings, 0 Metal `-Wall` warnings.** |
 | **#44** (`v15.1`) | `0faedfd` | `52751640061` | **SUCCESS** (`7m19s`) | **Replaced cramped 11-pill viewfinder row with large `HDR` button + `PRO`/`FX`/`EV` (`36 pt` tall) and collapsible upper `HDR & Night Controls` deck (AI Auto-Route, 12-engine Lab + `/100` Guide, ToneLM, HDR-E, HDR+/Night/Frames, Detail toggles, Turn Off All) — `18/18` tests, 0 Swift warnings, 0 Metal `-Wall` warnings.** |
+| **#45** (`v16`) | `621e6c2` | `52765510761` | **SUCCESS** (`9m9s`) | Full `v16` flagship upgrade (Build #31 tone/skin/bokeh/face fixes, depth fix across Photo/Portrait, HDR-E tone curve, Camera Control + remote shutter, Film Looks/`.cube`/halation, RAW/WB/Tint, XDR Gain Map export, viewfinder aids, AE/AF lock, self-timer, Tv/Sv, burst picker, handheld long exposure, opt-in GPS); 6 Swift 6 `var`-capture warnings. |
+| **#46** (`v16.1`) | `804ba2f` | `52767576175` | **SUCCESS** (`7m36s`) | **Snapshot immutable locals before `MainActor.run` — `18/18` tests, 0 Swift warnings, 0 Metal `-Wall` warnings (`14/14` = `0` B), `default.metallib` `269,676` B (`18/18` kernels), `5/5` model SHA-256s verified.** |
 
 ---
 
@@ -75,15 +77,16 @@ Ranked inside **Settings → HDR Engine Lab → `ⓘ` Guide**:
 
 ---
 
-## 4. Automated Verification Results (Build #44, Run `52751640061`)
+## 4. Automated Verification Results (Build #46, Run `52767576175`)
 
 - **Executed Tests (`FinalCamCoreVerify`):** **`18 passed, 0 failed`**
 - **Compiled-Only XCTest Targets:** `FinalCamCoreTests` (`swift build --build-tests`: **Build complete!**)
 - **Metal Shaders (`-Wall`, `iphoneos` & `iphonesimulator`):** All **7** shaders (**14** `.log` files) = **`0` bytes** (zero warnings, zero errors).
-- **`default.metallib`:** `266,156` B — all **15/15** checked `v14`–`v15`/demosaic kernels present.
-- **Swift Warnings (`build.log`):** **`0`** FinalCam/StylePortCore warnings (`882` lines).
-- **Mach-O Binary Verification:** `HDR & Night Controls`, `Enable Manual Engine Lab`, `Turn Off All HDR & Night Overrides`, `AI Subject-Priority Metering`, `mfsr_1.5x_splat`, `supersample_48to24`, `proraw_rescue_merge`, `bayer_indigo_stack`, `bayer_aurahdr_stops`, `bayer_ntire_tiers`, `bayer_poisson_strict`, `bayer_esd4d_quad`, `bayer_hdrplus_wiener`, `neutralizeTmapItems=False`, `disabled:hdrgainmap=True`, `MPPFaceLandmarker=True`.
-- **License & Models:** `StylePortCore.framework/LICENSE` (`MITNC-1.0`) intact; **5/5** model SHA-256 checksums verified.
+- **`default.metallib`:** `269,676` B — all **18/18** checked kernels present (incl. `renderTrueRadianceDual`, `applyOpticalBokeh`, `applyThreeBandSkinAndGrain`).
+- **Swift Warnings (`build.log`):** **`0`** FinalCam/StylePortCore warnings (`883` lines).
+- **`Info.plist`:** `NSLocationWhenInUseUsageDescription` present (`True`).
+- **Mach-O Binary Verification:** All `16/16` checked tags present (`HDR & Night Controls`, `Crisp Filmic (Build #31)`, `Film Looks & 3D .cube LUTs`, `Edit Source: Linear RAW DNG`, `Crop, Straighten & Perspective`, `Burst Frame Picker`, `AE/AF Locked`, `Capture aux summary`, `HandheldLongExposureEngine`, `CameraControlBridge`, `LocationProvider`, `mfsr_1.5x_splat`, etc.); `StylePortCore`: `neutralizeTmapItems=False`, `disabled:hdrgainmap=True`, `MPPFaceLandmarker=True`, `LICENSE` (`MITNC-1.0`) intact.
+- **License & Models:** **5/5** bundled model SHA-256 checksums verified.
 
 ---
 
