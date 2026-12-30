@@ -89,8 +89,8 @@ public enum CameraCapabilityDetector {
     /// Safely acquires `AVCaptureDevice` configuration lock before running `body`;
     /// never calls `unlockForConfiguration()` or modifies hardware properties if locking fails.
     @discardableResult
-    public static func withDeviceLock<T>(_ device: AVCaptureDevice, _ body: () throws -> T) rethrows -> T? {
-        try DeviceLockHelper.withLock(
+    public static func withDeviceLock<T>(_ device: AVCaptureDevice, _ body: () -> T) -> T? {
+        DeviceLockHelper.withLock(
             lock: { try device.lockForConfiguration() },
             unlock: { device.unlockForConfiguration() },
             onLockFailure: { error in

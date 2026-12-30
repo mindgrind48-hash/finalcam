@@ -232,8 +232,8 @@ public enum DeviceLockHelper {
         lock: () throws -> Void,
         unlock: () -> Void,
         onLockFailure: ((Error) -> Void)? = nil,
-        _ body: () throws -> T
-    ) rethrows -> T? {
+        _ body: () -> T
+    ) -> T? {
         do {
             try lock()
         } catch {
@@ -241,7 +241,7 @@ public enum DeviceLockHelper {
             return nil
         }
         defer { unlock() }
-        return try body()
+        return body()
     }
 }
 
