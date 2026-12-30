@@ -54,6 +54,94 @@ public enum CaptureMode: String, Codable, CaseIterable, Identifiable, Sendable {
     }
 }
 
+/// Ranked computational HDR methods available under **HDR Enhanced** (12 MP capped).
+/// Ordered honestly from highest overall capability (#1) to legacy baseline (#5).
+public enum HDRMethod: String, Codable, CaseIterable, Identifiable, Sendable {
+    case maxHybrid = "max_hybrid"
+    case dualRAWRescue = "dual_raw_rescue"
+    case bayerHDRPlus = "bayer_hdr_plus"
+    case proRAWFusion = "proraw_fusion"
+    case legacyMertens = "legacy_mertens"
+
+    public var id: String { rawValue }
+
+    /// Capability rank (1 = strongest overall, 5 = legacy A/B baseline).
+    public var capabilityRank: Int {
+        switch self {
+        case .maxHybrid: return 1
+        case .dualRAWRescue: return 2
+        case .bayerHDRPlus: return 3
+        case .proRAWFusion: return 4
+        case .legacyMertens: return 5
+        }
+    }
+
+    public var shortLabel: String {
+        switch self {
+        case .maxHybrid: return "MAX"
+        case .dualRAWRescue: return "DUAL"
+        case .bayerHDRPlus: return "BAYER"
+        case .proRAWFusion: return "PRO+"
+        case .legacyMertens: return "CLSC"
+        }
+    }
+
+    public var displayName: String {
+        switch self {
+        case .maxHybrid: return "#1 Max HDR (Adaptive Hybrid)"
+        case .dualRAWRescue: return "#2 Dual-ProRAW Rescue (0 / -2.5 EV)"
+        case .bayerHDRPlus: return "#3 Bayer HDR+ (Multi-Frame Linear)"
+        case .proRAWFusion: return "#4 ProRAW Fusion (Zero-Ghost 16-bit)"
+        case .legacyMertens: return "#5 Classic Merge (Run #22 Baseline)"
+        }
+    }
+
+    public var bestForSummary: String {
+        switch self {
+        case .maxHybrid:
+            return "Best overall — automatically selects Dual-ProRAW Rescue when steady & backlit, ProRAW Fusion for moving subjects, and safe shadow-lift/HEIC rescue in low light or Front camera."
+        case .dualRAWRescue:
+            return "Highest highlight-to-shadow dynamic range (static/steady rear scenes). Fires 0 EV + -2.5 EV 12 MP Apple ProRAW in one session (zero reconfig lag; ProRAW and Bayer cannot coexist in one AVCapturePhotoOutput state), aligns and splices unclipped highlights, then runs 16-bit Luminance-Only Laplacian Fusion."
+        case .bayerHDRPlus:
+            return "Best pure multi-frame shadow SNR & fine detail without Apple sharpening. Uses 12 MP Bayer RAW exposure brackets (multi-EV on rear physical lenses; HEIC bracket fallback on Front) merged in 16-bit linear float + 6-level Luminance-Only Laplacian Fusion."
+        case .proRAWFusion:
+            return "Best zero-ghost action & portrait HDR. Uses a single 12 MP Apple ProRAW frame (Photonic Engine shadow cleanliness, no inter-frame ghosting) decoded linearly to 16-bit Extended Display P3 + 6-level Luminance-Only Laplacian Fusion."
+        case .legacyMertens:
+            return "Existing Run #22 perceptual 8-bit Mertens/Wiener merge preserved for side-by-side A/B comparison."
+        }
+    }
+
+    public var technicalCaveat: String {
+        switch self {
+        case .maxHybrid:
+            return "Locked to 12 MP. Disables hardware Depth while ProRAW is active on Photo mode (use Portrait mode for hardware Depth). Front camera falls back to [-2.0, 0.0] EV HEIC rescue."
+        case .dualRAWRescue:
+            return "Locked to 12 MP. Requires rear physical lens with Apple ProRAW & manual exposure; Front/unsupported lenses fall back to [-2.0, 0.0] EV HEIC bracket. Uses two ProRAW shots (not ProRAW + Bayer) to avoid heavy pipeline reconfiguration lag."
+        case .bayerHDRPlus:
+            return "Locked to 12 MP (Apple exposes Bayer RAW at 12 MP only, 1× zoom on physical lens). Front falls back to HEIC AE bracket."
+        case .proRAWFusion:
+            return "Locked to 12 MP when HDR Enhanced is enabled (48 MP remains available in normal Photo / ProRAW modes). Front falls back to HEIC if ProRAW is unsupported."
+        case .legacyMertens:
+            return "Uses 8-bit Display P3 decode before pyramid fusion; lower highlight headroom than methods #1–#4."
+        }
+    }
+
+    /// True when this method prefers `isAppleProRAWEnabled = true` on supported rear physical lenses.
+    public var prefersProRAWTopology: Bool {
+        switch self {
+        case .maxHybrid, .dualRAWRescue, .proRAWFusion:
+            return true
+        case .bayerHDRPlus, .legacyMertens:
+            return false
+        }
+    }
+
+    /// Ranked order from #1 (strongest) to #5 (baseline).
+    public static let rankedCases: [HDRMethod] = [
+        .maxHybrid, .dualRAWRescue, .bayerHDRPlus, .proRAWFusion, .legacyMertens
+    ]
+}
+
 /// Physical or logical camera lens selection tailored for iPhone 17 Pro Max,
 /// dynamically verified against discovered hardware.
 public enum CameraLens: String, Codable, CaseIterable, Identifiable, Sendable {

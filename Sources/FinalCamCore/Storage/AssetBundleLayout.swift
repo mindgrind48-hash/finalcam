@@ -103,6 +103,7 @@ public struct BurstManifest: Codable, Equatable, Sendable {
     public let pinnedReferenceIndex: Int?
     public let targetPortraitAspectRatio: Double?
     public let faceBoxes: [NormalizedRect]?
+    public let hdrMethodRaw: String?
     public var isMerged: Bool
 
     public init(
@@ -113,6 +114,7 @@ public struct BurstManifest: Codable, Equatable, Sendable {
         pinnedReferenceIndex: Int? = nil,
         targetPortraitAspectRatio: Double? = nil,
         faceBoxes: [NormalizedRect]? = nil,
+        hdrMethodRaw: String? = nil,
         isMerged: Bool = false
     ) {
         self.frames = frames
@@ -122,6 +124,7 @@ public struct BurstManifest: Codable, Equatable, Sendable {
         self.pinnedReferenceIndex = pinnedReferenceIndex
         self.targetPortraitAspectRatio = targetPortraitAspectRatio
         self.faceBoxes = faceBoxes
+        self.hdrMethodRaw = hdrMethodRaw
         self.isMerged = isMerged
     }
 }

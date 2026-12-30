@@ -152,14 +152,32 @@ kernel void guidedFilterApply(
     outFiltered.write(float4(clamp(q, 0.0f, 1.0f), 0.0f, 0.0f, 1.0f), gid);
 }
 
+static inline float sampleBilinearR32(texture2d<float, access::read> tex, float2 uv) {
+    uint w = tex.get_width();
+    uint h = tex.get_height();
+    float fx = clamp(uv.x, 0.0f, 1.0f) * float(max(1u, w - 1u));
+    float fy = clamp(uv.y, 0.0f, 1.0f) * float(max(1u, h - 1u));
+    uint x0 = uint(floor(fx));
+    uint y0 = uint(floor(fy));
+    uint x1 = min(w - 1u, x0 + 1u);
+    uint y1 = min(h - 1u, y0 + 1u);
+    float wx = fx - float(x0);
+    float wy = fy - float(y0);
+    float v00 = tex.read(uint2(x0, y0)).r;
+    float v10 = tex.read(uint2(x1, y0)).r;
+    float v01 = tex.read(uint2(x0, y1)).r;
+    float v11 = tex.read(uint2(x1, y1)).r;
+    return mix(mix(v00, v10, wx), mix(v01, v11, wx), wy);
+}
+
 /// Resolution-invariant 3-band Guided-Filter skin smoothing + hue-preserving luminance ratio scaling.
-/// `poreBaseTex` & `blemishBaseTex` are computed on a normalized ~1200 px proxy and bilinearly sampled
-/// so 1200 px preview and 48 MP export match identically with ZERO desaturation or hue shift!
+/// `poreBaseTex` & `blemishBaseTex` are computed on a normalized ~1200 px proxy and manually bilinearly read
+/// so 1200 px preview and 48 MP export match identically on ALL Apple GPUs (including Apple7/Apple8)!
 kernel void applyThreeBandSkinAndGrain(
     texture2d<float, access::read> inputRGB [[texture(0)]],
-    texture2d<float, access::sample> poreBaseTex [[texture(1)]],
-    texture2d<float, access::sample> blemishBaseTex [[texture(2)]],
-    texture2d<float, access::sample> skinMask [[texture(3)]],
+    texture2d<float, access::read> poreBaseTex [[texture(1)]],
+    texture2d<float, access::read> blemishBaseTex [[texture(2)]],
+    texture2d<float, access::read> skinMask [[texture(3)]],
     texture2d<float, access::write> outputRGB [[texture(4)]],
     constant SkinTextureParams &params [[buffer(0)]],
     uint2 gid [[thread_position_in_grid]]
@@ -170,16 +188,15 @@ kernel void applyThreeBandSkinAndGrain(
         return;
     }
 
-    constexpr sampler s(coord::normalized, filter::linear, address::clamp_to_edge);
-    float2 uv = (float2(gid) + 0.5f) / float2(max(1u, w), max(1u, h));
+    float2 uv = float2(gid) / float2(float(max(1u, w - 1u)), float(max(1u, h - 1u)));
 
     float4 orig = inputRGB.read(gid);
     float3 origRGB = orig.rgb;
     float origLinearL = luminance(origRGB);
     float origL = linearToPerceptual(origLinearL);
-    float poreBase = poreBaseTex.sample(s, uv).r;
-    float baseL = blemishBaseTex.sample(s, uv).r;
-    float maskW = clamp(skinMask.sample(s, uv).r, 0.0f, 1.0f);
+    float poreBase = sampleBilinearR32(poreBaseTex, uv);
+    float baseL = sampleBilinearR32(blemishBaseTex, uv);
+    float maskW = clamp(sampleBilinearR32(skinMask, uv), 0.0f, 1.0f);
 
     float midBand = poreBase - baseL;
     float highBand = origL - poreBase;

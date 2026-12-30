@@ -1,0 +1,600 @@
+import CoreGraphics
+import CoreImage
+import FinalCamCore
+import Foundation
+import ImageIO
+import Metal
+
+/// **HDR Enhanced** 16-bit linear float (`rgba16Float`, Extended Linear Display P3) engine.
+/// Unifies:
+/// - **#1 Max HDR (Adaptive Hybrid)**
+/// - **#2 Dual-ProRAW Rescue (`0 EV` + `-2.5 EV` Apple ProRAW highlight splice -> 6-level Luminance Laplacian)**
+/// - **#3 Bayer HDR+ (16-bit linear multi-frame merge -> 6-level Luminance Laplacian)**
+/// - **#4 ProRAW Fusion (single 12 MP linear Apple ProRAW -> 6-level Luminance Laplacian)**
+///
+/// NOTE: On iPhone AVFoundation, Apple ProRAW and Bayer RAW are mutually exclusive inside a single
+/// `AVCapturePhotoOutput` state (`isAppleProRAWEnabled`). Dual-ProRAW Rescue uses two ProRAW shots
+/// in one 12 MP session (zero reconfiguration lag) with EXIF + midtone-verified exposure scaling.
+public final class HybridHDREngine: Sendable {
+    public struct HybridResult: Sendable {
+        public let image: CGImage
+        public let appliedStages: [String]
+        public let usedHighlightSplice: Bool
+        public let meanAlignmentResidual: Double?
+        public let estimatedSNRBoostDB: Double?
+    }
+
+    private struct SpliceParams {
+        var rescueExposureScale: Float
+        var clipLow: Float
+        var clipHigh: Float
+        var hasTileShifts: UInt32
+        var tilesX: UInt32
+        var tilesY: UInt32
+        var scaleX: Float
+        var scaleY: Float
+    }
+
+    private struct SyntheticExposureParams {
+        var negEV: Float
+        var midEV: Float
+        var posEV: Float
+        var exposednessSigma: Float
+        var skinBiasStrength: Float
+        var skyBiasStrength: Float
+        var hasSkinMask: UInt32
+        var hasSkyMask: UInt32
+    }
+
+    private struct FinalSDRParams {
+        var blendWithOriginal: Float
+        var blackAnchor: Float
+        var highlightKnee: Float
+        var ditherStrength: Float
+        var saturationKeep: Float
+    }
+
+    public init() {}
+
+    /// Decodes a DNG / Apple ProRAW file directly into **Extended Linear Display P3 (`rgba16Float`)**,
+    /// retaining linear highlight headroom `> 1.0` without early 8-bit clipping.
+    public func decodeLinearRAWToTexture(
+        dngData: Data,
+        maxLongEdge: Int = 4096
+    ) -> (texture: MTLTexture, exifExposureProduct: Double?)? {
+        guard let metal = MetalContext.shared,
+              let filter = CIRAWFilter(imageData: dngData, identifierHint: nil) else {
+            return nil
+        }
+        filter.isDraftModeEnabled = false
+        filter.boostAmount = 0.0
+        if filter.isLocalToneMapSupported {
+            filter.localToneMapAmount = 0.0
+        }
+        filter.extendedDynamicRangeAmount = 0.0
+        filter.isGamutMappingEnabled = true
+        filter.isLensCorrectionEnabled = true
+
+        var exifProduct: Double? = nil
+        if let src = CGImageSourceCreateWithData(dngData as CFData, nil),
+           let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any] {
+            let w = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 0
+            let h = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 0
+            let longest = max(w, h)
+            if maxLongEdge > 0 && longest > maxLongEdge {
+                filter.scaleFactor = Float(maxLongEdge) / Float(longest)
+            }
+            if let exif = props[kCGImagePropertyExifDictionary] as? [CFString: Any] {
+                let expTime = (exif[kCGImagePropertyExifExposureTime] as? NSNumber)?.doubleValue
+                let isoVal: Double? = {
+                    if let arr = exif[kCGImagePropertyExifISOSpeedRatings] as? [NSNumber], let first = arr.first {
+                        return first.doubleValue
+                    }
+                    return (exif[kCGImagePropertyExifISOSpeedRatings] as? NSNumber)?.doubleValue
+                }()
+                if let e = expTime, let iso = isoVal, e > 0, iso > 0 {
+                    exifProduct = e * iso
+                }
+            }
+        }
+
+        guard let output = filter.outputImage else { return nil }
+        let outW = max(2, Int(output.extent.width.rounded()))
+        let outH = max(2, Int(output.extent.height.rounded()))
+        let scale = maxLongEdge > 0 && max(outW, outH) > maxLongEdge ? Double(maxLongEdge) / Double(max(outW, outH)) : 1.0
+        let finalW = max(2, Int((Double(outW) * scale).rounded()))
+        let finalH = max(2, Int((Double(outH) * scale).rounded()))
+
+        guard let tex = metal.makeLinearRGBA16FTexture(from: output, width: finalW, height: finalH) else {
+            return nil
+        }
+        return (tex, exifProduct)
+    }
+
+    /// Runs **Method #4 (ProRAW Fusion)** or **HEIC Linear Fusion** on a single image buffer.
+    public func fuseSingle(
+        dngData: Data?,
+        heicData: Data?,
+        hdrStrength: Double,
+        isLowLight: Bool,
+        targetPortraitAspectRatio: Double?,
+        maxLongEdge: Int = 4096,
+        tagPrefix: String
+    ) -> HybridResult? {
+        var stages: [String] = []
+        let primaryTex: MTLTexture
+        if let dng = dngData, let decoded = decodeLinearRAWToTexture(dngData: dng, maxLongEdge: maxLongEdge) {
+            primaryTex = decoded.texture
+            stages.append("\(tagPrefix)_linear16f(\(primaryTex.width)x\(primaryTex.height))")
+        } else if let heic = heicData,
+                  let cg = HDRMergeEngine.decodeUprightData(heic, maxLongEdge: maxLongEdge),
+                  let metal = MetalContext.shared,
+                  let tex = metal.makeLinearRGBA16FTexture(from: cg, maxLongEdge: maxLongEdge) {
+            primaryTex = tex
+            stages.append("\(tagPrefix)_heic16f(\(tex.width)x\(tex.height))")
+        } else {
+            return nil
+        }
+
+        let masks = extractSemanticMasks(from: heicData, fallbackWidth: 256, fallbackHeight: 192)
+        guard var outCG = compressLinearToSDR(
+            hdrLinear: primaryTex,
+            skinMask: masks.skin,
+            skyMask: masks.sky,
+            maskWidth: masks.width,
+            maskHeight: masks.height,
+            hdrStrength: hdrStrength,
+            isLowLight: isLowLight
+        ) else {
+            return nil
+        }
+        stages.append("laplacian6_luma_sdr")
+
+        if let ratio = targetPortraitAspectRatio {
+            outCG = MetadataPreservationManager.cropToAspectRatio(outCG, portraitRatio: ratio)
+            stages.append("crop(\(String(format: "%.2f", ratio)))")
+        }
+
+        return HybridResult(
+            image: outCG,
+            appliedStages: stages,
+            usedHighlightSplice: false,
+            meanAlignmentResidual: nil,
+            estimatedSNRBoostDB: nil
+        )
+    }
+
+    /// Runs **Method #2 (Dual-ProRAW Rescue)** or **HEIC `[-2.0, 0.0]` Rescue**:
+    /// splices unclipped highlights from the aligned underexposed `rescue` frame into the `0 EV` `primary`,
+    /// then compresses via 6-level Luminance-Only Laplacian Exposure Fusion.
+    public func fuseDualRescue(
+        primaryDNG: Data?,
+        rescueDNG: Data?,
+        primaryHEIC: Data?,
+        rescueHEIC: Data?,
+        primaryEVProd: Double?,
+        rescueEVProd: Double?,
+        hdrStrength: Double,
+        isLowLight: Bool,
+        targetPortraitAspectRatio: Double?,
+        maxLongEdge: Int = 4096,
+        tagPrefix: String
+    ) -> HybridResult? {
+        guard let metal = MetalContext.shared else { return nil }
+        var stages: [String] = []
+        let primaryTex: MTLTexture
+        let rescueTex: MTLTexture
+        var pProd = primaryEVProd
+        var rProd = rescueEVProd
+
+        if let pDNG = primaryDNG, let rDNG = rescueDNG,
+           let pDec = decodeLinearRAWToTexture(dngData: pDNG, maxLongEdge: maxLongEdge),
+           let rDec = decodeLinearRAWToTexture(dngData: rDNG, maxLongEdge: maxLongEdge) {
+            primaryTex = pDec.texture
+            rescueTex = rDec.texture
+            if pProd == nil { pProd = pDec.exifExposureProduct }
+            if rProd == nil { rProd = rDec.exifExposureProduct }
+            stages.append("\(tagPrefix)_dual_proraw16f(\(primaryTex.width)x\(primaryTex.height))")
+        } else if let pH = primaryHEIC, let rH = rescueHEIC,
+                  let pCG = HDRMergeEngine.decodeUprightData(pH, maxLongEdge: maxLongEdge),
+                  let rCG = HDRMergeEngine.decodeUprightData(rH, maxLongEdge: maxLongEdge),
+                  let pT = metal.makeLinearRGBA16FTexture(from: pCG, maxLongEdge: maxLongEdge),
+                  let rT = metal.makeLinearRGBA16FTexture(from: rCG, maxLongEdge: maxLongEdge) {
+            primaryTex = pT
+            rescueTex = rT
+            stages.append("\(tagPrefix)_dual_heic16f(\(pT.width)x\(pT.height))")
+        } else {
+            return fuseSingle(
+                dngData: primaryDNG,
+                heicData: primaryHEIC,
+                hdrStrength: hdrStrength,
+                isLowLight: isLowLight,
+                targetPortraitAspectRatio: targetPortraitAspectRatio,
+                maxLongEdge: maxLongEdge,
+                tagPrefix: "\(tagPrefix)_fallback"
+            )
+        }
+
+        let expScale = computeRescueExposureScale(
+            primary: primaryTex,
+            rescue: rescueTex,
+            exifPrimaryProd: pProd,
+            exifRescueProd: rProd
+        )
+
+        // Build compact 240px edge-magnitude proxies for tone-mapping-invariant alignment.
+        let proxyLong = 240
+        let pScale = Double(proxyLong) / Double(max(1, max(primaryTex.width, primaryTex.height)))
+        let pw = max(32, Int((Double(primaryTex.width) * pScale).rounded()))
+        let ph = max(32, Int((Double(primaryTex.height) * pScale).rounded()))
+        let pProxy = extractNormalizedLumaProxy(from: primaryTex, outW: pw, outH: ph, gain: 1.0)
+        let rProxy = extractNormalizedLumaProxy(from: rescueTex, outW: pw, outH: ph, gain: expScale)
+        let pEdges = FrameAlignmentMath.edgeMagnitudeProxy(pProxy, width: pw, height: ph)
+        let rEdges = FrameAlignmentMath.edgeMagnitudeProxy(rProxy, width: pw, height: ph)
+        let tileAlign = FrameAlignmentMath.alignTiles(
+            reference: pEdges,
+            target: rEdges,
+            width: pw,
+            height: ph,
+            tileSize: 16,
+            searchRadius: 2,
+            rejectResidualThreshold: 0.35
+        )
+        let useShiftTex = tileAlign.rejectedTileFraction <= 0.75 && tileAlign.meanResidual <= 0.42
+        let shiftTex: MTLTexture?
+        if useShiftTex {
+            var pairs: [Float] = []
+            pairs.reserveCapacity(tileAlign.shifts.count * 2)
+            for s in tileAlign.shifts {
+                pairs.append(s.dx)
+                pairs.append(s.dy)
+            }
+            shiftTex = metal.makeRG32FloatTexture(xyPairs: pairs, width: tileAlign.tilesX, height: tileAlign.tilesY)
+        } else {
+            shiftTex = metal.makeRG32FloatTexture(xyPairs: [0, 0], width: 1, height: 1)
+        }
+
+        let hdrToFuse: MTLTexture
+        var didSplice = false
+        if let splicePipe = try? metal.pipeline(named: "spliceLinearHighlights"),
+           let outSplice = metal.makeTexture(width: primaryTex.width, height: primaryTex.height, pixelFormat: .rgba16Float),
+           let sTex = shiftTex,
+           let cmd = metal.commandQueue.makeCommandBuffer(),
+           let enc = cmd.makeComputeCommandEncoder() {
+            var sp = SpliceParams(
+                rescueExposureScale: expScale,
+                clipLow: 0.80,
+                clipHigh: 0.96,
+                hasTileShifts: useShiftTex ? 1 : 0,
+                tilesX: UInt32(useShiftTex ? tileAlign.tilesX : 1),
+                tilesY: UInt32(useShiftTex ? tileAlign.tilesY : 1),
+                scaleX: Float(primaryTex.width) / Float(max(1, pw)),
+                scaleY: Float(primaryTex.height) / Float(max(1, ph))
+            )
+            enc.setComputePipelineState(splicePipe)
+            enc.setTexture(primaryTex, index: 0)
+            enc.setTexture(rescueTex, index: 1)
+            enc.setTexture(sTex, index: 2)
+            enc.setTexture(outSplice, index: 3)
+            enc.setBytes(&sp, length: MemoryLayout<SpliceParams>.stride, index: 0)
+            metal.dispatch(enc, pipeline: splicePipe, width: primaryTex.width, height: primaryTex.height)
+            enc.endEncoding()
+            cmd.commit()
+            cmd.waitUntilCompleted()
+            hdrToFuse = outSplice
+            didSplice = true
+            stages.append(String(format: "highlight_splice(scale=%.2f,res=%.3f)", expScale, tileAlign.meanResidual))
+        } else {
+            hdrToFuse = primaryTex
+        }
+
+        let masks = extractSemanticMasks(from: primaryHEIC, fallbackWidth: 256, fallbackHeight: 192)
+        guard var outCG = compressLinearToSDR(
+            hdrLinear: hdrToFuse,
+            skinMask: masks.skin,
+            skyMask: masks.sky,
+            maskWidth: masks.width,
+            maskHeight: masks.height,
+            hdrStrength: hdrStrength,
+            isLowLight: isLowLight
+        ) else {
+            return nil
+        }
+        stages.append("laplacian6_luma_sdr")
+
+        if let ratio = targetPortraitAspectRatio {
+            outCG = MetadataPreservationManager.cropToAspectRatio(outCG, portraitRatio: ratio)
+            stages.append("crop(\(String(format: "%.2f", ratio)))")
+        }
+
+        return HybridResult(
+            image: outCG,
+            appliedStages: stages,
+            usedHighlightSplice: didSplice,
+            meanAlignmentResidual: tileAlign.meanResidual,
+            estimatedSNRBoostDB: didSplice ? 1.8 : 0.0
+        )
+    }
+
+    /// Runs the shared **6-level Luminance-Only Laplacian Exposure Fusion** kernel graph
+    /// directly in `.rgba16Float` / `.r16Float` and outputs a GPU-dithered Display P3 `CGImage`.
+    public func compressLinearToSDR(
+        hdrLinear: MTLTexture,
+        skinMask: [Float]?,
+        skyMask: [Float]?,
+        maskWidth: Int,
+        maskHeight: Int,
+        hdrStrength: Double,
+        isLowLight: Bool
+    ) -> CGImage? {
+        let w = hdrLinear.width
+        let h = hdrLinear.height
+        let levels = max(2, min(6, Int(floor(log2(Double(max(4, min(w, h)))))) - 1))
+
+        guard let metal = MetalContext.shared,
+              let pipeSynth = try? metal.pipeline(named: "buildSyntheticExposuresAndWeights"),
+              let pipeDown = try? metal.pipeline(named: "downsampleGaussianR16F"),
+              let pipeLap = try? metal.pipeline(named: "buildLaplacianLevelR16F"),
+              let pipeBlend = try? metal.pipeline(named: "blendPyramidLevelR16F"),
+              let pipeRecon = try? metal.pipeline(named: "reconstructPyramidLevelR16F"),
+              let pipeFinal = try? metal.pipeline(named: "applyFusedLuminanceToSDR"),
+              let outSDR = metal.makeTexture(width: w, height: h, pixelFormat: .rgba8Unorm),
+              let cmd = metal.commandQueue.makeCommandBuffer() else {
+            return nil
+        }
+
+        let safeMW = max(1, maskWidth)
+        let safeMH = max(1, maskHeight)
+        let hasSkin = (skinMask != nil && skinMask!.count >= safeMW * safeMH)
+        let hasSky = (skyMask != nil && skyMask!.count >= safeMW * safeMH)
+        let skinTex = metal.makeR16FloatTexture(values: hasSkin ? skinMask! : [0], width: hasSkin ? safeMW : 1, height: hasSkin ? safeMH : 1)
+        let skyTex = metal.makeR16FloatTexture(values: hasSky ? skyMask! : [0], width: hasSky ? safeMW : 1, height: hasSky ? safeMH : 1)
+        guard let skT = skinTex, let syT = skyTex else { return nil }
+
+        // Allocate 6-level Gaussian pyramids for 3 exposures and 3 weights in `r16Float`.
+        var dims: [(Int, Int)] = [(w, h)]
+        for _ in 1..<levels {
+            let prev = dims.last!
+            dims.append((max(2, prev.0 / 2), max(2, prev.1 / 2)))
+        }
+
+        func allocPyr() -> [MTLTexture]? {
+            var arr: [MTLTexture] = []
+            arr.reserveCapacity(levels)
+            for (lw, lh) in dims {
+                guard let t = metal.makeTexture(width: lw, height: lh, pixelFormat: .r16Float) else { return nil }
+                arr.append(t)
+            }
+            return arr
+        }
+
+        guard let lNegG = allocPyr(), let lMidG = allocPyr(), let lPosG = allocPyr(),
+              let wNegG = allocPyr(), let wMidG = allocPyr(), let wPosG = allocPyr(),
+              let lapNeg = allocPyr(), let lapMid = allocPyr(), let lapPos = allocPyr(),
+              let fusedLap = allocPyr(), let recon = allocPyr() else {
+            return nil
+        }
+
+        // Pass 1: Synthetic exposures (-1.2 EV, 0.0 EV, +2.2 EV) & normalized semantic weights.
+        if let enc = cmd.makeComputeCommandEncoder() {
+            var sp = SyntheticExposureParams(
+                negEV: isLowLight ? -0.9 : -1.2,
+                midEV: 0.0,
+                posEV: isLowLight ? 2.4 : 2.1,
+                exposednessSigma: 0.24,
+                skinBiasStrength: hasSkin ? 0.55 : 0.0,
+                skyBiasStrength: 0.50,
+                hasSkinMask: hasSkin ? 1 : 0,
+                hasSkyMask: hasSky ? 1 : 0
+            )
+            enc.setComputePipelineState(pipeSynth)
+            enc.setTexture(hdrLinear, index: 0)
+            enc.setTexture(skT, index: 1)
+            enc.setTexture(syT, index: 2)
+            enc.setTexture(lNegG[0], index: 3)
+            enc.setTexture(lMidG[0], index: 4)
+            enc.setTexture(lPosG[0], index: 5)
+            enc.setTexture(wNegG[0], index: 6)
+            enc.setTexture(wMidG[0], index: 7)
+            enc.setTexture(wPosG[0], index: 8)
+            enc.setBytes(&sp, length: MemoryLayout<SyntheticExposureParams>.stride, index: 0)
+            metal.dispatch(enc, pipeline: pipeSynth, width: w, height: h)
+            enc.endEncoding()
+        }
+
+        // Pass 2: Build Gaussian pyramids.
+        func encodeDown(_ src: MTLTexture, _ dst: MTLTexture) {
+            if let enc = cmd.makeComputeCommandEncoder() {
+                enc.setComputePipelineState(pipeDown)
+                enc.setTexture(src, index: 0)
+                enc.setTexture(dst, index: 1)
+                metal.dispatch(enc, pipeline: pipeDown, width: dst.width, height: dst.height)
+                enc.endEncoding()
+            }
+        }
+        for lvl in 1..<levels {
+            encodeDown(lNegG[lvl - 1], lNegG[lvl])
+            encodeDown(lMidG[lvl - 1], lMidG[lvl])
+            encodeDown(lPosG[lvl - 1], lPosG[lvl])
+            encodeDown(wNegG[lvl - 1], wNegG[lvl])
+            encodeDown(wMidG[lvl - 1], wMidG[lvl])
+            encodeDown(wPosG[lvl - 1], wPosG[lvl])
+        }
+
+        // Pass 3: Build Laplacian levels and blend per-level with normalized Gaussian weights.
+        func encodeLap(_ fine: MTLTexture, _ coarse: MTLTexture, _ out: MTLTexture) {
+            if let enc = cmd.makeComputeCommandEncoder() {
+                enc.setComputePipelineState(pipeLap)
+                enc.setTexture(fine, index: 0)
+                enc.setTexture(coarse, index: 1)
+                enc.setTexture(out, index: 2)
+                metal.dispatch(enc, pipeline: pipeLap, width: out.width, height: out.height)
+                enc.endEncoding()
+            }
+        }
+        for lvl in 0..<(levels - 1) {
+            encodeLap(lNegG[lvl], lNegG[lvl + 1], lapNeg[lvl])
+            encodeLap(lMidG[lvl], lMidG[lvl + 1], lapMid[lvl])
+            encodeLap(lPosG[lvl], lPosG[lvl + 1], lapPos[lvl])
+        }
+
+        for lvl in 0..<levels {
+            let src0 = (lvl == levels - 1) ? lNegG[lvl] : lapNeg[lvl]
+            let src1 = (lvl == levels - 1) ? lMidG[lvl] : lapMid[lvl]
+            let src2 = (lvl == levels - 1) ? lPosG[lvl] : lapPos[lvl]
+            if let enc = cmd.makeComputeCommandEncoder() {
+                enc.setComputePipelineState(pipeBlend)
+                enc.setTexture(src0, index: 0)
+                enc.setTexture(src1, index: 1)
+                enc.setTexture(src2, index: 2)
+                enc.setTexture(wNegG[lvl], index: 3)
+                enc.setTexture(wMidG[lvl], index: 4)
+                enc.setTexture(wPosG[lvl], index: 5)
+                enc.setTexture(fusedLap[lvl], index: 6)
+                metal.dispatch(enc, pipeline: pipeBlend, width: dims[lvl].0, height: dims[lvl].1)
+                enc.endEncoding()
+            }
+        }
+
+        // Pass 4: Reconstruct from coarsest level back to full resolution.
+        var coarseTex = fusedLap[levels - 1]
+        for lvl in stride(from: levels - 2, through: 0, by: -1) {
+            if let enc = cmd.makeComputeCommandEncoder() {
+                enc.setComputePipelineState(pipeRecon)
+                enc.setTexture(fusedLap[lvl], index: 0)
+                enc.setTexture(coarseTex, index: 1)
+                enc.setTexture(recon[lvl], index: 2)
+                metal.dispatch(enc, pipeline: pipeRecon, width: dims[lvl].0, height: dims[lvl].1)
+                enc.endEncoding()
+            }
+            coarseTex = recon[lvl]
+        }
+
+        // Pass 5: Hue-preserving luminance ratio transfer -> Display P3 OETF -> 1-LSB IGN dither.
+        if let enc = cmd.makeComputeCommandEncoder() {
+            var fp = FinalSDRParams(
+                blendWithOriginal: Float(min(1.0, max(0.35, hdrStrength))),
+                blackAnchor: isLowLight ? 0.025 : 0.032,
+                highlightKnee: 0.84,
+                ditherStrength: 0.90,
+                saturationKeep: 0.90
+            )
+            enc.setComputePipelineState(pipeFinal)
+            enc.setTexture(hdrLinear, index: 0)
+            enc.setTexture(coarseTex, index: 1)
+            enc.setTexture(outSDR, index: 2)
+            enc.setBytes(&fp, length: MemoryLayout<FinalSDRParams>.stride, index: 0)
+            metal.dispatch(enc, pipeline: pipeFinal, width: w, height: h)
+            enc.endEncoding()
+        }
+
+        cmd.commit()
+        cmd.waitUntilCompleted()
+        return metal.makeCGImageFromRGBA8SRGB(texture: outSDR)
+    }
+
+    // MARK: - Helpers
+
+    /// Computes exact exposure scale mapping `rescue` linear values into `primary` linear space,
+    /// combining EXIF `ExposureTime * ISO` ratio with robust midtone median matching (handles Apple ProRAW `BaselineExposure` drift!).
+    private func computeRescueExposureScale(
+        primary: MTLTexture,
+        rescue: MTLTexture,
+        exifPrimaryProd: Double?,
+        exifRescueProd: Double?
+    ) -> Float {
+        let expected: Float? = {
+            guard let p = exifPrimaryProd, let r = exifRescueProd, p > 0, r > 0 else { return nil }
+            let ratio = p / r
+            return Float(min(16.0, max(0.5, ratio)))
+        }()
+
+        let w = min(primary.width, rescue.width)
+        let h = min(primary.height, rescue.height)
+        guard w >= 16, h >= 16 else { return expected ?? 5.656 } // 2^2.5 default
+
+        var pRow = [Float16](repeating: 0, count: w * 4)
+        var rRow = [Float16](repeating: 0, count: w * 4)
+        let stepY = max(1, h / 48)
+        let stepX = max(1, w / 64)
+        var ratios: [Float] = []
+        ratios.reserveCapacity(512)
+
+        for y in stride(from: 0, to: h, by: stepY) {
+            pRow.withUnsafeMutableBytes { raw in
+                primary.getBytes(raw.baseAddress!, bytesPerRow: w * 4 * MemoryLayout<Float16>.size, from: MTLRegionMake2D(0, y, w, 1), mipmapLevel: 0)
+            }
+            rRow.withUnsafeMutableBytes { raw in
+                rescue.getBytes(raw.baseAddress!, bytesPerRow: w * 4 * MemoryLayout<Float16>.size, from: MTLRegionMake2D(0, y, w, 1), mipmapLevel: 0)
+            }
+            for x in stride(from: 0, to: w, by: stepX) {
+                let b = x * 4
+                let pL = 0.229 * Float(pRow[b]) + 0.692 * Float(pRow[b + 1]) + 0.079 * Float(pRow[b + 2])
+                let rL = 0.229 * Float(rRow[b]) + 0.692 * Float(rRow[b + 1]) + 0.079 * Float(rRow[b + 2])
+                if pL.isFinite && rL.isFinite && pL > 0.06 && pL < 0.68 && rL > 0.01 && rL < 0.85 {
+                    ratios.append(pL / rL)
+                }
+            }
+        }
+        guard ratios.count >= 24 else { return expected ?? 5.656 }
+        ratios.sort()
+        let emp = ratios[ratios.count / 2]
+        if let exp = expected {
+            return min(exp * 1.55, max(exp * 0.65, emp))
+        }
+        return min(16.0, max(0.5, emp))
+    }
+
+    private func extractNormalizedLumaProxy(from tex: MTLTexture, outW: Int, outH: Int, gain: Float) -> [Float] {
+        let w = tex.width
+        let h = tex.height
+        var row = [Float16](repeating: 0, count: w * 4)
+        var out = [Float](repeating: 0, count: outW * outH)
+        for dy in 0..<outH {
+            let sy = min(h - 1, (dy * h) / max(1, outH))
+            row.withUnsafeMutableBytes { raw in
+                tex.getBytes(raw.baseAddress!, bytesPerRow: w * 4 * MemoryLayout<Float16>.size, from: MTLRegionMake2D(0, sy, w, 1), mipmapLevel: 0)
+            }
+            for dx in 0..<outW {
+                let sx = min(w - 1, (dx * w) / max(1, outW))
+                let b = sx * 4
+                let l = max(0, (0.229 * Float(row[b]) + 0.692 * Float(row[b + 1]) + 0.079 * Float(row[b + 2])) * gain)
+                out[dy * outW + dx] = min(1.0, pow(min(1.0, l), 1.0 / 2.2))
+            }
+        }
+        return out
+    }
+
+    private func extractSemanticMasks(from heicData: Data?, fallbackWidth: Int, fallbackHeight: Int) -> (skin: [Float]?, sky: [Float]?, width: Int, height: Int) {
+        guard let data = heicData, let src = CGImageSourceCreateWithData(data as CFData, nil) else {
+            return (nil, nil, 0, 0)
+        }
+        func loadMatte(_ auxType: CFString) -> ([Float], Int, Int)? {
+            guard let dict = CGImageSourceCopyAuxiliaryDataInfoAtIndex(src, 0, auxType) as? [CFString: Any],
+                  let dataRef = dict[kCGImageAuxiliaryDataInfoData] as? Data,
+                  let desc = dict[kCGImageAuxiliaryDataInfoDataDescription] as? [CFString: Any],
+                  let mw = (desc[kCGImagePropertyWidth] as? NSNumber)?.intValue,
+                  let mh = (desc[kCGImagePropertyHeight] as? NSNumber)?.intValue,
+                  let bpr = (desc[kCGImagePropertyBytesPerRow] as? NSNumber)?.intValue,
+                  mw > 0, mh > 0, bpr >= mw, dataRef.count >= mh * bpr else {
+                return nil
+            }
+            var out = [Float](repeating: 0, count: fallbackWidth * fallbackHeight)
+            dataRef.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                let bytes = base.assumingMemoryBound(to: UInt8.self)
+                for y in 0..<fallbackHeight {
+                    let sy = min(mh - 1, (y * mh) / fallbackHeight)
+                    for x in 0..<fallbackWidth {
+                        let sx = min(mw - 1, (x * mw) / fallbackWidth)
+                        out[y * fallbackWidth + x] = Float(bytes[sy * bpr + sx]) / 255.0
+                    }
+                }
+            }
+            return (out, fallbackWidth, fallbackHeight)
+        }
+        let skin = loadMatte(kCGImageAuxiliaryDataTypeSemanticSegmentationSkinMatte)?.0
+        let sky = loadMatte(kCGImageAuxiliaryDataTypeSemanticSegmentationSkyMatte)?.0
+        return (skin, sky, fallbackWidth, fallbackHeight)
+    }
+}

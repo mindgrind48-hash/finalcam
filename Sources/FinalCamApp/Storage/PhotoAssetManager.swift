@@ -175,6 +175,7 @@ public final class PhotoAssetManager: ObservableObject {
         pinnedReferenceIndex: Int?,
         targetPortraitAspectRatio: Double?,
         faceBoxes: [FinalCamCore.NormalizedRect]? = nil,
+        hdrMethodRaw: String? = nil,
         isMerged: Bool = false
     ) throws -> BurstManifest {
         let fileMgr = FileManager.default
@@ -198,6 +199,7 @@ public final class PhotoAssetManager: ObservableObject {
             pinnedReferenceIndex: pinnedReferenceIndex,
             targetPortraitAspectRatio: targetPortraitAspectRatio,
             faceBoxes: faceBoxes,
+            hdrMethodRaw: hdrMethodRaw,
             isMerged: isMerged
         )
         let enc = JSONEncoder()

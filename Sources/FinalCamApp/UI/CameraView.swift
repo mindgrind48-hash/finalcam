@@ -252,32 +252,35 @@ struct CameraView: View {
     private var quickToggleBar: some View {
         HStack(spacing: 5) {
             cyclePill(title: "HDR+", value: settings.sessionHDRToggle.displayLabel, activeColor: .orange, isOn: settings.sessionHDRToggle != .off) {
-                let wasOff = (settings.sessionHDRToggle == .off)
                 let all = ComputationalToggle.allCases
                 if let i = all.firstIndex(of: settings.sessionHDRToggle) {
                     settings.sessionHDRToggle = all[(i + 1) % all.count]
-                    let isNowOff = (settings.sessionHDRToggle == .off)
-                    if settings.sessionMode == .photo && wasOff != isNowOff {
-                        engine.reconfigure(mode: isNowOff ? .photo : .hdrPlus, lens: settings.sessionLens, resolution: settings.sessionResolution)
-                    }
+                    engine.reconfigure(mode: settings.sessionMode, lens: settings.sessionLens, resolution: settings.sessionResolution)
                     engine.syncLiveFXParams()
                 }
             }
             cyclePill(title: "Night", value: settings.sessionNightToggle.displayLabel, activeColor: .indigo, isOn: settings.sessionNightToggle != .off) {
-                let wasOff = (settings.sessionNightToggle == .off)
                 let all = ComputationalToggle.allCases
                 if let i = all.firstIndex(of: settings.sessionNightToggle) {
                     settings.sessionNightToggle = all[(i + 1) % all.count]
-                    let isNowOff = (settings.sessionNightToggle == .off)
-                    if settings.sessionMode == .photo && wasOff != isNowOff {
-                        engine.reconfigure(mode: isNowOff ? .photo : .nightSight, lens: settings.sessionLens, resolution: settings.sessionResolution)
-                    }
+                    engine.reconfigure(mode: settings.sessionMode, lens: settings.sessionLens, resolution: settings.sessionResolution)
                     engine.syncLiveFXParams()
                 }
             }
-            cyclePill(title: "AI", value: settings.sessionAIHDR ? "ON" : "OFF", activeColor: .mint, isOn: settings.sessionAIHDR) {
-                settings.sessionAIHDR.toggle()
-                settings.defaults.aiHDREnabled = settings.sessionAIHDR
+            if settings.sessionHDREnhancedEnabled {
+                cyclePill(title: "E:", value: settings.sessionHDRMethod.shortLabel, activeColor: .yellow, isOn: true) {
+                    let all = HDRMethod.rankedCases
+                    if let i = all.firstIndex(of: settings.sessionHDRMethod) {
+                        settings.sessionHDRMethod = all[(i + 1) % all.count]
+                        settings.defaults.defaultHDRMethod = settings.sessionHDRMethod
+                        engine.reconfigure(mode: settings.sessionMode, lens: settings.sessionLens, resolution: settings.sessionResolution)
+                    }
+                }
+            } else {
+                cyclePill(title: "AI", value: settings.sessionAIHDR ? "ON" : "OFF", activeColor: .mint, isOn: settings.sessionAIHDR) {
+                    settings.sessionAIHDR.toggle()
+                    settings.defaults.aiHDREnabled = settings.sessionAIHDR
+                }
             }
             cyclePill(title: "Frames", value: settings.sessionFrameCount.displayLabel, activeColor: .cyan, isOn: settings.sessionFrameCount != .auto) {
                 let all = FrameCountPreference.allCases
@@ -618,6 +621,7 @@ struct CameraView: View {
             }
             Spacer()
             if engine.isZoomLockedToOneX { badge("1× RAW", color: .yellow) }
+            if engine.isHDREnhancedActive { badge("HDR-E 12MP", color: .yellow) }
             if settings.sessionAIHDR && !engine.aiHDRSummaryTag.isEmpty { badge(engine.aiHDRSummaryTag, color: .mint) }
             if engine.isThermalConstrained { badge("THERMAL", color: .red) }
             if engine.isBacklitDetected && settings.sessionHDRToggle != .off { badge("HDR", color: .orange) }
@@ -798,7 +802,7 @@ struct CameraView: View {
     }
 
     private var resolutionShortLabel: String {
-        if engine.isZoomLockedToOneX { return "12MP" }
+        if engine.isZoomLockedToOneX || engine.isHDREnhancedActive { return "12MP" }
         let clamped: ResolutionPreset = engine.activeSupportedMPs.contains(settings.sessionResolution)
             ? settings.sessionResolution
             : (engine.activeSupportedMPs.first ?? .mp12)

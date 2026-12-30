@@ -21,6 +21,8 @@ public final class SettingsManager: ObservableObject {
     @Published public var sessionWhiteBalance: AutoOrManual<Double>
     @Published public var sessionFrontAspectRatio: FrontAspectRatioChoice
     @Published public var sessionHDRToggle: ComputationalToggle
+    @Published public var sessionHDREnhancedEnabled: Bool
+    @Published public var sessionHDRMethod: HDRMethod
     @Published public var sessionAIHDR: Bool
     @Published public var sessionNightToggle: ComputationalToggle
     @Published public var sessionTorchEnabled: Bool
@@ -62,6 +64,8 @@ public final class SettingsManager: ObservableObject {
         self.sessionWhiteBalance = loaded.whiteBalanceKelvin
         self.sessionFrontAspectRatio = loaded.frontAspectRatio
         self.sessionHDRToggle = loaded.hdrToggle
+        self.sessionHDREnhancedEnabled = loaded.hdrEnhancedEnabled
+        self.sessionHDRMethod = loaded.defaultHDRMethod
         self.sessionAIHDR = loaded.aiHDREnabled
         self.sessionNightToggle = loaded.nightToggle
         self.sessionTorchEnabled = loaded.torchEnabled
@@ -95,6 +99,8 @@ public final class SettingsManager: ObservableObject {
         next.whiteBalanceKelvin = sessionWhiteBalance
         next.frontAspectRatio = sessionFrontAspectRatio
         next.hdrToggle = sessionHDRToggle
+        next.hdrEnhancedEnabled = sessionHDREnhancedEnabled
+        next.defaultHDRMethod = sessionHDRMethod
         next.aiHDREnabled = sessionAIHDR
         next.nightToggle = sessionNightToggle
         next.torchEnabled = sessionTorchEnabled
@@ -137,6 +143,8 @@ public final class SettingsManager: ObservableObject {
         sessionWhiteBalance = defaults.whiteBalanceKelvin
         sessionFrontAspectRatio = defaults.frontAspectRatio
         sessionHDRToggle = defaults.hdrToggle
+        sessionHDREnhancedEnabled = defaults.hdrEnhancedEnabled
+        sessionHDRMethod = defaults.defaultHDRMethod
         sessionAIHDR = defaults.aiHDREnabled
         sessionNightToggle = defaults.nightToggle
         sessionTorchEnabled = defaults.torchEnabled

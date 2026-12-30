@@ -5,6 +5,7 @@ import CoreImage
 import FinalCamCore
 import Foundation
 import ImageIO
+import Metal
 
 /// Google Camera HDR+ / Night Sight-inspired computational photography engine (v4).
 ///
@@ -106,7 +107,9 @@ public final class HDRMergeEngine: Sendable {
         targetPortraitAspectRatio: Double? = nil,
         pinnedReferenceIndex: Int? = nil,
         anchorLongEdge: Int? = nil,
-        nativeSizeHint: (Int, Int)? = nil
+        nativeSizeHint: (Int, Int)? = nil,
+        anchorHEICData: Data? = nil,
+        useLinearLaplacian16F: Bool = false
     ) -> MergeResult? {
         guard !dngFrames.isEmpty else { return nil }
         let evList = dngFrames.map { $0.evBias }
@@ -124,10 +127,15 @@ public final class HDRMergeEngine: Sendable {
             pinnedReferenceIndex: pinnedReferenceIndex,
             workingEdge: workingEdge,
             nativeSizeHint: nativeSizeHint,
-            sourceTag: "ciraw_stream_dng(\(workingEdge)px)",
+            anchorHEICData: anchorHEICData,
+            useLinearLaplacian16F: useLinearLaplacian16F,
+            sourceTag: useLinearLaplacian16F ? "ciraw16f_stream_dng(\(workingEdge)px)" : "ciraw_stream_dng(\(workingEdge)px)",
             decodeFrame: { [self] idx, maxEdge in
                 self.decodeLinearRAW(dngData: dngFrames[idx].data, draftMode: false, maxLongEdge: maxEdge)
-            }
+            },
+            decodeLinearHDR: useLinearLaplacian16F ? { [self] idx, maxEdge in
+                self.decodeLinearRGBFloats(dngData: dngFrames[idx].data, maxLongEdge: maxEdge)
+            } : nil
         )
     }
 
@@ -142,6 +150,8 @@ public final class HDRMergeEngine: Sendable {
         pinnedReferenceIndex: Int? = nil,
         anchorLongEdge: Int? = nil,
         nativeSizeHint: (Int, Int)? = nil,
+        anchorHEICData: Data? = nil,
+        useLinearLaplacian16F: Bool = false,
         sourceTag: String = "heic_stream"
     ) -> MergeResult? {
         guard !heicFrames.isEmpty else { return nil }
@@ -160,6 +170,8 @@ public final class HDRMergeEngine: Sendable {
             pinnedReferenceIndex: pinnedReferenceIndex,
             workingEdge: workingEdge,
             nativeSizeHint: nativeSizeHint,
+            anchorHEICData: anchorHEICData,
+            useLinearLaplacian16F: useLinearLaplacian16F,
             sourceTag: "\(sourceTag)(\(workingEdge)px)",
             decodeFrame: { idx, maxEdge in
                 Self.decodeUprightData(heicFrames[idx].data, maxLongEdge: maxEdge)
@@ -199,15 +211,21 @@ public final class HDRMergeEngine: Sendable {
     }
 
     /// Merges a saved `burst/` directory on disk (used by Capture-First / Battery Saver "Merge Now").
+    /// When `anchorHEICURL` exists, geometrically aligns the merged result onto the Anchor HEIC's
+    /// coordinate space using tone-mapping-invariant edge-magnitude proxies so `TileSwap` keeps
+    /// Depth, Portrait, and Soft Skin mattes aligned pixel-for-pixel (fixing Run #22 Bug #1)!
     public func mergeBurstFromDisk(bundle: AssetBundleLayout, manifest: BurstManifest, anchorHEICURL: URL? = nil) -> MergeResult? {
         var anchorLongEdge: Int? = nil
         var nativeW: Int? = nil
         var nativeH: Int? = nil
+        var anchorData: Data? = nil
         if let aURL = anchorHEICURL,
-           let src = CGImageSourceCreateWithURL(aURL as CFURL, nil),
+           let rawAnchor = try? Data(contentsOf: aURL),
+           let src = CGImageSourceCreateWithData(rawAnchor as CFData, nil),
            let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
            let w = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
            let h = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue, w > 0, h > 0 {
+            anchorData = rawAnchor
             let ori = (props[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
             let swapped = (ori >= 5 && ori <= 8)
             nativeW = swapped ? h : w
@@ -221,6 +239,7 @@ public final class HDRMergeEngine: Sendable {
             guard let data = try? Data(contentsOf: url) else { continue }
             if entry.isDNG { dngs.append((data, entry.evBias)) } else { heics.append((data, entry.evBias)) }
         }
+        let useLaplacian16F = (manifest.hdrMethodRaw == HDRMethod.bayerHDRPlus.rawValue)
         if !dngs.isEmpty {
             return mergeCalibratedDNGFrames(
                 dngFrames: dngs,
@@ -231,7 +250,9 @@ public final class HDRMergeEngine: Sendable {
                 targetPortraitAspectRatio: manifest.targetPortraitAspectRatio,
                 pinnedReferenceIndex: manifest.pinnedReferenceIndex,
                 anchorLongEdge: anchorLongEdge,
-                nativeSizeHint: (nativeW != nil && nativeH != nil) ? (nativeW!, nativeH!) : nil
+                nativeSizeHint: (nativeW != nil && nativeH != nil) ? (nativeW!, nativeH!) : nil,
+                anchorHEICData: anchorData,
+                useLinearLaplacian16F: useLaplacian16F
             )
         }
         if !heics.isEmpty {
@@ -245,6 +266,8 @@ public final class HDRMergeEngine: Sendable {
                 pinnedReferenceIndex: manifest.pinnedReferenceIndex,
                 anchorLongEdge: anchorLongEdge,
                 nativeSizeHint: (nativeW != nil && nativeH != nil) ? (nativeW!, nativeH!) : nil,
+                anchorHEICData: anchorData,
+                useLinearLaplacian16F: useLaplacian16F,
                 sourceTag: "disk_burst_heic"
             )
         }
@@ -289,8 +312,11 @@ public final class HDRMergeEngine: Sendable {
         pinnedReferenceIndex: Int?,
         workingEdge: Int,
         nativeSizeHint: (Int, Int)? = nil,
+        anchorHEICData: Data? = nil,
+        useLinearLaplacian16F: Bool = false,
         sourceTag: String,
-        decodeFrame: (Int, Int) -> CGImage?
+        decodeFrame: (Int, Int) -> CGImage?,
+        decodeLinearHDR: ((Int, Int) -> LinearRGBImage?)? = nil
     ) -> MergeResult? {
         let minEV = evList.min() ?? 0
         let maxEV = evList.max() ?? 0
@@ -362,6 +388,45 @@ public final class HDRMergeEngine: Sendable {
         var rejectedCount = 0
         var mergedCount = 1
         var mergedPerceptualRGB: LinearRGBImage?
+
+        // Fast-path for **HDR Enhanced #3 (Bayer HDR+)**: go straight to 16-bit extended-linear float
+        // merge + 6-level Luminance-Only Laplacian Exposure Fusion (skipping redundant 8-bit Mertens/Wiener!).
+        if useLinearLaplacian16F, let linRef = decodeLinearHDR?(refSourceIdx, workingEdge),
+           var fusedCG = mergeLinear16FAndCompress(
+               refLinear: linRef,
+               validIndices: validIndices,
+               refSlot: refSlot,
+               evList: evList,
+               proxies: proxies,
+               pw: pw,
+               ph: ph,
+               workingEdge: workingEdge,
+               isoEstimate: isoEstimate,
+               isNightMode: isNightMode,
+               hdrStrength: hdrStrength,
+               anchorHEICData: anchorHEICData,
+               decodeLinearHDR: decodeLinearHDR,
+               stages: &stages,
+               residuals: &residuals,
+               rejectedCount: &rejectedCount,
+               mergedCount: &mergedCount
+           ) {
+            if let ratio = targetPortraitAspectRatio {
+                fusedCG = MetadataPreservationManager.cropToAspectRatio(fusedCG, portraitRatio: ratio)
+                stages.append("crop(\(String(format: "%.2f", ratio)))")
+            }
+            let meanRes = residuals.isEmpty ? 0.0 : residuals.reduce(0, +) / Double(residuals.count)
+            let snrDB = mergedCount > 1 ? 10.0 * log10(Double(mergedCount)) : 0.0
+            return MergeResult(
+                image: fusedCG,
+                framesMerged: mergedCount,
+                framesRejected: rejectedCount,
+                meanAlignmentResidual: meanRes,
+                estimatedSNRBoostDB: snrDB,
+                evBiasesCaptured: evList,
+                appliedStages: stages
+            )
+        }
 
         if hasDistinctExposures {
             // === REAL MULTI-SCALE 5-LEVEL MERTENS PYRAMID WITH PER-TILE SUBPIXEL ALIGNMENT ===
@@ -561,9 +626,47 @@ public final class HDRMergeEngine: Sendable {
             mergedPerceptualRGB = LinearRGBImage(width: targetW, height: targetH, pixels: percPixels)
         }
 
-        guard let outRGB = mergedPerceptualRGB, var finalCG = makeDisplayP3CGImage(from: outRGB) else {
+        guard let outRGB = mergedPerceptualRGB else {
             return nil
         }
+
+        // Bug #1 Fix: Geometrically align the merged output onto the Anchor HEIC's coordinate space
+        // using tone-mapping-invariant Sobel edge-magnitude proxies so `TileSwap` keeps Depth,
+        // Portrait matte, and Soft Skin mattes aligned pixel-for-pixel!
+        var anchorAlignedRGB = outRGB
+        if let aData = anchorHEICData,
+           let aCG = Self.decodeUprightData(aData, maxLongEdge: 480),
+           let aProxy = grayProxy(aCG, width: pw, height: ph) {
+            let aRatio = Double(aCG.width) / Double(max(1, aCG.height))
+            let mRatio = Double(targetW) / Double(max(1, targetH))
+            if abs(aRatio - mRatio) <= 0.04 {
+                let aEdges = FrameAlignmentMath.edgeMagnitudeProxy(aProxy, width: pw, height: ph)
+                let rEdges = FrameAlignmentMath.edgeMagnitudeProxy(proxies[refSlot], width: pw, height: ph)
+                let anchorAlign = FrameAlignmentMath.alignTiles(
+                    reference: aEdges,
+                    target: rEdges,
+                    width: pw,
+                    height: ph,
+                    tileSize: 16,
+                    searchRadius: 3,
+                    rejectResidualThreshold: 0.35
+                )
+                let meanShift = anchorAlign.shifts.reduce(0.0) { $0 + Double(hypot($1.dx, $1.dy)) } / Double(max(1, anchorAlign.shifts.count))
+                if anchorAlign.rejectedTileFraction <= 0.72 && anchorAlign.meanResidual <= 0.42 && meanShift > 0.15 {
+                    anchorAlignedRGB = warpRGBBilinearTiled(
+                        image: outRGB,
+                        tileAlignment: anchorAlign,
+                        scaleX: scaleX,
+                        scaleY: scaleY
+                    )
+                    stages.append(String(format: "anchor_aligned(%.1fpx,res=%.3f)", meanShift * Double(scaleX), anchorAlign.meanResidual))
+                } else if meanShift <= 0.15 {
+                    stages.append("anchor_aligned(0.0px)")
+                }
+            }
+        }
+
+        guard var finalCG = makeDisplayP3CGImage(from: anchorAlignedRGB) else { return nil }
 
         if let ratio = targetPortraitAspectRatio {
             finalCG = MetadataPreservationManager.cropToAspectRatio(finalCG, portraitRatio: ratio)
@@ -582,6 +685,235 @@ public final class HDRMergeEngine: Sendable {
             evBiasesCaptured: evList,
             appliedStages: stages
         )
+    }
+
+    // MARK: - 16-bit Linear Float Helpers (Bayer HDR+ & Anchor Alignment)
+
+    /// Decodes a Bayer/ProRAW DNG directly into scene-referred **Extended Linear Display P3** floats
+    /// (retaining highlights `> 1.0` without early 8-bit truncation!).
+    public func decodeLinearRGBFloats(dngData: Data, maxLongEdge: Int = 4096) -> LinearRGBImage? {
+        guard let decoded = HybridHDREngine().decodeLinearRAWToTexture(dngData: dngData, maxLongEdge: maxLongEdge) else {
+            return nil
+        }
+        let tex = decoded.texture
+        let w = tex.width
+        let h = tex.height
+        var halfRow = [Float16](repeating: 0, count: w * 4)
+        var rgb = [Float](repeating: 0, count: w * h * 3)
+        for y in 0..<h {
+            halfRow.withUnsafeMutableBytes { raw in
+                tex.getBytes(
+                    raw.baseAddress!,
+                    bytesPerRow: w * 4 * MemoryLayout<Float16>.size,
+                    from: MTLRegionMake2D(0, y, w, 1),
+                    mipmapLevel: 0
+                )
+            }
+            let rowDst = y * w * 3
+            for x in 0..<w {
+                let s = x * 4
+                let d = rowDst + x * 3
+                let r = Float(halfRow[s]), g = Float(halfRow[s + 1]), b = Float(halfRow[s + 2])
+                rgb[d] = r.isFinite ? max(0, r) : 0
+                rgb[d + 1] = g.isFinite ? max(0, g) : 0
+                rgb[d + 2] = b.isFinite ? max(0, b) : 0
+            }
+        }
+        return LinearRGBImage(width: w, height: h, pixels: rgb)
+    }
+
+    /// True 16-bit linear multi-frame Bayer merge (exposure-normalized highlight rescue + shadow SNR averaging)
+    /// feeding directly into `HybridHDREngine.compressLinearToSDR(...)` (zero 8-bit quantization!).
+    private func mergeLinear16FAndCompress(
+        refLinear: LinearRGBImage,
+        validIndices: [Int],
+        refSlot: Int,
+        evList: [Float],
+        proxies: [[Float]],
+        pw: Int,
+        ph: Int,
+        workingEdge: Int,
+        isoEstimate: Double,
+        isNightMode: Bool,
+        hdrStrength: Double,
+        anchorHEICData: Data?,
+        decodeLinearHDR: ((Int, Int) -> LinearRGBImage?)?,
+        stages: inout [String],
+        residuals: inout [Double],
+        rejectedCount: inout Int,
+        mergedCount: inout Int
+    ) -> CGImage? {
+        guard let metal = MetalContext.shared, let decodeAlt = decodeLinearHDR else { return nil }
+        let w = refLinear.width
+        let h = refLinear.height
+        let refEV = evList[validIndices[refSlot]]
+        let noise = WienerNoiseModel.fromISO(isoEstimate)
+        var accum = [Float](repeating: 0, count: w * h * 3)
+        var wAcc = [Float](repeating: 0, count: w * h)
+
+        // Seed accumulator with reference frame (lower weight on clipped pixels so darker frames rescue highlights).
+        for i in 0..<(w * h) {
+            let b = i * 3
+            let r = refLinear.pixels[b], g = refLinear.pixels[b + 1], bl = refLinear.pixels[b + 2]
+            let mx = max(r, max(g, bl))
+            let wt: Float = mx > 0.90 ? 0.15 : 1.0
+            accum[b] = r * wt; accum[b + 1] = g * wt; accum[b + 2] = bl * wt
+            wAcc[i] = wt
+        }
+
+        let scaleX = Float(w) / Float(max(1, pw))
+        let scaleY = Float(h) / Float(max(1, ph))
+        var linMergedCount = 1
+        var linRejected = 0
+        let refEdges = FrameAlignmentMath.edgeMagnitudeProxy(proxies[refSlot], width: pw, height: ph)
+
+        for slot in validIndices.indices where slot != refSlot {
+            autoreleasepool {
+                let srcIdx = validIndices[slot]
+                let altEdges = FrameAlignmentMath.edgeMagnitudeProxy(proxies[slot], width: pw, height: ph)
+                let tileRes = FrameAlignmentMath.alignTiles(
+                    reference: refEdges,
+                    target: altEdges,
+                    width: pw,
+                    height: ph,
+                    tileSize: 16,
+                    searchRadius: 2,
+                    rejectResidualThreshold: 0.36
+                )
+                residuals.append(tileRes.meanResidual)
+                if tileRes.rejectedTileFraction > 0.75 || tileRes.meanResidual > 0.42 {
+                    linRejected += 1
+                    return
+                }
+                guard let altLin = decodeAlt(srcIdx, workingEdge), altLin.width == w, altLin.height == h else {
+                    linRejected += 1
+                    return
+                }
+                let gain = Float(pow(2.0, Double(refEV - evList[srcIdx])))
+                for y in 0..<h {
+                    for x in 0..<w {
+                        let i = y * w + x
+                        let b = i * 3
+                        let rRef = refLinear.pixels[b], gRef = refLinear.pixels[b + 1], bRef = refLinear.pixels[b + 2]
+                        let sh = lookupTileShift(tileAlignment: tileRes, x: x, y: y, width: w, height: h, scaleX: scaleX, scaleY: scaleY)
+                        if sh.rejected { continue }
+                        let sy = min(h - 1, max(0, y + sh.dy))
+                        let sx = min(w - 1, max(0, x + sh.dx))
+                        let sb = (sy * w + sx) * 3
+                        let rRaw = altLin.pixels[sb], gRaw = altLin.pixels[sb + 1], bRaw = altLin.pixels[sb + 2]
+                        let rawMax = max(rRaw, max(gRaw, bRaw))
+                        // Reject clipped alt pixels in bright scenes or on clipped ref highlights!
+                        if rawMax > 0.96 { continue }
+                        let rA = rRaw * gain, gA = gRaw * gain, bA = bRaw * gain
+                        let refL = 0.229 * rRef + 0.692 * gRef + 0.079 * bRef
+                        let altL = 0.229 * rA + 0.692 * gA + 0.079 * bA
+                        let refClipped = max(rRef, max(gRef, bRef)) > 0.85
+                        let diff = abs(altL - refL)
+                        let sigma = Float(sqrt(max(1e-6, noise.variance(at: Double(min(1.0, refL))) * 12.0)))
+                        // Suppress ghosts in non-clipped regions; allow darker rescue frames to restore clipped highlights!
+                        if !refClipped && diff > max(0.08, sigma * 4.0) { continue }
+                        if refClipped && altL < refL * 0.45 { continue }
+                        let wt: Float = refClipped ? (gain > 1.1 ? 3.0 : 0.2) : (1.0 / max(0.25, gain))
+                        accum[b] += rA * wt
+                        accum[b + 1] += gA * wt
+                        accum[b + 2] += bA * wt
+                        wAcc[i] += wt
+                    }
+                }
+                linMergedCount += 1
+            }
+        }
+
+        var mergedPx = [Float](repeating: 0, count: w * h * 3)
+        for i in 0..<(w * h) {
+            let inv = 1.0 / max(1e-5, wAcc[i])
+            let b = i * 3
+            mergedPx[b] = min(32.0, max(0, accum[b] * inv))
+            mergedPx[b + 1] = min(32.0, max(0, accum[b + 1] * inv))
+            mergedPx[b + 2] = min(32.0, max(0, accum[b + 2] * inv))
+        }
+
+        var linearImg = LinearRGBImage(width: w, height: h, pixels: mergedPx)
+        // Align merged linear HDR onto Anchor HEIC geometry before Laplacian compression!
+        if let aData = anchorHEICData,
+           let aCG = Self.decodeUprightData(aData, maxLongEdge: 480),
+           let aProxy = grayProxy(aCG, width: pw, height: ph) {
+            let aEdges = FrameAlignmentMath.edgeMagnitudeProxy(aProxy, width: pw, height: ph)
+            let anchorAlign = FrameAlignmentMath.alignTiles(
+                reference: aEdges, target: refEdges, width: pw, height: ph, tileSize: 16, searchRadius: 3, rejectResidualThreshold: 0.35
+            )
+            let meanShift = anchorAlign.shifts.reduce(0.0) { $0 + Double(hypot($1.dx, $1.dy)) } / Double(max(1, anchorAlign.shifts.count))
+            if anchorAlign.rejectedTileFraction <= 0.72 && anchorAlign.meanResidual <= 0.42 && meanShift > 0.15 {
+                linearImg = warpRGBBilinearTiled(image: linearImg, tileAlignment: anchorAlign, scaleX: scaleX, scaleY: scaleY)
+            }
+        }
+
+        guard let hdrTex = metal.makeTexture(width: w, height: h, pixelFormat: .rgba16Float) else { return nil }
+        var halfs = [Float16](repeating: 0, count: w * h * 4)
+        for i in 0..<(w * h) {
+            let s = i * 3, d = i * 4
+            halfs[d] = Float16(min(64000, max(0, linearImg.pixels[s])))
+            halfs[d + 1] = Float16(min(64000, max(0, linearImg.pixels[s + 1])))
+            halfs[d + 2] = Float16(min(64000, max(0, linearImg.pixels[s + 2])))
+            halfs[d + 3] = Float16(1.0)
+        }
+        halfs.withUnsafeBytes { raw in
+            hdrTex.replace(region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0, withBytes: raw.baseAddress!, bytesPerRow: w * 4 * MemoryLayout<Float16>.size)
+        }
+
+        rejectedCount = linRejected
+        mergedCount = linMergedCount
+        stages.append("linear16f_bayer_merge(\(linMergedCount)f)")
+        stages.append("laplacian6_luma_sdr")
+        return HybridHDREngine().compressLinearToSDR(
+            hdrLinear: hdrTex,
+            skinMask: nil,
+            skyMask: nil,
+            maskWidth: 0,
+            maskHeight: 0,
+            hdrStrength: hdrStrength,
+            isLowLight: isNightMode
+        )
+    }
+
+    private func warpRGBBilinearTiled(
+        image: LinearRGBImage,
+        tileAlignment: FrameAlignmentResult,
+        scaleX: Float,
+        scaleY: Float
+    ) -> LinearRGBImage {
+        let w = image.width, h = image.height
+        var out = [Float](repeating: 0, count: w * h * 3)
+        for y in 0..<h {
+            for x in 0..<w {
+                let txF = max(0.0, min(Float(tileAlignment.tilesX - 1), (Float(x) + 0.5) * Float(tileAlignment.tilesX) / Float(max(1, w)) - 0.5))
+                let tyF = max(0.0, min(Float(tileAlignment.tilesY - 1), (Float(y) + 0.5) * Float(tileAlignment.tilesY) / Float(max(1, h)) - 0.5))
+                let tx0 = Int(floor(txF)), ty0 = Int(floor(tyF))
+                let tx1 = min(tileAlignment.tilesX - 1, tx0 + 1)
+                let ty1 = min(tileAlignment.tilesY - 1, ty0 + 1)
+                let wx = txF - Float(tx0), wy = tyF - Float(ty0)
+                let s00 = tileAlignment.shifts[ty0 * tileAlignment.tilesX + tx0]
+                let s10 = tileAlignment.shifts[ty0 * tileAlignment.tilesX + tx1]
+                let s01 = tileAlignment.shifts[ty1 * tileAlignment.tilesX + tx0]
+                let s11 = tileAlignment.shifts[ty1 * tileAlignment.tilesX + tx1]
+                let dx = ((s00.dx * (1 - wx) + s10.dx * wx) * (1 - wy) + (s01.dx * (1 - wx) + s11.dx * wx) * wy) * scaleX
+                let dy = ((s00.dy * (1 - wx) + s10.dy * wx) * (1 - wy) + (s01.dy * (1 - wx) + s11.dy * wx) * wy) * scaleY
+                let sx = max(0.0, min(Float(w - 1), Float(x) + dx))
+                let sy = max(0.0, min(Float(h - 1), Float(y) + dy))
+                let x0 = Int(floor(sx)), y0 = Int(floor(sy))
+                let x1 = min(w - 1, x0 + 1), y1 = min(h - 1, y0 + 1)
+                let fx = sx - Float(x0), fy = sy - Float(y0)
+                let dst = (y * w + x) * 3
+                for c in 0..<3 {
+                    let v00 = image.pixels[(y0 * w + x0) * 3 + c]
+                    let v10 = image.pixels[(y0 * w + x1) * 3 + c]
+                    let v01 = image.pixels[(y1 * w + x0) * 3 + c]
+                    let v11 = image.pixels[(y1 * w + x1) * 3 + c]
+                    out[dst + c] = (v00 * (1 - fx) + v10 * fx) * (1 - fy) + (v01 * (1 - fx) + v11 * fx) * fy
+                }
+            }
+        }
+        return LinearRGBImage(width: w, height: h, pixels: out)
     }
 
     // MARK: - Night Brightness & Face-Lift Helpers (Unit-Preserving Soft Knee)

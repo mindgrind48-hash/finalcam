@@ -354,6 +354,54 @@ runTest("v8 AI HDR subject-priority exposure (sun vs dark BG vs object mask) & n
     check(v3NoEdited.exportEditedWithMetadata, "exportEditedWithMetadata migration failed")
 }
 
+runTest("v10 HDR Enhanced models, ranking, migration, BurstManifest & Sobel edge proxy") {
+    // 1. All 5 HDRMethod cases ranked cleanly #1 -> #5 with honest topology flags.
+    check(HDRMethod.allCases.count == 5, "expected 5 HDRMethod cases")
+    check(HDRMethod.rankedCases.map(\.capabilityRank) == [1, 2, 3, 4, 5], "rankedCases must be ordered 1..5")
+    check(HDRMethod.maxHybrid.capabilityRank == 1 && HDRMethod.maxHybrid.prefersProRAWTopology, "maxHybrid should be rank #1")
+    check(HDRMethod.dualRAWRescue.capabilityRank == 2 && HDRMethod.dualRAWRescue.prefersProRAWTopology, "dualRAWRescue should be rank #2")
+    check(HDRMethod.bayerHDRPlus.capabilityRank == 3 && !HDRMethod.bayerHDRPlus.prefersProRAWTopology, "bayerHDRPlus should use Bayer topology")
+    check(HDRMethod.proRAWFusion.capabilityRank == 4 && HDRMethod.proRAWFusion.prefersProRAWTopology, "proRAWFusion should use ProRAW topology")
+    check(HDRMethod.legacyMertens.capabilityRank == 5 && !HDRMethod.legacyMertens.prefersProRAWTopology, "legacyMertens should be rank #5")
+
+    // 2. Default settings keep HDR Enhanced OFF (safe non-breaking default) and migrate legacy JSON cleanly.
+    let d = CameraSettingsProfile.factoryDefault
+    check(!d.hdrEnhancedEnabled && d.defaultHDRMethod == .maxHybrid, "HDR Enhanced default mismatch")
+    let legacy = try JSONDecoder().decode(CameraSettingsProfile.self, from: "{\"version\":3}".data(using: .utf8)!)
+    check(!legacy.hdrEnhancedEnabled && legacy.defaultHDRMethod == .maxHybrid, "legacy HDR Enhanced migration failed")
+
+    // 3. BurstManifest keeps optional hdrMethodRaw backward-compatible.
+    let legacyManifestJSON = "{\"frames\":[],\"isNightMode\":false,\"isoEstimate\":100,\"hdrStrength\":0.8,\"isMerged\":false}".data(using: .utf8)!
+    let lm = try JSONDecoder().decode(BurstManifest.self, from: legacyManifestJSON)
+    check(lm.hdrMethodRaw == nil, "legacy BurstManifest must decode nil hdrMethodRaw")
+    let bm = BurstManifest(frames: [], isNightMode: false, isoEstimate: 100, hdrStrength: 0.8, hdrMethodRaw: HDRMethod.bayerHDRPlus.rawValue)
+    let bmDec = try JSONDecoder().decode(BurstManifest.self, from: JSONEncoder().encode(bm))
+    check(bmDec.hdrMethodRaw == HDRMethod.bayerHDRPlus.rawValue, "BurstManifest hdrMethodRaw round-trip failed")
+
+    // 4. Sobel edge-magnitude proxy is invariant to global gain/brightness differences & NaN-free.
+    let w = 32, h = 32
+    var imgA = [Float](repeating: 0.1, count: w * h)
+    var imgB = [Float](repeating: 0.25, count: w * h)
+    for y in 0..<h {
+        for x in 16..<w {
+            imgA[y * w + x] = 0.6
+            imgB[y * w + x] = 0.95
+        }
+    }
+    let eA = FrameAlignmentMath.edgeMagnitudeProxy(imgA, width: w, height: h)
+    let eB = FrameAlignmentMath.edgeMagnitudeProxy(imgB, width: w, height: h)
+    check(eA.allSatisfy { $0.isFinite && $0 >= 0 && $0 <= 1 }, "edgeMagnitudeProxy produced invalid value")
+    check(eA[16 * w + 16] > 0.8 && eB[16 * w + 16] > 0.8 && eA[16 * w + 4] < 0.05, "edgeMagnitudeProxy failed to localize edge")
+
+    // 5. 6-level Luminance-inspired exposure fusion bounds & monotonicity (zero NaN).
+    var hdr = [Float](repeating: 0, count: w * h * 3)
+    for y in 0..<h { for x in 0..<w { let v: Float = x < 16 ? 0.04 : 3.2; let b = (y * w + x) * 3; hdr[b] = v; hdr[b + 1] = v; hdr[b + 2] = v } }
+    let bracket = ExposureFusionMath.makeSyntheticBracket(from: LinearRGBImage(width: w, height: h, pixels: hdr), evSpread: 1.8)
+    let fused = ExposureFusionMath.fuse(frames: bracket, levels: 6)
+    check(fused.pixels.allSatisfy { $0.isFinite && $0 >= 0 && $0 <= 1 }, "6-level fusion produced NaN or out-of-range pixel")
+    check(fused.pixels[(16 * w + 24) * 3] > fused.pixels[(16 * w + 8) * 3], "6-level fusion inverted brightness")
+}
+
 print("SUMMARY: \(passed) passed, \(failed) failed")
 fflush(stdout)
 exit(failed == 0 ? 0 : 1)

@@ -3,8 +3,9 @@ import XCTest
 
 final class IntegrationContractTests: XCTestCase {
     func testBundleIdentifierContract() {
-        XCTAssertEqual(CaptureMode.allCases.count, 7)
-        XCTAssertEqual(OpticalBokehProfile.allCases.count, 5)
+        XCTAssertEqual(CaptureMode.allCases.count, 8)
+        XCTAssertEqual(OpticalBokehProfile.allCases.count, 8)
+        XCTAssertEqual(HDRMethod.allCases.count, 5)
         XCTAssertTrue(SimulatedAperture.stops.contains(1.4))
         XCTAssertTrue(SimulatedAperture.stops.contains(16.0))
     }

@@ -87,4 +87,15 @@ final class PersistenceAndModelsTests: XCTestCase {
         let json = try report.encodedJSON()
         XCTAssertGreaterThan(json.count, 50)
     }
+
+    func testHDREnhancedMethodsRankingAndLegacyMigration() throws {
+        XCTAssertEqual(HDRMethod.allCases.count, 5)
+        XCTAssertEqual(HDRMethod.rankedCases.map(\.capabilityRank), [1, 2, 3, 4, 5])
+        let defaults = CameraSettingsProfile.factoryDefault
+        XCTAssertFalse(defaults.hdrEnhancedEnabled)
+        XCTAssertEqual(defaults.defaultHDRMethod, .maxHybrid)
+        let migrated = try JSONDecoder().decode(CameraSettingsProfile.self, from: "{\"version\":3}".data(using: .utf8)!)
+        XCTAssertFalse(migrated.hdrEnhancedEnabled)
+        XCTAssertEqual(migrated.defaultHDRMethod, .maxHybrid)
+    }
 }

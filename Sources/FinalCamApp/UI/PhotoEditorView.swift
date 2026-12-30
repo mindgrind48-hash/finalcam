@@ -730,12 +730,14 @@ struct PhotoEditorView: View {
                 } else {
                     try await assetManager.exportToPhotosLibrary(fileURL: base, rawURL: rawURL)
                 }
-                if settings.defaults.autoDeleteAfterExport {
+                if settings.defaults.autoDeleteAfterExport && !editor.record.hasPendingBurstMerge {
                     assetManager.deleteAsset(editor.record.id)
                     dismiss()
                     return
                 }
-                statusMessage = "Exported copy to Apple Photos"
+                statusMessage = editor.record.hasPendingBurstMerge
+                    ? "Exported copy to Photos (kept in Vault — burst unmerged)"
+                    : "Exported copy to Apple Photos"
             } catch {
                 statusMessage = "Export failed: \(error.localizedDescription)"
             }
@@ -767,23 +769,59 @@ struct PhotoEditorView: View {
                             guard let cg = ProcessingPipeline.loadDisplayCGImage(from: baseSrc, maxDimension: 4032) else { return nil }
                             return pipeline.render(baseCGImage: cg, assetLayout: laySnapshot, recipe: recipeSnapshot, focalLengthMM: focal, existingDepthSource: depthSrc).image
                         }.value
-                        if let editedCG = renderedCG,
-                           let grafted = try? await shalielieBridge.exportMergedWithAnchorCG(
-                               anchorURL: layout.originalImageURL,
-                               mergedCGImage: editedCG,
-                               to: dst,
-                               allowExperimentalPeopleEstimation: allowEst
-                           ) {
-                            outcome = grafted
-                            usedEditedPixels = true
-                        } else if editor.record.hasProcessedBase,
-                                  let graftedRaw = try? await shalielieBridge.exportMergedWithAnchorMetadata(
-                                      anchorURL: layout.originalImageURL,
-                                      mergedURL: layout.processedBaseURL,
-                                      to: dst,
-                                      allowExperimentalPeopleEstimation: allowEst
-                                  ) {
-                            outcome = graftedRaw
+                        var graftedOutcome: ShalielieBridge.ExportOutcome? = nil
+                        if let editedCG = renderedCG {
+                            do {
+                                graftedOutcome = try await shalielieBridge.exportMergedWithAnchorCG(
+                                    anchorURL: layout.originalImageURL,
+                                    mergedCGImage: editedCG,
+                                    to: dst,
+                                    allowExperimentalPeopleEstimation: allowEst
+                                )
+                                usedEditedPixels = true
+                            } catch {
+                                CameraDiagnostics.shared.log(
+                                    category: .shalielie,
+                                    severity: .warning,
+                                    message: "Edited TileSwap failed; trying fallback: \(error.localizedDescription)"
+                                )
+                            }
+                        }
+                        if let g = graftedOutcome {
+                            outcome = g
+                        } else if editor.record.hasProcessedBase {
+                            do {
+                                outcome = try await shalielieBridge.exportMergedWithAnchorMetadata(
+                                    anchorURL: layout.originalImageURL,
+                                    mergedURL: layout.processedBaseURL,
+                                    to: dst,
+                                    allowExperimentalPeopleEstimation: allowEst
+                                )
+                            } catch {
+                                CameraDiagnostics.shared.log(
+                                    category: .shalielie,
+                                    severity: .warning,
+                                    message: "Merged TileSwap failed; falling back to SDR wrap: \(error.localizedDescription)"
+                                )
+                                var patchURL = baseSrc
+                                var tmpEdited: URL? = nil
+                                if let editedCG = renderedCG,
+                                   let enc = MetadataPreservationManager.encodeHEIC(cgImage: editedCG, quality: 0.95, stripSpatialAux: true) {
+                                    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("FinalCam_Edited_\(assetID.uuidString).heic")
+                                    try enc.write(to: tmp, options: [.atomic])
+                                    patchURL = tmp
+                                    tmpEdited = tmp
+                                    usedEditedPixels = true
+                                }
+                                outcome = try await shalielieBridge.exportCompatibleCopy(
+                                    from: patchURL,
+                                    to: dst,
+                                    allowSDR: true,
+                                    allowContainerConversion: true,
+                                    allowExperimentalPeopleEstimation: allowEst
+                                )
+                                if let tmp = tmpEdited { try? FileManager.default.removeItem(at: tmp) }
+                            }
                         } else {
                             // Fall back to RasterImport wrapping the edited pixels if anchor isn't a native HEIC grid.
                             var patchURL = baseSrc
@@ -805,14 +843,28 @@ struct PhotoEditorView: View {
                             )
                             if let tmp = tmpEdited { try? FileManager.default.removeItem(at: tmp) }
                         }
-                    } else if editor.record.hasProcessedBase,
-                              let grafted = try? await shalielieBridge.exportMergedWithAnchorMetadata(
-                                  anchorURL: layout.originalImageURL,
-                                  mergedURL: layout.processedBaseURL,
-                                  to: dst,
-                                  allowExperimentalPeopleEstimation: allowEst
-                              ) {
-                        outcome = grafted
+                    } else if editor.record.hasProcessedBase {
+                        do {
+                            outcome = try await shalielieBridge.exportMergedWithAnchorMetadata(
+                                anchorURL: layout.originalImageURL,
+                                mergedURL: layout.processedBaseURL,
+                                to: dst,
+                                allowExperimentalPeopleEstimation: allowEst
+                            )
+                        } catch {
+                            CameraDiagnostics.shared.log(
+                                category: .shalielie,
+                                severity: .warning,
+                                message: "Merged TileSwap failed; falling back to exportCompatibleCopy: \(error.localizedDescription)"
+                            )
+                            outcome = try await shalielieBridge.exportCompatibleCopy(
+                                from: src,
+                                to: dst,
+                                allowSDR: true,
+                                allowContainerConversion: allowConv,
+                                allowExperimentalPeopleEstimation: allowEst
+                            )
+                        }
                     } else {
                         outcome = try await shalielieBridge.exportCompatibleCopy(
                             from: src,
@@ -878,7 +930,7 @@ struct PhotoEditorView: View {
                 )
                 try assetManager.updateRecord(editor.record)
                 try await assetManager.exportToPhotosLibrary(fileURL: dst)
-                if settings.defaults.autoDeleteAfterExport {
+                if settings.defaults.autoDeleteAfterExport && !editor.record.hasPendingBurstMerge {
                     assetManager.deleteAsset(editor.record.id)
                     dismiss()
                     return

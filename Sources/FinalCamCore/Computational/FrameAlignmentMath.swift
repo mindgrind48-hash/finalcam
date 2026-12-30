@@ -298,6 +298,32 @@ public enum FrameAlignmentMath {
         )
     }
 
+    /// Computes a normalized Sobel edge-magnitude proxy invariant to tone-mapping differences
+    /// (used to align linear DNG bursts to Apple tone-mapped Anchor HEICs & Dual-ProRAW pairs).
+    public static func edgeMagnitudeProxy(_ image: [Float], width: Int, height: Int) -> [Float] {
+        guard width >= 3, height >= 3, image.count >= width * height else { return image }
+        var out = [Float](repeating: 0, count: width * height)
+        var maxVal: Float = 1e-4
+        for y in 1..<(height - 1) {
+            let rU = (y - 1) * width
+            let rM = y * width
+            let rD = (y + 1) * width
+            for x in 1..<(width - 1) {
+                let gx = -image[rU + x - 1] + image[rU + x + 1]
+                    - 2.0 * image[rM + x - 1] + 2.0 * image[rM + x + 1]
+                    - image[rD + x - 1] + image[rD + x + 1]
+                let gy = -image[rU + x - 1] - 2.0 * image[rU + x] - image[rU + x + 1]
+                    + image[rD + x - 1] + 2.0 * image[rD + x] + image[rD + x + 1]
+                let mag = sqrt(gx * gx + gy * gy)
+                out[rM + x] = mag
+                if mag > maxVal { maxVal = mag }
+            }
+        }
+        let inv = 1.0 / maxVal
+        for i in 0..<out.count { out[i] *= inv }
+        return out
+    }
+
     /// Bilinearly samples a floating-point image at subpixel coordinates with edge clamping.
     public static func sampleBilinear(_ image: [Float], width: Int, height: Int, x: Float, y: Float) -> Float {
         let cx = min(max(x, 0), Float(width - 1))

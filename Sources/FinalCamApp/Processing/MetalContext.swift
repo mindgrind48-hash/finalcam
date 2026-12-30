@@ -161,6 +161,119 @@ public final class MetalContext: @unchecked Sendable {
         return tex
     }
 
+    public func makeRG32FloatTexture(xyPairs: [Float], width: Int, height: Int) -> MTLTexture? {
+        guard xyPairs.count >= width * height * 2,
+              let tex = makeTexture(width: width, height: height, pixelFormat: .rg32Float) else {
+            return nil
+        }
+        xyPairs.withUnsafeBytes { raw in
+            tex.replace(
+                region: MTLRegionMake2D(0, 0, width, height),
+                mipmapLevel: 0,
+                withBytes: raw.baseAddress!,
+                bytesPerRow: width * 2 * MemoryLayout<Float>.size
+            )
+        }
+        return tex
+    }
+
+    public func makeR16FloatTexture(values: [Float], width: Int, height: Int) -> MTLTexture? {
+        let count = width * height
+        guard count > 0, values.count >= count,
+              let tex = makeTexture(width: width, height: height, pixelFormat: .r16Float) else {
+            return nil
+        }
+        var halfs = [Float16](repeating: 0, count: count)
+        for i in 0..<count {
+            let v = values[i]
+            halfs[i] = Float16(v.isFinite ? max(-65000, min(65000, v)) : 0)
+        }
+        halfs.withUnsafeBytes { raw in
+            tex.replace(
+                region: MTLRegionMake2D(0, 0, width, height),
+                mipmapLevel: 0,
+                withBytes: raw.baseAddress!,
+                bytesPerRow: width * MemoryLayout<Float16>.size
+            )
+        }
+        return tex
+    }
+
+    /// Renders a `CIImage` in **Extended Linear Display P3** (preserving values `> 1.0`!) into an
+    /// `.rgba16Float` `MTLTexture` with an explicit vertical flip so Metal row `0` matches top-left upright pixels.
+    public func makeLinearRGBA16FTexture(from ciImage: CIImage, width: Int, height: Int) -> MTLTexture? {
+        let safeW = max(2, width)
+        let safeH = max(2, height)
+        guard let tex = makeTexture(width: safeW, height: safeH, pixelFormat: .rgba16Float, usage: [.shaderRead, .shaderWrite, .renderTarget]),
+              let extP3 = CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3),
+              let cmd = commandQueue.makeCommandBuffer() else {
+            return nil
+        }
+        let ex = ciImage.extent
+        guard ex.width > 0, ex.height > 0 else { return nil }
+        let sx = CGFloat(safeW) / ex.width
+        let sy = CGFloat(safeH) / ex.height
+        let normalized = ciImage
+            .transformed(by: CGAffineTransform(translationX: -ex.origin.x, y: -ex.origin.y))
+            .transformed(by: CGAffineTransform(scaleX: sx, y: sy))
+        // Flip Y so Core Image's bottom-left origin lands upright at Metal's top-left row 0.
+        let flipped = normalized
+            .transformed(by: CGAffineTransform(scaleX: 1.0, y: -1.0))
+            .transformed(by: CGAffineTransform(translationX: 0.0, y: CGFloat(safeH)))
+        let bounds = CGRect(x: 0, y: 0, width: safeW, height: safeH)
+        ciContext.render(flipped, to: tex, commandBuffer: cmd, bounds: bounds, colorSpace: extP3)
+        cmd.commit()
+        cmd.waitUntilCompleted()
+        return tex
+    }
+
+    /// Uploads a `CGImage` (already in perceptual Display P3/sRGB) into a linear `.rgba16Float` texture.
+    public func makeLinearRGBA16FTexture(from cgImage: CGImage, maxLongEdge: Int? = nil) -> MTLTexture? {
+        var ci = CIImage(cgImage: cgImage)
+        var w = cgImage.width
+        var h = cgImage.height
+        if let maxE = maxLongEdge, max(w, h) > maxE, maxE > 0 {
+            let s = CGFloat(maxE) / CGFloat(max(w, h))
+            w = max(2, Int((CGFloat(w) * s).rounded()))
+            h = max(2, Int((CGFloat(h) * s).rounded()))
+            ci = ci.transformed(by: CGAffineTransform(scaleX: s, y: s))
+        }
+        return makeLinearRGBA16FTexture(from: ci, width: w, height: h)
+    }
+
+    /// Reads an already-OETF-encoded `.rgba8Unorm` Display P3 texture straight into a `CGImage` (zero CPU pow loop!).
+    public func makeCGImageFromRGBA8SRGB(texture: MTLTexture) -> CGImage? {
+        let w = texture.width
+        let h = texture.height
+        var bytes = [UInt8](repeating: 255, count: w * h * 4)
+        bytes.withUnsafeMutableBytes { raw in
+            texture.getBytes(
+                raw.baseAddress!,
+                bytesPerRow: w * 4,
+                from: MTLRegionMake2D(0, 0, w, h),
+                mipmapLevel: 0
+            )
+        }
+        let data = Data(bytes)
+        guard let provider = CGDataProvider(data: data as CFData),
+              let space = CGColorSpace(name: CGColorSpace.displayP3) else {
+            return nil
+        }
+        return CGImage(
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: w * 4,
+            space: space,
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: true,
+            intent: .defaultIntent
+        )
+    }
+
     public func makeConstantMaskTexture(value: Float, width: Int, height: Int) -> MTLTexture? {
         makeR32FloatTexture(values: [Float](repeating: value, count: width * height), width: width, height: height)
     }

@@ -107,7 +107,23 @@ kernel void compositeBokehFullRes(
     float blend = smoothstep(0.45f, 2.2f, coc);
     float2 uv = float2(gid) / float2(float(max(1u, w - 1u)), float(max(1u, h - 1u)));
     float4 blurred = sampleBilinearRead(halfBokeh, uv);
-    outRGB.write(float4(mix(orig.rgb, blurred.rgb, blend), orig.a), gid);
+    float3 sharpRGB = orig.rgb;
+    // Preserve horizontal blue anamorphic flare streak smoothly on sharp regions (>1600px exports match preview!).
+    if (params.profile == 6u && params.flare > 0.0f && protect < 0.7f && blend < 0.99f) {
+        float spacing = max(1.5f, float(w) * 0.008f);
+        float3 streak = float3(0.0f);
+        float wSum = 0.0f;
+        for (int i = -20; i <= 20; ++i) {
+            int sx = clamp(int(gid.x) + int(rint(float(i) * spacing)), 0, int(w) - 1);
+            float wt = 1.0f - float(abs(i)) / 21.0f;
+            float hot = max(0.0f, rgbLuma(fullRGB.read(uint2(uint(sx), gid.y)).rgb) - 0.78f) * 3.8f;
+            streak += hot * wt * float3(0.25f, 0.52f, 1.0f);
+            wSum += wt;
+        }
+        streak *= (params.flare * (1.0f - protect) * 0.9f) / max(1.0f, wSum);
+        sharpRGB = clamp(sharpRGB + streak, 0.0f, 1.0f);
+    }
+    outRGB.write(float4(mix(sharpRGB, blurred.rgb, blend), orig.a), gid);
 }
 
 static inline float apertureWeight(float2 v, uint profile, float rim) {

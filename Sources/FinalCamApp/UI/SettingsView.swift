@@ -4,6 +4,7 @@ import SwiftUI
 struct SettingsView: View {
     @EnvironmentObject private var settings: SettingsManager
     @Environment(\.dismiss) private var dismiss
+    @State private var showHDREnhancedGuide = false
     let onApplyToSession: () -> Void
 
     var body: some View {
@@ -33,6 +34,37 @@ struct SettingsView: View {
                         settings.resetBokehToNaturalDefaults()
                     }
                     .font(.caption)
+                }
+
+                Section("HDR Enhanced (12 MP Linear Engine)") {
+                    HStack {
+                        Toggle("Enable HDR Enhanced", isOn: $settings.defaults.hdrEnhancedEnabled)
+                        Button {
+                            showHDREnhancedGuide = true
+                        } label: {
+                            Image(systemName: "info.circle")
+                                .foregroundColor(.cyan)
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel("Compare HDR Enhanced methods")
+                    }
+                    if settings.defaults.hdrEnhancedEnabled {
+                        Picker("Method (Ranked #1 Best → #5)", selection: $settings.defaults.defaultHDRMethod) {
+                            ForEach(HDRMethod.rankedCases) { m in
+                                Text(m.displayName).tag(m)
+                            }
+                        }
+                        Text(settings.defaults.defaultHDRMethod.bestForSummary)
+                            .font(.caption2)
+                            .foregroundColor(.primary)
+                        Text(settings.defaults.defaultHDRMethod.technicalCaveat)
+                            .font(.caption2)
+                            .foregroundColor(.orange)
+                    } else {
+                        Text("Off — Photo, 24 MP/48 MP ProRAW, Portrait depth, and standard HDR+/Night work unchanged. Enable for 16-bit linear float Luminance-Only 6-level Laplacian HDR (locked to 12 MP).")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
                 }
 
                 Section("HDR+, AI HDR & Night Sight") {
@@ -134,6 +166,51 @@ struct SettingsView: View {
                         settings.syncSessionFromDefaults()
                         onApplyToSession()
                         dismiss()
+                    }
+                }
+            }
+            .sheet(isPresented: $showHDREnhancedGuide) {
+                NavigationStack {
+                    List {
+                        Section {
+                            Text("HDR Enhanced runs strictly at 12 MP in 16-bit Extended Linear Display P3 (rgba16Float) using a Luminance-Only 6-level Laplacian pyramid for natural color, true blacks, zero halos, and unclipped highlights. 24 MP / 48 MP remain available when HDR Enhanced is OFF.")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                        Section("Ranked by Capability (#1 Best)") {
+                            ForEach(HDRMethod.rankedCases) { m in
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack {
+                                        Text("#\(m.capabilityRank)")
+                                            .font(.caption2.weight(.black))
+                                            .foregroundColor(.black)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(m.capabilityRank == 1 ? Color.yellow : (m.capabilityRank <= 3 ? Color.cyan : Color.gray), in: Capsule())
+                                        Text(m.displayName)
+                                            .font(.subheadline.weight(.semibold))
+                                    }
+                                    Text(m.bestForSummary)
+                                        .font(.caption2)
+                                    Text(m.technicalCaveat)
+                                        .font(.caption2)
+                                        .foregroundColor(.orange)
+                                }
+                                .padding(.vertical, 3)
+                            }
+                        }
+                        Section("Why #2 Uses Dual-ProRAW (Not ProRAW + Bayer)") {
+                            Text("Per Apple's AVFoundation documentation, isAppleProRAWEnabled toggles which pixel formats appear in availableRawPhotoPixelFormatTypes — ProRAW and Bayer RAW cannot coexist in the same capture state. Switching mid-shot forces a heavy pipeline reconfiguration (~300–800 ms) that causes ghosting. Dual-ProRAW fires 0 EV + -2.5 EV in one 12 MP session with zero reconfig lag.")
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                    .navigationTitle("HDR Enhanced Guide")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            Button("Close") { showHDREnhancedGuide = false }
+                        }
                     }
                 }
             }
