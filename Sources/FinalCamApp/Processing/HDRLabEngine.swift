@@ -107,6 +107,7 @@ public final class HDRLabEngine: Sendable {
         var xdrHeadroom: Float; var ditherStrength: Float
         var toneMapper: UInt32; var hasFaceMask: UInt32; var faceLiftEV: Float
         var hasSkyMask: UInt32; var skyPullEV: Float
+        var hasGuidedBase: UInt32
         var hasColorMatrix: UInt32
         var m00: Float; var m01: Float; var m02: Float
         var m10: Float; var m11: Float; var m12: Float
@@ -1230,6 +1231,66 @@ public final class HDRLabEngine: Sendable {
 
     // MARK: - Dual Output Tone Mapper + Explicit ISO 21496-1 Gain Map Writer (Zero Silent Catch!)
 
+    private struct GuidedBoxParams { var radius: Int32 }
+    private struct GuidedCoeffParams { var epsilon: Float }
+
+    private static func buildGuidedBaseLog(linearHDRTex: MTLTexture, metal: MetalContext) -> MTLTexture? {
+        let qw = max(16, linearHDRTex.width / 4)
+        let qh = max(16, linearHDRTex.height / 4)
+        guard let pExtract = try? metal.pipeline(named: "logLumaGuideExtract"),
+              let pBoxH = try? metal.pipeline(named: "guidedBoxH"),
+              let pBoxV = try? metal.pipeline(named: "guidedBoxV"),
+              let pCoeff = try? metal.pipeline(named: "guidedCoeffs"),
+              let pApply = try? metal.pipeline(named: "guidedApplyBase"),
+              let gI = metal.makeTexture(width: qw, height: qh, pixelFormat: .r32Float),
+              let gII = metal.makeTexture(width: qw, height: qh, pixelFormat: .r32Float),
+              let tmp = metal.makeTexture(width: qw, height: qh, pixelFormat: .r32Float),
+              let mI = metal.makeTexture(width: qw, height: qh, pixelFormat: .r32Float),
+              let mII = metal.makeTexture(width: qw, height: qh, pixelFormat: .r32Float),
+              let cA = metal.makeTexture(width: qw, height: qh, pixelFormat: .r32Float),
+              let cB = metal.makeTexture(width: qw, height: qh, pixelFormat: .r32Float),
+              let guidedBase = metal.makeTexture(width: qw, height: qh, pixelFormat: .r32Float),
+              let cmd = metal.commandQueue.makeCommandBuffer() else { return nil }
+        if let e = cmd.makeComputeCommandEncoder() {
+            e.setComputePipelineState(pExtract)
+            e.setTexture(linearHDRTex, index: 0); e.setTexture(gI, index: 1); e.setTexture(gII, index: 2)
+            metal.dispatch(e, pipeline: pExtract, width: qw, height: qh); e.endEncoding()
+        }
+        var bp = GuidedBoxParams(radius: Int32(max(4, min(14, qw / 40))))
+        func runBox(_ src: MTLTexture, _ dst: MTLTexture) {
+            if let e = cmd.makeComputeCommandEncoder() {
+                e.setComputePipelineState(pBoxH)
+                e.setTexture(src, index: 0); e.setTexture(tmp, index: 1)
+                e.setBytes(&bp, length: MemoryLayout<GuidedBoxParams>.stride, index: 0)
+                metal.dispatch(e, pipeline: pBoxH, width: qw, height: qh); e.endEncoding()
+            }
+            if let e = cmd.makeComputeCommandEncoder() {
+                e.setComputePipelineState(pBoxV)
+                e.setTexture(tmp, index: 0); e.setTexture(dst, index: 1)
+                e.setBytes(&bp, length: MemoryLayout<GuidedBoxParams>.stride, index: 0)
+                metal.dispatch(e, pipeline: pBoxV, width: qw, height: qh); e.endEncoding()
+            }
+        }
+        runBox(gI, mI); runBox(gII, mII)
+        if let e = cmd.makeComputeCommandEncoder() {
+            var cp = GuidedCoeffParams(epsilon: 0.08)
+            e.setComputePipelineState(pCoeff)
+            e.setTexture(mI, index: 0); e.setTexture(mII, index: 1)
+            e.setTexture(cA, index: 2); e.setTexture(cB, index: 3)
+            e.setBytes(&cp, length: MemoryLayout<GuidedCoeffParams>.stride, index: 0)
+            metal.dispatch(e, pipeline: pCoeff, width: qw, height: qh); e.endEncoding()
+        }
+        runBox(cA, mI); runBox(cB, mII)
+        if let e = cmd.makeComputeCommandEncoder() {
+            e.setComputePipelineState(pApply)
+            e.setTexture(gI, index: 0); e.setTexture(mI, index: 1); e.setTexture(mII, index: 2)
+            e.setTexture(guidedBase, index: 3)
+            metal.dispatch(e, pipeline: pApply, width: qw, height: qh); e.endEncoding()
+        }
+        cmd.commit(); cmd.waitUntilCompleted()
+        return guidedBase
+    }
+
     private func finalizeRenderAndEncode(
         linearHDRTex: MTLTexture,
         toneMapper: HDRToneMapperChoice,
@@ -1287,10 +1348,15 @@ public final class HDRLabEngine: Sendable {
         if fmArr == nil {
             fmArr = TrueRadianceHDREngine.makeFeatheredFaceMask(faceBoxes: faceBoxes, width: fmW, height: fmH)
         }
+        // Note: `dngBaselineEV` is intentionally 0.0 on CIRAWFilter-decoded paths (ProRAW Pure, Rescue, Path C)
+        // because CIRAWFilter automatically applies DNG `BaselineExposure` internally; BayerDNGReader paths pass it explicitly.
+        let guidedBaseTex = isAppleBoosted ? nil : Self.buildGuidedBaseLog(linearHDRTex: linearHDRTex, metal: metal)
+        if guidedBaseTex != nil { stages.append("guided_base") }
         guard let fmTex = fmArr.flatMap({ metal.makeR32FloatTexture(values: $0, width: fmW, height: fmH) })
                 ?? metal.makeConstantMaskTexture(value: 0, width: 4, height: 4),
               let skyTex = skyArr.flatMap({ metal.makeR32FloatTexture(values: $0, width: skyW, height: skyH) })
                 ?? metal.makeConstantMaskTexture(value: 0, width: 4, height: 4),
+              let gBaseBind = guidedBaseTex ?? metal.makeConstantMaskTexture(value: 0, width: 4, height: 4),
               let sdrTex = metal.makeTexture(width: w, height: h, pixelFormat: .rgba16Float, usage: [.shaderRead, .shaderWrite]),
               let hdrTex = metal.makeTexture(width: w, height: h, pixelFormat: .rgba16Float, usage: [.shaderRead, .shaderWrite]),
               let cmd = metal.commandQueue.makeCommandBuffer(),
@@ -1307,14 +1373,15 @@ public final class HDRLabEngine: Sendable {
         let xdrCap = min(xdrCapHint, max(2.0, stats.whiteRef * exposureGain * 1.1))
         var rp = HDRLabRenderParams(
             exposureGain: exposureGain, blackFloor: blackFloor,
-            shadowLift: isAppleBoosted ? 0.0 : (isNightMode ? 0.35 : 0.20),
-            sigmoidContrast: 1.55, sigmoidSkew: -0.25,
+            shadowLift: isAppleBoosted ? 0.0 : (isNightMode ? 0.72 : 0.55),
+            sigmoidContrast: 1.22, sigmoidSkew: 0.90,
             agxPunch: 1.06, agxHueRestore: 0.60,
             xdrHeadroom: xdrCap, ditherStrength: 0.90,
             toneMapper: tmIdx, hasFaceMask: fmArr != nil ? 1 : 0,
-            faceLiftEV: (isAppleBoosted || fmArr == nil) ? 0.0 : 0.55,
+            faceLiftEV: (isAppleBoosted || fmArr == nil) ? 0.0 : (isNightMode ? 0.85 : 0.65),
             hasSkyMask: skyArr != nil ? 1 : 0,
             skyPullEV: (isAppleBoosted || skyArr == nil) ? 0.0 : 0.35,
+            hasGuidedBase: guidedBaseTex != nil ? 1 : 0,
             hasColorMatrix: hasCM ? 1 : 0,
             m00: cm[0], m01: cm[1], m02: cm[2],
             m10: cm[3], m11: cm[4], m12: cm[5],
@@ -1323,7 +1390,7 @@ public final class HDRLabEngine: Sendable {
         e.setComputePipelineState(pRender)
         e.setTexture(linearHDRTex, index: 0); e.setTexture(fmTex, index: 1)
         e.setTexture(sdrTex, index: 2); e.setTexture(hdrTex, index: 3)
-        e.setTexture(skyTex, index: 4)
+        e.setTexture(skyTex, index: 4); e.setTexture(gBaseBind, index: 5)
         e.setBytes(&rp, length: MemoryLayout<HDRLabRenderParams>.stride, index: 0)
         metal.dispatch(e, pipeline: pRender, width: w, height: h); e.endEncoding()
         cmd.commit(); cmd.waitUntilCompleted()

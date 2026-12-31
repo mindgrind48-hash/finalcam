@@ -304,20 +304,19 @@ static inline float3 agxFilmic(float3 lin, float punchPower) {
         1.0f
     );
     float pp = clamp(punchPower, 0.85f, 1.35f);
-    const float knot = 0.45f;
-    float knotP = pow(knot, pp);
-    float3 t = clamp((sig - knot) / (1.0f - knot), 0.0f, 1.0f);
-    float3 upper = knotP + (1.0f - knotP) * (t / (t + (1.0f - t) * 0.52f));
-    float3 p = select(upper, pow(sig, float3(pp)), sig <= knot);
+    float3 p = pow(sig, float3(pp));
     float lu = lumaP3(p);
     p = clamp(lu + 1.18f * (p - lu), 0.0f, 1.0f);
     float3 sLin = pow(max(float3(0.0f), p), float3(2.2f));
-    float3 outM = float3(
+    float3 rawOut = clamp(float3(
          1.19687900f * sLin.r - 0.09802088f * sLin.g - 0.09902974f * sLin.b,
         -0.05289685f * sLin.r + 1.15190313f * sLin.g - 0.09896118f * sLin.b,
         -0.05297164f * sLin.r - 0.09804345f * sLin.g + 1.15107368f * sLin.b
-    );
-    return clamp(outM, 0.0f, 1.0f);
+    ), 0.0f, 1.0f);
+    // C-infinity monotonic rational display-white lift: anchors 1.0 white near 242/255 while keeping
+    // blacks deep (0.004->2.2), shadows crisp (0.05->63), mid-grey natural (0.18->123), zero slope kink!
+    float3 o4 = rawOut * rawOut * rawOut * rawOut;
+    return clamp(rawOut * (1.0f + 48.0f * o4) / (1.0f + 48.0f * o4 * rawOut), 0.0f, 1.0f);
 }
 
 static inline float linearToDisplayP3OETF(float x) {
@@ -419,9 +418,9 @@ kernel void renderTrueRadianceDual(
     float3 sdrLin;
     if (params.toneMapperMode == 1u) {
         float3 perCh = float3(
-            trLogLogisticSigmoid(adaptedForSDR.r, 1.55f, -0.25f),
-            trLogLogisticSigmoid(adaptedForSDR.g, 1.55f, -0.25f),
-            trLogLogisticSigmoid(adaptedForSDR.b, 1.55f, -0.25f)
+            trLogLogisticSigmoid(adaptedForSDR.r, 1.22f, 0.90f),
+            trLogLogisticSigmoid(adaptedForSDR.g, 1.22f, 0.90f),
+            trLogLogisticSigmoid(adaptedForSDR.b, 1.22f, 0.90f)
         );
         float luOut = lumaP3(perCh);
         float luIn = max(1e-6f, lumaP3(adaptedForSDR));

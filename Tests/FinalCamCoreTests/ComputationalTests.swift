@@ -227,10 +227,12 @@ final class ComputationalTests: XCTestCase {
         ])
         XCTAssertGreaterThan(merged.r, 3.5)
         let blk = TrueRadianceMath.agxFilmicMap(r: 0.004, g: 0.004, b: 0.004)
+        let w1 = TrueRadianceMath.agxFilmicMap(r: 1.0, g: 1.0, b: 1.0)
         let l8 = TrueRadianceMath.agxFilmicMap(r: 8.0, g: 8.0, b: 8.0)
         let sunset = TrueRadianceMath.agxFilmicMap(r: 2.8, g: 1.1, b: 0.22)
         XCTAssertLessThan(blk.r, 0.01)
-        XCTAssertGreaterThan(l8.r, 0.80)
+        XCTAssertGreaterThan(w1.r, 0.87)
+        XCTAssertGreaterThan(l8.r, w1.r)
         XCTAssertGreaterThan(sunset.r, sunset.g)
         XCTAssertEqual(HDRMethod.rankedAll.map(\.rank), [1, 2, 3, 4])
 
@@ -263,9 +265,11 @@ final class ComputationalTests: XCTestCase {
         XCTAssertEqual(gPlus.count, 6)
         XCTAssertEqual(Set(gPlus).count, 1)
 
-        XCTAssertEqual(HDRLabMath.logLogisticSigmoid(0.18, contrast: 1.55, skew: -0.25), 0.18, accuracy: 0.015)
+        XCTAssertEqual(HDRLabMath.logLogisticSigmoid(0.18), 0.18, accuracy: 0.015)
         XCTAssertLessThan(HDRLabMath.logLogisticSigmoid(0.004), 0.01)
-        XCTAssertGreaterThan(HDRLabMath.logLogisticSigmoid(8.0), HDRLabMath.logLogisticSigmoid(0.85))
+        XCTAssertGreaterThan(HDRLabMath.logLogisticSigmoid(0.05), 0.032)
+        XCTAssertGreaterThan(HDRLabMath.logLogisticSigmoid(1.0), 0.87)
+        XCTAssertGreaterThan(HDRLabMath.logLogisticSigmoid(8.0), HDRLabMath.logLogisticSigmoid(1.0))
 
         let aSun = HDRLabMath.agxHDRHueRestored(r: 3.0, g: 1.1, b: 0.20)
         XCTAssertGreaterThan(aSun.r, aSun.g)
@@ -297,6 +301,9 @@ final class ComputationalTests: XCTestCase {
         XCTAssertGreaterThan(AISceneRouter.skyLikelihood(r: 0.3, g: 0.55, b: 0.95, normalizedY: 0.1), 0.7)
         XCTAssertEqual(AISceneRouter.skyLikelihood(r: 0.3, g: 0.55, b: 0.95, normalizedY: 0.9), 0.0)
         XCTAssertGreaterThanOrEqual(HDRLabMath.computeLabExposureGain(p50: 0.055, refFrameEVBias: -1.7), 3.1)
-        XCTAssertEqual(HDRLabMath.computeLabExposureGain(p50: 0.015, refFrameEVBias: 0.0, isNightMode: true), 1.0, accuracy: 0.01)
+        XCTAssertEqual(HDRLabMath.computeLabExposureGain(p50: 0.0015, refFrameEVBias: 0.0, isNightMode: true), 1.0, accuracy: 0.01)
+        XCTAssertEqual(HDRLabMath.computeLabExposureGain(p50: 0.04, refFrameEVBias: 0.0), 3.2, accuracy: 0.02)
+        XCTAssertGreaterThan(HDRLabMath.computeLabExposureGain(p50: 0.015, refFrameEVBias: -1.7, dngBaselineEV: 2.0), 12.0)
+        XCTAssertEqual(HDRLabMath.computeLabExposureGain(p50: 0.015, refFrameEVBias: 0.0, isNightMode: true), 4.0, accuracy: 0.05)
     }
 }

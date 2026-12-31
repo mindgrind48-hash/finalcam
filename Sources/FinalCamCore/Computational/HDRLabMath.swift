@@ -293,8 +293,8 @@ public enum HDRLabMath {
     /// produce crisp pure whites (`230–255`), deep blacks (`0–2`), and zero grey highlight compression.
     public static func logLogisticSigmoid(
         _ value: Float,
-        contrast: Float = 1.55,
-        skew: Float = -0.25,
+        contrast: Float = 1.22,
+        skew: Float = 0.90,
         magnitude: Float = 1.0,
         middleGrey: Float = 0.18
     ) -> Float {
@@ -343,21 +343,21 @@ public enum HDRLabMath {
             let x4 = x2 * x2
             return clamp01(15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - 0.00232)
         }
-        let knot: Float = 0.45
-        let knotP = pow(knot, punchPower)
         func wl(_ v: Float) -> Float {
-            let c = clamp01(v)
-            if c <= knot { return pow(c, punchPower) }
-            let t = clamp01((c - knot) / (1.0 - knot))
-            return knotP + (1.0 - knotP) * (t / (t + (1.0 - t) * 0.48))
+            return pow(clamp01(v), punchPower)
         }
         ir = pow(wl(enc(ir)), 2.2)
         ig = pow(wl(enc(ig)), 2.2)
         ib = pow(wl(enc(ib)), 2.2)
 
-        let ar = clamp01(1.19687900 * ir - 0.09802088 * ig - 0.09902974 * ib)
-        let ag = clamp01(-0.05289685 * ir + 1.15190313 * ig - 0.09896118 * ib)
-        let ab = clamp01(-0.05297164 * ir - 0.09804345 * ig + 1.15107368 * ib)
+        func whiteLift(_ v: Float) -> Float {
+            let c = clamp01(v)
+            let c4 = c * c * c * c
+            return clamp01(c * (1.0 + 48.0 * c4) / (1.0 + 48.0 * c4 * c))
+        }
+        let ar = whiteLift(1.19687900 * ir - 0.09802088 * ig - 0.09902974 * ib)
+        let ag = whiteLift(-0.05289685 * ir + 1.15190313 * ig - 0.09896118 * ib)
+        let ab = whiteLift(-0.05297164 * ir - 0.09804345 * ig + 1.15107368 * ib)
 
         let luOut = 0.2126 * ar + 0.7152 * ag + 0.0722 * ab
         let luIn = max(1e-6, 0.2126 * lr + 0.7152 * lg + 0.0722 * lb)
@@ -552,9 +552,10 @@ public enum HDRLabMath {
 
     /// Computes physically grounded HDR Lab exposure gain:
     /// 1. Undoes the known capture EV bias (`-refFrameEVBias`, so Indigo `-1.7 EV` lifts `~3.25×`, never capped at `2.2×`!),
-    /// 2. Optionally adds DNG `BaselineExposure` (clamped safely to `[-0.5, 1.0]`),
-    /// 3. Applies ONLY a gentle bounded scene trim (`[0.65, 1.85]`) so pitch-black night skies stay moody
-    ///    instead of blowing out gray at `3.5×`, and bright high-key white rooms stay crisp!
+    /// 2. Optionally adds DNG `BaselineExposure` (widened to `[-0.5, +2.8 EV]` for real iPhone Pro Bayer DNGs;
+    ///    leave at `0.0` for `CIRAWFilter`-decoded images since `CIRAWFilter` applies `baselineExposure` internally!),
+    /// 3. Smoothly ramps scene trim above the true pitch-black noise floor (`0.003...0.012`) up to `3.2×` day / `4.0×` night
+    ///    so linear ProRAW/HDR indoor captures match Apple's brightness while pitch-black night skies stay moody (`1.0×`).
     public static func computeLabExposureGain(
         p50: Float,
         refFrameEVBias: Float,
@@ -563,23 +564,27 @@ public enum HDRLabMath {
         isNightMode: Bool = false
     ) -> Float {
         if isAppleBoosted { return 1.0 }
-        let baseEV = max(-1.5, min(2.5, -refFrameEVBias)) + max(-0.5, min(1.0, dngBaselineEV))
+        let baseEV = max(-1.5, min(2.5, -refFrameEVBias)) + max(-0.5, min(2.8, dngBaselineEV))
         let baseGain = pow(2.0 as Float, baseEV)
         let scaledP50 = max(0.0, p50) * baseGain
-        // Never blindly boost pitch-black night skies (scaledP50 < 0.025) into grey!
+        // Smooth noise-floor ramp across [0.003, 0.012] so pitch-black skies (<= 0.003) stay moody at 1.0x
+        // while dimly lit rooms/night streets (0.006..0.05) lift naturally toward targetP50.
         // If a requested -EV was clamped by hardware (so baseGain > 1.25 pushed scaledP50 > 0.32),
         // allow trim to pull cleanly back down to ~0.22 so clamped shots never overexpose!
-        let targetP50: Float = isNightMode ? 0.11 : 0.18
+        let targetP50: Float = isNightMode ? 0.13 : 0.18
         var trim: Float = 1.0
-        if scaledP50 > 0.025 && scaledP50 < targetP50 {
-            trim = min(isNightMode ? 1.80 : 1.65, targetP50 / scaledP50)
+        if scaledP50 > 0.003 && scaledP50 < targetP50 {
+            let t = clamp01((scaledP50 - 0.003) / (0.012 - 0.003))
+            let noiseRamp = t * t * (3.0 - 2.0 * t)
+            let desired = min(isNightMode ? 4.0 : 3.2, targetP50 / scaledP50)
+            trim = 1.0 + (desired - 1.0) * noiseRamp
         } else if baseGain > 1.25 && scaledP50 > 0.32 {
             trim = max(1.0 / baseGain, 0.22 / scaledP50)
         } else if scaledP50 > 0.36 {
             trim = max(0.68, 0.32 / scaledP50)
         }
         let total = baseGain * trim
-        return total.isFinite ? min(8.0, max(0.35, total)) : 1.0
+        return total.isFinite ? min(16.0, max(0.35, total)) : 1.0
     }
 
     private static func blendMatrices(_ m1: [Float]?, _ m2: [Float]?, t: Float) -> [Float]? {

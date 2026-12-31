@@ -332,6 +332,7 @@ public final class TrueRadianceHDREngine: Sendable {
         let blackFloor: Float = isAppleBoostedSingle ? 0.0 : min(0.004, stats.p01 * 0.45)
 
         // Exposure anchor: EV-aware gain placing scene P50/face cleanly without grey-lifting pitch-black night skies!
+        // Note: `dngBaselineEV` stays 0.0 here because `CIRAWFilter` applies DNG `BaselineExposure` internally.
         let exposureGain = HDRLabMath.computeLabExposureGain(
             p50: stats.p50,
             refFrameEVBias: isSingleShot ? 0.0 : frames[refIdx].requestedEV,
@@ -434,14 +435,14 @@ public final class TrueRadianceHDREngine: Sendable {
             var dp = DualRenderParams(
                 exposureGain: exposureGain,
                 blackFloor: blackFloor,
-                shadowLift: isAppleBoostedSingle ? 0.0 : (isNightMode ? 0.42 : 0.28),
+                shadowLift: isAppleBoostedSingle ? 0.0 : (isNightMode ? 0.72 : 0.55),
                 highlightCompress: isAppleBoostedSingle ? 0.12 : hlCompress,
                 detailKeep: 1.08,
                 agxPunch: 1.08,
                 xdrHeadroom: xdrHeadroom,
                 ditherStrength: 0.90,
                 hasFaceMask: hasFaces ? 1 : 0,
-                faceLiftEV: (isAppleBoostedSingle || !hasFaces) ? 0.0 : 0.65,
+                faceLiftEV: (isAppleBoostedSingle || !hasFaces) ? 0.0 : (isNightMode ? 0.85 : 0.75),
                 toneMapperMode: tmMode
             )
             e.setComputePipelineState(pDual)

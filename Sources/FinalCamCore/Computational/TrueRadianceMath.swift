@@ -247,35 +247,32 @@ public enum TrueRadianceMath {
                 - 0.00232
             return clamp01(y)
         }
-        // Strictly monotonic white-anchor: keeps shadows/midtones deep & punchy (0.004->2, 0.18->131)
-        // while lifting crisp white walls (0.85->214) with smooth unclipped separation up to 16.0->255!
-        let knot: Float = 0.45
-        let knotP = pow(knot, punchPower)
-        func shapeWhiteAnchor(_ v: Float) -> Float {
-            let c = clamp01(v)
-            if c <= knot { return pow(c, punchPower) }
-            let t = clamp01((c - knot) / (1.0 - knot))
-            return knotP + (1.0 - knotP) * (t / (t + (1.0 - t) * 0.52))
-        }
-        ir = shapeWhiteAnchor(sigmoid(toLog(ir)))
-        ig = shapeWhiteAnchor(sigmoid(toLog(ig)))
-        ib = shapeWhiteAnchor(sigmoid(toLog(ib)))
+        // C-infinity monotonic AgX display-white anchor: keeps blacks deep (0.004->2.2), shadows crisp
+        // (0.05->63), mid-grey natural (0.18->123), diffuse white crisp (1.0->242), and highlights strictly monotonic!
+        ir = pow(sigmoid(toLog(ir)), punchPower)
+        ig = pow(sigmoid(toLog(ig)), punchPower)
+        ib = pow(sigmoid(toLog(ib)), punchPower)
 
         let lu = 0.2126 * ir + 0.7152 * ig + 0.0722 * ib
         ir = clamp01(lu + saturationBoost * (ir - lu))
         ig = clamp01(lu + saturationBoost * (ig - lu))
         ib = clamp01(lu + saturationBoost * (ib - lu))
 
-        // Convert back to linear Display P3 space via AgX outset matrix
+        // Convert back to linear Display P3 space via AgX outset matrix + C-infinity rational display-white lift.
         let sr = pow(max(0.0, ir), 2.2)
         let sg = pow(max(0.0, ig), 2.2)
         let sb = pow(max(0.0, ib), 2.2)
 
-        let outR =  1.19687900 * sr - 0.09802088 * sg - 0.09902974 * sb
-        let outG = -0.05289685 * sr + 1.15190313 * sg - 0.09896118 * sb
-        let outB = -0.05297164 * sr - 0.09804345 * sg + 1.15107368 * sb
+        func whiteLift(_ v: Float) -> Float {
+            let c = clamp01(v)
+            let c4 = c * c * c * c
+            return clamp01(c * (1.0 + 48.0 * c4) / (1.0 + 48.0 * c4 * c))
+        }
+        let outR = whiteLift( 1.19687900 * sr - 0.09802088 * sg - 0.09902974 * sb)
+        let outG = whiteLift(-0.05289685 * sr + 1.15190313 * sg - 0.09896118 * sb)
+        let outB = whiteLift(-0.05297164 * sr - 0.09804345 * sg + 1.15107368 * sb)
 
-        return (clamp01(outR), clamp01(outG), clamp01(outB))
+        return (outR, outG, outB)
     }
 
     /// Computes clean local shadow-lift EV from guided log-luminance base (never lifts pitch blacks hazy!).

@@ -52,6 +52,7 @@ struct HDRLabRenderParams {
     float faceLiftEV;
     uint hasSkyMask;
     float skyPullEV;
+    uint hasGuidedBase;
     uint hasColorMatrix;
     float m00;
     float m01;
@@ -441,16 +442,16 @@ static inline float3 agx60HueRestore(float3 lin, float punchPower, float restore
         1.0f
     );
     float pp = clamp(punchPower, 0.85f, 1.35f);
-    const float knot = 0.45f;
-    float knotP = pow(knot, pp);
-    float3 t = clamp((sig - knot) / (1.0f - knot), 0.0f, 1.0f);
-    float3 upper = knotP + (1.0f - knotP) * (t / (t + (1.0f - t) * 0.48f));
-    float3 sLin = pow(max(float3(0.0f), select(upper, pow(sig, float3(pp)), sig <= knot)), float3(2.2f));
-    float3 agxOut = clamp(float3(
+    float3 sLin = pow(max(float3(0.0f), pow(sig, float3(pp))), float3(2.2f));
+    float3 rawOut = clamp(float3(
          1.19687900f * sLin.r - 0.09802088f * sLin.g - 0.09902974f * sLin.b,
         -0.05289685f * sLin.r + 1.15190313f * sLin.g - 0.09896118f * sLin.b,
         -0.05297164f * sLin.r - 0.09804345f * sLin.g + 1.15107368f * sLin.b
     ), 0.0f, 1.0f);
+    // C-infinity monotonic rational display-white lift: anchors 1.0 white near 242/255 while keeping
+    // blacks deep (0.004->2.5), shadows crisp (0.05->64), mid-grey natural (0.18->125), zero slope kink!
+    float3 o4 = rawOut * rawOut * rawOut * rawOut;
+    float3 agxOut = clamp(rawOut * (1.0f + 48.0f * o4) / (1.0f + 48.0f * o4 * rawOut), 0.0f, 1.0f);
 
     // 60% hue restoration (krojew/AgXHDR math): blend chromaticity back toward original linear hue.
     float luOut = lumaP3(agxOut);
@@ -473,6 +474,7 @@ kernel void renderHDRLabDual(
     texture2d<float, access::write> sdrOut [[texture(2)]],
     texture2d<float, access::write> hdrOut [[texture(3)]],
     texture2d<float, access::read> skyMask [[texture(4)]],
+    texture2d<float, access::read> guidedBaseLog [[texture(5)]],
     constant HDRLabRenderParams &params [[buffer(0)]],
     uint2 gid [[thread_position_in_grid]]
 ) {
@@ -481,6 +483,7 @@ kernel void renderHDRLabDual(
     if (gid.x >= w || gid.y >= h) return;
 
     float3 rawLin = safeFinite4(hdrLinear.read(gid)).rgb;
+    float2 uv = (float2(gid) + 0.5f) / float2(float(max(1u, w)), float(max(1u, h)));
     if (params.hasColorMatrix != 0u) {
         float3 mapped = float3(
             params.m00 * rawLin.r + params.m01 * rawLin.g + params.m02 * rawLin.b,
@@ -496,12 +499,13 @@ kernel void renderHDRLabDual(
     float3 lin = (rawL > 1e-5f) ? (rawLin * (anchoredL * gain / rawL)) : float3(0.0f);
     float origL = anchoredL * gain;
 
-    // Subtle backlit face-only lift + noise-floor-safe shadow lift (NEVER lifts pure blacks hazy!).
-    float logL = log2(max(1e-4f, origL));
+    // Halo-free Fast Guided Filter local shadow recovery + backlit face lift (NEVER lifts pure blacks hazy!).
+    float logL = (params.hasGuidedBase != 0u)
+        ? (readMaskBilinear(guidedBaseLog, uv) + log2(gain))
+        : log2(max(1e-4f, origL));
     float notNoiseFloor = smoothstep(-7.5f, -5.5f, logL);
-    float darkMask = 1.0f - smoothstep(-3.0f, -1.0f, logL);
-    float liftEV = clamp(params.shadowLift, 0.0f, 1.0f) * darkMask * notNoiseFloor * 0.70f;
-    float2 uv = (float2(gid) + 0.5f) / float2(float(max(1u, w)), float(max(1u, h)));
+    float darkMask = 1.0f - smoothstep(-3.2f, -1.0f, logL);
+    float liftEV = clamp(params.shadowLift, 0.0f, 1.0f) * darkMask * notNoiseFloor * 0.90f;
     if (params.hasFaceMask != 0u && params.faceLiftEV > 0.001f) {
         float fw = clamp(readMaskBilinear(faceMask, uv), 0.0f, 1.0f);
         float faceDark = 1.0f - smoothstep(-2.4f, -0.6f, logL);

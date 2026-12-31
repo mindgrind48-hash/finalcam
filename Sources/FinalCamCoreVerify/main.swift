@@ -458,24 +458,28 @@ runTest("v15 HDR Engine Lab (12 engines, Wronski MFSR 1.5x, Indigo 16f, AuraHDR 
     let noGray = HDRLabMath.proRAWHighlightRescuePixel(primary: (0.97, 0.97, 0.97), rescue: (0.12, 0.12, 0.12), rescueExposureRatio: 0.177)
     check(noGray.r >= 0.97, "rescue max() must never darken clipped halo into gray: \(noGray)")
 
-    // 1. darktable Log-Logistic Sigmoid: pinned 0.18 middle grey, deep black, crisp monotonic highlights
-    let sMid = HDRLabMath.logLogisticSigmoid(0.18, contrast: 1.55, skew: -0.25)
-    let sBlk = HDRLabMath.logLogisticSigmoid(0.004, contrast: 1.55, skew: -0.25)
-    let s85 = HDRLabMath.logLogisticSigmoid(0.85, contrast: 1.55, skew: -0.25)
-    let s2 = HDRLabMath.logLogisticSigmoid(2.0, contrast: 1.55, skew: -0.25)
-    let s8 = HDRLabMath.logLogisticSigmoid(8.0, contrast: 1.55, skew: -0.25)
-    let s16 = HDRLabMath.logLogisticSigmoid(16.0, contrast: 1.55, skew: -0.25)
+    // 1. darktable Log-Logistic Sigmoid: pinned 0.18 middle grey, deep black, uncrushed shadow, crisp white
+    let sMid = HDRLabMath.logLogisticSigmoid(0.18)
+    let sBlk = HDRLabMath.logLogisticSigmoid(0.004)
+    let sShd = HDRLabMath.logLogisticSigmoid(0.05)
+    let s85 = HDRLabMath.logLogisticSigmoid(0.85)
+    let s1 = HDRLabMath.logLogisticSigmoid(1.0)
+    let s2 = HDRLabMath.logLogisticSigmoid(2.0)
+    let s8 = HDRLabMath.logLogisticSigmoid(8.0)
+    let s16 = HDRLabMath.logLogisticSigmoid(16.0)
     check(abs(sMid - 0.18) < 0.015, "sigmoid must pin 0.18 middle grey, got \(sMid)")
     check(sBlk < 0.01, "sigmoid black must stay deep: \(sBlk)")
-    check(s85 > 0.72 && s85 < s2 && s2 < s8 && s8 <= s16, "sigmoid highlights invalid: \(s85),\(s2),\(s8),\(s16)")
+    check(sShd > 0.032, "sigmoid 0.05 shadow crushed: \(sShd)")
+    check(s85 > 0.80 && s1 > 0.87 && s85 < s2 && s2 < s8 && s8 < s16, "sigmoid highlights invalid: \(s85),\(s1),\(s2),\(s8),\(s16)")
 
-    // 2. AgX HDR 60% hue restoration: deep black, vivid sunset, monotonic bright core
+    // 2. AgX HDR 60% hue restoration: deep black, crisp white, vivid sunset, monotonic bright core
     let aBlk = HDRLabMath.agxHDRHueRestored(r: 0.004, g: 0.004, b: 0.004)
     let a85 = HDRLabMath.agxHDRHueRestored(r: 0.85, g: 0.85, b: 0.85)
+    let a1 = HDRLabMath.agxHDRHueRestored(r: 1.0, g: 1.0, b: 1.0)
     let a8 = HDRLabMath.agxHDRHueRestored(r: 8.0, g: 8.0, b: 8.0)
     let aSun = HDRLabMath.agxHDRHueRestored(r: 3.0, g: 1.1, b: 0.20)
     check(aBlk.r < 0.01, "AgX 60% black hazy: \(aBlk)")
-    check(a85.r < a8.r && a8.r > 0.82, "AgX 60% highlights invalid: \(a85) vs \(a8)")
+    check(a1.r > 0.88 && a85.r < a1.r && a1.r < a8.r, "AgX 60% highlights invalid: \(a85) vs \(a1) vs \(a8)")
     check(aSun.r > aSun.g && aSun.g > aSun.b, "AgX 60% sunset hue broken: \(aSun)")
 
     // 3. Poisson least-noisy unclipped radiance selector rejects >= 0.94 clipped samples strictly
@@ -553,8 +557,8 @@ runTest("v14.3 AI Scene Router & sky likelihood masks") {
     let indigoGain = HDRLabMath.computeLabExposureGain(p50: 0.055, refFrameEVBias: -1.7, dngBaselineEV: 0.0, isAppleBoosted: false, isNightMode: false)
     check(indigoGain >= 3.1 && indigoGain <= 3.4, "Indigo -1.7EV exposure gain underexposed: \(indigoGain)")
 
-    // Pitch-black night sky (p50 = 0.015 at 0 EV) must stay moody (gain == 1.0), never blown out gray at 3.5x!
-    let nightSkyGain = HDRLabMath.computeLabExposureGain(p50: 0.015, refFrameEVBias: 0.0, dngBaselineEV: 0.0, isAppleBoosted: false, isNightMode: true)
+    // Pitch-black night sky (p50 = 0.0015 at 0 EV) must stay moody (gain == 1.0), never blown out gray!
+    let nightSkyGain = HDRLabMath.computeLabExposureGain(p50: 0.0015, refFrameEVBias: 0.0, dngBaselineEV: 0.0, isAppleBoosted: false, isNightMode: true)
     check(abs(nightSkyGain - 1.0) < 0.01, "pitch-black night sky must not lift hazy: \(nightSkyGain)")
 
     // High-key bright white wall (p50 = 0.55 at 0 EV) gently pulls back to avoid clipping!
@@ -710,6 +714,44 @@ runTest("v16.3 audit repairs (#32,#33,#46,#47,#66,#72,#97)") {
     check(legacyWB.toneEnabled, "legacy WB shift must set toneEnabled=true")
     let natPort = EditRecipe.naturalPortrait()
     check(natPort.skinDetailRecovery == 0.72 && natPort.naturalSkinTone == 0.45 && natPort.virtualFocalLengthMM == 85 && natPort.bokehProfile == .creamyClassic, "naturalPortrait mismatch: \(natPort)")
+}
+
+runTest("v16.4 Candidate #101 exposure calibration & crisp-white tone curves") {
+    func oetf(_ x: Float) -> Float {
+        let v = min(1.0, max(0.0, x))
+        return v <= 0.0031308 ? (v * 12.92) : (1.055 * pow(v, 1.0 / 2.4) - 0.055)
+    }
+    // 1. Indoor linear ProRAW (p50 = 0.04, dngBaselineEV = 0.0) lifts with 3.2x headroom instead of stalling at 1.65x.
+    let indoor = HDRLabMath.computeLabExposureGain(p50: 0.04, refFrameEVBias: 0.0, dngBaselineEV: 0.0, isNightMode: false)
+    check(indoor >= 3.19 && indoor <= 3.21, "indoor linear gain expected ~3.2x, got \(indoor)")
+    let dimIndoor = HDRLabMath.computeLabExposureGain(p50: 0.02, refFrameEVBias: 0.0, dngBaselineEV: 0.0, isNightMode: false)
+    check(dimIndoor >= 3.19 && dimIndoor <= 3.21, "dim indoor gain must not stall in dead zone: \(dimIndoor)")
+
+    // 2. Real iPhone Bayer DNG BaselineExposure (+2.0 EV) with -1.7 EV Indigo burst isn't clipped at +1.0 EV or 8.0x.
+    let bayerBase = HDRLabMath.computeLabExposureGain(p50: 0.015, refFrameEVBias: -1.7, dngBaselineEV: 2.0, isNightMode: false)
+    check(bayerBase > 12.0 && bayerBase < 14.0, "Bayer +2.0EV baseline mismatch: \(bayerBase)")
+
+    // 3. Night street (0.006) lifts gently while pitch-black night sky (0.0015) stays moody 1.0x.
+    let nightStreet = HDRLabMath.computeLabExposureGain(p50: 0.006, refFrameEVBias: 0.0, isNightMode: true)
+    let nightRoom = HDRLabMath.computeLabExposureGain(p50: 0.015, refFrameEVBias: 0.0, isNightMode: true)
+    let pitchBlack = HDRLabMath.computeLabExposureGain(p50: 0.0015, refFrameEVBias: 0.0, isNightMode: true)
+    check(nightStreet > 1.4 && nightStreet < 2.2, "night street gain invalid: \(nightStreet)")
+    check(nightRoom >= 3.9 && nightRoom <= 4.05, "night room gain invalid: \(nightRoom)")
+    check(abs(pitchBlack - 1.0) < 0.01, "pitch-black sky must stay 1.0x: \(pitchBlack)")
+
+    // 4. Display-P3 8-bit checkpoints: crisp SDR white (241..246), natural mid-grey (117..130), uncrushed 0.05 shadow.
+    let a60W = oetf(HDRLabMath.agxHDRHueRestored(r: 1.0, g: 1.0, b: 1.0).r) * 255.0
+    let a60M = oetf(HDRLabMath.agxHDRHueRestored(r: 0.18, g: 0.18, b: 0.18).r) * 255.0
+    let a60S = oetf(HDRLabMath.agxHDRHueRestored(r: 0.05, g: 0.05, b: 0.05).r) * 255.0
+    check(a60W >= 241.0 && a60W <= 246.0 && a60M >= 120.0 && a60M <= 130.0 && a60S >= 60.0 && a60S <= 68.0, "AgX60 curve out of spec: w=\(a60W) m=\(a60M) s=\(a60S)")
+
+    let trW = oetf(TrueRadianceMath.agxFilmicMap(r: 1.0, g: 1.0, b: 1.0).r) * 255.0
+    let trM = oetf(TrueRadianceMath.agxFilmicMap(r: 0.18, g: 0.18, b: 0.18).r) * 255.0
+    check(trW >= 240.0 && trW <= 246.0 && trM >= 118.0 && trM <= 130.0, "AgXTR curve out of spec: w=\(trW) m=\(trM)")
+
+    let sigW = oetf(HDRLabMath.logLogisticSigmoid(1.0)) * 255.0
+    let sigS = oetf(HDRLabMath.logLogisticSigmoid(0.05)) * 255.0
+    check(sigW >= 240.0 && sigW <= 246.0 && sigS >= 52.0 && sigS <= 65.0, "Sigmoid curve out of spec: w=\(sigW) s=\(sigS)")
 }
 
 print("SUMMARY: \(passed) passed, \(failed) failed")
