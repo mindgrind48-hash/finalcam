@@ -7113,3 +7113,3666 @@ public enum FrameAlignmentMath {
     }
 }
 ==================== END FILE ====================
+
+
+==================== BEGIN FILE ====================
+PATH: Sources/FinalCamCore/Computational/OpticalBokehMath.swift
+SIZE: 7042 bytes
+GIT BLOB: c2a0903b6ff32ee37b109f245d915cba11e111ab
+==================== FILE CONTENT ====================
+import Foundation
+
+/// Physically inspired computational depth-of-field math (thin-lens Circle of Confusion),
+/// joint-bilateral depth edge refinement, and 5 original optical PSF bokeh kernels.
+/// NOTE: Simulated depth-of-field is explicitly computational and never alters physical aperture.
+public enum OpticalBokehMath {
+    /// Computes normalized Circle-of-Confusion radius in pixels using the thin-lens equation:
+    /// CoC(z) = scale * (f^2 / (N * (S - f))) * |z - S| / z
+    public static func circleOfConfusionPixels(
+        depthMeters: Double,
+        focusMeters: Double,
+        focalLengthMM: Double,
+        simulatedApertureFStop: Double,
+        falloff: Double = 1.0,
+        depthStrength: Double = 1.0,
+        intensity: Double = 1.0,
+        foregroundBlurScale: Double = 0.5,
+        maxRadiusPixels: Double = 28.0
+    ) -> Double {
+        let z = max(0.15, depthMeters)
+        let S = max(0.20, focusMeters)
+        let f = max(0.004, focalLengthMM / 1000.0)
+        let N = max(1.0, simulatedApertureFStop)
+
+        let denom = max(0.02, N * max(0.05, S - f))
+        let optical = (f * f / denom) * abs(z - S) / z
+        // Map physical 35mm-equivalent sensor CoC (meters) to pixel radius at 1200 px baseline (Build #31).
+        var radius = optical * 20_000.0 * depthStrength * intensity
+        radius = pow(max(0.0, radius), max(0.2, min(2.0, falloff)))
+        if z < S {
+            radius *= foregroundBlurScale
+        }
+        return min(max(radius, 0.0), maxRadiusPixels)
+    }
+
+    /// Generates normalized 2D PSF weights for FinalCam's 5 original optical bokeh profiles.
+    /// Normalized so sum(weights) == 1.0 (energy conservation).
+    public static func generatePSFKernel(
+        profile: OpticalBokehProfile,
+        radius: Int,
+        normalizedScreenX: Double = 0.5,
+        normalizedScreenY: Double = 0.5
+    ) -> [Float] {
+        let r = max(1, radius)
+        let size = r * 2 + 1
+        var kernel = [Float](repeating: 0, count: size * size)
+
+        let dxEdge = normalizedScreenX - 0.5
+        let dyEdge = normalizedScreenY - 0.5
+        let radialDist = min(1.0, hypot(dxEdge, dyEdge) * 2.0)
+        let swirlAngle = atan2(dyEdge, dxEdge) + Double.pi * 0.5
+
+        var sum: Double = 0
+        for ky in -r...r {
+            for kx in -r...r {
+                let ux = Double(kx) / Double(r)
+                let uy = Double(ky) / Double(r)
+                var weight = 0.0
+
+                switch profile {
+                case .neutralRound:
+                    let d = hypot(ux, uy)
+                    weight = d <= 1.0 ? smoothstep(1.0, 0.85, d) : 0.0
+
+                case .creamyClassic:
+                    let d = hypot(ux, uy)
+                    weight = d <= 1.0 ? exp(-2.2 * d * d) : 0.0
+
+                case .swirlyVintage:
+                    // Cat-eye tangential elongation increases smoothly near frame corners.
+                    let ca = cos(-swirlAngle), sa = sin(-swirlAngle)
+                    let rx = ux * ca - uy * sa
+                    let ry = ux * sa + uy * ca
+                    let squeeze = 1.0 + radialDist * 0.85
+                    let d = hypot(rx * squeeze, ry)
+                    weight = d <= 1.0 ? smoothstep(1.0, 0.78, d) : 0.0
+
+                case .hexSpatial:
+                    let d = polygonSDF(x: ux, y: uy, sides: 6)
+                    weight = d <= 1.0 ? smoothstep(1.0, 0.82, d) : 0.0
+
+                case .cineTriangle:
+                    // Slightly rounded 3-blade cinema iris triangle.
+                    let d = polygonSDF(x: ux, y: uy, sides: 3, rounding: 0.22)
+                    weight = d <= 1.0 ? smoothstep(1.0, 0.78, d) : 0.0
+
+                case .cineOval, .anamorphicFlare:
+                    let d = hypot(ux * 1.6, uy)
+                    weight = d <= 1.0 ? smoothstep(1.0, 0.82, d) : 0.0
+
+                case .mirrorRing:
+                    // Hollow annular catadioptric mirror-lens bokeh ring.
+                    let d = hypot(ux, uy)
+                    let outer = d <= 1.0 ? smoothstep(1.0, 0.84, d) : 0.0
+                    let inner = smoothstep(0.45, 0.65, d)
+                    weight = outer * (0.06 + 0.94 * inner)
+                }
+
+                kernel[(ky + r) * size + (kx + r)] = Float(weight)
+                sum += weight
+            }
+        }
+
+        if sum > 1e-8 {
+            let inv = Float(1.0 / sum)
+            for i in 0..<kernel.count { kernel[i] *= inv }
+        } else {
+            kernel[r * size + r] = 1.0
+        }
+        return kernel
+    }
+
+    /// Joint-bilateral depth refinement guided by RGB luminance so depth discontinuities
+    /// snap accurately onto hair, glasses, shoulders, and ears without bleeding.
+    public static func refineDepthJointBilateral(
+        depth: [Float],
+        guideLuma: [Float],
+        width: Int,
+        height: Int,
+        spatialRadius: Int = 2,
+        rangeSigma: Float = 0.08
+    ) -> [Float] {
+        let count = width * height
+        guard count > 0, depth.count >= count, guideLuma.count >= count else { return depth }
+
+        var out = [Float](repeating: 0, count: count)
+        let twoSpatial = Float(2 * max(1, spatialRadius) * max(1, spatialRadius))
+        let twoRange = max(1e-5, 2.0 * rangeSigma * rangeSigma)
+
+        for y in 0..<height {
+            for x in 0..<width {
+                let cIdx = y * width + x
+                let cLuma = guideLuma[cIdx]
+                var acc: Float = 0
+                var wSum: Float = 0
+
+                let y0 = max(0, y - spatialRadius)
+                let y1 = min(height - 1, y + spatialRadius)
+                let x0 = max(0, x - spatialRadius)
+                let x1 = min(width - 1, x + spatialRadius)
+
+                for ny in y0...y1 {
+                    let dy = Float(ny - y)
+                    for nx in x0...x1 {
+                        let dx = Float(nx - x)
+                        let nIdx = ny * width + nx
+                        let dl = guideLuma[nIdx] - cLuma
+                        let w = exp(-(dx * dx + dy * dy) / twoSpatial - (dl * dl) / twoRange)
+                        acc += depth[nIdx] * w
+                        wSum += w
+                    }
+                }
+                out[cIdx] = wSum > 1e-6 ? acc / wSum : depth[cIdx]
+            }
+        }
+        return out
+    }
+
+    private static func smoothstep(_ edge0: Double, _ edge1: Double, _ x: Double) -> Double {
+        let t = min(max((x - edge0) / (edge1 - edge0), 0.0), 1.0)
+        return t * t * (3.0 - 2.0 * t)
+    }
+
+    private static func polygonSDF(x: Double, y: Double, sides: Int, rounding: Double = 0.0) -> Double {
+        let n = Double(sides)
+        let angle = atan2(y, x) + Double.pi / 2.0
+        let sector = 2.0 * Double.pi / n
+        let a = ((angle.truncatingRemainder(dividingBy: sector)) + sector).truncatingRemainder(dividingBy: sector) - sector * 0.5
+        let polyR = hypot(x, y) * cos(a) / cos(sector * 0.5)
+        let circleR = hypot(x, y)
+        return polyR * (1.0 - rounding) + circleR * rounding
+    }
+}
+==================== END FILE ====================
+
+
+==================== BEGIN FILE ====================
+PATH: Sources/FinalCamCore/Computational/SceneAnalyzer.swift
+SIZE: 17499 bytes
+GIT BLOB: 76ee015b30df1dfe1ce5e7d5166b41667e398e18
+==================== FILE CONTENT ====================
+import Foundation
+
+public struct NormalizedRect: Codable, Equatable, Sendable {
+    public let x: Double
+    public let y: Double
+    public let width: Double
+    public let height: Double
+
+    public init(x: Double, y: Double, width: Double, height: Double) {
+        self.x = x
+        self.y = y
+        self.width = width
+        self.height = height
+    }
+}
+
+public struct SceneMetrics: Codable, Equatable, Sendable {
+    public let meanLuma: Double
+    public let p05Luma: Double
+    public let p50Luma: Double
+    public let p90Luma: Double
+    public let p99Luma: Double
+    public let clippedHighlightFraction: Double
+    public let deepShadowFraction: Double
+    public let dynamicRangeStops: Double
+    public let faceCount: Int
+    public let primaryFaceMeanLuma: Double?
+    public let isBacklitPortrait: Bool
+    public let isLowLight: Bool
+
+    public init(
+        meanLuma: Double,
+        p05Luma: Double,
+        p50Luma: Double,
+        p90Luma: Double,
+        p99Luma: Double,
+        clippedHighlightFraction: Double,
+        deepShadowFraction: Double,
+        dynamicRangeStops: Double,
+        faceCount: Int,
+        primaryFaceMeanLuma: Double?,
+        isBacklitPortrait: Bool,
+        isLowLight: Bool
+    ) {
+        self.meanLuma = meanLuma
+        self.p05Luma = p05Luma
+        self.p50Luma = p50Luma
+        self.p90Luma = p90Luma
+        self.p99Luma = p99Luma
+        self.clippedHighlightFraction = clippedHighlightFraction
+        self.deepShadowFraction = deepShadowFraction
+        self.dynamicRangeStops = dynamicRangeStops
+        self.faceCount = faceCount
+        self.primaryFaceMeanLuma = primaryFaceMeanLuma
+        self.isBacklitPortrait = isBacklitPortrait
+        self.isLowLight = isLowLight
+    }
+}
+
+public enum HDRExposureStrategy: String, Codable, Equatable, Sendable {
+    case constantUnderexposedBurst
+    case hybridExposureBracket
+    case processedExposureBracket
+    case singleFrameFallback
+}
+
+public struct HDRCapturePlan: Codable, Equatable, Sendable {
+    public let strategy: HDRExposureStrategy
+    public let evBiases: [Float]
+    public let frameCount: Int
+    public let rationale: String
+
+    public init(strategy: HDRExposureStrategy, evBiases: [Float], frameCount: Int, rationale: String) {
+        self.strategy = strategy
+        self.evBiases = evBiases
+        self.frameCount = frameCount
+        self.rationale = rationale
+    }
+}
+
+public enum SubjectTargetKind: String, Codable, Equatable, Sendable {
+    case face
+    case foregroundObject
+    case scene
+
+    public var badgeLabel: String {
+        switch self {
+        case .face: return "FACE"
+        case .foregroundObject: return "OBJ"
+        case .scene: return "SCENE"
+        }
+    }
+}
+
+public struct AIHDRDecision: Codable, Equatable, Sendable {
+    public let targetKind: SubjectTargetKind
+    public let subjectMeanLuma: Double
+    public let backgroundP50Luma: Double
+    public let backgroundP95Luma: Double
+    public let backgroundClippedFraction: Double
+    public let anchorExposureBiasEV: Float
+    public let evBiases: [Float]          // Already shifted around `anchorExposureBiasEV`!
+    public let pinnedMainIndex: Int
+    public let summaryTag: String
+
+    public init(
+        targetKind: SubjectTargetKind,
+        subjectMeanLuma: Double,
+        backgroundP50Luma: Double,
+        backgroundP95Luma: Double,
+        backgroundClippedFraction: Double,
+        anchorExposureBiasEV: Float,
+        evBiases: [Float],
+        pinnedMainIndex: Int,
+        summaryTag: String
+    ) {
+        self.targetKind = targetKind
+        self.subjectMeanLuma = subjectMeanLuma
+        self.backgroundP50Luma = backgroundP50Luma
+        self.backgroundP95Luma = backgroundP95Luma
+        self.backgroundClippedFraction = backgroundClippedFraction
+        self.anchorExposureBiasEV = anchorExposureBiasEV
+        self.evBiases = evBiases
+        self.pinnedMainIndex = pinnedMainIndex
+        self.summaryTag = summaryTag
+    }
+}
+
+/// Evaluates scene brightness, clipping risk, dynamic range, and backlit portraits
+/// to make intelligent, scene-dependent HDR+ capture decisions.
+public enum SceneAnalyzer {
+    /// **AI HDR Dual-Zone Subject-Priority Metering**:
+    /// Anchors the main frame's exposure directly on the detected face or salient foreground object
+    /// so the subject is clearly exposed, then chooses asymmetric EV frames based on the background:
+    /// - Bright / sun / window background -> strong negative EVs (up to -3.5 EV) so highlights never clip!
+    /// - Dark / black background -> strong positive EVs (up to +2.5 EV) so dark background emerges clearly!
+    /// - Mixed high-DR -> wide symmetric bracket around the subject anchor.
+    public static func planAIHDR(
+        luma: [Float],
+        width: Int,
+        height: Int,
+        faceBoxes: [NormalizedRect] = [],
+        foregroundMask: [Float]? = nil,
+        maxFrames: Int = 4
+    ) -> AIHDRDecision {
+        let count = width * height
+        guard count > 0, luma.count >= count else {
+            return AIHDRDecision(
+                targetKind: .scene, subjectMeanLuma: 0.42, backgroundP50Luma: 0.42,
+                backgroundP95Luma: 0.72, backgroundClippedFraction: 0.0,
+                anchorExposureBiasEV: 0.0, evBiases: [-1.0, 0.0, 0.7], pinnedMainIndex: 1,
+                summaryTag: "SCENE BAL"
+            )
+        }
+
+        // Priority: 1) primary face box, 2) Vision salient foreground object mask, 3) center-weighted scene.
+        var isSubject = [Bool](repeating: false, count: count)
+        var targetKind: SubjectTargetKind = .scene
+        var subjCount = 0
+
+        if let face = faceBoxes.max(by: { ($0.width * $0.height) < ($1.width * $1.height) }) {
+            let x0 = max(0, Int(face.x * Double(width)))
+            let y0 = max(0, Int(face.y * Double(height)))
+            let x1 = min(width, Int((face.x + face.width) * Double(width)))
+            let y1 = min(height, Int((face.y + face.height) * Double(height)))
+            if x1 > x0 && y1 > y0 {
+                for y in y0..<y1 {
+                    let row = y * width
+                    for x in x0..<x1 { isSubject[row + x] = true; subjCount += 1 }
+                }
+            }
+            if subjCount > 0 { targetKind = .face }
+        }
+        if subjCount == 0, let fg = foregroundMask, fg.count >= count {
+            for i in 0..<count where fg[i] > 0.45 {
+                isSubject[i] = true
+                subjCount += 1
+            }
+            if subjCount >= max(8, count / 100) && subjCount <= (count * 88) / 100 {
+                targetKind = .foregroundObject
+            } else {
+                isSubject = [Bool](repeating: false, count: count)
+                subjCount = 0
+            }
+        }
+        if subjCount == 0 {
+            let x0 = width / 4, x1 = (width * 3) / 4
+            let y0 = height / 4, y1 = (height * 3) / 4
+            for y in y0..<y1 {
+                let row = y * width
+                for x in x0..<x1 { isSubject[row + x] = true; subjCount += 1 }
+            }
+        }
+
+        var subjSum = 0.0
+        var bgLumas: [Double] = []
+        bgLumas.reserveCapacity(max(1, count - subjCount))
+        var bgClipped = 0
+        for i in 0..<count {
+            let v = min(max(Double(luma[i]), 0.0), 1.0)
+            if isSubject[i] {
+                subjSum += v
+            } else {
+                bgLumas.append(v)
+                if v >= 0.94 { bgClipped += 1 }
+            }
+        }
+        let subjMean = subjSum / Double(max(1, subjCount))
+        if bgLumas.isEmpty { bgLumas = [subjMean] }
+        bgLumas.sort()
+        let bgP50 = bgLumas[bgLumas.count / 2]
+        let bgP95 = bgLumas[min(bgLumas.count - 1, Int(Double(bgLumas.count - 1) * 0.95))]
+        let bgClipFrac = Double(bgClipped) / Double(bgLumas.count)
+
+        // Anchor EV keeps main subject / face at ideal mid-tone (0.42–0.46 perceptual luma).
+        let targetSubj: Double = (targetKind == .face) ? 0.46 : 0.42
+        let rawAnchorEV = log2(targetSubj / max(0.05, subjMean)) * 0.72
+        let anchorEV = Float(min(1.5, max(-1.5, (rawAnchorEV * 10.0).rounded() / 10.0)))
+
+        let brightBG = bgP95 >= 0.78 || bgClipFrac >= 0.06
+        let darkBG = bgP50 <= 0.14 && bgP95 <= 0.45
+
+        let rawOffsets: [Float]
+        let tagKind: String
+        let mainSlot: Int
+        if brightBG && darkBG {
+            rawOffsets = [-2.2, -0.7, 0.0, 1.5]
+            tagKind = "HDR"
+            mainSlot = 2
+        } else if brightBG {
+            let deepDrop: Float = bgClipFrac >= 0.14 || bgP95 >= 0.96 ? -3.2 : -2.4
+            rawOffsets = [deepDrop, deepDrop * 0.5, 0.0]
+            tagKind = String(format: "SUN %.1f", deepDrop)
+            mainSlot = 2
+        } else if darkBG {
+            let bgLift: Float = bgP50 <= 0.07 ? 2.4 : 1.7
+            rawOffsets = [0.0, bgLift * 0.55, bgLift]
+            tagKind = String(format: "DARK +%.1f", bgLift)
+            mainSlot = 0
+        } else {
+            rawOffsets = [-1.0, 0.0, 0.7]
+            tagKind = "BAL"
+            mainSlot = 1
+        }
+
+        let safeMax = max(2, min(4, maxFrames))
+        var offsets = Array(rawOffsets.prefix(safeMax))
+        if !offsets.contains(0.0) { offsets[min(mainSlot, offsets.count - 1)] = 0.0 }
+        let shifted = offsets.map { Float(min(3.0, max(-3.5, Double($0 + anchorEV)))) }
+        let pin = offsets.firstIndex(of: 0.0) ?? 0
+
+        return AIHDRDecision(
+            targetKind: targetKind,
+            subjectMeanLuma: subjMean,
+            backgroundP50Luma: bgP50,
+            backgroundP95Luma: bgP95,
+            backgroundClippedFraction: bgClipFrac,
+            anchorExposureBiasEV: anchorEV,
+            evBiases: shifted,
+            pinnedMainIndex: pin,
+            summaryTag: "\(targetKind.badgeLabel) \(tagKind)"
+        )
+    }
+
+    public static func analyzeLuma(
+        luma: [Float],
+        width: Int,
+        height: Int,
+        faceBoxes: [NormalizedRect] = []
+    ) -> SceneMetrics {
+        guard !luma.isEmpty, width > 0, height > 0, luma.count >= width * height else {
+            return SceneMetrics(
+                meanLuma: 0.5, p05Luma: 0.1, p50Luma: 0.5, p90Luma: 0.8, p99Luma: 0.9,
+                clippedHighlightFraction: 0, deepShadowFraction: 0, dynamicRangeStops: 3.0,
+                faceCount: 0, primaryFaceMeanLuma: nil, isBacklitPortrait: false, isLowLight: false
+            )
+        }
+
+        let count = width * height
+        let bins = 256
+        var histogram = [Int](repeating: 0, count: bins)
+        var sum = 0.0
+        var clipped = 0
+        var shadows = 0
+
+        for i in 0..<count {
+            let v = min(max(Double(luma[i]), 0.0), 1.0)
+            sum += v
+            if v >= 0.98 { clipped += 1 }
+            if v <= 0.08 { shadows += 1 }
+            let bin = min(bins - 1, max(0, Int(v * Double(bins - 1))))
+            histogram[bin] += 1
+        }
+
+        func percentile(_ p: Double) -> Double {
+            let target = Int((p * Double(count)).rounded())
+            var acc = 0
+            for b in 0..<bins {
+                acc += histogram[b]
+                if acc >= target {
+                    return Double(b) / Double(bins - 1)
+                }
+            }
+            return 1.0
+        }
+
+        let p05 = percentile(0.05)
+        let p50 = percentile(0.50)
+        let p90 = percentile(0.90)
+        let p99 = percentile(0.99)
+        let mean = sum / Double(count)
+        let clipFrac = Double(clipped) / Double(count)
+        let shadowFrac = Double(shadows) / Double(count)
+        let drStops = max(0.0, log2(max(p99, 0.002) / max(p05, 0.002)))
+
+        var faceLuma: Double?
+        if let primary = faceBoxes.max(by: { ($0.width * $0.height) < ($1.width * $1.height) }) {
+            let x0 = max(0, Int(primary.x * Double(width)))
+            let y0 = max(0, Int(primary.y * Double(height)))
+            let x1 = min(width, Int((primary.x + primary.width) * Double(width)))
+            let y1 = min(height, Int((primary.y + primary.height) * Double(height)))
+            var fSum = 0.0
+            var fCount = 0
+            if x1 > x0 && y1 > y0 {
+                for y in y0..<y1 {
+                    let row = y * width
+                    for x in x0..<x1 {
+                        fSum += min(max(Double(luma[row + x]), 0.0), 1.0)
+                        fCount += 1
+                    }
+                }
+            }
+            if fCount > 0 { faceLuma = fSum / Double(fCount) }
+        }
+
+        let backlit: Bool
+        if let fl = faceLuma {
+            backlit = (clipFrac > 0.025 || p90 > 0.85) && (p90 - fl) > 0.28 && fl < 0.42
+        } else {
+            backlit = false
+        }
+        let lowLight = p50 < 0.25 || mean < 0.28
+
+        return SceneMetrics(
+            meanLuma: mean,
+            p05Luma: p05,
+            p50Luma: p50,
+            p90Luma: p90,
+            p99Luma: p99,
+            clippedHighlightFraction: clipFrac,
+            deepShadowFraction: shadowFrac,
+            dynamicRangeStops: drStops,
+            faceCount: faceBoxes.count,
+            primaryFaceMeanLuma: faceLuma,
+            isBacklitPortrait: backlit,
+            isLowLight: lowLight
+        )
+    }
+
+    /// Selects real multi-exposure EV bracketing by default (`[-2.0, -0.7, 0.0, +0.7]` etc.)
+    /// so bright skies/suns AND dark backlit faces capture genuine sensor dynamic range.
+    /// Falls back to constant underexposed burst only for fast action or explicit `.burstSameEV`.
+    public static func planHDRCapture(
+        scene: SceneMetrics,
+        motionMagnitudePX: Double,
+        supportsBayerRAW: Bool,
+        maxBracketCount: Int,
+        thermalConstrained: Bool,
+        desiredFrameCount: Int = 0,
+        strategyPref: ExposureStrategyPreference = .auto,
+        manualEVOffsets: [Float]? = nil
+    ) -> HDRCapturePlan {
+        let clampedMax = max(0, maxBracketCount)
+        if clampedMax < 2 {
+            return HDRCapturePlan(
+                strategy: .singleFrameFallback,
+                evBiases: [0.0],
+                frameCount: 1,
+                rationale: "Hardware reported maxBracketedCapturePhotoCount < 2; using single-frame balanced HDR."
+            )
+        }
+
+        // Honor explicit user-configured per-frame EV offsets immediately!
+        if let manual = manualEVOffsets, manual.count >= 2 {
+            let clamped = Array(manual.prefix(12)).map { max(-3.0, min(3.0, $0)) }
+            let span = (clamped.max() ?? 0) - (clamped.min() ?? 0)
+            return HDRCapturePlan(
+                strategy: span >= 0.35 ? .hybridExposureBracket : .constantUnderexposedBurst,
+                evBiases: clamped,
+                frameCount: clamped.count,
+                rationale: "Manual EV offsets \(clamped)."
+            )
+        }
+
+        let defaultCount = scene.isBacklitPortrait || scene.dynamicRangeStops > 5.0 ? 4 : 3
+        let requested = desiredFrameCount >= 2 ? desiredFrameCount : defaultCount
+        let targetCap = thermalConstrained ? min(clampedMax, 3) : min(requested, max(clampedMax, min(requested, 12)))
+
+        // Honor explicit `.burstSameEV` for BOTH RAW and non-RAW frames!
+        if strategyPref == .burstSameEV || (strategyPref == .auto && motionMagnitudePX > 3.5) {
+            let underBias: Float
+            if scene.clippedHighlightFraction > 0.08 {
+                underBias = -1.75
+            } else if scene.clippedHighlightFraction > 0.025 || scene.dynamicRangeStops > 6.5 {
+                underBias = -1.0
+            } else if scene.isLowLight {
+                underBias = 0.0
+            } else {
+                underBias = -0.5
+            }
+            let count = min(targetCap, max(2, min(requested, 12)))
+            return HDRCapturePlan(
+                strategy: .constantUnderexposedBurst,
+                evBiases: Array(repeating: underBias, count: count),
+                frameCount: count,
+                rationale: "Same-EV burst (\(count)f @ \(underBias) EV) minimizes motion ghosting."
+            )
+        }
+
+        let biases = buildBracketBiases(count: targetCap, backlit: scene.isBacklitPortrait || scene.dynamicRangeStops > 4.5)
+        if !supportsBayerRAW {
+            return HDRCapturePlan(
+                strategy: .processedExposureBracket,
+                evBiases: biases,
+                frameCount: biases.count,
+                rationale: "Calibrated multi-EV bracket \(biases)."
+            )
+        }
+        return HDRCapturePlan(
+            strategy: .hybridExposureBracket,
+            evBiases: biases,
+            frameCount: biases.count,
+            rationale: "True multi-exposure EV bracket \(biases) protects highlights and lifts shadow SNR naturally."
+        )
+    }
+
+    public static func buildBracketBiases(count: Int, backlit: Bool) -> [Float] {
+        switch count {
+        case ...1: return [0.0]
+        case 2: return backlit ? [-1.6, 0.2] : [-1.2, 0.0]
+        case 3: return backlit ? [-2.0, -0.5, 0.3] : [-1.6, -0.2, 0.3]
+        case 4: return backlit ? [-2.0, -0.8, -0.2, 0.4] : [-1.8, -0.6, 0.0, 0.4]
+        case 5, 6: return [-2.2, -1.2, -0.6, -0.1, 0.3, 0.6].prefix(count).map { $0 }
+        case 7, 8: return [-2.5, -1.8, -1.1, -0.5, -0.1, 0.2, 0.5, 0.8].prefix(count).map { $0 }
+        default:
+            var list: [Float] = [-2.5, -1.8, -1.2, -0.6, -0.1, 0.0, 0.3, 0.6]
+            while list.count < count { list.append(list.count % 2 == 0 ? -0.7 : 0.0) }
+            return Array(list.prefix(count))
+        }
+    }
+}
+==================== END FILE ====================
+
+
+==================== BEGIN FILE ====================
+PATH: Sources/FinalCamCore/Computational/SkinTextureMath.swift
+SIZE: 12623 bytes
+GIT BLOB: cddfd09172c4e293df80f643e7228c08f514f774
+==================== FILE CONTENT ====================
+import Foundation
+
+/// Edge-preserving Fast Guided Filter (He et al., 2013), 3-band frequency separation
+/// (Base / Blemish Mid-Band / Pore High-Band), adaptive YCbCr cheek-calibrated skin model,
+/// and deterministic luminance-weighted film grain.
+public enum SkinTextureMath {
+    /// O(N) integral-image-free separable box filter for Fast Guided Filter.
+    public static func boxFilter(_ input: [Float], width: Int, height: Int, radius: Int) -> [Float] {
+        guard radius > 0, width > 0, height > 0, input.count >= width * height else { return input }
+        var temp = [Float](repeating: 0, count: width * height)
+        var out = [Float](repeating: 0, count: width * height)
+
+        // Horizontal pass
+        for y in 0..<height {
+            let row = y * width
+            var acc: Float = 0
+            var count = 0
+            for x in 0...min(radius, width - 1) {
+                acc += input[row + x]
+                count += 1
+            }
+            temp[row] = acc / Float(count)
+            for x in 1..<width {
+                let addIdx = x + radius
+                let remIdx = x - radius - 1
+                if addIdx < width { acc += input[row + addIdx]; count += 1 }
+                if remIdx >= 0 { acc -= input[row + remIdx]; count -= 1 }
+                temp[row + x] = acc / Float(max(1, count))
+            }
+        }
+
+        // Vertical pass
+        for x in 0..<width {
+            var acc: Float = 0
+            var count = 0
+            for y in 0...min(radius, height - 1) {
+                acc += temp[y * width + x]
+                count += 1
+            }
+            out[x] = acc / Float(count)
+            for y in 1..<height {
+                let addIdx = y + radius
+                let remIdx = y - radius - 1
+                if addIdx < height { acc += temp[addIdx * width + x]; count += 1 }
+                if remIdx >= 0 { acc -= temp[remIdx * width + x]; count -= 1 }
+                out[y * width + x] = acc / Float(max(1, count))
+            }
+        }
+        return out
+    }
+
+    /// Self-guided edge-preserving filter (He et al. 2013):
+    /// Smooths flat regions while locking tightly onto strong edges (eyes, brows, eyelashes, hair).
+    public static func guidedFilter(
+        guide: [Float],
+        input: [Float],
+        width: Int,
+        height: Int,
+        radius: Int,
+        epsilon: Float
+    ) -> [Float] {
+        let count = width * height
+        guard count > 0, guide.count >= count, input.count >= count else { return input }
+
+        let meanI = boxFilter(guide, width: width, height: height, radius: radius)
+        let meanP = boxFilter(input, width: width, height: height, radius: radius)
+
+        var ip = [Float](repeating: 0, count: count)
+        var ii = [Float](repeating: 0, count: count)
+        for i in 0..<count {
+            ip[i] = guide[i] * input[i]
+            ii[i] = guide[i] * guide[i]
+        }
+
+        let corrIP = boxFilter(ip, width: width, height: height, radius: radius)
+        let corrII = boxFilter(ii, width: width, height: height, radius: radius)
+
+        var a = [Float](repeating: 0, count: count)
+        var b = [Float](repeating: 0, count: count)
+        for i in 0..<count {
+            let covIP = corrIP[i] - meanI[i] * meanP[i]
+            let varI = max(0, corrII[i] - meanI[i] * meanI[i])
+            let ai = covIP / (varI + epsilon)
+            a[i] = ai
+            b[i] = meanP[i] - ai * meanI[i]
+        }
+
+        let meanA = boxFilter(a, width: width, height: height, radius: radius)
+        let meanB = boxFilter(b, width: width, height: height, radius: radius)
+        var out = [Float](repeating: 0, count: count)
+        for i in 0..<count {
+            out[i] = meanA[i] * guide[i] + meanB[i]
+        }
+        return out
+    }
+
+    /// Adaptive YCbCr skin likelihood calibrated from the center (nose/cheek) patch of each face box.
+    /// Works reliably across Fitzpatrick skin tones I–VI without hardcoded pale-skin thresholds.
+    public static func estimateSkinMask(
+        image: LinearRGBImage,
+        faceBoxes: [NormalizedRect],
+        personMask: [Float]? = nil,
+        exclusionMask: [Float]? = nil
+    ) -> [Float] {
+        let count = image.width * image.height
+        guard !faceBoxes.isEmpty, count > 0 else {
+            return [Float](repeating: 0, count: count)
+        }
+
+        func toYCbCr(r: Float, g: Float, b: Float) -> (y: Double, cb: Double, cr: Double) {
+            let rd = Double(r), gd = Double(g), bd = Double(b)
+            return (
+                0.299 * rd + 0.587 * gd + 0.114 * bd,
+                0.5 - 0.168736 * rd - 0.331264 * gd + 0.5 * bd,
+                0.5 + 0.5 * rd - 0.418688 * gd - 0.081312 * bd
+            )
+        }
+
+        struct SkinChromaModel { let meanCb: Double; let meanCr: Double; let stdCb: Double; let stdCr: Double }
+        var models: [SkinChromaModel] = []
+
+        for box in faceBoxes {
+            let cx = box.x + box.width * 0.5
+            let cy = box.y + box.height * 0.52
+            let x0 = max(0, Int((cx - box.width * 0.20) * Double(image.width)))
+            let x1 = min(image.width, Int((cx + box.width * 0.20) * Double(image.width)))
+            let y0 = max(0, Int((cy - box.height * 0.16) * Double(image.height)))
+            let y1 = min(image.height, Int((cy + box.height * 0.16) * Double(image.height)))
+
+            var n = 0.0, sCb = 0.0, sCr = 0.0, qCb = 0.0, qCr = 0.0
+            if x1 > x0 && y1 > y0 {
+                for y in y0..<y1 {
+                    for x in x0..<x1 {
+                        let base = (y * image.width + x) * 3
+                        let c = toYCbCr(r: image.pixels[base], g: image.pixels[base + 1], b: image.pixels[base + 2])
+                        guard c.y > 0.06 && c.y < 0.95 else { continue }
+                        n += 1
+                        sCb += c.cb; sCr += c.cr
+                        qCb += c.cb * c.cb; qCr += c.cr * c.cr
+                    }
+                }
+            }
+            guard n >= 4 else { continue }
+            let mCb = sCb / n
+            let mCr = sCr / n
+            let vCb = max(0, qCb / n - mCb * mCb)
+            let vCr = max(0, qCr / n - mCr * mCr)
+            models.append(SkinChromaModel(
+                meanCb: mCb,
+                meanCr: mCr,
+                stdCb: max(0.025, sqrt(vCb) * 1.8),
+                stdCr: max(0.025, sqrt(vCr) * 1.8)
+            ))
+        }
+
+        var mask = [Float](repeating: 0, count: count)
+        guard !models.isEmpty else { return mask }
+
+        for i in 0..<count {
+            let pWeight = (personMask != nil && i < personMask!.count) ? min(max(personMask![i], 0), 1) : 1.0
+            guard pWeight > 0.01 else { continue }
+            let exWeight = (exclusionMask != nil && i < exclusionMask!.count) ? min(max(exclusionMask![i], 0), 1) : 0.0
+            let base = i * 3
+            let c = toYCbCr(r: image.pixels[base], g: image.pixels[base + 1], b: image.pixels[base + 2])
+            guard c.y > 0.04 else { continue }
+
+            var best = 0.0
+            for m in models {
+                let dCb = (c.cb - m.meanCb) / m.stdCb
+                let dCr = (c.cr - m.meanCr) / m.stdCr
+                let gVal = exp(-0.5 * (dCb * dCb + dCr * dCr))
+                if gVal > best { best = gVal }
+            }
+            let likelihood = min(max((best - 0.12) / 0.55, 0.0), 1.0)
+            mask[i] = Float(likelihood) * pWeight * (1.0 - exWeight)
+        }
+
+        return boxFilter(mask, width: image.width, height: image.height, radius: 1)
+    }
+
+    /// Three-band frequency separation skin smoothing & texture engine:
+    /// - Base (low frequency): facial contours & shading (preserved)
+    /// - Mid-band: blemishes, blotches & uneven shine (attenuated by `smoothing`)
+    /// - High-band: authentic skin pores & fine texture (preserved by `detailRecovery`)
+    /// Zero Gaussian face blur; exclusion pixels (eyes, brows, lashes, lips, hair) keep exact original sharpness.
+    public static func applySkinAndTexture(
+        image: LinearRGBImage,
+        skinMask: [Float],
+        smoothing: Double,
+        textureAdjust: Double,
+        fineDetailPreservation: Double,
+        detailRecovery: Double,
+        naturalSkinTone: Double = 0.0,
+        grainIntensity: Double,
+        grainSeed: UInt64
+    ) -> LinearRGBImage {
+        let count = image.width * image.height
+        guard count > 0, skinMask.count >= count else { return image }
+
+        var luma = [Float](repeating: 0, count: count)
+        for i in 0..<count {
+            let b = i * 3
+            luma[i] = 0.2126 * image.pixels[b] + 0.7152 * image.pixels[b + 1] + 0.0722 * image.pixels[b + 2]
+        }
+
+        let rPore = max(1, min(3, image.width / 120))
+        let rBlemish = max(2, min(8, image.width / 36))
+        let midPlusBase = guidedFilter(guide: luma, input: luma, width: image.width, height: image.height, radius: rPore, epsilon: 0.0025)
+        let baseBand = guidedFilter(guide: luma, input: luma, width: image.width, height: image.height, radius: rBlemish, epsilon: 0.012)
+
+        let s = Float(min(max(smoothing, 0), 1))
+        let t = Float(min(max(textureAdjust, -1), 1))
+        let fKeep = Float(min(max(fineDetailPreservation, 0), 1))
+        let poreRec = Float(min(max(detailRecovery, 0), 1))
+        let nTone = Float(min(max(naturalSkinTone, 0), 1))
+        let gInt = Float(min(max(grainIntensity, 0), 1))
+
+        var out = image.pixels
+        var rng = grainSeed ^ 0x9E3779B97F4A7C15
+
+        func nextUnitGaussian() -> Float {
+            func nextUniform() -> Double {
+                rng ^= rng >> 12
+                rng ^= rng << 25
+                rng ^= rng >> 27
+                let v = rng &* 0x2545F4914F6CDD1D
+                return Double(v >> 11) / Double(1 << 53)
+            }
+            let u1 = max(1e-7, nextUniform())
+            let u2 = nextUniform()
+            return Float(sqrt(-2.0 * log(u1)) * cos(2.0 * Double.pi * u2))
+        }
+
+        for i in 0..<count {
+            let origL = luma[i]
+            let B = baseBand[i]
+            let M = midPlusBase[i] - B      // Mid-band: blemishes / blotches
+            let H = origL - midPlusBase[i]  // High-band: pores / fine texture
+            let w = min(max(skinMask[i], 0), 1)
+
+            // Independent controls (Build #31): fineDetailPreservation resists smoothing; skinDetailRecovery actively restores micro-texture.
+            let midAtten = 1.0 - w * s * 0.80
+            let highAtten = 1.0 - w * s * 0.82 * (1.0 - fKeep)
+            let shadowGuard = min(1.0, max(0.25, origL * 3.5))
+            let texScale = 1.0 + t * 0.45 * shadowGuard
+            let highOut = H * highAtten * texScale + H * w * poreRec * 0.75 * shadowGuard
+            var newL = B + M * midAtten * texScale + highOut
+
+            // Deterministic luminance-weighted film grain (attenuated in pure blacks and whites).
+            if gInt > 0.001 {
+                let midWeight = 4.0 * min(max(origL, 0), 1) * (1.0 - min(max(origL, 0), 1))
+                newL += nextUnitGaussian() * gInt * 0.032 * max(0.15, midWeight)
+            }
+
+            let deltaL = newL - origL
+            let bIdx = i * 3
+            var rOut = min(max(image.pixels[bIdx] + deltaL, 0.0), 1.0)
+            var gOut = min(max(image.pixels[bIdx + 1] + deltaL, 0.0), 1.0)
+            var bOut = min(max(image.pixels[bIdx + 2] + deltaL, 0.0), 1.0)
+
+            // Independent Fitzpatrick-safe perceptual redness calming (works even when skinSmoothing == 0!).
+            if nTone > 0.001 && w > 0.001 {
+                let pr = pow(rOut, 1.0 / 2.2)
+                let pg = pow(gOut, 1.0 / 2.2)
+                let pb = pow(bOut, 1.0 / 2.2)
+                let pL = max(0.08, 0.2126 * pr + 0.7152 * pg + 0.0722 * pb)
+                let redRatio = (pr - pg) / pL
+                let excess = max(0.0, redRatio - 0.18)
+                if excess > 0.0 {
+                    let calm = w * nTone * min(1.0, excess * 2.2) * 0.55
+                    let targetR = pg + 0.18 * pL
+                    let nr = pr + (targetR - pr) * calm
+                    let ng = pg + (pL - pg) * calm * 0.15
+                    let nb = pb + (pL - pb) * calm * 0.08
+                    rOut = min(max(pow(max(0, nr), 2.2), 0.0), 1.0)
+                    gOut = min(max(pow(max(0, ng), 2.2), 0.0), 1.0)
+                    bOut = min(max(pow(max(0, nb), 2.2), 0.0), 1.0)
+                }
+            }
+
+            out[bIdx] = rOut
+            out[bIdx + 1] = gOut
+            out[bIdx + 2] = bOut
+        }
+
+        return LinearRGBImage(width: image.width, height: image.height, pixels: out)
+    }
+}
+==================== END FILE ====================
+
+
+==================== BEGIN FILE ====================
+PATH: Sources/FinalCamCore/Computational/ToneMappingMath.swift
+SIZE: 7281 bytes
+GIT BLOB: 08394b1bf8f9d95e99df1406da89768c5bef019f
+==================== FILE CONTENT ====================
+import Foundation
+
+/// Balanced HDR+ / Night Sight tone mapping, highlight shoulder roll-off,
+/// face-aware backlit exposure balancing, and low-light gray-edge AWB.
+public enum ToneMappingMath {
+    /// Unit-preserving monotonic soft-knee highlight shoulder curve.
+    /// Keeps values `<= knee` (e.g., shadows, midtones, skin tones at `170/255`) **strictly identical (`f(x) = x`)**,
+    /// and rolls off ONLY highlights above `knee` smoothly toward `1.0` — NEVER darkening pure white SDR
+    /// (`1.0 → 0.99+`) or creating dark rings around lifted faces!
+    public static func highlightShoulder(_ x: Double, whitePoint: Double = 4.0) -> Double {
+        let v = max(0.0, x)
+        if whitePoint <= 1.01 { return min(1.0, v) }
+        // Knee at 0.94 keeps pure white SDR bright (`f(1.0) = 0.986`, `f(0.85) = 0.85`, C1-continuous)
+        // instead of greying whites down to 0.945!
+        let knee = whitePoint >= 4.0 ? 0.94 : 0.88
+        if v <= knee { return v }
+        let headroom = 1.0 - knee
+        let u = (v - knee) / headroom
+        return min(1.0, knee + headroom * tanh(u))
+    }
+
+    /// Build #31 Crisp Black-Anchored Filmic HDR base curve.
+    /// Keeps true blacks deep & un-hazy, applies gentle midtone contrast fading cleanly above 0.68 perceptual,
+    /// and compresses bright highlights above `knee` (`0.90` SDR -> `0.68` extreme 14.0+ LED bulb) with C1 rational rolloff.
+    public static func compressHDRBase(linearLuma: Double, whiteRef: Double, blackFloor: Double = 0.0, contrast: Double = 0.07) -> Double {
+        let v = max(0.0, linearLuma - max(0.0, blackFloor))
+        let wRef = max(0.90, whiteRef)
+        let excess = max(0.0, log2(max(1.0, wRef)))
+        let hdrT = min(1.0, max(0.0, excess / 3.0))
+        let knee = 0.90 - 0.22 * hdrT
+
+        let mapped: Double
+        if v <= knee {
+            mapped = v
+        } else {
+            let hr = max(0.05, 1.0 - knee)
+            let u = v - knee
+            mapped = knee + hr * (u / (u + hr * 1.08))
+        }
+        var p = pow(min(1.0, max(0.0, mapped)), 1.0 / 2.2)
+        if contrast > 0.001 {
+            let t = min(1.0, max(0.0, (p - 0.68) / 0.24))
+            let sFade = 1.0 - (t * t * (3.0 - 2.0 * t))
+            p = min(1.0, max(0.0, p - (min(0.40, contrast) * 0.35 * sFade) * sin(2.0 * Double.pi * p)))
+        }
+        return min(1.0, max(0.0, pow(p, 2.2)))
+    }
+
+    /// Computes balanced face-aware exposure lift EV for backlit portraits.
+    /// Never boosts faces aggressively into unnatural flat white or blows sky highlights.
+    public static func computeBacklitFaceLiftEV(
+        faceMeanLuma: Double?,
+        targetFaceLuma: Double = 0.34,
+        maxLiftEV: Double = 1.65
+    ) -> Double {
+        guard let fl = faceMeanLuma, fl > 0.005 else { return 0.0 }
+        if fl >= targetFaceLuma { return 0.0 }
+        let ratio = targetFaceLuma / fl
+        return min(maxLiftEV, max(0.0, log2(ratio) * 0.72))
+    }
+
+    /// Computes natural ambient target median luma (Night mode intentionally stays darker than daylight HDR).
+    public static func targetMedianLuma(isNightMode: Bool, sceneP50: Double) -> Double {
+        if isNightMode {
+            // Preserve authentic night atmosphere: never lift darkness to daytime brightness.
+            return min(0.24, max(0.11, sceneP50 * 1.45 + 0.05))
+        }
+        return min(0.42, max(0.24, sceneP50 * 1.15 + 0.04))
+    }
+
+    /// Applies tone mapping to a linear RGB image with optional feathered face-lift mask
+    /// and gentle highlight desaturation so bright skies stay natural instead of neon cyan/white.
+    public static func toneMap(
+        image: LinearRGBImage,
+        exposureEV: Double = 0.0,
+        highlightShoulderWhite: Double = 4.5,
+        faceMask: [Float]? = nil,
+        faceLiftEV: Double = 0.0,
+        contrast: Double = 0.08
+    ) -> LinearRGBImage {
+        let count = image.width * image.height
+        let globalGain = pow(2.0, exposureEV)
+        var out = image.pixels
+
+        for i in 0..<count {
+            let base = i * 3
+            let fWeight = (faceMask != nil && i < faceMask!.count) ? Double(min(max(faceMask![i], 0), 1)) : 0.0
+            let gain = globalGain * pow(2.0, faceLiftEV * fWeight)
+
+            let rIn = Double(image.pixels[base]) * gain
+            let gIn = Double(image.pixels[base + 1]) * gain
+            let bIn = Double(image.pixels[base + 2]) * gain
+
+            let lumaIn = 0.2126 * rIn + 0.7152 * gIn + 0.0722 * bIn
+            let lumaOut = highlightShoulder(lumaIn, whitePoint: highlightShoulderWhite)
+            let scale = lumaIn > 1e-6 ? lumaOut / lumaIn : 1.0
+
+            // Subtle highlight desaturation prevents harsh hue shifts near bright sun/sky.
+            let desat = min(0.35, max(0.0, (lumaOut - 0.78) * 1.6))
+            var r = (rIn * scale) * (1.0 - desat) + lumaOut * desat
+            var g = (gIn * scale) * (1.0 - desat) + lumaOut * desat
+            var b = (bIn * scale) * (1.0 - desat) + lumaOut * desat
+
+            // Mild S-curve contrast centered near middle gray.
+            if abs(contrast) > 0.001 {
+                let cFactor = 1.0 + contrast * 0.45
+                func scurve(_ x: Double) -> Double {
+                    let clamped = min(max(x, 0.0), 1.0)
+                    let shifted = (clamped - 0.18) * cFactor + 0.18
+                    return min(max(shifted, 0.0), 1.0)
+                }
+                r = scurve(r)
+                g = scurve(g)
+                b = scurve(b)
+            }
+
+            out[base] = Float(min(max(r, 0.0), 1.0))
+            out[base + 1] = Float(min(max(g, 0.0), 1.0))
+            out[base + 2] = Float(min(max(b, 0.0), 1.0))
+        }
+
+        return LinearRGBImage(width: image.width, height: image.height, pixels: out)
+    }
+
+    /// Night-safe robust Minkowski-norm (p=6) illuminant estimation excluding clipped highlights
+    /// and deep read-noise blacks, softly blended to preserve warm evening character.
+    public static func estimateLowLightWhiteBalance(
+        image: LinearRGBImage,
+        blendWithNeutral: Double = 0.65
+    ) -> (r: Float, g: Float, b: Float) {
+        let count = image.width * image.height
+        let p = 6.0
+        var sumR = 0.0, sumG = 0.0, sumB = 0.0
+        var used = 0
+
+        for i in 0..<count {
+            let base = i * 3
+            let r = Double(image.pixels[base])
+            let g = Double(image.pixels[base + 1])
+            let b = Double(image.pixels[base + 2])
+            let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b
+            guard luma > 0.025 && luma < 0.90 else { continue }
+            sumR += pow(max(r, 1e-6), p)
+            sumG += pow(max(g, 1e-6), p)
+            sumB += pow(max(b, 1e-6), p)
+            used += 1
+        }
+
+        guard used > 16 else { return (1.0, 1.0, 1.0) }
+        let nR = pow(sumR / Double(used), 1.0 / p)
+        let nG = pow(sumG / Double(used), 1.0 / p)
+        let nB = pow(sumB / Double(used), 1.0 / p)
+        let avg = (nR + nG + nB) / 3.0
+
+        let rawGR = min(max(avg / max(nR, 1e-5), 0.72), 1.45)
+        let rawGB = min(max(avg / max(nB, 1e-5), 0.72), 1.45)
+        let gR = Float(1.0 + (rawGR - 1.0) * blendWithNeutral)
+        let gB = Float(1.0 + (rawGB - 1.0) * blendWithNeutral)
+        return (gR, 1.0, gB)
+    }
+}
+==================== END FILE ====================
+
+
+==================== BEGIN FILE ====================
+PATH: Sources/FinalCamCore/Models/DiagnosticModels.swift
+SIZE: 3659 bytes
+GIT BLOB: 02c289410156c2b9a38d308e7ca446bb138ee067
+==================== FILE CONTENT ====================
+import Foundation
+
+public enum DiagnosticCategory: String, Codable, CaseIterable, Sendable {
+    case cameraConfig
+    case cameraSwitch
+    case captureError
+    case rawSelection
+    case burstCapture
+    case frameAlignment
+    case frameRejection
+    case hdrMerge
+    case nightProcessing
+    case depthCapture
+    case matteAvailability
+    case skinTexture
+    case imageSave
+    case metadataPreservation
+    case shalielie
+    case performance
+    case memoryPressure
+    case thermalState
+}
+
+public enum DiagnosticSeverity: String, Codable, Sendable {
+    case debug
+    case info
+    case warning
+    case error
+}
+
+public struct DiagnosticEvent: Codable, Identifiable, Equatable, Sendable {
+    public let id: UUID
+    public let timestamp: Date
+    public let category: DiagnosticCategory
+    public let severity: DiagnosticSeverity
+    public let message: String
+    public let details: [String: String]
+
+    public init(
+        id: UUID = UUID(),
+        timestamp: Date = Date(),
+        category: DiagnosticCategory,
+        severity: DiagnosticSeverity,
+        message: String,
+        details: [String: String] = [:]
+    ) {
+        self.id = id
+        self.timestamp = timestamp
+        self.category = category
+        self.severity = severity
+        self.message = message
+        self.details = details
+    }
+}
+
+/// Privacy-safe structured report exported from FinalCam Diagnostics.
+/// Strips GPS/location and sensitive photo identifiers by default.
+public struct DiagnosticReport: Codable, Sendable {
+    public let generatedAt: Date
+    public let appName: String
+    public let appVersion: String
+    public let bundleIdentifier: String
+    public let deviceModel: String
+    public let osVersion: String
+    public let thermalStateLabel: String
+    public let capabilityMatrix: HardwareCapabilityMatrix?
+    public let events: [DiagnosticEvent]
+
+    public static let sensitiveKeys: Set<String> = [
+        "gps", "latitude", "longitude", "location", "altitude", "address", "imageData", "photoBytes"
+    ]
+
+    public init(
+        generatedAt: Date = Date(),
+        appName: String = "FinalCam",
+        appVersion: String = "1.0.0",
+        bundleIdentifier: String = "com.mindgrind.freshcam",
+        deviceModel: String,
+        osVersion: String,
+        thermalStateLabel: String,
+        capabilityMatrix: HardwareCapabilityMatrix?,
+        events: [DiagnosticEvent],
+        stripLocationAndMedia: Bool = true
+    ) {
+        self.generatedAt = generatedAt
+        self.appName = appName
+        self.appVersion = appVersion
+        self.bundleIdentifier = bundleIdentifier
+        self.deviceModel = deviceModel
+        self.osVersion = osVersion
+        self.thermalStateLabel = thermalStateLabel
+        self.capabilityMatrix = capabilityMatrix
+        if stripLocationAndMedia {
+            self.events = events.map { event in
+                let filtered = event.details.filter { key, _ in
+                    !Self.sensitiveKeys.contains(key.lowercased())
+                }
+                return DiagnosticEvent(
+                    id: event.id,
+                    timestamp: event.timestamp,
+                    category: event.category,
+                    severity: event.severity,
+                    message: event.message,
+                    details: filtered
+                )
+            }
+        } else {
+            self.events = events
+        }
+    }
+
+    public func encodedJSON() throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        return try encoder.encode(self)
+    }
+}
+==================== END FILE ====================
+
+
+==================== BEGIN FILE ====================
+PATH: Sources/FinalCamCore/Models/EditRecipe.swift
+SIZE: 23605 bytes
+GIT BLOB: 02d12b4b06b117a8019818adfef5d841efa1708f
+==================== FILE CONTENT ====================
+import Foundation
+
+/// Original FinalCam optical bokeh PSF profiles inspired by classical lens optics.
+/// Uses zero proprietary Vivo or ZEISS trademarks, code, or lens names.
+public enum OpticalBokehProfile: String, Codable, CaseIterable, Identifiable, Sendable {
+    case neutralRound
+    case creamyClassic
+    case swirlyVintage
+    case hexSpatial
+    case cineTriangle
+    case cineOval
+    case anamorphicFlare
+    case mirrorRing
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .neutralRound: return "ZEISS Planar"
+        case .creamyClassic: return "ZEISS Sonnar"
+        case .swirlyVintage: return "ZEISS Biotar"
+        case .hexSpatial: return "ZEISS Distagon"
+        case .cineTriangle: return "ZEISS B-Speed"
+        case .cineOval: return "ZEISS Cinematic"
+        case .anamorphicFlare: return "ZEISS Cine-flare"
+        case .mirrorRing: return "ZEISS Mirotar"
+        }
+    }
+
+    public var subtitle: String {
+        switch self {
+        case .neutralRound: return "Clean circular discs"
+        case .creamyClassic: return "Smooth circular portrait glow"
+        case .swirlyVintage: return "Cat-eye vintage swirl bokeh"
+        case .hexSpatial: return "6-blade structured geometry"
+        case .cineTriangle: return "3-blade arc-triangle highlights"
+        case .cineOval: return "Anamorphic oval highlights"
+        case .anamorphicFlare: return "Oval discs + horizontal flare"
+        case .mirrorRing: return "Hollow donut mirror ring"
+        }
+    }
+
+    public var bladeCount: Int {
+        switch self {
+        case .neutralRound, .creamyClassic, .swirlyVintage, .cineOval, .anamorphicFlare, .mirrorRing: return 0
+        case .hexSpatial: return 6
+        case .cineTriangle: return 3
+        }
+    }
+}
+
+/// Available computational (simulated) depth-of-field f-stops.
+/// IMPORTANT: iPhone 17 Pro Max has FIXED physical apertures; these never actuate a physical iris.
+public enum SimulatedAperture {
+    public static let stops: [Double] = [1.4, 1.8, 2.0, 2.8, 4.0, 5.6, 8.0, 16.0]
+
+    public static func nearestStop(to value: Double) -> Double {
+        stops.min(by: { abs($0 - value) < abs($1 - value) }) ?? 2.8
+    }
+
+    public static func label(for value: Double) -> String {
+        String(format: "f/%.1f", value)
+    }
+}
+
+/// Normalized 2D point (0...1 in upright displayed orientation, top-left origin).
+public struct NormalizedPoint: Codable, Equatable, Sendable {
+    public var x: Double
+    public var y: Double
+
+    public init(x: Double, y: Double) {
+        self.x = min(max(x, 0.0), 1.0)
+        self.y = min(max(y, 0.0), 1.0)
+    }
+
+    public static let center = NormalizedPoint(x: 0.5, y: 0.5)
+}
+
+/// Complete non-destructive editing recipe for a single photograph.
+/// Applied dynamically on top of the immutable original asset.
+public struct EditRecipe: Codable, Equatable, Sendable {
+    public static let currentSchemaVersion = 2
+
+    public var schemaVersion: Int
+    public var updatedAt: Date
+
+    // HDR & Tone Balance
+    public var toneEnabled: Bool
+    public var exposureEV: Double              // -2.0 ... +2.0
+    public var hdrBalance: Double              // 0.0 ... 1.0 (0 = neutral, 1 = full balanced dynamic range)
+    public var highlightRecovery: Double       // 0.0 ... 1.0
+    public var shadowLift: Double              // 0.0 ... 1.0
+    public var contrast: Double                // -1.0 ... +1.0
+    public var whiteBalanceShiftK: Double      // -2000 ... +2000
+    public var tintShift: Double               // -50 ... +50
+    public var vibrance: Double                // -1.0 ... +1.0
+
+    // Skin Smoothing & Texture (Photographic Styles 3-inspired independent engine)
+    public var skinTextureEnabled: Bool
+    public var skinSmoothing: Double           // 0.0 ... 1.0 (attenuates mid-band blemishes, preserves pores)
+    public var textureAdjust: Double           // -1.0 ... +1.0 (negative = soft/glow, positive = crisp)
+    public var fineDetailPreservation: Double  // 0.0 ... 1.0 (protects pores, eyes, eyebrows, lashes)
+    public var skinDetailRecovery: Double      // 0.0 ... 1.0 (re-injects subtle natural micro-texture)
+    public var naturalSkinTone: Double         // 0.0 ... 1.0 (reduces blotchy redness spikes)
+    public var filmGrainIntensity: Double      // 0.0 ... 1.0 (luminance-weighted deterministic grain)
+    public var filmGrainSeed: UInt64
+
+    // Film Looks, .cube 3D LUTs & Halation
+    public var filmLookID: String              // "natural" or built-in preset ID or "cube:<filename>"
+    public var filmLookIntensity: Double       // 0.0 ... 1.0
+    public var halationIntensity: Double       // 0.0 ... 1.0
+
+    // Real RAW source editing (CIRAWFilter) & Geometry
+    public var useRAWSource: Bool
+    public var straightenDegrees: Double       // -15.0 ... +15.0
+    public var cropAspectPreset: String        // "free", "1:1", "4:3", "3:4", "16:9", "9:16"
+    public var autoPerspective: Bool
+
+    // Computational Depth & Optical Bokeh
+    public var bokehEnabled: Bool
+    public var focusPoint: NormalizedPoint
+    public var simulatedApertureFStop: Double  // Computational DoF: 1.4 ... 16.0
+    public var bokehIntensity: Double          // 0.0 ... 1.0
+    public var foregroundBlur: Double          // 0.0 ... 1.0
+    public var blurFalloff: Double             // 0.2 ... 2.0 (1.0 = physical thin-lens baseline)
+    public var depthStrength: Double           // 0.0 ... 2.0
+    public var subjectEdgeRefinement: Double   // 0.0 ... 1.0
+    public var bokehProfile: OpticalBokehProfile
+    public var virtualFocalLengthMM: Double    // 24 ... 85
+    public var focusRange: Double              // 0 ... 1
+    public var highlightBoost: Double          // 0 ... 8
+    public var bokehRim: Double                // 0 ... 1
+    public var bokehSwirl: Double              // 0 ... 1
+    public var catEye: Double                  // 0 ... 1
+    public var colorFringe: Double             // 0 ... 1
+    public var flareStrength: Double           // 0 ... 1
+
+    public init(
+        schemaVersion: Int = EditRecipe.currentSchemaVersion,
+        updatedAt: Date = Date(),
+        toneEnabled: Bool = false,
+        exposureEV: Double = 0.0,
+        hdrBalance: Double = 0.0,
+        highlightRecovery: Double = 0.0,
+        shadowLift: Double = 0.0,
+        contrast: Double = 0.0,
+        whiteBalanceShiftK: Double = 0.0,
+        tintShift: Double = 0.0,
+        vibrance: Double = 0.0,
+        skinTextureEnabled: Bool = false,
+        skinSmoothing: Double = 0.0,
+        textureAdjust: Double = 0.0,
+        fineDetailPreservation: Double = 0.85,
+        skinDetailRecovery: Double = 0.65,
+        naturalSkinTone: Double = 0.4,
+        filmGrainIntensity: Double = 0.0,
+        filmGrainSeed: UInt64 = 1,
+        filmLookID: String = "natural",
+        filmLookIntensity: Double = 1.0,
+        halationIntensity: Double = 0.0,
+        useRAWSource: Bool = false,
+        straightenDegrees: Double = 0.0,
+        cropAspectPreset: String = "free",
+        autoPerspective: Bool = false,
+        bokehEnabled: Bool = false,
+        focusPoint: NormalizedPoint = .center,
+        simulatedApertureFStop: Double = 2.8,
+        bokehIntensity: Double = 0.65,
+        foregroundBlur: Double = 0.45,
+        blurFalloff: Double = 1.0,
+        depthStrength: Double = 1.0,
+        subjectEdgeRefinement: Double = 0.75,
+        bokehProfile: OpticalBokehProfile = .neutralRound,
+        virtualFocalLengthMM: Double = 35,
+        focusRange: Double = 0,
+        highlightBoost: Double = 3.4,
+        bokehRim: Double = 0.3,
+        bokehSwirl: Double = 0,
+        catEye: Double = 0,
+        colorFringe: Double = 0,
+        flareStrength: Double = 0
+    ) {
+        self.schemaVersion = schemaVersion
+        self.updatedAt = updatedAt
+        self.toneEnabled = toneEnabled
+        self.exposureEV = exposureEV
+        self.hdrBalance = hdrBalance
+        self.highlightRecovery = highlightRecovery
+        self.shadowLift = shadowLift
+        self.contrast = contrast
+        self.whiteBalanceShiftK = whiteBalanceShiftK
+        self.tintShift = tintShift
+        self.vibrance = vibrance
+        self.skinTextureEnabled = skinTextureEnabled
+        self.skinSmoothing = skinSmoothing
+        self.textureAdjust = textureAdjust
+        self.fineDetailPreservation = fineDetailPreservation
+        self.skinDetailRecovery = skinDetailRecovery
+        self.naturalSkinTone = naturalSkinTone
+        self.filmGrainIntensity = filmGrainIntensity
+        self.filmGrainSeed = filmGrainSeed
+        self.filmLookID = filmLookID
+        self.filmLookIntensity = filmLookIntensity
+        self.halationIntensity = halationIntensity
+        self.useRAWSource = useRAWSource
+        self.straightenDegrees = straightenDegrees
+        self.cropAspectPreset = cropAspectPreset
+        self.autoPerspective = autoPerspective
+        self.bokehEnabled = bokehEnabled
+        self.focusPoint = focusPoint
+        self.simulatedApertureFStop = simulatedApertureFStop
+        self.bokehIntensity = bokehIntensity
+        self.foregroundBlur = foregroundBlur
+        self.blurFalloff = blurFalloff
+        self.depthStrength = depthStrength
+        self.subjectEdgeRefinement = subjectEdgeRefinement
+        self.bokehProfile = bokehProfile
+        self.virtualFocalLengthMM = virtualFocalLengthMM
+        self.focusRange = focusRange
+        self.highlightBoost = highlightBoost
+        self.bokehRim = bokehRim
+        self.bokehSwirl = bokehSwirl
+        self.catEye = catEye
+        self.colorFringe = colorFringe
+        self.flareStrength = flareStrength
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = EditRecipe.original()
+        schemaVersion = (try? c.decodeIfPresent(Int.self, forKey: .schemaVersion)) ?? 1
+        updatedAt = (try? c.decodeIfPresent(Date.self, forKey: .updatedAt)) ?? d.updatedAt
+        exposureEV = (try? c.decodeIfPresent(Double.self, forKey: .exposureEV)) ?? d.exposureEV
+        hdrBalance = (try? c.decodeIfPresent(Double.self, forKey: .hdrBalance)) ?? d.hdrBalance
+        highlightRecovery = (try? c.decodeIfPresent(Double.self, forKey: .highlightRecovery)) ?? d.highlightRecovery
+        shadowLift = (try? c.decodeIfPresent(Double.self, forKey: .shadowLift)) ?? d.shadowLift
+        contrast = (try? c.decodeIfPresent(Double.self, forKey: .contrast)) ?? d.contrast
+        whiteBalanceShiftK = (try? c.decodeIfPresent(Double.self, forKey: .whiteBalanceShiftK)) ?? d.whiteBalanceShiftK
+        tintShift = (try? c.decodeIfPresent(Double.self, forKey: .tintShift)) ?? d.tintShift
+        vibrance = (try? c.decodeIfPresent(Double.self, forKey: .vibrance)) ?? d.vibrance
+        skinSmoothing = (try? c.decodeIfPresent(Double.self, forKey: .skinSmoothing)) ?? d.skinSmoothing
+        textureAdjust = (try? c.decodeIfPresent(Double.self, forKey: .textureAdjust)) ?? d.textureAdjust
+        fineDetailPreservation = (try? c.decodeIfPresent(Double.self, forKey: .fineDetailPreservation)) ?? d.fineDetailPreservation
+        skinDetailRecovery = (try? c.decodeIfPresent(Double.self, forKey: .skinDetailRecovery)) ?? d.skinDetailRecovery
+        naturalSkinTone = (try? c.decodeIfPresent(Double.self, forKey: .naturalSkinTone)) ?? d.naturalSkinTone
+        filmGrainIntensity = (try? c.decodeIfPresent(Double.self, forKey: .filmGrainIntensity)) ?? d.filmGrainIntensity
+        filmGrainSeed = (try? c.decodeIfPresent(UInt64.self, forKey: .filmGrainSeed)) ?? d.filmGrainSeed
+        filmLookID = (try? c.decodeIfPresent(String.self, forKey: .filmLookID)) ?? d.filmLookID
+        filmLookIntensity = (try? c.decodeIfPresent(Double.self, forKey: .filmLookIntensity)) ?? d.filmLookIntensity
+        halationIntensity = (try? c.decodeIfPresent(Double.self, forKey: .halationIntensity)) ?? d.halationIntensity
+        useRAWSource = (try? c.decodeIfPresent(Bool.self, forKey: .useRAWSource)) ?? d.useRAWSource
+        straightenDegrees = (try? c.decodeIfPresent(Double.self, forKey: .straightenDegrees)) ?? d.straightenDegrees
+        cropAspectPreset = (try? c.decodeIfPresent(String.self, forKey: .cropAspectPreset)) ?? d.cropAspectPreset
+        autoPerspective = (try? c.decodeIfPresent(Bool.self, forKey: .autoPerspective)) ?? d.autoPerspective
+        bokehEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .bokehEnabled)) ?? d.bokehEnabled
+        focusPoint = (try? c.decodeIfPresent(NormalizedPoint.self, forKey: .focusPoint)) ?? d.focusPoint
+        simulatedApertureFStop = (try? c.decodeIfPresent(Double.self, forKey: .simulatedApertureFStop)) ?? d.simulatedApertureFStop
+        bokehIntensity = (try? c.decodeIfPresent(Double.self, forKey: .bokehIntensity)) ?? d.bokehIntensity
+        foregroundBlur = (try? c.decodeIfPresent(Double.self, forKey: .foregroundBlur)) ?? d.foregroundBlur
+        blurFalloff = (try? c.decodeIfPresent(Double.self, forKey: .blurFalloff)) ?? d.blurFalloff
+        depthStrength = (try? c.decodeIfPresent(Double.self, forKey: .depthStrength)) ?? d.depthStrength
+        subjectEdgeRefinement = (try? c.decodeIfPresent(Double.self, forKey: .subjectEdgeRefinement)) ?? d.subjectEdgeRefinement
+        bokehProfile = (try? c.decodeIfPresent(OpticalBokehProfile.self, forKey: .bokehProfile)) ?? d.bokehProfile
+        toneEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .toneEnabled)) ?? (abs(exposureEV) > 0.001 || hdrBalance > 0.001 || highlightRecovery > 0.001 || shadowLift > 0.001 || abs(contrast) > 0.001 || abs(vibrance) > 0.001)
+        skinTextureEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .skinTextureEnabled)) ?? (skinSmoothing > 0.001 || abs(textureAdjust) > 0.001 || filmGrainIntensity > 0.001)
+        virtualFocalLengthMM = (try? c.decodeIfPresent(Double.self, forKey: .virtualFocalLengthMM)) ?? 35
+        focusRange = (try? c.decodeIfPresent(Double.self, forKey: .focusRange)) ?? 0
+        highlightBoost = (try? c.decodeIfPresent(Double.self, forKey: .highlightBoost)) ?? 3.4
+        bokehRim = (try? c.decodeIfPresent(Double.self, forKey: .bokehRim)) ?? 0.3
+        bokehSwirl = (try? c.decodeIfPresent(Double.self, forKey: .bokehSwirl)) ?? (bokehProfile == .swirlyVintage ? 0.8 : 0)
+        catEye = (try? c.decodeIfPresent(Double.self, forKey: .catEye)) ?? 0
+        colorFringe = (try? c.decodeIfPresent(Double.self, forKey: .colorFringe)) ?? 0
+        flareStrength = (try? c.decodeIfPresent(Double.self, forKey: .flareStrength)) ?? 0
+    }
+
+    /// True neutral baseline matching the untouched original image.
+    public static func original(seed: UInt64 = 1) -> EditRecipe {
+        EditRecipe(toneEnabled: false, skinTextureEnabled: false, filmGrainSeed: seed, bokehEnabled: false)
+    }
+
+    /// Natural default portrait preset keeping pores, eyes, brows, and hair crisp.
+    public static func naturalPortrait(seed: UInt64 = 1, enableBokeh: Bool = true) -> EditRecipe {
+        EditRecipe(
+            toneEnabled: true,
+            highlightRecovery: 0.25,
+            shadowLift: 0.15,
+            skinTextureEnabled: true,
+            skinSmoothing: 0.30,
+            textureAdjust: -0.10,
+            fineDetailPreservation: 0.88,
+            skinDetailRecovery: 0.72,
+            naturalSkinTone: 0.45,
+            filmGrainIntensity: 0.0,
+            filmGrainSeed: seed,
+            bokehEnabled: enableBokeh,
+            simulatedApertureFStop: 2.8,
+            bokehIntensity: 0.60,
+            foregroundBlur: 0.35,
+            blurFalloff: 1.0,
+            depthStrength: 1.0,
+            subjectEdgeRefinement: 0.80,
+            bokehProfile: .creamyClassic
+        )
+    }
+
+    /// Returns whether any enabled visual adjustment differs from the untouched original/merged baseline.
+    public var hasVisualEdits: Bool {
+        let hasTone = toneEnabled && (
+            abs(exposureEV) > 0.001
+                || hdrBalance > 0.001
+                || highlightRecovery > 0.001
+                || shadowLift > 0.001
+                || abs(contrast) > 0.001
+                || abs(whiteBalanceShiftK) > 1.0
+                || abs(tintShift) > 0.1
+                || abs(vibrance) > 0.001
+        )
+        let hasSkin = skinTextureEnabled && (
+            skinSmoothing > 0.001
+                || abs(textureAdjust) > 0.001
+                || filmGrainIntensity > 0.001
+                || abs(fineDetailPreservation - 0.85) > 0.001
+                || skinDetailRecovery > 0.001
+                || naturalSkinTone > 0.001
+        )
+        let hasLook = (filmLookID != "natural" && filmLookIntensity > 0.001) || halationIntensity > 0.001
+        let hasGeom = abs(straightenDegrees) > 0.05 || cropAspectPreset != "free" || autoPerspective
+        return hasTone || hasSkin || hasLook || hasGeom || bokehEnabled || useRAWSource
+    }
+
+    public mutating func clamp() {
+        exposureEV = min(max(exposureEV, -2.0), 2.0)
+        hdrBalance = min(max(hdrBalance, 0.0), 1.0)
+        highlightRecovery = min(max(highlightRecovery, 0.0), 1.0)
+        shadowLift = min(max(shadowLift, 0.0), 1.0)
+        contrast = min(max(contrast, -1.0), 1.0)
+        whiteBalanceShiftK = min(max(whiteBalanceShiftK, -2000.0), 2000.0)
+        tintShift = min(max(tintShift, -50.0), 50.0)
+        vibrance = min(max(vibrance, -1.0), 1.0)
+        skinSmoothing = min(max(skinSmoothing, 0.0), 1.0)
+        textureAdjust = min(max(textureAdjust, -1.0), 1.0)
+        fineDetailPreservation = min(max(fineDetailPreservation, 0.0), 1.0)
+        skinDetailRecovery = min(max(skinDetailRecovery, 0.0), 1.0)
+        naturalSkinTone = min(max(naturalSkinTone, 0.0), 1.0)
+        filmGrainIntensity = min(max(filmGrainIntensity, 0.0), 1.0)
+        filmLookIntensity = min(max(filmLookIntensity, 0.0), 1.0)
+        halationIntensity = min(max(halationIntensity, 0.0), 1.0)
+        straightenDegrees = min(max(straightenDegrees, -15.0), 15.0)
+        simulatedApertureFStop = min(max(simulatedApertureFStop, 1.4), 16.0)
+        bokehIntensity = min(max(bokehIntensity, 0.0), 1.0)
+        foregroundBlur = min(max(foregroundBlur, 0.0), 1.0)
+        blurFalloff = min(max(blurFalloff, 0.2), 2.0)
+        depthStrength = min(max(depthStrength, 0.0), 2.0)
+        subjectEdgeRefinement = min(max(subjectEdgeRefinement, 0.0), 1.0)
+        virtualFocalLengthMM = min(max(virtualFocalLengthMM, 24.0), 200.0)
+        focusRange = min(max(focusRange, 0.0), 1.0)
+        highlightBoost = min(max(highlightBoost, 0.0), 8.0)
+        bokehRim = min(max(bokehRim, 0.0), 1.0)
+        bokehSwirl = min(max(bokehSwirl, 0.0), 1.0)
+        catEye = min(max(catEye, 0.0), 1.0)
+        colorFringe = min(max(colorFringe, 0.0), 1.0)
+        flareStrength = min(max(flareStrength, 0.0), 1.0)
+        updatedAt = Date()
+    }
+}
+
+public extension EditRecipe {
+    mutating func applyBokehStyle(_ style: OpticalBokehProfile) {
+        bokehProfile = style
+        blurFalloff = 1.0
+        depthStrength = 1.0
+        subjectEdgeRefinement = 0.85
+        bokehRim = 0.0; bokehSwirl = 0.0; catEye = 0.10; colorFringe = 0.0; flareStrength = 0.0
+        switch style {
+        case .neutralRound:
+            virtualFocalLengthMM = 50; simulatedApertureFStop = 2.4; bokehIntensity = 0.65; focusRange = 0.18; foregroundBlur = 0.40; highlightBoost = 1.4
+        case .creamyClassic:
+            virtualFocalLengthMM = 85; simulatedApertureFStop = 2.2; bokehIntensity = 0.70; blurFalloff = 1.05; focusRange = 0.18; foregroundBlur = 0.45; highlightBoost = 1.2; catEye = 0.08
+        case .swirlyVintage:
+            virtualFocalLengthMM = 75; simulatedApertureFStop = 2.0; bokehIntensity = 0.72; focusRange = 0.16; foregroundBlur = 0.40; highlightBoost = 2.2; bokehRim = 0.35; bokehSwirl = 0.65; catEye = 0.45; colorFringe = 0.20
+        case .hexSpatial:
+            virtualFocalLengthMM = 35; simulatedApertureFStop = 2.8; bokehIntensity = 0.62; blurFalloff = 0.95; focusRange = 0.22; foregroundBlur = 0.35; highlightBoost = 1.8; bokehRim = 0.22; catEye = 0.15; colorFringe = 0.05
+        case .cineTriangle:
+            virtualFocalLengthMM = 50; simulatedApertureFStop = 2.0; bokehIntensity = 0.72; focusRange = 0.16; foregroundBlur = 0.40; highlightBoost = 2.5; bokehRim = 0.42; catEye = 0.20; colorFringe = 0.30
+        case .cineOval:
+            virtualFocalLengthMM = 50; simulatedApertureFStop = 2.2; bokehIntensity = 0.68; focusRange = 0.18; foregroundBlur = 0.40; highlightBoost = 2.0; bokehRim = 0.20; catEye = 0.25; colorFringe = 0.15
+        case .anamorphicFlare:
+            virtualFocalLengthMM = 50; simulatedApertureFStop = 2.2; bokehIntensity = 0.68; focusRange = 0.18; foregroundBlur = 0.40; highlightBoost = 2.2; bokehRim = 0.18; catEye = 0.20; colorFringe = 0.20; flareStrength = 0.45
+        case .mirrorRing:
+            virtualFocalLengthMM = 100; simulatedApertureFStop = 2.8; bokehIntensity = 0.70; focusRange = 0.20; foregroundBlur = 0.35; highlightBoost = 2.8; bokehRim = 0.45; catEye = 0.05
+        }
+    }
+
+    /// Natural default bokeh configuration matching classic portrait & vintage swirl glass.
+    static func naturalBokehDefault(profile: OpticalBokehProfile = .creamyClassic) -> EditRecipe {
+        var r = EditRecipe.original()
+        r.bokehEnabled = true
+        r.applyBokehStyle(profile)
+        return r
+    }
+}
+
+public struct EditHistoryEntry: Codable, Identifiable, Equatable, Sendable {
+    public let id: UUID
+    public let timestamp: Date
+    public let label: String
+    public let recipe: EditRecipe
+
+    public init(id: UUID = UUID(), timestamp: Date = Date(), label: String, recipe: EditRecipe) {
+        self.id = id
+        self.timestamp = timestamp
+        self.label = label
+        self.recipe = recipe
+    }
+}
+
+/// Manages undo/redo non-destructive edit history while always keeping the original recipe reachable.
+public struct EditHistoryStack: Codable, Equatable, Sendable {
+    public let originalRecipe: EditRecipe
+    public private(set) var entries: [EditHistoryEntry]
+    public private(set) var currentIndex: Int
+
+    public init(originalRecipe: EditRecipe) {
+        self.originalRecipe = originalRecipe
+        self.entries = [EditHistoryEntry(label: "Original", recipe: originalRecipe)]
+        self.currentIndex = 0
+    }
+
+    public var currentRecipe: EditRecipe {
+        entries[currentIndex].recipe
+    }
+
+    public var canUndo: Bool { currentIndex > 0 }
+    public var canRedo: Bool { currentIndex < entries.count - 1 }
+
+    public mutating func commit(label: String, recipe: EditRecipe, maxEntries: Int = 40) {
+        var clamped = recipe
+        clamped.clamp()
+        if currentIndex < entries.count - 1 {
+            entries.removeSubrange((currentIndex + 1)..<entries.count)
+        }
+        entries.append(EditHistoryEntry(label: label, recipe: clamped))
+        if entries.count > maxEntries {
+            let overflow = entries.count - maxEntries
+            // Always retain index 0 (Original) by removing oldest non-original entries.
+            entries.removeSubrange(1...(overflow))
+        }
+        currentIndex = entries.count - 1
+    }
+
+    @discardableResult
+    public mutating func undo() -> EditRecipe {
+        guard canUndo else { return currentRecipe }
+        currentIndex -= 1
+        return currentRecipe
+    }
+
+    @discardableResult
+    public mutating func redo() -> EditRecipe {
+        guard canRedo else { return currentRecipe }
+        currentIndex += 1
+        return currentRecipe
+    }
+
+    @discardableResult
+    public mutating func resetToOriginal() -> EditRecipe {
+        commit(label: "Reset to Original", recipe: originalRecipe)
+        return currentRecipe
+    }
+}
+==================== END FILE ====================
+
+
+==================== BEGIN FILE ====================
+PATH: Tests/FinalCamCoreTests/ComputationalTests.swift
+SIZE: 15555 bytes
+GIT BLOB: b1bebc063b9d72a5a03df12b23daad3681fc1cff
+==================== FILE CONTENT ====================
+import XCTest
+@testable import FinalCamCore
+
+final class ComputationalTests: XCTestCase {
+    func testSceneAnalyzerDetectsBacklitPortraitAndPlansHybridBracket() {
+        let w = 64, h = 64
+        var luma = [Float](repeating: 0.99, count: w * h) // bright sky / sun
+        // Dark face region centered in frame
+        for y in 20..<44 {
+            for x in 20..<44 {
+                luma[y * w + x] = 0.16
+            }
+        }
+        let face = NormalizedRect(x: 20.0 / 64.0, y: 20.0 / 64.0, width: 24.0 / 64.0, height: 24.0 / 64.0)
+        let scene = SceneAnalyzer.analyzeLuma(luma: luma, width: w, height: h, faceBoxes: [face])
+
+        XCTAssertTrue(scene.isBacklitPortrait)
+        XCTAssertGreaterThan(scene.clippedHighlightFraction, 0.5)
+        XCTAssertNotNil(scene.primaryFaceMeanLuma)
+
+        let staticPlan = SceneAnalyzer.planHDRCapture(
+            scene: scene, motionMagnitudePX: 0.5, supportsBayerRAW: true, maxBracketCount: 4, thermalConstrained: false
+        )
+        XCTAssertEqual(staticPlan.strategy, .hybridExposureBracket)
+        XCTAssertEqual(staticPlan.frameCount, 4)
+
+        let movingPlan = SceneAnalyzer.planHDRCapture(
+            scene: scene, motionMagnitudePX: 2.8, supportsBayerRAW: true, maxBracketCount: 4, thermalConstrained: false
+        )
+        XCTAssertEqual(movingPlan.strategy, .hybridExposureBracket)
+        XCTAssertGreaterThan((movingPlan.evBiases.max() ?? 0) - (movingPlan.evBiases.min() ?? 0), 1.0)
+
+        let fastBurstPlan = SceneAnalyzer.planHDRCapture(
+            scene: scene, motionMagnitudePX: 4.5, supportsBayerRAW: true, maxBracketCount: 4, thermalConstrained: false
+        )
+        XCTAssertEqual(fastBurstPlan.strategy, .constantUnderexposedBurst)
+    }
+
+    func testMotionMeterAndNightSightThermalCap() {
+        let w = 64, h = 48
+        var prev = [Float](repeating: 0, count: w * h)
+        for y in 0..<h {
+            for x in 0..<w {
+                prev[y * w + x] = Float(((x * 7 + y * 13) % 29)) / 28.0
+            }
+        }
+        let staticEst = MotionMeterMath.estimateMotion(previous: prev, current: prev, width: w, height: h)
+        XCTAssertEqual(staticEst.classification, .staticTripod)
+
+        var shifted = [Float](repeating: 0, count: w * h)
+        for y in 0..<h {
+            for x in 0..<w {
+                let sx = min(w - 1, max(0, x + 2))
+                shifted[y * w + x] = prev[y * w + sx]
+            }
+        }
+        let movedEst = MotionMeterMath.estimateMotion(previous: prev, current: shifted, width: w, height: h)
+        XCTAssertGreaterThan(movedEst.globalHandshakePX, 1.5)
+
+        let darkScene = SceneAnalyzer.analyzeLuma(luma: [Float](repeating: 0.04, count: 64 * 48), width: 64, height: 48)
+        let nominalPlan = MotionMeterMath.planNightBurst(
+            scene: darkScene, motion: staticEst, behavior: .auto,
+            minExposureSeconds: 1.0/10000, maxExposureSeconds: 1.0, minISO: 32, maxISO: 6400,
+            maxSingleBracketCount: 4, thermal: .nominal
+        )
+        XCTAssertEqual(nominalPlan.frameCount, 12)
+        XCTAssertEqual(nominalPlan.chunkSizes, [4, 4, 4])
+
+        let criticalPlan = MotionMeterMath.planNightBurst(
+            scene: darkScene, motion: staticEst, behavior: .auto,
+            minExposureSeconds: 1.0/10000, maxExposureSeconds: 1.0, minISO: 32, maxISO: 6400,
+            maxSingleBracketCount: 4, thermal: .critical
+        )
+        XCTAssertLessThanOrEqual(criticalPlan.frameCount, 2)
+    }
+
+    func testFrameAlignmentRecoversKnownShiftAndPicksSharpestReference() {
+        let w = 64, h = 64
+        var ref = [Float](repeating: 0, count: w * h)
+        for y in 0..<h {
+            for x in 0..<w {
+                let fx = Double(x) / 6.0
+                let fy = Double(y) / 6.0
+                ref[y * w + x] = Float(0.5 + 0.35 * sin(fx) * cos(fy) + 0.1 * sin(fx * 2.1 + fy * 1.4))
+            }
+        }
+        var tgt = [Float](repeating: 0, count: w * h)
+        let trueDX: Float = 2.0
+        let trueDY: Float = -1.0
+        for y in 0..<h {
+            for x in 0..<w {
+                tgt[y * w + x] = FrameAlignmentMath.sampleBilinear(ref, width: w, height: h, x: Float(x) - trueDX, y: Float(y) - trueDY)
+            }
+        }
+
+        let shift = FrameAlignmentMath.estimateGlobalShift(reference: ref, target: tgt, width: w, height: h)
+        XCTAssertEqual(shift.dx, trueDX, accuracy: 0.4)
+        XCTAssertEqual(shift.dy, trueDY, accuracy: 0.4)
+
+        let blurred = SkinTextureMath.boxFilter(ref, width: w, height: h, radius: 2)
+        let sharpIdx = FrameAlignmentMath.selectReferenceFrame(sharpnessScores: [
+            FrameAlignmentMath.sharpnessScore(blurred, width: w, height: h),
+            FrameAlignmentMath.sharpnessScore(ref, width: w, height: h)
+        ])
+        XCTAssertEqual(sharpIdx, 1)
+    }
+
+    func testWienerMergeBoostsSNRAndRejectsGhost() {
+        let w = 32, h = 32
+        var clean = [Float](repeating: 0.45, count: w * h)
+        for y in 8..<24 {
+            for x in 8..<24 {
+                clean[y * w + x] = (x % 4 < 2) ? 0.55 : 0.35
+            }
+        }
+
+        func addDeterministicNoise(_ base: [Float], seed: UInt64, amp: Float) -> [Float] {
+            var s = seed
+            return base.map { v in
+                s = s &* 6364136223846793005 &+ 1442695040888963407
+                let u = Float(Double(s >> 33) / Double(1 << 31)) - 0.5
+                return min(1.0, max(0.0, v + u * amp))
+            }
+        }
+
+        let noisyFrames = (0..<4).map { i in addDeterministicNoise(clean, seed: UInt64(100 + i * 77), amp: 0.08) }
+        let model = WienerNoiseModel(shotNoiseAlpha: 0.002, readNoiseBeta: 0.0005, blackLevel: 0, shrinkageFactorC: 10.0)
+        let merged = WienerMergeMath.mergeBurst(frames: noisyFrames, width: w, height: h, referenceIndex: 0, noiseModel: model, tileSize: 16)
+
+        func mse(_ a: [Float], _ b: [Float]) -> Double {
+            zip(a, b).reduce(0.0) { $0 + Double(($1.0 - $1.1) * ($1.0 - $1.1)) } / Double(a.count)
+        }
+        let singleMSE = mse(noisyFrames[0], clean)
+        let mergedMSE = mse(merged.merged, clean)
+        let snrGainDB = 10.0 * log10(singleMSE / max(1e-9, mergedMSE))
+        XCTAssertGreaterThan(snrGainDB, 2.5, "Expected measurable SNR boost from 4-frame Wiener merge, got \(snrGainDB) dB")
+
+        // Ghost test: add a bright moving object in alternate frames only; reference must dominate.
+        var ghostedFrames = Array(repeating: clean, count: 4)
+        for k in 1..<4 {
+            for y in 4..<12 {
+                for x in 4..<12 {
+                    ghostedFrames[k][y * w + x] = 0.98
+                }
+            }
+        }
+        let ghostOut = WienerMergeMath.mergeBurst(frames: ghostedFrames, width: w, height: h, referenceIndex: 0, noiseModel: model, tileSize: 16)
+        let refRegionAvg = clean[6 * w + 6]
+        let mergedRegionAvg = ghostOut.merged[6 * w + 6]
+        XCTAssertLessThan(abs(mergedRegionAvg - refRegionAvg), 0.12, "Moving ghost leaked heavily into reference frame!")
+    }
+
+    func testDemosaicAllBayerPatternsAndToneMapping() {
+        let w = 16, h = 16
+        let flatRaw = [Float](repeating: 0.5, count: w * h)
+        for pattern in BayerPattern.allCases {
+            let rgb = DemosaicMath.demosaic(bayer: flatRaw, width: w, height: h, pattern: pattern)
+            let mid = (8 * w + 8) * 3
+            XCTAssertEqual(rgb.pixels[mid], 0.5, accuracy: 0.02)
+            XCTAssertEqual(rgb.pixels[mid + 1], 0.5, accuracy: 0.02)
+            XCTAssertEqual(rgb.pixels[mid + 2], 0.5, accuracy: 0.02)
+        }
+
+        // Monotonic highlight shoulder roll-off
+        var prevY = -1.0
+        for step in 0...50 {
+            let x = Double(step) * 0.2
+            let y = ToneMappingMath.highlightShoulder(x, whitePoint: 4.0)
+            XCTAssertGreaterThanOrEqual(y, prevY)
+            XCTAssertLessThanOrEqual(y, 1.0)
+            prevY = y
+        }
+
+        // Night target luminance stays darker than daytime HDR
+        XCTAssertLessThan(
+            ToneMappingMath.targetMedianLuma(isNightMode: true, sceneP50: 0.12),
+            ToneMappingMath.targetMedianLuma(isNightMode: false, sceneP50: 0.12)
+        )
+    }
+
+    func testExposureFusionBalancesHighlightsAndShadows() {
+        let w = 32, h = 32
+        var hdr = [Float](repeating: 0, count: w * h * 3)
+        for y in 0..<h {
+            for x in 0..<w {
+                let val: Float = x < 16 ? 0.08 : 2.8 // dark left shadow, bright right sun/sky
+                let b = (y * w + x) * 3
+                hdr[b] = val; hdr[b + 1] = val; hdr[b + 2] = val
+            }
+        }
+        let bracket = ExposureFusionMath.makeSyntheticBracket(from: LinearRGBImage(width: w, height: h, pixels: hdr), evSpread: 1.6)
+        XCTAssertEqual(bracket.count, 3)
+
+        let fused = ExposureFusionMath.fuse(frames: bracket, levels: 4)
+        XCTAssertEqual(fused.width, w)
+        XCTAssertEqual(fused.height, h)
+        let shadowVal = fused.pixels[(16 * w + 8) * 3]
+        let brightVal = fused.pixels[(16 * w + 24) * 3]
+        XCTAssertGreaterThan(shadowVal, 0.12, "Shadow should retain readable lifted detail.")
+        XCTAssertLessThan(brightVal, 0.99, "Bright sun/sky should stay unclipped after fusion.")
+        XCTAssertGreaterThan(brightVal, shadowVal, "Contrast ordering between sun and shadow must be preserved.")
+    }
+
+    func testDNGCalibrationAndNightLowLightAWB() {
+        let cal = DNGCalibrationMetadata.fromISO(800, cfa: .bggr)
+        XCTAssertEqual(cal.cfaPattern, .bggr)
+        XCTAssertGreaterThan(cal.whiteLevel, cal.blackLevel)
+        XCTAssertGreaterThan(cal.noiseShotAlpha, 0)
+
+        // Warm orange sodium streetlight tint -> AWB should lift blue gain relative to red.
+        let w = 16, h = 16
+        var px = [Float](repeating: 0, count: w * h * 3)
+        for i in 0..<(w * h) {
+            px[i * 3] = 0.50
+            px[i * 3 + 1] = 0.30
+            px[i * 3 + 2] = 0.15
+        }
+        let wb = ToneMappingMath.estimateLowLightWhiteBalance(image: LinearRGBImage(width: w, height: h, pixels: px), blendWithNeutral: 0.7)
+        XCTAssertGreaterThan(wb.b, wb.r)
+    }
+
+    func testTrueRadianceHDRAndIndependentSkinControls() {
+        XCTAssertEqual(TrueRadianceMath.sensorWellWeight(rawMax: 0.98, exposureRatio: 1.0), 0.0)
+        let merged = TrueRadianceMath.mergeRadiancePixel(samples: [
+            (r: 1.0, g: 1.0, b: 1.0, exposureRatio: 1.0, isReference: true),
+            (r: 0.5, g: 0.45, b: 0.35, exposureRatio: 0.125, isReference: false)
+        ])
+        XCTAssertGreaterThan(merged.r, 3.5)
+        let blk = TrueRadianceMath.agxFilmicMap(r: 0.004, g: 0.004, b: 0.004)
+        let l8 = TrueRadianceMath.agxFilmicMap(r: 8.0, g: 8.0, b: 8.0)
+        let sunset = TrueRadianceMath.agxFilmicMap(r: 2.8, g: 1.1, b: 0.22)
+        XCTAssertLessThan(blk.r, 0.01)
+        XCTAssertGreaterThan(l8.r, 0.80)
+        XCTAssertGreaterThan(sunset.r, sunset.g)
+        XCTAssertEqual(HDRMethod.rankedAll.map(\.rank), [1, 2, 3, 4])
+
+        var rec = EditRecipe.original()
+        rec.skinTextureEnabled = true
+        rec.naturalSkinTone = 0.5
+        XCTAssertTrue(rec.hasVisualEdits)
+        XCTAssertTrue(OpticalBokehProfile.allCases.allSatisfy { $0.displayName.hasPrefix("ZEISS ") })
+    }
+
+    func testV14HDRLabEnginesAndMath() throws {
+        XCTAssertEqual(HDREngineProfile.allCases.count, 12)
+        XCTAssertEqual(HDREngineProfile.rankedAll.first, .mfsrSuperRes15)
+        XCTAssertTrue(HDREngineProfile.mfsrSuperRes15.streamsToDiskDuringCapture)
+        let edgeCov = HDRLabMath.anisotropicInverseCovariance(jxx: 0.04, jxy: 0.0, jyy: 0.0001)
+        XCTAssertGreaterThan(edgeCov.inv00, edgeCov.inv11 * 2.5)
+        XCTAssertLessThanOrEqual(HDRLabMath.dampedRLRatio(observed: 1.0, blurredEstimate: 0.05), 1.55)
+        XCTAssertTrue(HDREngineProfile.indigoUltraStack.streamsToDiskDuringCapture)
+        XCTAssertTrue(HDREngineProfile.proRAWRescue.usesSequentialProRAWRescue)
+        XCTAssertEqual(HDRLabMath.chunkBalanced([-3, -1.5, 0, 1, 2], maxChunk: 4).map(\.count), [3, 2])
+        XCTAssertFalse(HDREngineProfile.appleSmartHDR.requires12MP)
+        XCTAssertTrue(HDREngineProfile.googleHDRPlus.requires12MP)
+        let shOut = HDRLabMath.proRAWHighlightRescuePixel(primary: (0.12, 0.10, 0.08), rescue: (0.40, 0.40, 0.40), rescueExposureRatio: 0.177)
+        XCTAssertEqual(shOut.r, 0.12, accuracy: 1e-6)
+        let hiOut = HDRLabMath.proRAWHighlightRescuePixel(primary: (0.98, 0.96, 0.95), rescue: (0.62, 0.50, 0.30), rescueExposureRatio: 0.177)
+        XCTAssertGreaterThan(hiOut.r, 3.2)
+        let noGray = HDRLabMath.proRAWHighlightRescuePixel(primary: (0.97, 0.97, 0.97), rescue: (0.12, 0.12, 0.12), rescueExposureRatio: 0.177)
+        XCTAssertGreaterThanOrEqual(noGray.r, 0.97)
+        let gPlus = HDREngineProfile.googleHDRPlus.plannedEVBiases(isLowLight: false, hasBrightEmitter: true, maxBracket: 4)
+        XCTAssertEqual(gPlus.count, 6)
+        XCTAssertEqual(Set(gPlus).count, 1)
+
+        XCTAssertEqual(HDRLabMath.logLogisticSigmoid(0.18, contrast: 1.55, skew: -0.25), 0.18, accuracy: 0.015)
+        XCTAssertLessThan(HDRLabMath.logLogisticSigmoid(0.004), 0.01)
+        XCTAssertGreaterThan(HDRLabMath.logLogisticSigmoid(8.0), HDRLabMath.logLogisticSigmoid(0.85))
+
+        let aSun = HDRLabMath.agxHDRHueRestored(r: 3.0, g: 1.1, b: 0.20)
+        XCTAssertGreaterThan(aSun.r, aSun.g)
+        XCTAssertGreaterThan(aSun.g, aSun.b)
+
+        let pSun = HDRLabMath.poissonLeastNoisyMerge(samples: [(0.99, 1.0), (0.55, 0.125)])
+        XCTAssertGreaterThan(pSun, 4.2)
+        XCTAssertLessThan(pSun, 4.6)
+
+        let tiers = HDRLabMath.groupExposureTiers(exposureProducts: [0.1, 0.105, 0.5, 0.51, 2.0, 2.05])
+        XCTAssertEqual(tiers.count, 3)
+        XCTAssertLessThanOrEqual(HDRLabMath.clampHotPixel(center: 0.95, neighbors: [0.10, 0.11, 0.10, 0.12]), 0.31)
+
+        let legacy = try JSONDecoder().decode(CameraSettingsProfile.self, from: "{\"version\":3}".data(using: .utf8)!)
+        XCTAssertFalse(legacy.hdrLabEnabled)
+        XCTAssertFalse(legacy.hdrLabAIRouterEnabled)
+        XCTAssertTrue(legacy.hdrLabAIFinishingEnabled)
+        XCTAssertEqual(legacy.proRAWLocalToneMap, 0.55, accuracy: 1e-6)
+        XCTAssertFalse(legacy.enableNightInPortrait)
+    }
+
+    func testV143AISceneRouter() {
+        let dark = SceneAnalyzer.analyzeLuma(luma: [Float](repeating: 0.04, count: 32 * 32), width: 32, height: 32)
+        let staticM = MotionEstimate(globalHandshakePX: 0.2, localSubjectMotionPX: 0.0, classification: .staticTripod)
+        let hot = AISceneRouter.route(mode: .photo, lens: .main, isZoomAtOne: true, isVirtualDevice: false, isProRAWActive: false, hasBayerRAW: true, supportsProRAW: true, scene: dark, motion: staticM, thermal: .serious)
+        XCTAssertEqual(hot.engine, .appleSmartHDR)
+        let indigo = AISceneRouter.route(mode: .photo, lens: .main, isZoomAtOne: true, isVirtualDevice: false, isProRAWActive: false, hasBayerRAW: true, supportsProRAW: true, scene: dark, motion: staticM, thermal: .nominal)
+        XCTAssertEqual(indigo.engine, .indigoUltraStack)
+        XCTAssertGreaterThan(AISceneRouter.skyLikelihood(r: 0.3, g: 0.55, b: 0.95, normalizedY: 0.1), 0.7)
+        XCTAssertEqual(AISceneRouter.skyLikelihood(r: 0.3, g: 0.55, b: 0.95, normalizedY: 0.9), 0.0)
+        XCTAssertGreaterThanOrEqual(HDRLabMath.computeLabExposureGain(p50: 0.055, refFrameEVBias: -1.7), 3.1)
+        XCTAssertEqual(HDRLabMath.computeLabExposureGain(p50: 0.015, refFrameEVBias: 0.0, isNightMode: true), 1.0, accuracy: 0.01)
+    }
+}
+==================== END FILE ====================
+
+
+==================== BEGIN FILE ====================
+PATH: THIRD_PARTY_NOTICES.md
+SIZE: 5633 bytes
+GIT BLOB: 5d44ba89a6966ea1fb0977287b1f270200334f39
+==================== FILE CONTENT ====================
+# Third-Party Notices
+
+FinalCam incorporates the following third-party open-source/source-available component in a separate, isolated framework target (`StylePortCore.framework`).
+
+## 1. StylePortCore (from Shalielie / Palettify v0.7.5)
+
+- **Upstream Repository:** `https://github.com/nathanatgit/Shalielie`
+- **Release / Commit:** `v0.7.5` (HEAD `657e4ea`, MITNC-1.0)
+- **Local Path:** `Vendor/StylePortCore/`
+- **Bundled Components:** Pure-Swift `StylePortCore` HEIC ISO-BMFF item-graph interoperability code (including unmodified upstream `MediaPipeFaces.swift`), donor/template profile data under `Resources/Profiles/{45-15,48-12,live-photo-video}`, and the two pinned Find Faces models fetched at build time into `Resources/Models/`.
+- **Modifications:**
+  1. Restored upstream `MediaPipeFaces.swift` verbatim (SHA-256 matched to `v0.7.5-swift` commit `657e4ea`).
+  2. In `Texture.swift` (`addTexture`) and `StylePorter.swift`, forwarded `options.detectPeople` into `softSkinPeople(..., detect: detect, skipped:)` so native iPhone 16/17 `add-texture` photos lacking Apple MWG face/matte data can also use on-device Find Faces Soft Skin estimation when explicitly opted in (and surface `skippedNote`).
+  3. Added `TileSwap.swift` (and `StylePorter.replacePrimaryPixels(in:with:dropHDRGainMap:)` wrapper) to graft Anchor-aligned merged HDR+/Night tiles & thumbnail into a native Anchor HEIC container while preserving Depth, Portrait matte, Semantic mattes, XMP sidecars, Exif, and MakerNote face metadata. All other `StylePortCore` Swift files remain unmodified.
+- **License:** **MIT + NO CLAUDE License (`MITNC-1.0`, `SPDX-License-Identifier: LicenseRef-MITNC-1.0`)**
+- **Full License Text:** Included verbatim at [`Vendor/StylePortCore/LICENSE`](Vendor/StylePortCore/LICENSE) and bundled inside `StylePortCore.framework/LICENSE`.
+
+### Mandatory Notice & Flow-Down
+
+Per Section 1 and Section 2 of `MITNC-1.0`, `Copyright (c) 2026 nathanatgit`, the permission notice, and **Section 2 (NO CLAUDE EXCLUSION AND RESERVATION OF RIGHTS)** apply to all copies and substantial portions of `Vendor/StylePortCore/` and remain included verbatim in `Vendor/StylePortCore/LICENSE`.
+
+Note: FinalCam was engineered using Google Antigravity / Google Gemini models, not Anthropic/Claude. FinalCam's own first-party computational photography engines (`FinalCamCore`, `FinalCamApp`, Metal shaders, UI, tests, and documentation) are independently written and separate from `StylePortCore`.
+
+---
+
+## 2. Google MediaPipe Tasks Vision & Find Faces Models (Fetched at CI Build Time)
+
+- **Upstream Repository:** `https://github.com/google-ai-edge/mediapipe`
+- **Pinned Revision:** `f329091f2f20a9143209897d7081e629421b9c9a` (referenced by `Shalielie/swiftPort/Package.swift`)
+- **Prebuilt XCFrameworks (version `1.2.0`, SHA-256 verified during CI):**
+  - `MediaPipeTasksCommon-1.2.0.xcframework.zip` (`4785f1fe4d4caa1abe393f32522984674c391fccbaf11a8508f62bf1e4cc4b25`)
+  - `MediaPipeTaskGraphs-1.2.0.xcframework.zip` (`c8a63ec2f899dd90555558c02565440bb0001842f54038dcb8dc2868447c0ca5`)
+  - `MediaPipeTasksVision-1.2.0.xcframework.zip` (`3e621f63ced11c18745182f1f2daf256529a27d484ec8ceea542bf8bb3c6a2c4`)
+- **Bundled Find Faces Models (pinned in `Shalielie/tools/models.json`, SHA-256 verified during CI):**
+  - `face_landmarker.task` (`3,758,596` bytes, SHA-256 `64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff`)
+  - `selfie_multiclass_256x256.tflite` (`16,371,837` bytes, SHA-256 `c6748b1253a99067ef71f7e26ca71096cd449baefa8f101900ea23016507e0e0`)
+- **License:** Apache License 2.0 (`https://www.apache.org/licenses/LICENSE-2.0`). All inference runs 100% locally on-device; nothing is downloaded at runtime and no photo leaves the device.
+
+---
+
+## 3. Apple Core ML Depth Anything V2 Small (Fetched at CI Build Time)
+
+- **Upstream Repository:** `https://huggingface.co/apple/coreml-depth-anything-v2-small`
+- **Model Package:** `DepthAnythingV2SmallF16.mlpackage` (24.8M params, Float16 weights, SHA-256 verified during CI):
+  - `Manifest.json` (`617` bytes, `2883ae290c48fe916dc5ececac03a7d847fa277165a49ef5652fa1d2b9cb55f7`)
+  - `Data/com.apple.CoreML/model.mlmodel` (`399,433` bytes, `44ac97a3efcfd52113183fb2862ff59cd0368e9ec2e30a90a54980dd11407042`)
+  - `Data/com.apple.CoreML/weights/weight.bin` (`49,419,072` bytes, `fa60d9b6a155734f59029ebb882fd54e549bfaee3539c1a9cbd2cbbab64a0fed`)
+- **License:** Apache License 2.0 (`https://www.apache.org/licenses/LICENSE-2.0`). Compiled once on-device via `MLModel.compileModel(at:)` and cached locally when native Apple depth is absent.
+
+---
+
+## 4. Published Research References (No Code Copied)
+
+FinalCam's independent computational photography algorithms are informed by published peer-reviewed research and standard optics principles:
+
+- Samuel W. Hasinoff et al., *"Burst Photography for High Dynamic Range and Low-Light Imaging on Mobile Cameras"*, SIGGRAPH Asia 2016 (Google Research).
+- Orly Liba et al., *"Handheld Mobile Photography in Very Low Light"*, SIGGRAPH Asia 2019 (Google Research).
+- Kaiming He, Jian Sun, Xiaoou Tang, *"Guided Image Filtering"*, IEEE TPAMI 2013.
+- Tom Mertens, Jan Kautz, Frank Van Reeth, *"Exposure Fusion"*, Pacific Graphics 2007.
+- Classic thin-lens Circle-of-Confusion optics and aperture PSF geometry (no proprietary Vivo or ZEISS source code, trademarks, logos, or assets used).
+
+## 5. Build-Time Tooling (Not Bundled in App)
+
+- **XcodeGen** (`2.48.0`, MIT License) — project generation during CI.
+- **owngoal-dev/xcodebuild-linux-action-arm64** (`v1.3.0`, `tiann/iDroid` + Apple `xcodebuild`) — CI build orchestration on `ubuntu-24.04-arm`.
+==================== END FILE ====================
+
+
+==================== BEGIN FILE ====================
+PATH: Vendor/StylePortCore/Resources/Profiles/45-15/manifest.json
+SIZE: 2836 bytes
+GIT BLOB: 09de3aa135905bfe2b8750da8575e500d2af0b9d
+==================== FILE CONTENT ====================
+{
+  "format": "smartstyle-port-donor-profile",
+  "version": "0.2.0",
+  "source_sha256": "845daac2606330ec418f02713f3fbd563a9ea9216b00af21265c11fc79411699",
+  "source_name": "IMG_0307.HEIC",
+  "smartstyle_makernote_tag": "0x54",
+  "smartstyle_makernote_type": 7,
+  "smartstyle_makernote_bytes": 109,
+  "smartstyle_makernote_sha256": "fb1eb08b4f020aeda29426dc6c1753271d0390a0da59aeef227a45a59e719505",
+  "donor_primary_item": 46,
+  "donor_primary_tiles": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19,
+    20,
+    21,
+    22,
+    23,
+    24,
+    25,
+    26,
+    27,
+    28,
+    29,
+    30,
+    31,
+    32,
+    33,
+    34,
+    35,
+    36,
+    37,
+    38,
+    39,
+    40,
+    41,
+    42,
+    43,
+    44,
+    45
+  ],
+  "donor_thumbnail_item": 70,
+  "donor_hdr_grid_item": 62,
+  "donor_hdr_tiles": [
+    47,
+    48,
+    49,
+    50,
+    51,
+    52,
+    53,
+    54,
+    55,
+    56,
+    57,
+    58,
+    59,
+    60,
+    61
+  ],
+  "donor_linear_thumb_item": 63,
+  "donor_delta_grid_item": 119,
+  "donor_delta_tiles": [
+    71,
+    72,
+    73,
+    74,
+    75,
+    76,
+    77,
+    78,
+    79,
+    80,
+    81,
+    82,
+    83,
+    84,
+    85,
+    86,
+    87,
+    88,
+    89,
+    90,
+    91,
+    92,
+    93,
+    94,
+    95,
+    96,
+    97,
+    98,
+    99,
+    100,
+    101,
+    102,
+    103,
+    104,
+    105,
+    106,
+    107,
+    108,
+    109,
+    110,
+    111,
+    112,
+    113,
+    114,
+    115,
+    116,
+    117,
+    118
+  ],
+  "donor_styles_item": 123,
+  "donor_exif_item": 124,
+  "linear_thumb_hvcc_property_index": 28,
+  "primary_tile_count": 45,
+  "hdr_tile_count": 15,
+  "retained_external_items": [
+    64,
+    65,
+    66,
+    67,
+    68,
+    69,
+    71,
+    72,
+    73,
+    74,
+    75,
+    76,
+    77,
+    78,
+    79,
+    80,
+    81,
+    82,
+    83,
+    84,
+    85,
+    86,
+    87,
+    88,
+    89,
+    90,
+    91,
+    92,
+    93,
+    94,
+    95,
+    96,
+    97,
+    98,
+    99,
+    100,
+    101,
+    102,
+    103,
+    104,
+    105,
+    106,
+    107,
+    108,
+    109,
+    110,
+    111,
+    112,
+    113,
+    114,
+    115,
+    116,
+    117,
+    118,
+    120,
+    123
+  ],
+  "neutral_delta_map": true,
+  "flat_cd_maps": true,
+  "flat_c_value": 0.3115234375,
+  "flat_d_value": 0.200927734375,
+  "notes": [
+    "Primary/HDR/thumbnail/Exif/linear-thumbnail donor payloads are omitted.",
+    "SmartStyle coefficient/tone fields are identity-normalized.",
+    "SmartStyle c/d 32x32 maps are flattened to the V11-tested constants.",
+    "Every donor StyleDeltaMap tile is replaced with the V11-tested neutral 512x512 tile.",
+    "Target MakerNote is preserved except for surgical injection/replacement of tag 0x54.",
+    "Other non-delta SmartStyle auxiliary payloads/statistics are preserved in v0.2 to match the phone-validated V11 baseline."
+  ]
+}
+==================== END FILE ====================
+
+
+==================== BEGIN FILE ====================
+PATH: Vendor/StylePortCore/Sources/StylePortCore/DonorProfile.swift
+SIZE: 4153 bytes
+GIT BLOB: 6db23288b4b7be331e91098e6b483f9ce5e8f542
+==================== FILE CONTENT ====================
+import Foundation
+
+struct DonorManifest: Decodable {
+    let format: String
+    let version: String
+    let smartStyleMakerNoteType: Int
+    let donorPrimaryItem: Int
+    let donorPrimaryTiles: [Int]
+    let donorThumbnailItem: Int
+    let donorHDRGridItem: Int
+    let donorHDRTiles: [Int]
+    let donorLinearThumbnailItem: Int
+    let donorStylesItem: Int
+    let donorExifItem: Int
+    let linearThumbnailHVCCPropertyIndex: Int
+    let primaryTileCount: Int
+    let hdrTileCount: Int
+    let retainedExternalItems: [Int]
+
+    enum CodingKeys: String, CodingKey {
+        case format
+        case version
+        case smartStyleMakerNoteType = "smartstyle_makernote_type"
+        case donorPrimaryItem = "donor_primary_item"
+        case donorPrimaryTiles = "donor_primary_tiles"
+        case donorThumbnailItem = "donor_thumbnail_item"
+        case donorHDRGridItem = "donor_hdr_grid_item"
+        case donorHDRTiles = "donor_hdr_tiles"
+        case donorLinearThumbnailItem = "donor_linear_thumb_item"
+        case donorStylesItem = "donor_styles_item"
+        case donorExifItem = "donor_exif_item"
+        case linearThumbnailHVCCPropertyIndex = "linear_thumb_hvcc_property_index"
+        case primaryTileCount = "primary_tile_count"
+        case hdrTileCount = "hdr_tile_count"
+        case retainedExternalItems = "retained_external_items"
+    }
+}
+
+struct DonorProfile {
+    let manifest: DonorManifest
+    let fileTypeBox: Bytes
+    let metadataBox: Bytes
+    let makerNote54: Bytes
+    let retainedPayloads: [Int: Bytes]
+}
+
+private final class StylePortBundleToken: NSObject {}
+
+enum DonorProfileLoader {
+    static var resourceBundle: Bundle {
+        #if SWIFT_PACKAGE
+        return .module
+        #else
+        return Bundle(for: StylePortBundleToken.self)
+        #endif
+    }
+
+    static func profile(primaryTiles: Int, hdrTiles: Int) throws -> DonorProfile {
+        let name: String
+        switch (primaryTiles, hdrTiles) {
+        case (45, 15): name = "45-15"
+        case (48, 12): name = "48-12"
+        default: throw StylePortError.unsupportedPhoto
+        }
+        return try load(named: name)
+    }
+
+    static func load(named name: String) throws -> DonorProfile {
+        let subdirectory = "Profiles/\(name)"
+        func bytes(_ resource: String, extension fileExtension: String) throws -> Bytes {
+            guard let url = resourceBundle.url(
+                forResource: resource,
+                withExtension: fileExtension,
+                subdirectory: subdirectory
+            ) else {
+                throw StylePortError.missingResource("\(subdirectory)/\(resource).\(fileExtension)")
+            }
+            return try Data(contentsOf: url).stylePortBytes
+        }
+
+        guard let manifestURL = resourceBundle.url(
+            forResource: "manifest",
+            withExtension: "json",
+            subdirectory: subdirectory
+        ) else {
+            throw StylePortError.missingResource("\(subdirectory)/manifest.json")
+        }
+        let manifest = try JSONDecoder().decode(
+            DonorManifest.self,
+            from: Data(contentsOf: manifestURL)
+        )
+        guard manifest.format == "smartstyle-port-donor-profile" else {
+            throw StylePortError.invalidData("The bundled donor profile has an unknown format.")
+        }
+
+        var retained: [Int: Bytes] = [:]
+        for itemID in manifest.retainedExternalItems {
+            guard let url = resourceBundle.url(
+                forResource: String(itemID),
+                withExtension: "bin",
+                subdirectory: "\(subdirectory)/payloads"
+            ) else {
+                throw StylePortError.missingResource(
+                    "\(subdirectory)/payloads/\(itemID).bin"
+                )
+            }
+            retained[itemID] = try Data(contentsOf: url).stylePortBytes
+        }
+        return DonorProfile(
+            manifest: manifest,
+            fileTypeBox: try bytes("ftyp", extension: "bin"),
+            metadataBox: try bytes("meta", extension: "bin"),
+            makerNote54: try bytes("makernote_0x54", extension: "bin"),
+            retainedPayloads: retained
+        )
+    }
+}
+==================== END FILE ====================
+
+
+==================== BEGIN FILE ====================
+PATH: Vendor/StylePortCore/Sources/StylePortCore/Exif.swift
+SIZE: 11208 bytes
+GIT BLOB: 1030edb1cf059dee91e18c5727e7d517ec406888
+==================== FILE CONTENT ====================
+import Foundation
+
+public enum AppleExif {
+    private struct MakerNoteLocation {
+        let tiffStart: Int
+        let tiff: Bytes
+        let littleEndian: Bool
+        let entryOffset: Int
+    }
+
+    private static func tiffUInt(
+        _ data: Bytes,
+        at offset: Int,
+        count: Int,
+        littleEndian: Bool
+    ) throws -> Int {
+        let bytes = try byteSlice(data, offset, count)
+        let ordered = littleEndian ? Bytes(bytes.reversed()) : bytes
+        var value = 0
+        for byte in ordered { value = value * 256 + Int(byte) }
+        return value
+    }
+
+    private static func tiffBytes(_ value: Int, count: Int, littleEndian: Bool) -> Bytes {
+        let bytes = bigEndianBytes(value, count: count)
+        return littleEndian ? Bytes(bytes.reversed()) : bytes
+    }
+
+    private static func locateMakerNote(in exifPayload: Bytes) throws -> MakerNoteLocation {
+        let tiffStart = try tiffUInt(exifPayload, at: 0, count: 4, littleEndian: false) + 4
+        guard tiffStart <= exifPayload.count else {
+            throw StylePortError.invalidData("Exif TIFF offset is invalid.")
+        }
+        let tiff = try byteSlice(exifPayload, tiffStart, exifPayload.count - tiffStart)
+        guard tiff.count >= 8 else {
+            throw StylePortError.invalidData("Exif TIFF offset is invalid.")
+        }
+        let order = String(bytes: tiff.prefix(2), encoding: .ascii)
+        guard order == "II" || order == "MM" else {
+            throw StylePortError.invalidData("Unknown TIFF byte order.")
+        }
+        let littleEndian = order == "II"
+        let ifd0 = try tiffUInt(tiff, at: 4, count: 4, littleEndian: littleEndian)
+        let ifd0Count = try tiffUInt(tiff, at: ifd0, count: 2, littleEndian: littleEndian)
+        var cursor = ifd0 + 2
+        var exifIFD: Int?
+        for _ in 0..<ifd0Count {
+            if try tiffUInt(tiff, at: cursor, count: 2, littleEndian: littleEndian) == 0x8769 {
+                exifIFD = try tiffUInt(tiff, at: cursor + 8, count: 4, littleEndian: littleEndian)
+                break
+            }
+            cursor += 12
+        }
+        guard let exifIFD else {
+            throw StylePortError.invalidData("ExifIFD pointer 0x8769 was not found.")
+        }
+        let exifCount = try tiffUInt(tiff, at: exifIFD, count: 2, littleEndian: littleEndian)
+        cursor = exifIFD + 2
+        for _ in 0..<exifCount {
+            if try tiffUInt(tiff, at: cursor, count: 2, littleEndian: littleEndian) == 0x927c {
+                return MakerNoteLocation(
+                    tiffStart: tiffStart,
+                    tiff: tiff,
+                    littleEndian: littleEndian,
+                    entryOffset: cursor
+                )
+            }
+            cursor += 12
+        }
+        throw StylePortError.invalidData("Apple MakerNote tag 0x927c was not found.")
+    }
+
+    private static func makerNoteBlob(from exifPayload: Bytes) throws -> Bytes {
+        let location = try locateMakerNote(in: exifPayload)
+        let type = try tiffUInt(
+            location.tiff,
+            at: location.entryOffset + 2,
+            count: 2,
+            littleEndian: location.littleEndian
+        )
+        let count = try tiffUInt(
+            location.tiff,
+            at: location.entryOffset + 4,
+            count: 4,
+            littleEndian: location.littleEndian
+        )
+        let total = (HEIF.tiffTypeSizes[type] ?? 1) * count
+        if total <= 4 {
+            return try byteSlice(location.tiff, location.entryOffset + 8, total)
+        }
+        let offset = try tiffUInt(
+            location.tiff,
+            at: location.entryOffset + 8,
+            count: 4,
+            littleEndian: location.littleEndian
+        )
+        return try byteSlice(location.tiff, offset, total)
+    }
+
+    /// One Apple MakerNote entry's value bytes, or nil when the tag is absent.
+    static func makerNoteTag(in exifPayload: Bytes, tag wantedTag: Int) throws -> Bytes? {
+        let makerNote = try makerNoteBlob(from: exifPayload)
+        guard makerNote.count >= 16,
+              String(bytes: makerNote.prefix(9), encoding: .ascii) == "Apple iOS" else {
+            return nil
+        }
+        let littleEndian = String(bytes: makerNote[12..<14], encoding: .ascii) == "II"
+        let entryCount = try tiffUInt(makerNote, at: 14, count: 2, littleEndian: littleEndian)
+        for index in 0..<entryCount {
+            let position = 16 + index * 12
+            guard try tiffUInt(makerNote, at: position, count: 2, littleEndian: littleEndian)
+                    == wantedTag else { continue }
+            let type = try tiffUInt(makerNote, at: position + 2, count: 2, littleEndian: littleEndian)
+            let count = try tiffUInt(makerNote, at: position + 4, count: 4, littleEndian: littleEndian)
+            let total = (HEIF.tiffTypeSizes[type] ?? 1) * count
+            if total <= 4 { return try byteSlice(makerNote, position + 8, total) }
+            // MakerNote value offsets count from the start of the MakerNote.
+            let offset = try tiffUInt(makerNote, at: position + 8, count: 4, littleEndian: littleEndian)
+            return try byteSlice(makerNote, offset, total)
+        }
+        return nil
+    }
+
+    /// The Live Photo content identifier (MakerNote 0x11), which the paired video carries as
+    /// com.apple.quicktime.content.identifier.
+    public static func contentIdentifier(ofHEIC data: Data) -> String? {
+        let bytes = data.stylePortBytes
+        guard let discovery = try? HEIF.discover(bytes), let exif = discovery.exifItem,
+              let payload = try? HEIF.extractItem(bytes, locations: discovery.locations, itemID: exif),
+              let value = try? makerNoteTag(in: payload, tag: 0x11) else { return nil }
+        let text = String(decoding: value.prefix { $0 != 0 }, as: UTF8.self)
+        return text.isEmpty ? nil : text
+    }
+
+    static func injectMakerNoteTag(
+        into exifPayload: Bytes,
+        payload: Bytes,
+        tag wantedTag: Int = 0x54,
+        type: Int = 7
+    ) throws -> Bytes {
+        let location = try locateMakerNote(in: exifPayload)
+        let oldMakerNote = try makerNoteBlob(from: exifPayload)
+        guard oldMakerNote.count >= 20,
+              String(bytes: oldMakerNote.prefix(9), encoding: .ascii) == "Apple iOS" else {
+            throw StylePortError.invalidData("Unsupported Apple MakerNote.")
+        }
+        let makerLittleEndian = String(
+            bytes: oldMakerNote[12..<14],
+            encoding: .ascii
+        ) == "II"
+        let entryCount = try tiffUInt(
+            oldMakerNote,
+            at: 14,
+            count: 2,
+            littleEndian: makerLittleEndian
+        )
+        let tableStart = 16
+        let oldDataStart = tableStart + entryCount * 12 + 4
+        guard oldDataStart <= oldMakerNote.count else {
+            throw StylePortError.invalidData("Truncated Apple MakerNote table.")
+        }
+
+        struct Entry {
+            let tag: Int
+            var raw: Bytes
+            let total: Int
+        }
+        var entries: [Entry] = []
+        var found = false
+        for index in 0..<entryCount {
+            let position = tableStart + index * 12
+            let raw = try byteSlice(oldMakerNote, position, 12)
+            let tag = try tiffUInt(raw, at: 0, count: 2, littleEndian: makerLittleEndian)
+            let entryType = try tiffUInt(raw, at: 2, count: 2, littleEndian: makerLittleEndian)
+            let count = try tiffUInt(raw, at: 4, count: 4, littleEndian: makerLittleEndian)
+            let total = (HEIF.tiffTypeSizes[entryType] ?? 0) * count
+            if tag == wantedTag {
+                found = true
+                continue
+            }
+            entries.append(Entry(tag: tag, raw: raw, total: total))
+        }
+
+        let growth = found ? 0 : 12
+        if growth > 0 {
+            for index in entries.indices where entries[index].total > 4 {
+                let offset = try tiffUInt(
+                    entries[index].raw,
+                    at: 8,
+                    count: 4,
+                    littleEndian: makerLittleEndian
+                )
+                if offset >= oldDataStart {
+                    try writeBytes(
+                        tiffBytes(offset + growth, count: 4, littleEndian: makerLittleEndian),
+                        into: &entries[index].raw,
+                        at: 8
+                    )
+                }
+            }
+        }
+
+        let oldNextPosition = tableStart + entryCount * 12
+        let oldNext = try tiffUInt(
+            oldMakerNote,
+            at: oldNextPosition,
+            count: 4,
+            littleEndian: makerLittleEndian
+        )
+        let newNext = growth > 0 && oldNext >= oldDataStart && oldNext != 0
+            ? oldNext + growth
+            : oldNext
+        let oldData = try byteSlice(
+            oldMakerNote,
+            oldDataStart,
+            oldMakerNote.count - oldDataStart
+        )
+        let newCount = found ? entryCount : entryCount + 1
+        let newDataStart = tableStart + newCount * 12 + 4
+        let payloadOffset = newDataStart + oldData.count
+        var newEntry = Bytes(repeating: 0, count: 12)
+        try writeBytes(
+            tiffBytes(wantedTag, count: 2, littleEndian: makerLittleEndian),
+            into: &newEntry,
+            at: 0
+        )
+        try writeBytes(
+            tiffBytes(type, count: 2, littleEndian: makerLittleEndian),
+            into: &newEntry,
+            at: 2
+        )
+        try writeBytes(
+            tiffBytes(payload.count, count: 4, littleEndian: makerLittleEndian),
+            into: &newEntry,
+            at: 4
+        )
+        if payload.count <= 4 {
+            try writeBytes(payload, into: &newEntry, at: 8)
+        } else {
+            try writeBytes(
+                tiffBytes(payloadOffset, count: 4, littleEndian: makerLittleEndian),
+                into: &newEntry,
+                at: 8
+            )
+        }
+        entries.append(Entry(tag: wantedTag, raw: newEntry, total: payload.count))
+        entries.sort { $0.tag < $1.tag }
+
+        let rebuilt = concatenated([
+            try byteSlice(oldMakerNote, 0, 14),
+            tiffBytes(newCount, count: 2, littleEndian: makerLittleEndian)
+        ] + entries.map(\.raw) + [
+            tiffBytes(newNext, count: 4, littleEndian: makerLittleEndian),
+            oldData,
+            payload.count > 4 ? payload : []
+        ])
+
+        let newMakerNoteOffset = location.tiff.count
+        var newTIFF = location.tiff + rebuilt
+        try writeBytes(
+            tiffBytes(7, count: 2, littleEndian: location.littleEndian),
+            into: &newTIFF,
+            at: location.entryOffset + 2
+        )
+        try writeBytes(
+            tiffBytes(rebuilt.count, count: 4, littleEndian: location.littleEndian),
+            into: &newTIFF,
+            at: location.entryOffset + 4
+        )
+        try writeBytes(
+            tiffBytes(newMakerNoteOffset, count: 4, littleEndian: location.littleEndian),
+            into: &newTIFF,
+            at: location.entryOffset + 8
+        )
+        return concatenated([
+            try byteSlice(exifPayload, 0, location.tiffStart),
+            newTIFF
+        ])
+    }
+}
+==================== END FILE ====================
+
+
+==================== BEGIN FILE ====================
+PATH: Vendor/StylePortCore/Sources/StylePortCore/HEIF.swift
+SIZE: 36880 bytes
+GIT BLOB: c05bb753a4a366a55f132d00f09b89cd286a86b3
+==================== FILE CONTENT ====================
+import Foundation
+
+enum HEIF {
+    static let hdrGainURI = "urn:com:apple:photo:2020:aux:hdrgainmap"
+    static let linearThumbnailURI = "tag:apple.com,2023:photo:aux:linearthumbnail"
+    static let styleDeltaURI = "tag:apple.com,2023:photo:aux:styledeltamap"
+    static let stylesURI = "tag:apple.com,2023:photo:metadata:styles"
+    static let depthURI = "urn:mpeg:hevc:2015:auxid:2"
+
+    static let matteURIs: [String: String] = [
+        "portraiteffectsmatte": "urn:com:apple:photo:2018:aux:portraiteffectsmatte",
+        "semanticskinmatte": "urn:com:apple:photo:2019:aux:semanticskinmatte",
+        "semantichairmatte": "urn:com:apple:photo:2019:aux:semantichairmatte",
+        "semanticteethmatte": "urn:com:apple:photo:2019:aux:semanticteethmatte",
+        "semanticglassesmatte": "urn:com:apple:photo:2020:aux:semanticglassesmatte",
+        "semanticskymatte": "urn:com:apple:photo:2020:aux:semanticskymatte"
+    ]
+    static let matteURISet = Set(matteURIs.values)
+    static let identityRotation = makeBox("irot", payload: [0])
+
+    static let tiffTypeSizes: [Int: Int] = [
+        1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 6: 1,
+        7: 1, 8: 2, 9: 4, 10: 8, 11: 4, 12: 8
+    ]
+
+    struct Extent {
+        let offset: Int
+        let length: Int
+        let offsetPosition: Int
+        let lengthPosition: Int
+    }
+
+    struct Location {
+        let constructionMethod: Int
+        let baseOffset: Int
+        let extents: [Extent]
+    }
+
+    struct LocationTable {
+        let box: ISOBox
+        let version: Int
+        let offsetSize: Int
+        let lengthSize: Int
+        let baseOffsetSize: Int
+        let indexSize: Int
+        let items: [Int: Location]
+    }
+
+    struct ItemInfo {
+        let type: String
+        let name: String
+        let uri: String?
+        let contentType: String?
+    }
+
+    struct Reference {
+        let type: String
+        let from: Int
+        let to: [Int]
+    }
+
+    struct PropertyAssociation {
+        let index: Int
+        let essential: Bool
+    }
+
+    struct Property {
+        let index: Int
+        let type: String
+        let box: ISOBox
+        let auxiliaryURI: String?
+        let width: Int?
+        let height: Int?
+    }
+
+    struct PropertyTable {
+        let iprpBox: ISOBox
+        let ipcoBox: ISOBox
+        let ipmaBox: ISOBox
+        let properties: [Property]
+        let associations: [Int: [PropertyAssociation]]
+        let version: Int
+        let flags: Int
+    }
+
+    struct Discovery {
+        let meta: ISOBox
+        let locations: LocationTable
+        let infos: [Int: ItemInfo]
+        let references: [Reference]
+        let properties: PropertyTable
+        let primary: Int
+        let primaryTiles: [Int]
+        let thumbnail: Int?
+        let hdrGrid: Int?
+        let hdrTiles: [Int]
+        let linearThumbnail: Int?
+        let deltaGrid: Int?
+        let deltaTiles: [Int]
+        let stylesItem: Int?
+        let exifItem: Int?
+    }
+
+    struct ItemSpec {
+        var key: String
+        var uri: String?
+        var itemType: String = "hvc1"
+        var itemName: String = ""
+        var contentType: String?
+        var referenceType: String = "auxl"
+        var referenceTargets: [Int] = []
+        var reusedProperties: [(Int, Bool)] = []
+        var boxes: [Bytes] = []
+        var auxiliaryBox: Bytes?
+    }
+
+    static func parsePrimaryItem(_ data: Bytes, meta: ISOBox) throws -> Int {
+        let box = try findChild(metaChildren(data, meta: meta), type: "pitm")
+        let version = Int(data[box.offset + box.headerSize])
+        return try readUInt(data, box.offset + box.headerSize + 4, version == 0 ? 2 : 4)
+    }
+
+    static func parseLocations(_ data: Bytes, meta: ISOBox) throws -> LocationTable {
+        let box = try findChild(metaChildren(data, meta: meta), type: "iloc")
+        var cursor = box.offset + box.headerSize
+        let version = Int(data[cursor])
+        cursor += 4
+        let first = data[cursor]
+        let second = data[cursor + 1]
+        cursor += 2
+        let offsetSize = Int(first >> 4)
+        let lengthSize = Int(first & 0x0f)
+        let baseOffsetSize = Int(second >> 4)
+        let indexSize = version == 1 || version == 2 ? Int(second & 0x0f) : 0
+        let itemCountSize = version < 2 ? 2 : 4
+        let itemCount = try readUInt(data, cursor, itemCountSize)
+        cursor += itemCountSize
+        var items: [Int: Location] = [:]
+
+        for _ in 0..<itemCount {
+            let itemIDSize = version < 2 ? 2 : 4
+            let itemID = try readUInt(data, cursor, itemIDSize)
+            cursor += itemIDSize
+            var constructionMethod = 0
+            if version == 1 || version == 2 {
+                constructionMethod = try readUInt(data, cursor, 2) & 0x0f
+                cursor += 2
+            }
+            cursor += 2
+            let baseOffset = baseOffsetSize > 0 ? try readUInt(data, cursor, baseOffsetSize) : 0
+            cursor += baseOffsetSize
+            let extentCount = try readUInt(data, cursor, 2)
+            cursor += 2
+            var extents: [Extent] = []
+            for _ in 0..<extentCount {
+                if (version == 1 || version == 2) && indexSize > 0 { cursor += indexSize }
+                let offsetPosition = cursor
+                let extentOffset = offsetSize > 0 ? try readUInt(data, cursor, offsetSize) : 0
+                cursor += offsetSize
+                let lengthPosition = cursor
+                let extentLength = lengthSize > 0 ? try readUInt(data, cursor, lengthSize) : 0
+                cursor += lengthSize
+                extents.append(Extent(
+                    offset: extentOffset,
+                    length: extentLength,
+                    offsetPosition: offsetPosition,
+                    lengthPosition: lengthPosition
+                ))
+            }
+            items[itemID] = Location(
+                constructionMethod: constructionMethod,
+                baseOffset: baseOffset,
+                extents: extents
+            )
+        }
+        return LocationTable(
+            box: box,
+            version: version,
+            offsetSize: offsetSize,
+            lengthSize: lengthSize,
+            baseOffsetSize: baseOffsetSize,
+            indexSize: indexSize,
+            items: items
+        )
+    }
+
+    static func extractItem(_ data: Bytes, locations: LocationTable, itemID: Int) throws -> Bytes {
+        guard let item = locations.items[itemID] else {
+            throw StylePortError.invalidData("No iloc entry for item \(itemID).")
+        }
+        guard item.constructionMethod == 0 else {
+            throw StylePortError.invalidData(
+                "Item \(itemID) uses construction_method=\(item.constructionMethod)."
+            )
+        }
+        return try concatenated(item.extents.map {
+            try byteSlice(data, item.baseOffset + $0.offset, $0.length)
+        })
+    }
+
+    static func parseItemInfo(_ data: Bytes, meta: ISOBox) throws -> [Int: ItemInfo] {
+        let box = try findChild(metaChildren(data, meta: meta), type: "iinf")
+        let version = Int(data[box.offset + box.headerSize])
+        let start = box.offset + box.headerSize + 4 + (version == 0 ? 2 : 4)
+        var result: [Int: ItemInfo] = [:]
+        for entry in try siblingBoxes(data, from: start, to: box.offset + box.size) {
+            guard entry.type == "infe" else { continue }
+            var cursor = entry.offset + entry.headerSize
+            let itemVersion = Int(data[cursor])
+            cursor += 4
+            guard itemVersion == 2 || itemVersion == 3 else { continue }
+            let itemIDSize = itemVersion == 2 ? 2 : 4
+            let itemID = try readUInt(data, cursor, itemIDSize)
+            cursor += itemIDSize + 2
+            let itemType = try fourCC(data, at: cursor)
+            cursor += 4
+            let (name, next) = try cString(data, from: cursor, to: entry.offset + entry.size)
+            var uri: String?
+            var contentType: String?
+            if itemType == "mime" {
+                contentType = try cString(data, from: next, to: entry.offset + entry.size).0
+            } else if itemType == "uri " {
+                uri = try cString(data, from: next, to: entry.offset + entry.size).0
+            }
+            result[itemID] = ItemInfo(
+                type: itemType,
+                name: name,
+                uri: uri,
+                contentType: contentType
+            )
+        }
+        return result
+    }
+
+    static func parseReferences(_ data: Bytes, meta: ISOBox) throws -> [Reference] {
+        let box = try findChild(metaChildren(data, meta: meta), type: "iref")
+        let version = Int(data[box.offset + box.headerSize])
+        let itemIDSize = version == 0 ? 2 : 4
+        var result: [Reference] = []
+        let entries = try siblingBoxes(
+            data,
+            from: box.offset + box.headerSize + 4,
+            to: box.offset + box.size
+        )
+        for entry in entries {
+            var cursor = entry.offset + entry.headerSize
+            let from = try readUInt(data, cursor, itemIDSize)
+            cursor += itemIDSize
+            let count = try readUInt(data, cursor, 2)
+            cursor += 2
+            var targets: [Int] = []
+            for _ in 0..<count {
+                targets.append(try readUInt(data, cursor, itemIDSize))
+                cursor += itemIDSize
+            }
+            result.append(Reference(type: entry.type, from: from, to: targets))
+        }
+        return result
+    }
+
+    static func parseProperties(_ data: Bytes, meta: ISOBox? = nil) throws -> PropertyTable {
+        let metaBox: ISOBox
+        if let meta {
+            metaBox = meta
+        } else {
+            metaBox = try topBox(data, type: "meta")
+        }
+        let iprp = try findChild(metaChildren(data, meta: metaBox), type: "iprp")
+        let iprpChildren = try siblingBoxes(
+            data,
+            from: iprp.offset + iprp.headerSize,
+            to: iprp.offset + iprp.size
+        )
+        let ipco = try findChild(iprpChildren, type: "ipco")
+        let ipma = try findChild(iprpChildren, type: "ipma")
+        var properties: [Property] = []
+        let boxes = try siblingBoxes(
+            data,
+            from: ipco.offset + ipco.headerSize,
+            to: ipco.offset + ipco.size
+        )
+        for (zeroIndex, box) in boxes.enumerated() {
+            var auxiliaryURI: String?
+            var width: Int?
+            var height: Int?
+            if box.type == "auxC" {
+                auxiliaryURI = try cString(
+                    data,
+                    from: box.offset + box.headerSize + 4,
+                    to: box.offset + box.size
+                ).0
+            } else if box.type == "ispe" {
+                width = try readUInt(data, box.offset + box.headerSize + 4, 4)
+                height = try readUInt(data, box.offset + box.headerSize + 8, 4)
+            }
+            properties.append(Property(
+                index: zeroIndex + 1,
+                type: box.type,
+                box: box,
+                auxiliaryURI: auxiliaryURI,
+                width: width,
+                height: height
+            ))
+        }
+
+        var cursor = ipma.offset + ipma.headerSize
+        let version = Int(data[cursor])
+        let flags = try readUInt(data, cursor + 1, 3)
+        cursor += 4
+        let entryCount = try readUInt(data, cursor, 4)
+        cursor += 4
+        let wide = flags & 1 != 0
+        var associations: [Int: [PropertyAssociation]] = [:]
+        for _ in 0..<entryCount {
+            let itemIDSize = version == 0 ? 2 : 4
+            let itemID = try readUInt(data, cursor, itemIDSize)
+            cursor += itemIDSize
+            let associationCount = Int(data[cursor])
+            cursor += 1
+            var values: [PropertyAssociation] = []
+            for _ in 0..<associationCount {
+                let essential: Bool
+                let propertyIndex: Int
+                if wide {
+                    let raw = try readUInt(data, cursor, 2)
+                    cursor += 2
+                    essential = raw & 0x8000 != 0
+                    propertyIndex = raw & 0x7fff
+                } else {
+                    let raw = Int(data[cursor])
+                    cursor += 1
+                    essential = raw & 0x80 != 0
+                    propertyIndex = raw & 0x7f
+                }
+                if propertyIndex != 0 {
+                    values.append(PropertyAssociation(index: propertyIndex, essential: essential))
+                }
+            }
+            associations[itemID] = values
+        }
+        return PropertyTable(
+            iprpBox: iprp,
+            ipcoBox: ipco,
+            ipmaBox: ipma,
+            properties: properties,
+            associations: associations,
+            version: version,
+            flags: flags
+        )
+    }
+
+    static func property(_ table: PropertyTable, itemID: Int, type: String) -> Property? {
+        for association in table.associations[itemID] ?? [] {
+            let index = association.index - 1
+            if table.properties.indices.contains(index), table.properties[index].type == type {
+                return table.properties[index]
+            }
+        }
+        return nil
+    }
+
+    static func propertyBytes(
+        _ data: Bytes,
+        table: PropertyTable,
+        itemID: Int,
+        type: String
+    ) throws -> Bytes? {
+        guard let property = property(table, itemID: itemID, type: type) else { return nil }
+        return try byteSlice(data, property.box.offset, property.box.size)
+    }
+
+    static func dimensions(_ table: PropertyTable, itemID: Int) -> (Int?, Int?) {
+        guard let value = property(table, itemID: itemID, type: "ispe") else {
+            return (nil, nil)
+        }
+        return (value.width, value.height)
+    }
+
+    static func auxiliaryURI(_ table: PropertyTable, itemID: Int) -> String? {
+        property(table, itemID: itemID, type: "auxC")?.auxiliaryURI
+    }
+
+    static func rotationAngle(_ data: Bytes, table: PropertyTable, itemID: Int) throws -> Int {
+        guard let bytes = try propertyBytes(data, table: table, itemID: itemID, type: "irot") else {
+            return 0
+        }
+        guard bytes.count > 8 else { throw StylePortError.invalidData("Invalid irot property.") }
+        return Int(bytes[8] & 3) * 90
+    }
+
+    static func mirrorAxis(_ data: Bytes, table: PropertyTable, itemID: Int) throws -> Int? {
+        guard let bytes = try propertyBytes(data, table: table, itemID: itemID, type: "imir") else {
+            return nil
+        }
+        guard bytes.count > 8 else { throw StylePortError.invalidData("Invalid imir property.") }
+        return Int(bytes[8] & 1)
+    }
+
+    static func displayDimensions(width: Int, height: Int, angle: Int) -> (Int, Int) {
+        angle == 90 || angle == 270 ? (height, width) : (width, height)
+    }
+
+    static func items(ofType type: String, in infos: [Int: ItemInfo]) -> [Int] {
+        infos.filter { $0.value.type == type }.map(\.key).sorted()
+    }
+
+    static func discover(_ data: Bytes) throws -> Discovery {
+        let meta = try topBox(data, type: "meta")
+        let locations = try parseLocations(data, meta: meta)
+        let infos = try parseItemInfo(data, meta: meta)
+        let references = try parseReferences(data, meta: meta)
+        let properties = try parseProperties(data, meta: meta)
+        let primary = try parsePrimaryItem(data, meta: meta)
+        var derivedImages: [Int: [Int]] = [:]
+        for reference in references where reference.type == "dimg" {
+            derivedImages[reference.from] = reference.to
+        }
+        let primaryTiles = derivedImages[primary] ?? []
+        guard !primaryTiles.isEmpty else {
+            throw StylePortError.invalidData("Primary image is not a grid/dimg image.")
+        }
+
+        let thumbnail = references.first {
+            $0.type == "thmb" && $0.to.contains(primary)
+        }?.from
+        var hdrGrid: Int?
+        var linearThumbnail: Int?
+        var deltaGrid: Int?
+        for itemID in infos.keys {
+            switch auxiliaryURI(properties, itemID: itemID) {
+            case hdrGainURI: hdrGrid = itemID
+            case linearThumbnailURI: linearThumbnail = itemID
+            case styleDeltaURI: deltaGrid = itemID
+            default: break
+            }
+        }
+
+        var stylesItem: Int?
+        var exifItem: Int?
+        for (itemID, info) in infos {
+            if info.type == "uri ", info.uri == stylesURI { stylesItem = itemID }
+            if info.type == "Exif" { exifItem = itemID }
+        }
+        return Discovery(
+            meta: meta,
+            locations: locations,
+            infos: infos,
+            references: references,
+            properties: properties,
+            primary: primary,
+            primaryTiles: primaryTiles,
+            thumbnail: thumbnail,
+            hdrGrid: hdrGrid,
+            hdrTiles: hdrGrid.flatMap { derivedImages[$0] } ?? [],
+            linearThumbnail: linearThumbnail,
+            deltaGrid: deltaGrid,
+            deltaTiles: deltaGrid.flatMap { derivedImages[$0] } ?? [],
+            stylesItem: stylesItem,
+            exifItem: exifItem
+        )
+    }
+
+    static func replaceProperty(
+        in meta: Bytes,
+        propertyIndex: Int,
+        with newBox: Bytes,
+        expectedType: String? = nil
+    ) throws -> Bytes {
+        let metaBox = try topBox(meta, type: "meta")
+        let properties = try parseProperties(meta, meta: metaBox)
+        let ipco = properties.ipcoBox
+        let entries = try siblingBoxes(
+            meta,
+            from: ipco.offset + ipco.headerSize,
+            to: ipco.offset + ipco.size
+        )
+        guard propertyIndex >= 1, propertyIndex <= entries.count else {
+            throw StylePortError.invalidData("Property index \(propertyIndex) is out of range.")
+        }
+        let old = entries[propertyIndex - 1]
+        if let expectedType, old.type != expectedType {
+            throw StylePortError.invalidData(
+                "Property \(propertyIndex) is \(old.type), expected \(expectedType)."
+            )
+        }
+        let delta = newBox.count - old.size
+        var rebuilt = concatenated([
+            try byteSlice(meta, 0, old.offset),
+            newBox,
+            try byteSlice(meta, old.offset + old.size, meta.count - old.offset - old.size)
+        ])
+        for box in [metaBox, properties.iprpBox, ipco] {
+            try writeBytes(bigEndianBytes(box.size + delta, count: 4), into: &rebuilt, at: box.offset)
+        }
+        return rebuilt
+    }
+
+    static func replaceItemProperty(
+        in meta: Bytes,
+        itemID: Int,
+        type: String,
+        sourceBox: Bytes?
+    ) throws -> Bytes {
+        guard let sourceBox else { return meta }
+        let properties = try parseProperties(meta, meta: topBox(meta, type: "meta"))
+        guard let target = property(properties, itemID: itemID, type: type) else { return meta }
+        return try replaceProperty(
+            in: meta,
+            propertyIndex: target.index,
+            with: sourceBox,
+            expectedType: type
+        )
+    }
+
+    static func appendProperty(in meta: Bytes, box newBox: Bytes) throws -> (Bytes, Int) {
+        let metaBox = try topBox(meta, type: "meta")
+        let properties = try parseProperties(meta, meta: metaBox)
+        let ipco = properties.ipcoBox
+        let newIPCO = makeBox("ipco", payload: concatenated([
+            try byteSlice(meta, ipco.offset + ipco.headerSize, ipco.size - ipco.headerSize),
+            newBox
+        ]))
+        let iprp = properties.iprpBox
+        var iprpParts: [Bytes] = []
+        for child in try siblingBoxes(
+            meta,
+            from: iprp.offset + iprp.headerSize,
+            to: iprp.offset + iprp.size
+        ) {
+            iprpParts.append(
+                child.type == "ipco"
+                    ? newIPCO
+                    : try byteSlice(meta, child.offset, child.size)
+            )
+        }
+        let newIPRP = makeBox("iprp", payload: concatenated(iprpParts))
+        var rebuilt: [Bytes] = [
+            try byteSlice(meta, metaBox.offset + metaBox.headerSize, 4)
+        ]
+        for child in try siblingBoxes(
+            meta,
+            from: metaBox.offset + metaBox.headerSize + 4,
+            to: metaBox.offset + metaBox.size
+        ) {
+            rebuilt.append(
+                child.type == "iprp"
+                    ? newIPRP
+                    : try byteSlice(meta, child.offset, child.size)
+            )
+        }
+        return (
+            makeBox("meta", payload: concatenated(rebuilt)),
+            properties.properties.count + 1
+        )
+    }
+
+    static func repointProperty(
+        in meta: Bytes,
+        itemID: Int,
+        oldIndex: Int,
+        newIndex: Int
+    ) throws -> Bytes {
+        let properties = try parseProperties(meta, meta: topBox(meta, type: "meta"))
+        guard properties.flags & 1 == 0 else {
+            throw StylePortError.invalidData("Wide ipma editing is not supported.")
+        }
+        guard newIndex <= 0x7f else {
+            throw StylePortError.invalidData("Property index \(newIndex) needs a wide ipma.")
+        }
+        let ipma = properties.ipmaBox
+        var output = meta
+        var cursor = ipma.offset + ipma.headerSize + 8
+        let itemIDSize = properties.version == 0 ? 2 : 4
+        let entryCount = try readUInt(meta, ipma.offset + ipma.headerSize + 4, 4)
+        for _ in 0..<entryCount {
+            let current = try readUInt(meta, cursor, itemIDSize)
+            cursor += itemIDSize
+            let count = Int(output[cursor])
+            cursor += 1
+            for _ in 0..<count {
+                if current == itemID, Int(output[cursor] & 0x7f) == oldIndex {
+                    output[cursor] = (output[cursor] & 0x80) | UInt8(newIndex)
+                }
+                cursor += 1
+            }
+        }
+        return output
+    }
+
+    // A 'mime' entry carries its content type, and a 'uri ' entry its URI, as a second
+    // null-terminated string after the item name.
+    private static func itemInfoBox(
+        itemID: Int,
+        itemType: String = "hvc1",
+        name: String = "",
+        contentType: String? = nil
+    ) -> Bytes {
+        var parts: [Bytes] = [
+            [2, 0, 0, 1],
+            bigEndianBytes(itemID, count: 2),
+            [0, 0],
+            Bytes(itemType.utf8),
+            Bytes(name.utf8) + [0]
+        ]
+        if let contentType { parts.append(Bytes(contentType.utf8) + [0]) }
+        return makeBox("infe", payload: concatenated(parts))
+    }
+
+    static func referenceBox(type: String, from: Int, targets: [Int]) -> Bytes {
+        makeBox(type, payload: concatenated(
+            [bigEndianBytes(from, count: 2), bigEndianBytes(targets.count, count: 2)]
+            + targets.map { bigEndianBytes($0, count: 2) }
+        ))
+    }
+
+    static func auxiliaryTypeBox(_ uri: String) -> Bytes {
+        makeBox("auxC", payload: Bytes(repeating: 0, count: 4) + Bytes(uri.utf8) + [0])
+    }
+
+    private static func associationEntry(
+        itemID: Int,
+        associations: [(Int, Bool)]
+    ) throws -> Bytes {
+        var values: Bytes = []
+        for (index, essential) in associations {
+            guard index <= 0x7f else {
+                throw StylePortError.invalidData("Property index \(index) needs a wide ipma.")
+            }
+            values.append(UInt8((essential ? 0x80 : 0) | index))
+        }
+        return bigEndianBytes(itemID, count: 2) + [UInt8(associations.count)] + values
+    }
+
+    private static func locationEntryV1(itemID: Int) -> Bytes {
+        concatenated([
+            bigEndianBytes(itemID, count: 2),
+            bigEndianBytes(0, count: 2),
+            bigEndianBytes(0, count: 2),
+            bigEndianBytes(1, count: 2),
+            bigEndianBytes(0, count: 4),
+            bigEndianBytes(0, count: 4)
+        ])
+    }
+
+    static func dimensionsBox(width: Int, height: Int) -> Bytes {
+        makeBox("ispe", payload: concatenated([
+            Bytes(repeating: 0, count: 4),
+            bigEndianBytes(width, count: 4),
+            bigEndianBytes(height, count: 4)
+        ]))
+    }
+
+    static func addItems(to meta: Bytes, specs: [ItemSpec]) throws -> (Bytes, [String: Int]) {
+        guard !specs.isEmpty else { return (meta, [:]) }
+        let metaBox = try topBox(meta, type: "meta")
+        let children = try metaChildren(meta, meta: metaBox)
+        let properties = try parseProperties(meta, meta: metaBox)
+        let infos = try parseItemInfo(meta, meta: metaBox)
+        let locations = try parseLocations(meta, meta: metaBox)
+        guard let maximumID = infos.keys.max() else {
+            throw StylePortError.invalidData("The donor profile contains no items.")
+        }
+        let nextItemID = maximumID + 1
+        let nextProperty = properties.properties.count + 1
+        var infoBoxes: [Bytes] = []
+        var referenceBoxes: [Bytes] = []
+        var associationEntries: [Bytes] = []
+        var locationEntries: [Bytes] = []
+        var newProperties: [Bytes] = []
+        var assigned: [String: Int] = [:]
+
+        for (offset, spec) in specs.enumerated() {
+            let itemID = nextItemID + offset
+            assigned[spec.key] = itemID
+            infoBoxes.append(itemInfoBox(
+                itemID: itemID,
+                itemType: spec.itemType,
+                name: spec.itemName,
+                contentType: spec.contentType
+            ))
+            if !spec.referenceTargets.isEmpty {
+                referenceBoxes.append(referenceBox(
+                    type: spec.referenceType,
+                    from: itemID,
+                    targets: spec.referenceTargets
+                ))
+            }
+            locationEntries.append(locationEntryV1(itemID: itemID))
+            var associations = spec.reusedProperties
+            var boxes = spec.boxes
+            if let auxiliary = spec.auxiliaryBox {
+                boxes.append(auxiliary)
+            } else if let uri = spec.uri {
+                boxes.append(auxiliaryTypeBox(uri))
+            }
+            for box in boxes {
+                newProperties.append(box)
+                let type = try fourCC(box, at: 4)
+                associations.append((nextProperty + newProperties.count - 1, type != "ispe"))
+            }
+            if !associations.isEmpty {
+                associationEntries.append(try associationEntry(
+                    itemID: itemID,
+                    associations: associations
+                ))
+            }
+        }
+
+        let iinf = try findChild(children, type: "iinf")
+        var iinfBody = try byteSlice(meta, iinf.offset + iinf.headerSize, iinf.size - iinf.headerSize)
+        let countSize = iinfBody[0] == 0 ? 2 : 4
+        let oldInfoCount = try readUInt(iinfBody, 4, countSize)
+        try writeBytes(
+            bigEndianBytes(oldInfoCount + specs.count, count: countSize),
+            into: &iinfBody,
+            at: 4
+        )
+        let newIINF = makeBox("iinf", payload: concatenated([iinfBody] + infoBoxes))
+
+        let iref = try findChild(children, type: "iref")
+        let newIREF = makeBox("iref", payload: concatenated([
+            try byteSlice(meta, iref.offset + iref.headerSize, iref.size - iref.headerSize)
+        ] + referenceBoxes))
+
+        let iloc = try findChild(children, type: "iloc")
+        var ilocBody = try byteSlice(meta, iloc.offset + iloc.headerSize, iloc.size - iloc.headerSize)
+        let locationCountSize = locations.version < 2 ? 2 : 4
+        let oldLocationCount = try readUInt(ilocBody, 6, locationCountSize)
+        try writeBytes(
+            bigEndianBytes(oldLocationCount + specs.count, count: locationCountSize),
+            into: &ilocBody,
+            at: 6
+        )
+        let newILOC = makeBox("iloc", payload: concatenated([ilocBody] + locationEntries))
+
+        let ipco = properties.ipcoBox
+        let newIPCO = makeBox("ipco", payload: concatenated([
+            try byteSlice(meta, ipco.offset + ipco.headerSize, ipco.size - ipco.headerSize)
+        ] + newProperties))
+        let ipma = properties.ipmaBox
+        var ipmaBody = try byteSlice(meta, ipma.offset + ipma.headerSize, ipma.size - ipma.headerSize)
+        let oldAssociationCount = try readUInt(ipmaBody, 4, 4)
+        try writeBytes(
+            bigEndianBytes(oldAssociationCount + associationEntries.count, count: 4),
+            into: &ipmaBody,
+            at: 4
+        )
+        let newIPMA = makeBox("ipma", payload: concatenated([ipmaBody] + associationEntries))
+
+        let iprp = properties.iprpBox
+        var iprpParts: [Bytes] = []
+        for child in try siblingBoxes(
+            meta,
+            from: iprp.offset + iprp.headerSize,
+            to: iprp.offset + iprp.size
+        ) {
+            if child.type == "ipco" { iprpParts.append(newIPCO) }
+            else if child.type == "ipma" { iprpParts.append(newIPMA) }
+            else { iprpParts.append(try byteSlice(meta, child.offset, child.size)) }
+        }
+        let newIPRP = makeBox("iprp", payload: concatenated(iprpParts))
+
+        let replacements: [String: Bytes] = [
+            "iinf": newIINF,
+            "iref": newIREF,
+            "iloc": newILOC,
+            "iprp": newIPRP
+        ]
+        var rebuilt: [Bytes] = [
+            try byteSlice(meta, metaBox.offset + metaBox.headerSize, 4)
+        ]
+        for child in try siblingBoxes(
+            meta,
+            from: metaBox.offset + metaBox.headerSize + 4,
+            to: metaBox.offset + metaBox.size
+        ) {
+            if let replacement = replacements[child.type] {
+                rebuilt.append(replacement)
+            } else {
+                rebuilt.append(try byteSlice(meta, child.offset, child.size))
+            }
+        }
+        return (makeBox("meta", payload: concatenated(rebuilt)), assigned)
+    }
+}
+
+// v0.5.1-v0.6.2 additions: idat items and the edits the photo's-own-graph path needs.
+extension HEIF {
+    /// Payload of a construction-method-1 item, which lives inside meta/idat; nil otherwise.
+    static func idatItemBytes(_ data: Bytes, itemID: Int) throws -> Bytes? {
+        let meta = try topBox(data, type: "meta")
+        guard let item = try parseLocations(data, meta: meta).items[itemID],
+              item.constructionMethod == 1, item.extents.count == 1 else { return nil }
+        let idat = try findChild(metaChildren(data, meta: meta), type: "idat")
+        let extent = item.extents[0]
+        return try byteSlice(
+            data,
+            idat.offset + idat.headerSize + item.baseOffset + extent.offset,
+            extent.length
+        )
+    }
+
+    /// Replace the payload of a single-extent idat item. Items stored after it move by the
+    /// size difference; iloc is patched first (size neutral), then idat is spliced and the
+    /// meta/idat sizes repaired. Mirrors replace_idat_item in the Python tool.
+    static func replaceIdatItem(in meta: Bytes, itemID: Int, payload: Bytes) throws -> Bytes {
+        let locations = try parseLocations(meta, meta: topBox(meta, type: "meta"))
+        guard let item = locations.items[itemID], item.constructionMethod == 1,
+              item.extents.count == 1 else {
+            throw StylePortError.invalidData("Item \(itemID) is not a single-extent idat item.")
+        }
+        let old = item.extents[0]
+        let start = item.baseOffset + old.offset
+        let delta = payload.count - old.length
+        var data = meta
+        if delta != 0 {
+            for (other, location) in locations.items
+                where other != itemID && location.constructionMethod == 1 {
+                for extent in location.extents where location.baseOffset + extent.offset > start {
+                    guard locations.offsetSize > 0 else {
+                        throw StylePortError.invalidData(
+                            "Cannot move idat items without iloc offset fields."
+                        )
+                    }
+                    try writeBytes(
+                        bigEndianBytes(extent.offset + delta, count: locations.offsetSize),
+                        into: &data,
+                        at: extent.offsetPosition
+                    )
+                }
+            }
+        }
+        try writeBytes(
+            bigEndianBytes(payload.count, count: locations.lengthSize),
+            into: &data,
+            at: old.lengthPosition
+        )
+
+        let metaBox = try topBox(data, type: "meta")
+        let idat = try findChild(metaChildren(data, meta: metaBox), type: "idat")
+        guard idat.headerSize == 8, metaBox.headerSize == 8 else {
+            throw StylePortError.invalidData("64-bit meta/idat box sizes are not supported.")
+        }
+        let position = idat.offset + idat.headerSize + start
+        var output = concatenated([
+            try byteSlice(data, 0, position),
+            payload,
+            try byteSlice(data, position + old.length, data.count - position - old.length)
+        ])
+        try writeBytes(bigEndianBytes(idat.size + delta, count: 4), into: &output, at: idat.offset)
+        try writeBytes(
+            bigEndianBytes(metaBox.size + delta, count: 4),
+            into: &output,
+            at: metaBox.offset
+        )
+        return output
+    }
+
+    /// Append one reference box to iref (version 0, 16-bit item IDs).
+    static func appendReference(in meta: Bytes, box referenceBox: Bytes) throws -> Bytes {
+        let metaBox = try topBox(meta, type: "meta")
+        let iref = try findChild(metaChildren(meta, meta: metaBox), type: "iref")
+        let newIREF = makeBox("iref", payload: concatenated([
+            try byteSlice(meta, iref.offset + iref.headerSize, iref.size - iref.headerSize),
+            referenceBox
+        ]))
+        var rebuilt: [Bytes] = [try byteSlice(meta, metaBox.offset + metaBox.headerSize, 4)]
+        for child in try siblingBoxes(
+            meta,
+            from: metaBox.offset + metaBox.headerSize + 4,
+            to: metaBox.offset + metaBox.size
+        ) {
+            rebuilt.append(child.type == "iref" ? newIREF : try byteSlice(meta, child.offset, child.size))
+        }
+        return makeBox("meta", payload: concatenated(rebuilt))
+    }
+
+    /// Store a freshly added single-extent item in idat (construction method 1), as Apple
+    /// stores grid descriptors. The iloc fields are size neutral and edited first; the idat
+    /// append and the meta size repair follow.
+    static func moveItemToIdat(in meta: Bytes, itemID: Int, payload: Bytes) throws -> Bytes {
+        let metaBox = try topBox(meta, type: "meta")
+        let locations = try parseLocations(meta, meta: metaBox)
+        guard locations.version == 1, locations.baseOffsetSize == 0, locations.indexSize == 0,
+              let extent = locations.items[itemID]?.extents.first else {
+            throw StylePortError.invalidData("Unsupported iloc layout for an idat item.")
+        }
+        let idat = try findChild(metaChildren(meta, meta: metaBox), type: "idat")
+        guard idat.headerSize == 8, metaBox.headerSize == 8 else {
+            throw StylePortError.invalidData("64-bit meta/idat box sizes are not supported.")
+        }
+        var data = meta
+        // item_ID, construction_method, data_reference_index, extent_count
+        let methodPosition = extent.offsetPosition - 6
+        data[methodPosition + 1] = (data[methodPosition + 1] & 0xf0) | 1
+        try writeBytes(
+            bigEndianBytes(idat.size - idat.headerSize, count: locations.offsetSize),
+            into: &data,
+            at: extent.offsetPosition
+        )
+        try writeBytes(
+            bigEndianBytes(payload.count, count: locations.lengthSize),
+            into: &data,
+            at: extent.lengthPosition
+        )
+        let end = idat.offset + idat.size
+        var output = Array(data[0..<end]) + payload + Array(data[end...])
+        try writeBytes(
+            bigEndianBytes(idat.size + payload.count, count: 4),
+            into: &output,
+            at: idat.offset
+        )
+        try writeBytes(
+            bigEndianBytes(metaBox.size + payload.count, count: 4),
+            into: &output,
+            at: metaBox.offset
+        )
+        return output
+    }
+
+    /// The property boxes associated with an item, in association order.
+    static func associatedProperties(
+        _ data: Bytes,
+        table: PropertyTable,
+        itemID: Int
+    ) throws -> [(association: PropertyAssociation, property: Property, bytes: Bytes)] {
+        try (table.associations[itemID] ?? []).compactMap { association in
+            let index = association.index - 1
+            guard table.properties.indices.contains(index) else { return nil }
+            let property = table.properties[index]
+            return (
+                association,
+                property,
+                try byteSlice(data, property.box.offset, property.box.size)
+            )
+        }
+    }
+}
+==================== END FILE ====================
