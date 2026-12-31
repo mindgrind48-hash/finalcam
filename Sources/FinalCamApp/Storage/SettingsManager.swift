@@ -8,7 +8,7 @@ public final class SettingsManager: ObservableObject {
     public static let shared = SettingsManager()
 
     @Published public var defaults: CameraSettingsProfile {
-        didSet { saveDefaults() }
+        didSet { scheduleSaveDefaults() }
     }
 
     /// Temporary session overrides reset when returning to defaults or relaunching.
@@ -65,6 +65,8 @@ public final class SettingsManager: ObservableObject {
     @Published public var sessionExposurePriority: ExposurePriorityMode
 
     private let fileURL: URL
+    private let saveQueue = DispatchQueue(label: "com.mindgrind.freshcam.settings", qos: .utility)
+    private var pendingSaveWorkItem: DispatchWorkItem?
 
     private init() {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -260,11 +262,13 @@ public final class SettingsManager: ObservableObject {
 
     public func resetBokehToNaturalDefaults() {
         let d = CameraSettingsProfile.factoryDefault
-        defaults.bokehProfile = d.bokehProfile
-        defaults.bokehIntensity = d.bokehIntensity
-        defaults.simulatedAperture = d.simulatedAperture
-        defaults.depthStrength = d.depthStrength
-        defaults.lastUsedBokehRecipe = nil
+        var next = defaults
+        next.bokehProfile = d.bokehProfile
+        next.bokehIntensity = d.bokehIntensity
+        next.simulatedAperture = d.simulatedAperture
+        next.depthStrength = d.depthStrength
+        next.lastUsedBokehRecipe = nil
+        defaults = next
         sessionBokehProfile = d.bokehProfile
         sessionBokehIntensity = d.bokehIntensity
         sessionSimulatedAperture = d.simulatedAperture
@@ -279,19 +283,31 @@ public final class SettingsManager: ObservableObject {
         )
     }
 
-    private func saveDefaults() {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        do {
-            let data = try encoder.encode(defaults)
-            try data.write(to: fileURL, options: [.atomic])
-        } catch {
-            CameraDiagnostics.shared.log(
-                category: .cameraConfig,
-                severity: .error,
-                message: "Failed to persist default settings: \(error.localizedDescription)"
-            )
+    /// Debounces slider drags and persists defaults JSON off `@MainActor` (FC-BUG-0148, 0155).
+    private func scheduleSaveDefaults() {
+        pendingSaveWorkItem?.cancel()
+        let snapshot = defaults
+        let url = fileURL
+        let item = DispatchWorkItem { [weak self] in
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            do {
+                let data = try encoder.encode(snapshot)
+                try data.write(to: url, options: [.atomic])
+            } catch {
+                let msg = error.localizedDescription
+                Task { @MainActor [weak self] in
+                    _ = self
+                    CameraDiagnostics.shared.log(
+                        category: .cameraConfig,
+                        severity: .error,
+                        message: "Failed to persist default settings: \(msg)"
+                    )
+                }
+            }
         }
+        pendingSaveWorkItem = item
+        saveQueue.asyncAfter(deadline: .now() + 0.15, execute: item)
     }
 
     private static func load(from url: URL) -> CameraSettingsProfile? {

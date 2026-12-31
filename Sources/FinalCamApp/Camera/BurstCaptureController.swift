@@ -64,7 +64,8 @@ public enum BurstCaptureController {
         targetISO: Float,
         evOffsets: [Float] = [],
         useBayerRAW: Bool,
-        maxDimensions: CMVideoDimensions?
+        maxDimensions: CMVideoDimensions?,
+        maxHandheldShutterSeconds: Double? = nil
     ) -> (settings: AVCapturePhotoBracketSettings, rawKind: RawKind)? {
         let maxCount = output.maxBracketedCapturePhotoCount
         guard maxCount >= 2, frameCount >= 2 else { return nil }
@@ -76,10 +77,12 @@ public enum BurstCaptureController {
         let format = device.activeFormat
         let minDur = CMTimeGetSeconds(format.minExposureDuration)
         let maxDur = CMTimeGetSeconds(format.maxExposureDuration)
+        let posShutterCap = min(maxDur, max(minDur, maxHandheldShutterSeconds ?? maxDur))
         let clampedISO = min(max(targetISO, format.minISO), format.maxISO)
+        let legalRange = CMTimeRange(start: format.minExposureDuration, end: format.maxExposureDuration)
 
         // Apply per-frame EV offsets cleanly: negative EVs shorten shutter (crisp highlights);
-        // positive EVs raise ISO up to maxISO FIRST so handheld frames avoid lengthening past base shutter!
+        // positive EVs raise ISO up to maxISO FIRST and respect `maxHandheldShutterSeconds` (FC-BUG-0053, 0073).
         let bracketItems: [AVCaptureBracketedStillImageSettings] = (0..<safeCount).map { idx in
             let ev = min(4.0, max(-4.0, idx < evOffsets.count ? Double(evOffsets[idx]) : 0.0))
             let dur: Double
@@ -88,12 +91,13 @@ public enum BurstCaptureController {
                 let targetProduct = exposureDurationSeconds * Double(clampedISO) * pow(2.0, ev)
                 let boostedISO = min(Double(format.maxISO), max(Double(format.minISO), targetProduct / max(minDur, exposureDurationSeconds)))
                 iso = Float(boostedISO)
-                dur = min(max(targetProduct / max(1.0, boostedISO), minDur), maxDur)
+                dur = min(max(targetProduct / max(1.0, boostedISO), minDur), posShutterCap)
             } else {
                 iso = clampedISO
                 dur = min(max(exposureDurationSeconds * pow(2.0, ev), minDur), maxDur)
             }
-            let cmDur = CMTimeMakeWithSeconds(dur, preferredTimescale: 1_000_000)
+            let rawCM = CMTimeMakeWithSeconds(dur, preferredTimescale: 1_000_000_000)
+            let cmDur = CMTimeClampToRange(rawCM, range: legalRange)
             return AVCaptureManualExposureBracketedStillImageSettings.manualExposureSettings(
                 exposureDuration: cmDur,
                 iso: iso

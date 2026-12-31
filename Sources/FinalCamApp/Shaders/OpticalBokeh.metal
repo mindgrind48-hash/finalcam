@@ -73,6 +73,18 @@ static inline float4 sampleBilinearRead(texture2d<float, access::read> tex, floa
     );
 }
 
+kernel void upsampleR32Bilinear(
+    texture2d<float, access::read> src [[texture(0)]],
+    texture2d<float, access::write> dst [[texture(1)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint dw = dst.get_width(), dh = dst.get_height();
+    if (gid.x >= dw || gid.y >= dh) return;
+    float2 uv = (float2(gid) + 0.5f) / float2(float(max(1u, dw)), float(max(1u, dh)));
+    float v = sampleBilinearRead(src, uv).r;
+    dst.write(float4(v, 0.0f, 0.0f, 1.0f), gid);
+}
+
 kernel void downsampleHalfLinear(
     texture2d<float, access::read> src [[texture(0)]],
     texture2d<float, access::write> dst [[texture(1)]],
@@ -103,20 +115,26 @@ kernel void compositeBokehFullRes(
     float z = fullDepth.read(gid).r;
     float nearFocus = 1.0f - smoothstep(0.35f, 0.8f, fabs(z - params.focusDepth));
     float protect = clamp(fullMatte.read(gid).r, 0.0f, 1.0f) * clamp(params.subjectEdgeRefinement, 0.0f, 1.0f) * nearFocus;
+    float sc = max(0.35f, params.scaleFactor);
     float coc = computeCoC(z, params) * (1.0f - protect);
-    float blend = smoothstep(0.45f, 2.2f, coc);
+    float blend = smoothstep(0.45f * sc, 2.2f * sc, coc);
     float2 uv = (float2(gid) + 0.5f) / float2(float(max(1u, w)), float(max(1u, h)));
     float4 blurred = sampleBilinearRead(halfBokeh, uv);
     float3 sharpRGB = orig.rgb;
-    // Preserve horizontal blue anamorphic flare streak smoothly on sharp regions (>1600px exports match preview — Build #31!).
+    // Continuous horizontal blue anamorphic flare streak (resolution-capped spacing avoids 48 MP dashed comb).
     if (params.profile == 6u && params.flare > 0.0f && protect < 0.7f && blend < 0.99f) {
-        float spacing = max(1.5f, float(w) * 0.008f);
+        float spacing = min(5.0f, max(1.5f, float(w) * 0.0032f));
+        int taps = clamp(int(ceil(float(w) * 0.16f / spacing)), 16, 48);
         float3 streak = float3(0.0f);
         float wSum = 0.0f;
-        for (int i = -20; i <= 20; ++i) {
-            int sx = clamp(int(gid.x) + int(rint(float(i) * spacing)), 0, int(w) - 1);
-            float wt = 1.0f - float(abs(i)) / 21.0f;
-            float hot = max(0.0f, rgbLuma(fullRGB.read(uint2(uint(sx), gid.y)).rgb) - 0.78f) * 3.8f;
+        for (int i = -taps; i <= taps; ++i) {
+            float fx = clamp(float(gid.x) + float(i) * spacing, 0.0f, float(w - 1u));
+            int x0 = int(floor(fx));
+            int x1 = min(int(w) - 1, x0 + 1);
+            float t = fx - float(x0);
+            float3 sCol = mix(fullRGB.read(uint2(uint(x0), gid.y)).rgb, fullRGB.read(uint2(uint(x1), gid.y)).rgb, t);
+            float wt = 1.0f - float(abs(i)) / float(taps + 1);
+            float hot = max(0.0f, rgbLuma(sCol) - 0.78f) * 3.8f;
             streak += hot * wt * float3(0.25f, 0.52f, 1.0f);
             wSum += wt;
         }
@@ -157,8 +175,8 @@ kernel void jointBilateralDepthRefine(
         return;
     }
 
-    int r = clamp(params.radius, 1, 4);
-    float cLuma = rgbLuma(guideRGB.read(gid).rgb);
+    int r = clamp(params.radius, 1, 8);
+    float cLuma = pow(clamp(rgbLuma(guideRGB.read(gid).rgb), 0.0f, 1.0f), 1.0f / 2.2f);
     float twoSpace = max(1.0f, 2.0f * float(r * r));
     float twoRange = max(1e-5f, 2.0f * params.rangeSigma * params.rangeSigma);
 
@@ -169,7 +187,8 @@ kernel void jointBilateralDepthRefine(
         for (int dx = -r; dx <= r; ++dx) {
             int nx = clamp(int(gid.x) + dx, 0, int(w) - 1);
             uint2 coord = uint2(uint(nx), uint(ny));
-            float dl = rgbLuma(guideRGB.read(coord).rgb) - cLuma;
+            float nl = pow(clamp(rgbLuma(guideRGB.read(coord).rgb), 0.0f, 1.0f), 1.0f / 2.2f);
+            float dl = nl - cLuma;
             float wt = exp(-float(dx * dx + dy * dy) / twoSpace - (dl * dl) / twoRange);
             acc += rawDepth.read(coord).r * wt;
             wSum += wt;
@@ -204,13 +223,18 @@ kernel void applyOpticalBokeh(
 
     float3 streak = float3(0.0f);
     if (params.profile == 6u && params.flare > 0.0f && protect < 0.7f) {
-        // Smooth horizontal blue anamorphic streak gated by subject protection so sharp faces stay clean.
-        float spacing = max(1.5f, float(w) * 0.008f);
+        // Continuous horizontal blue anamorphic streak gated by subject protection so sharp faces stay clean.
+        float spacing = min(5.0f, max(1.5f, float(w) * 0.0032f));
+        int fTaps = clamp(int(ceil(float(w) * 0.16f / spacing)), 16, 48);
         float wSum = 0.0f;
-        for (int i = -20; i <= 20; ++i) {
-            int sx = clamp(int(gid.x) + int(rint(float(i) * spacing)), 0, w - 1);
-            float wt = 1.0f - float(abs(i)) / 21.0f;
-            float hot = max(0.0f, rgbLuma(inputRGB.read(uint2(uint(sx), gid.y)).rgb) - 0.78f) * 3.8f;
+        for (int i = -fTaps; i <= fTaps; ++i) {
+            float fx = clamp(float(gid.x) + float(i) * spacing, 0.0f, float(w - 1));
+            int x0 = int(floor(fx));
+            int x1 = min(w - 1, x0 + 1);
+            float t = fx - float(x0);
+            float3 sCol = mix(inputRGB.read(uint2(uint(x0), gid.y)).rgb, inputRGB.read(uint2(uint(x1), gid.y)).rgb, t);
+            float wt = 1.0f - float(abs(i)) / float(fTaps + 1);
+            float hot = max(0.0f, rgbLuma(sCol) - 0.78f) * 3.8f;
             streak += hot * wt * float3(0.25f, 0.52f, 1.0f);
             wSum += wt;
         }
@@ -222,7 +246,8 @@ kernel void applyOpticalBokeh(
         return;
     }
 
-    float2 edge = float2(gid) / float2(float(max(1, w - 1)), float(max(1, h - 1))) - 0.5f;
+    float maxDim = float(max(1, max(w, h)));
+    float2 edge = float2(float(gid.x) - 0.5f * float(w - 1), float(gid.y) - 0.5f * float(h - 1)) / maxDim;
     float radial = clamp(length(edge) * 2.0f, 0.0f, 1.0f);
     float2 axis = length(edge) > 0.001f ? normalize(edge) : float2(1.0f, 0.0f);
     float squeeze = 1.0f + radial * (params.catEye + params.swirl * 1.35f);
@@ -248,6 +273,10 @@ kernel void applyOpticalBokeh(
             float sNearFocus = 1.0f - smoothstep(0.35f, 0.8f, fabs(sDepth - params.focusDepth));
             float sProtect = clamp(subjectMatte.read(sc).r, 0.0f, 1.0f) * clamp(params.subjectEdgeRefinement, 0.0f, 1.0f) * sNearFocus;
             float sCoC = computeCoC(sDepth, params) * (1.0f - sProtect);
+            gate = clamp(sCoC / max(1.0f, coc), 0.0f, 1.0f);
+        } else if (centerDepth < params.focusDepth && sDepth - 0.12f > centerDepth) {
+            // Foreground-over-background bleed guard when focusing deep past a close foreground edge.
+            float sCoC = computeCoC(sDepth, params);
             gate = clamp(sCoC / max(1.0f, coc), 0.0f, 1.0f);
         }
         float3 col = inputRGB.read(sc).rgb;

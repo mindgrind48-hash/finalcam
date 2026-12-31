@@ -99,6 +99,7 @@ public enum CameraLens: String, Codable, CaseIterable, Identifiable, Sendable {
 public enum ResolutionPreset: String, Codable, CaseIterable, Identifiable, Sendable {
     case auto
     case mp12
+    case mp18
     case mp24
     case mp48
 
@@ -108,6 +109,7 @@ public enum ResolutionPreset: String, Codable, CaseIterable, Identifiable, Senda
         switch self {
         case .auto: return "Auto"
         case .mp12: return "12 MP"
+        case .mp18: return "18 MP"
         case .mp24: return "24 MP"
         case .mp48: return "48 MP"
         }
@@ -117,6 +119,7 @@ public enum ResolutionPreset: String, Codable, CaseIterable, Identifiable, Senda
         switch self {
         case .auto: return 12_200_000
         case .mp12: return 12_200_000
+        case .mp18: return 18_400_000
         case .mp24: return 24_500_000
         case .mp48: return 48_800_000
         }
@@ -347,6 +350,32 @@ public struct LensCapability: Codable, Equatable, Sendable {
         self.supportsSmartFraming = supportsSmartFraming
         self.switchOverZoomFactors = switchOverZoomFactors
     }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        lens = (try? c.decodeIfPresent(CameraLens.self, forKey: .lens)) ?? .main
+        deviceName = (try? c.decodeIfPresent(String.self, forKey: .deviceName)) ?? ""
+        deviceUniqueID = (try? c.decodeIfPresent(String.self, forKey: .deviceUniqueID)) ?? ""
+        isVirtualDevice = (try? c.decodeIfPresent(Bool.self, forKey: .isVirtualDevice)) ?? false
+        maxPhotoDimension = try? c.decodeIfPresent(PhotoDimension.self, forKey: .maxPhotoDimension)
+        supportedDimensions = (try? c.decodeIfPresent([PhotoDimension].self, forKey: .supportedDimensions)) ?? []
+        supportsBayerRAW = (try? c.decodeIfPresent(Bool.self, forKey: .supportsBayerRAW)) ?? false
+        bayerPixelFormats = (try? c.decodeIfPresent([UInt32].self, forKey: .bayerPixelFormats)) ?? []
+        supportsAppleProRAW = (try? c.decodeIfPresent(Bool.self, forKey: .supportsAppleProRAW)) ?? false
+        proRAWPixelFormats = (try? c.decodeIfPresent([UInt32].self, forKey: .proRAWPixelFormats)) ?? []
+        supportsDepth = (try? c.decodeIfPresent(Bool.self, forKey: .supportsDepth)) ?? false
+        supportsPortraitEffectsMatte = (try? c.decodeIfPresent(Bool.self, forKey: .supportsPortraitEffectsMatte)) ?? false
+        supportedSemanticMattes = (try? c.decodeIfPresent([String].self, forKey: .supportedSemanticMattes)) ?? []
+        maxBracketedPhotoCount = (try? c.decodeIfPresent(Int.self, forKey: .maxBracketedPhotoCount)) ?? 0
+        supportsManualExposure = (try? c.decodeIfPresent(Bool.self, forKey: .supportsManualExposure)) ?? false
+        minISO = (try? c.decodeIfPresent(Float.self, forKey: .minISO)) ?? 32
+        maxISO = (try? c.decodeIfPresent(Float.self, forKey: .maxISO)) ?? 6400
+        minExposureSeconds = (try? c.decodeIfPresent(Double.self, forKey: .minExposureSeconds)) ?? 1.0 / 10000.0
+        maxExposureSeconds = (try? c.decodeIfPresent(Double.self, forKey: .maxExposureSeconds)) ?? 1.0
+        supportedDynamicAspectRatios = (try? c.decodeIfPresent([String].self, forKey: .supportedDynamicAspectRatios)) ?? []
+        supportsSmartFraming = (try? c.decodeIfPresent(Bool.self, forKey: .supportsSmartFraming)) ?? false
+        switchOverZoomFactors = (try? c.decodeIfPresent([Double].self, forKey: .switchOverZoomFactors)) ?? []
+    }
 }
 
 /// Complete device capability matrix generated dynamically at runtime.
@@ -458,7 +487,7 @@ public struct HardwareCapabilityMatrix: Codable, Equatable, Sendable {
                     return (true, nil)
                 }
                 if hasLiDARSupport {
-                    return (true, "Using LiDAR depth fallback (lower resolution, ~5 m range).")
+                    return (true, "No stereo depth on this lens; Portrait bokeh uses AI Depth (Depth Anything V2) fallback.")
                 }
                 return (false, "No hardware depth source available; Vision-only portrait fallback stays inside the editor.")
             }
@@ -540,6 +569,8 @@ public struct HardwareCapabilityMatrix: Codable, Equatable, Sendable {
             return sorted.last(where: { $0.width * $0.height <= 14_000_000 }) ?? sorted.last
         case .mp12:
             return sorted.last(where: { $0.width * $0.height <= 14_000_000 }) ?? sorted.first
+        case .mp18:
+            return sorted.last(where: { $0.width * $0.height <= 20_500_000 }) ?? sorted.last
         case .mp24:
             return sorted.last(where: { $0.width * $0.height <= 26_000_000 }) ?? sorted.last
         case .mp48:
@@ -649,5 +680,41 @@ public struct CaptureMetadataRecord: Codable, Equatable, Sendable {
         self.captureDurationMS = captureDurationMS
         self.processingDurationMS = processingDurationMS
         self.shalielieExportSummary = shalielieExportSummary
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        assetID = try c.decode(UUID.self, forKey: .assetID)
+        capturedAt = (try? c.decodeIfPresent(Date.self, forKey: .capturedAt)) ?? Date()
+        mode = (try? c.decodeIfPresent(CaptureMode.self, forKey: .mode)) ?? .photo
+        lens = (try? c.decodeIfPresent(CameraLens.self, forKey: .lens)) ?? .main
+        deviceModel = (try? c.decodeIfPresent(String.self, forKey: .deviceModel)) ?? "iPhone"
+        focalLengthMM = try? c.decodeIfPresent(Double.self, forKey: .focalLengthMM)
+        equivalentFocalLength35mm = try? c.decodeIfPresent(Double.self, forKey: .equivalentFocalLength35mm)
+        physicalApertureFNumber = try? c.decodeIfPresent(Double.self, forKey: .physicalApertureFNumber)
+        exposureTimeSeconds = try? c.decodeIfPresent(Double.self, forKey: .exposureTimeSeconds)
+        iso = try? c.decodeIfPresent(Double.self, forKey: .iso)
+        exposureBiasEV = try? c.decodeIfPresent(Double.self, forKey: .exposureBiasEV)
+        whiteBalanceTempK = try? c.decodeIfPresent(Double.self, forKey: .whiteBalanceTempK)
+        whiteBalanceTint = try? c.decodeIfPresent(Double.self, forKey: .whiteBalanceTint)
+        focusPosition = try? c.decodeIfPresent(Float.self, forKey: .focusPosition)
+        orientation = (try? c.decodeIfPresent(Int.self, forKey: .orientation)) ?? 1
+        colorSpaceName = (try? c.decodeIfPresent(String.self, forKey: .colorSpaceName)) ?? "Display P3"
+        pixelDimensions = (try? c.decodeIfPresent(PhotoDimension.self, forKey: .pixelDimensions)) ?? PhotoDimension(width: 4032, height: 3024)
+        rawKind = (try? c.decodeIfPresent(RawKind.self, forKey: .rawKind)) ?? .none
+        hasHDRGainMap = (try? c.decodeIfPresent(Bool.self, forKey: .hasHDRGainMap)) ?? false
+        depthSource = (try? c.decodeIfPresent(DepthSourceType.self, forKey: .depthSource)) ?? .none
+        hasPortraitEffectsMatte = (try? c.decodeIfPresent(Bool.self, forKey: .hasPortraitEffectsMatte)) ?? false
+        capturedSemanticMattes = (try? c.decodeIfPresent([String].self, forKey: .capturedSemanticMattes)) ?? []
+        estimatedMasksGenerated = (try? c.decodeIfPresent([String].self, forKey: .estimatedMasksGenerated)) ?? []
+        burstFramesCaptured = (try? c.decodeIfPresent(Int.self, forKey: .burstFramesCaptured)) ?? 1
+        burstFramesMerged = (try? c.decodeIfPresent(Int.self, forKey: .burstFramesMerged)) ?? 1
+        burstFramesRejected = (try? c.decodeIfPresent(Int.self, forKey: .burstFramesRejected)) ?? 0
+        appliedStages = (try? c.decodeIfPresent([String].self, forKey: .appliedStages)) ?? []
+        alignmentMeanResidual = try? c.decodeIfPresent(Double.self, forKey: .alignmentMeanResidual)
+        estimatedSNRBoostDB = try? c.decodeIfPresent(Double.self, forKey: .estimatedSNRBoostDB)
+        captureDurationMS = (try? c.decodeIfPresent(Double.self, forKey: .captureDurationMS)) ?? 0
+        processingDurationMS = (try? c.decodeIfPresent(Double.self, forKey: .processingDurationMS)) ?? 0
+        shalielieExportSummary = try? c.decodeIfPresent(String.self, forKey: .shalielieExportSummary)
     }
 }

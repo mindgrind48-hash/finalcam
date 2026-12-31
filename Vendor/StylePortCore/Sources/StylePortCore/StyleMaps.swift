@@ -185,8 +185,7 @@ enum NativeImageAnalyzer {
                     bitmapInfo: bitmapInfo
                   ) else { return false }
             context.interpolationQuality = .high
-            context.translateBy(x: 0, y: CGFloat(height))
-            context.scaleBy(x: 1, y: -1)
+            // CGBitmapContext raw memory row 0 is already visual TOP; do NOT Y-flip (FC-BUG-0179).
             context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
             return true
         }

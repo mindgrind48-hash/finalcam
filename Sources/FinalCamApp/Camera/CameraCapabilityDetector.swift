@@ -22,39 +22,54 @@ public enum CameraCapabilityDetector {
             }
         }
 
-        // Front: prefer TrueDepth (provides hardware depth + Portrait mattes), else wide front camera.
-        // Log custom exposure capability on ALL front camera devices for diagnostics.
-        for ft in [AVCaptureDevice.DeviceType.builtInTrueDepthCamera, .builtInWideAngleCamera] {
+        // Front: probe TrueDepth, UltraWide (iPhone 17 Pro Max 18 MP Center Stage on iOS 26/27), and Wide front cameras.
+        var frontProbes: [AVCaptureDevice.DeviceType: (AVCaptureDevice, LensCapability)] = [:]
+        for ft in [AVCaptureDevice.DeviceType.builtInTrueDepthCamera, .builtInUltraWideCamera, .builtInWideAngleCamera] {
             if let fDev = findDevice(type: ft, position: .front) {
-                let msg = "Front probe: \(fDev.localizedName) type=\(ft.rawValue) customExp=\(fDev.isExposureModeSupported(.custom)) formats=\(fDev.formats.count)"
+                let cap = probeDevice(fDev, lens: .front)
+                frontProbes[ft] = (fDev, cap)
+                let msg = "Front probe: \(fDev.localizedName) type=\(ft.rawValue) customExp=\(fDev.isExposureModeSupported(.custom)) max=\(cap.maxPhotoDimension.map { "\($0.width)x\($0.height)" } ?? "nil") dynRatios=\(cap.supportedDynamicAspectRatios.count) smartFraming=\(cap.supportsSmartFraming) formats=\(fDev.formats.count)"
                 Task { @MainActor in
                     CameraDiagnostics.shared.log(category: .cameraConfig, message: msg)
                 }
             }
         }
-        let frontManualOK = findDevice(type: .builtInWideAngleCamera, position: .front)?.isExposureModeSupported(.custom) ?? false
-        if let frontTrueDepth = findDevice(type: .builtInTrueDepthCamera, position: .front) {
-            var cap = probeDevice(frontTrueDepth, lens: .front)
-            if !cap.supportsManualExposure && frontManualOK {
-                cap = LensCapability(
-                    lens: cap.lens, deviceName: cap.deviceName, deviceUniqueID: cap.deviceUniqueID,
-                    isVirtualDevice: cap.isVirtualDevice, maxPhotoDimension: cap.maxPhotoDimension,
-                    supportedDimensions: cap.supportedDimensions, supportsBayerRAW: cap.supportsBayerRAW,
-                    bayerPixelFormats: cap.bayerPixelFormats, supportsAppleProRAW: cap.supportsAppleProRAW,
-                    proRAWPixelFormats: cap.proRAWPixelFormats, supportsDepth: cap.supportsDepth,
-                    supportsPortraitEffectsMatte: cap.supportsPortraitEffectsMatte,
-                    supportedSemanticMattes: cap.supportedSemanticMattes,
-                    maxBracketedPhotoCount: cap.maxBracketedPhotoCount,
-                    supportsManualExposure: true, minISO: cap.minISO, maxISO: cap.maxISO,
-                    minExposureSeconds: cap.minExposureSeconds, maxExposureSeconds: cap.maxExposureSeconds,
-                    supportedDynamicAspectRatios: cap.supportedDynamicAspectRatios,
-                    supportsSmartFraming: cap.supportsSmartFraming,
-                    switchOverZoomFactors: cap.switchOverZoomFactors
-                )
-            }
-            physical[.front] = cap
-        } else if let frontWide = findDevice(type: .builtInWideAngleCamera, position: .front) {
-            physical[.front] = probeDevice(frontWide, lens: .front)
+        let frontWideCap = frontProbes[.builtInWideAngleCamera]?.1
+        let frontUWCap = frontProbes[.builtInUltraWideCamera]?.1
+        let primaryFrontBase: LensCapability? = frontProbes[.builtInTrueDepthCamera]?.1 ?? frontUWCap ?? frontWideCap
+        if let base = primaryFrontBase {
+            let expDonor = [frontWideCap, frontUWCap].compactMap { $0 }.first(where: { $0.supportsManualExposure })
+            let useManual = base.supportsManualExposure || (expDonor != nil)
+            let mergedDims: [PhotoDimension] = {
+                var set = base.supportedDimensions
+                for donor in [frontUWCap, frontWideCap].compactMap({ $0 }) {
+                    for d in donor.supportedDimensions where !set.contains(d) {
+                        set.append(d)
+                    }
+                }
+                return set
+            }()
+            let mergedMax = mergedDims.max { ($0.width * $0.height) < ($1.width * $1.height) } ?? base.maxPhotoDimension
+            let dynRatios = !base.supportedDynamicAspectRatios.isEmpty ? base.supportedDynamicAspectRatios : (frontUWCap?.supportedDynamicAspectRatios ?? [])
+            let smartFrame = base.supportsSmartFraming || (frontUWCap?.supportsSmartFraming ?? false)
+            physical[.front] = LensCapability(
+                lens: base.lens, deviceName: base.deviceName, deviceUniqueID: base.deviceUniqueID,
+                isVirtualDevice: base.isVirtualDevice, maxPhotoDimension: mergedMax,
+                supportedDimensions: mergedDims, supportsBayerRAW: base.supportsBayerRAW,
+                bayerPixelFormats: base.bayerPixelFormats, supportsAppleProRAW: base.supportsAppleProRAW,
+                proRAWPixelFormats: base.proRAWPixelFormats, supportsDepth: base.supportsDepth,
+                supportsPortraitEffectsMatte: base.supportsPortraitEffectsMatte,
+                supportedSemanticMattes: base.supportedSemanticMattes,
+                maxBracketedPhotoCount: base.maxBracketedPhotoCount,
+                supportsManualExposure: useManual,
+                minISO: base.supportsManualExposure ? base.minISO : (expDonor?.minISO ?? base.minISO),
+                maxISO: base.supportsManualExposure ? base.maxISO : (expDonor?.maxISO ?? base.maxISO),
+                minExposureSeconds: base.supportsManualExposure ? base.minExposureSeconds : (expDonor?.minExposureSeconds ?? base.minExposureSeconds),
+                maxExposureSeconds: base.supportsManualExposure ? base.maxExposureSeconds : (expDonor?.maxExposureSeconds ?? base.maxExposureSeconds),
+                supportedDynamicAspectRatios: dynRatios,
+                supportsSmartFraming: smartFrame,
+                switchOverZoomFactors: base.switchOverZoomFactors
+            )
         }
 
         var virtualBack: LensCapability?
@@ -173,6 +188,9 @@ public enum CameraCapabilityDetector {
                     photoOut.isAppleProRAWEnabled = false
                 }
 
+                // Query bracketed capture count on `bestPhotoFormat` BEFORE switching to depth format (FC-BUG-0060).
+                maxBracket = photoOut.maxBracketedCapturePhotoCount
+
                 // 3) Inspect Depth, Portrait matte, and Semantic segmentation mattes.
                 // 48 MP maxPhotoDimensions disables depth delivery on Pro iPhones, so fall back to bayerDim (12 MP)
                 // and `bestDepthFormat(for:)` when probing depth capability honestly.
@@ -201,8 +219,9 @@ public enum CameraCapabilityDetector {
                     }
                     semanticMattes = photoOut.availableSemanticSegmentationMatteTypes.map { $0.rawValue }
                 }
-
-                maxBracket = photoOut.maxBracketedCapturePhotoCount
+                if maxBracket == 0 {
+                    maxBracket = photoOut.maxBracketedCapturePhotoCount
+                }
             }
         }
         tempSession.commitConfiguration()
@@ -241,11 +260,12 @@ public enum CameraCapabilityDetector {
     /// Breaks ties by highest `maxISO` (e.g. ISO 20,000+) and longest `maxExposureDuration`.
     /// When `preferHighISO12MP == true` (12MP Pro/Night), prioritizes highest `maxISO` among `>= 12 MP` photo formats!
     public static func bestPhotoFormat(for device: AVCaptureDevice, preferHighISO12MP: Bool = false) -> AVCaptureDevice.Format {
+        // Require >= 11 MP so 4K 16:9 video formats (8.29 MP) never hijack 12 MP still capture (FC-BUG-0059).
         let photoCandidates = device.formats.filter { fmt in
             guard let maxD = fmt.supportedMaxPhotoDimensions.max(by: { (Int($0.width) * Int($0.height)) < (Int($1.width) * Int($1.height)) }) else {
                 return false
             }
-            return Int(maxD.width) * Int(maxD.height) >= 8_000_000
+            return Int(maxD.width) * Int(maxD.height) >= 11_000_000
         }
         let pool = photoCandidates.isEmpty ? device.formats : photoCandidates
 

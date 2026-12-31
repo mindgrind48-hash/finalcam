@@ -76,6 +76,10 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
     @Published public private(set) var liveRollDegrees: Double = 0.0
     @Published public private(set) var liveIconRotationDegrees: Double = 0.0
     @Published public private(set) var liveFXOverlayImage: UIImage?
+    @Published public private(set) var supportsSmartFramingOnActiveDevice: Bool = false
+    @Published public private(set) var smartFramingRecommendationTag: String = ""
+    @Published public private(set) var dynamicAspectRatiosAvailable: Bool = false
+    @Published public var isSmartFramingEnabled: Bool = false
 
     nonisolated public let session = AVCaptureSession()
     private let sessionQueue = DispatchQueue(label: "com.mindgrind.freshcam.session", qos: .userInitiated)
@@ -141,12 +145,9 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
 
     private struct LiveFXParams: Sendable {
         var enabled: Bool = false
-        var exposureEV: Float = 0.0
         var skinSmoothing: Float = 0.0
         var textureAdjust: Float = 0.0
         var grainIntensity: Float = 0.0
-        var wbKelvin: Float? = nil
-        var isFrontMirrored: Bool = false
         var previewHDRBalance: Bool = false
         var previewNightBoost: Bool = false
         var previewBlurIntensity: Float = 0.0
@@ -199,7 +200,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                     guard let self else { return }
                     self.zoomFactor = factor
                     if let dev = self.activeCaptureDevice {
-                        let disp = Self.computeDisplayZoom(device: dev, rawZoom: factor)
+                        let disp = Self.computeDisplayZoom(device: dev, rawZoom: factor, teleNominalMultiplier: Self.teleNominalFactor(from: self.capabilityMatrix))
                         self.displayZoomFactor = disp
                         self.isPortrait8xActive = (dev.position != .front) && disp >= 6.0
                     }
@@ -265,15 +266,15 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                         self.liveExposureSeconds = newDur
 
                         // Shutter-Priority (`Tv`) / ISO-Priority (`Sv`) closed-loop auto-balance via live exposureTargetOffset.
-                        // Scoped to Pro mode or already-active manual exposure so other modes stay pure Auto AE.
+                        // Seed from live AE when `!isManualExposureActive` so first step never jumps from stale manual values (FC-BUG-0070).
                         let prio = self.settings.sessionExposurePriority
                         if self.supportsCustomExposure && !self.isCaptureBusy
                             && (self.isManualExposureActive || self.settings.sessionMode == .pro),
                            let next = MotionMeterMath.stepPriorityExposure(
                                priority: prio,
                                exposureTargetOffsetEV: dev.exposureTargetOffset,
-                               currentDurationSeconds: self.manualShutterSeconds,
-                               currentISO: self.manualISOValue,
+                               currentDurationSeconds: self.isManualExposureActive ? self.manualShutterSeconds : newDur,
+                               currentISO: self.isManualExposureActive ? self.manualISOValue : newISO,
                                minDurationSeconds: self.minSupportedExposureSeconds,
                                maxDurationSeconds: self.maxSupportedExposureSeconds,
                                minISO: self.minSupportedISO,
@@ -302,6 +303,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                         self.liveIconRotationDegrees = 0
                     }
                     self.syncLiveFXParams()
+                    self.pollSmartFramingRecommendation()
                 }
             }
         }
@@ -328,8 +330,10 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
 
     public func pauseSession() {
         cancelSelfTimer()
+        motionMeter.stopGyro()
         sessionQueue.async { [weak self] in
             guard let self else { return }
+            self.stopSmartFramingMonitor()
             if self.session.isRunning {
                 self.session.stopRunning()
             }
@@ -337,7 +341,14 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
     }
 
     public func resumeSession() {
-        guard case .ready = state else { return }
+        switch state {
+        case .ready, .idle:
+            break
+        default:
+            return
+        }
+        motionMeter.startGyro()
+        motionMeter.startLevelUpdates()
         sessionQueue.async { [weak self] in
             guard let self else { return }
             if !self.session.isRunning {
@@ -357,9 +368,18 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
 
     @objc nonisolated private func sessionWasInterrupted(_ notification: Notification) {
         Task { @MainActor [weak self] in
-            self?.cancelSelfTimer()
-            self?.lastCaptureBanner = "Camera paused (system interruption)"
-            self?.diagnostics.log(category: .cameraConfig, severity: .warning, message: "AVCaptureSession interrupted.")
+            guard let self else { return }
+            self.cancelSelfTimer()
+            if let orphanID = self.activeMultiPhase?.preallocatedAssetID {
+                let orphanDir = AssetBundleLayout(assetID: orphanID, assetsContainerURL: self.assetManager.containerURL).rootDirectory
+                try? FileManager.default.removeItem(at: orphanDir)
+            }
+            if self.activeMultiPhase != nil || self.isCaptureBusy {
+                self.activeMultiPhase = nil
+                self.state = .ready
+            }
+            self.lastCaptureBanner = "Camera paused (system interruption)"
+            self.diagnostics.log(category: .cameraConfig, severity: .warning, message: "AVCaptureSession interrupted.")
         }
     }
 
@@ -385,7 +405,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
         }
     }
 
-    nonisolated private static func computeDisplayZoom(device: AVCaptureDevice, rawZoom: CGFloat) -> CGFloat {
+    nonisolated private static func computeDisplayZoom(device: AVCaptureDevice, rawZoom: CGFloat, teleNominalMultiplier: CGFloat = 4.0) -> CGFloat {
         if device.isVirtualDevice {
             if #available(iOS 18.0, *) {
                 return rawZoom * device.displayVideoZoomFactorMultiplier
@@ -394,8 +414,24 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
             if let oneX = switches.first, oneX > 0 {
                 return rawZoom / oneX
             }
+        } else if device.deviceType == .builtInTelephotoCamera {
+            return rawZoom * teleNominalMultiplier
+        } else if device.deviceType == .builtInUltraWideCamera && device.position == .back {
+            return rawZoom * 0.5
         }
         return rawZoom
+    }
+
+    nonisolated private static func isZoomEffectively1x(device: AVCaptureDevice, rawZoom: CGFloat) -> Bool {
+        abs(rawZoom - 1.0) < 0.02
+    }
+
+    nonisolated private static func teleNominalFactor(from matrix: HardwareCapabilityMatrix?) -> CGFloat {
+        if let switches = matrix?.virtualBackDepthCapability?.switchOverZoomFactors,
+           switches.count >= 2, switches[0] > 0 {
+            return CGFloat(switches[1] / switches[0])
+        }
+        return 4.0
     }
 
     public func syncLiveFXParams() {
@@ -411,12 +447,9 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
         let hasFX = settings.sessionLiveFX && (skinVal > 0.02 || abs(texVal) > 0.03 || grainVal > 0.02 || nightOn || hdrOn || blurVal > 0.05)
         let nextParams = LiveFXParams(
             enabled: hasFX,
-            exposureEV: Float(settings.sessionExposureEV),
             skinSmoothing: skinVal,
             textureAdjust: texVal,
             grainIntensity: grainVal,
-            wbKelvin: settings.sessionWhiteBalance.isAuto ? nil : Float(settings.sessionWhiteBalance.manualValue),
-            isFrontMirrored: settings.sessionLens.isFront && settings.sessionMirrorFront,
             previewHDRBalance: hdrOn,
             previewNightBoost: nightOn,
             previewBlurIntensity: blurVal
@@ -434,6 +467,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
             lastCaptureBanner = "Wait for current capture to finish before switching."
             return
         }
+        cancelSelfTimer()
         let rawPref = settings.sessionRawFormat
         let aspectPref = settings.sessionFrontAspectRatio
         let evPref = Float(settings.sessionExposureEV)
@@ -446,14 +480,18 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
         let hdrLabEnginePref = settings.sessionHDRLabEngine
         let nightInPortraitPref = settings.sessionNightInPortrait
         let lowLightNow = isLowLightDetected
+        let smartFramingWant = isSmartFramingEnabled
+        let teleMult = Self.teleNominalFactor(from: capabilityMatrix)
         let effectiveMode: CaptureMode = {
             if mode == .photo && rawPref == .appleProRAW { return .proRAW }
             if mode == .photo && rawPref == .bayerDNG { return .bayerRAW }
             return mode
         }()
+        // Route explicit rear 48 MP Photo mode to physical Fusion lens so virtual triple camera doesn't downgrade it (FC-BUG-0057).
+        let explicit48MPPhoto = (effectiveMode == .photo && resolution == .mp48 && !lens.isFront)
         // Keep virtual stereo depth intact for Portrait & default Photo; force physical lens when
-        // Bayer RAW, manual brackets, or explicit HDR+/Night toggles require it.
-        let forcePhysicalForLab = HardwareCapabilityMatrix.shouldForcePhysicalTopology(
+        // Bayer RAW, explicit 48 MP, manual brackets, or explicit HDR+/Night toggles require it.
+        let forcePhysicalForLab = explicit48MPPhoto || HardwareCapabilityMatrix.shouldForcePhysicalTopology(
             effectiveMode: effectiveMode,
             lens: lens,
             hdrLabEnabled: hdrLabPref,
@@ -480,13 +518,15 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
 
         sessionQueue.async { [weak self] in
             guard let self else { return }
-            let targetDevice = self.resolveDevice(for: effectiveMode, lens: lens, forcePhysical: forcePhysicalForLab)
+            self.stopSmartFramingMonitor()
+            let targetDevice = self.resolveDevice(for: effectiveMode, lens: lens, resolution: resolution, forcePhysical: forcePhysicalForLab)
             guard let device = targetDevice else {
                 Task { @MainActor [weak self] in
                     self?.state = .failed("Camera \(lens.displayLabel) unavailable on this device.")
                 }
                 return
             }
+            self.motionMeter.reset()
 
             self.session.beginConfiguration()
             // Use `.inputPriority` on physical Pro/HDR/Night/RAW/Zero modes so iOS never downgrades
@@ -542,14 +582,19 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                 if device.isSmoothAutoFocusSupported {
                     device.isSmoothAutoFocusEnabled = true
                 }
-                if lockZoom1x {
+                if lockZoom1x || !device.isVirtualDevice {
                     device.videoZoomFactor = max(device.minAvailableVideoZoomFactor, 1.0)
                 }
                 let clampedEV = max(device.minExposureTargetBias, min(device.maxExposureTargetBias, evPref))
                 device.setExposureTargetBias(clampedEV, completionHandler: nil)
                 self.applyWhiteBalanceLocked(device: device, setting: wbPref)
                 device.unlockForConfiguration()
-            } catch {}
+            } catch {
+                let msg = error.localizedDescription
+                Task { @MainActor [weak self] in
+                    self?.diagnostics.log(category: .cameraConfig, severity: .warning, message: "Format lock failed: \(msg)")
+                }
+            }
 
             if !self.session.outputs.contains(self.photoOutput), self.session.canAddOutput(self.photoOutput) {
                 self.session.addOutput(self.photoOutput)
@@ -610,7 +655,9 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                 self.photoOutput.isFastCapturePrioritizationEnabled = (!wantProRAWRequest && effectiveMode == .photo)
             }
 
-            let supportedCM = bestFmt.supportedMaxPhotoDimensions
+            // Read LIVE activeFormat dimensions after lockForConfiguration so a failed lock can never crash maxPhotoDimensions (FC-BUG-0056).
+            let liveFmt = device.activeFormat
+            let supportedCM = liveFmt.supportedMaxPhotoDimensions
             let supportedPD = supportedCM.map { PhotoDimension(width: Int($0.width), height: Int($0.height)) }
             let hdrLabLock12 = (hdrLabPref && hdrLabEnginePref.requires12MP || hdrLabAIRouterPref)
                 && (effectiveMode == .photo || effectiveMode == .hdrPlus || effectiveMode == .nightSight || effectiveMode == .portrait || effectiveMode == .proRAW)
@@ -642,7 +689,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
             if wantProRAW {
                 self.photoOutput.isAppleProRAWEnabled = true
             }
-            let wantDepth = !wantProRAW && !lockZoom1x && (effectiveMode == .portrait || effectiveMode == .photo) && (device.isVirtualDevice || lens.isFront)
+            let wantDepth = !wantProRAW && !lockZoom1x && !explicit48MPPhoto && (effectiveMode == .portrait || effectiveMode == .photo) && (device.isVirtualDevice || lens.isFront)
             let mpOptions: [ResolutionPreset] = {
                 if wantProRAW {
                     var list: [ResolutionPreset] = [.mp12]
@@ -653,6 +700,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                     return [.mp12]
                 }
                 var list: [ResolutionPreset] = [.mp12]
+                if supportedPD.contains(where: { $0.megapixels >= 15.0 && $0.megapixels < 20.0 }) { list.append(.mp18) }
                 if supportedPD.contains(where: { $0.megapixels >= 20.0 }) { list.append(.mp24) }
                 if supportedPD.contains(where: { $0.megapixels >= 40.0 }) { list.append(.mp48) }
                 return list
@@ -724,6 +772,16 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
 
             self.applyDynamicAspectRatioInternal(device: device, choice: aspectPref)
 
+            var hasDynRatios = false
+            var hasSmartFrame = false
+            if #available(iOS 26.0, *) {
+                hasDynRatios = !liveFmt.supportedDynamicAspectRatios.isEmpty
+                hasSmartFrame = liveFmt.isSmartFramingSupported
+                if hasSmartFrame && smartFramingWant {
+                    self.startSmartFramingMonitorIfSupported(device: device)
+                }
+            }
+
             if !self.session.isRunning {
                 self.session.startRunning()
             }
@@ -735,12 +793,12 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                 return "Auto"
             }()
             let currentZoom = device.videoZoomFactor
-            let currentDispZoom = Self.computeDisplayZoom(device: device, rawZoom: currentZoom)
+            let currentDispZoom = Self.computeDisplayZoom(device: device, rawZoom: currentZoom, teleNominalMultiplier: teleMult)
             let is8xNow = !lens.isFront && currentDispZoom >= 6.0
-            let fmtMinISO = bestFmt.minISO
-            let fmtMaxISO = bestFmt.maxISO
-            let fmtMinDur = max(1e-6, CMTimeGetSeconds(bestFmt.minExposureDuration))
-            let fmtMaxDur = max(fmtMinDur, CMTimeGetSeconds(bestFmt.maxExposureDuration))
+            let fmtMinISO = liveFmt.minISO
+            let fmtMaxISO = liveFmt.maxISO
+            let fmtMinDur = max(1e-6, CMTimeGetSeconds(liveFmt.minExposureDuration))
+            let fmtMaxDur = max(fmtMinDur, CMTimeGetSeconds(liveFmt.maxExposureDuration))
             let customOK = !device.isVirtualDevice && device.isExposureModeSupported(.custom)
             let deviceHasTorch = device.hasTorch && !lens.isFront
             let curISO = device.iso
@@ -788,6 +846,9 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                     self.isManualExposureActive = false
                     self.isManualFocusActive = false
                 }
+                self.dynamicAspectRatiosAvailable = hasDynRatios
+                self.supportsSmartFramingOnActiveDevice = hasSmartFrame
+                if !hasSmartFrame { self.smartFramingRecommendationTag = "" }
                 if !self.isManualExposureActive {
                     self.manualISOValue = min(fmtMaxISO, max(fmtMinISO, curISO))
                     self.manualShutterSeconds = min(fmtMaxDur, max(fmtMinDur, curDur))
@@ -819,6 +880,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
             lastCaptureBanner = "Zoom locked at 1× for Bayer RAW / Process Zero."
             return
         }
+        let teleMult = Self.teleNominalFactor(from: capabilityMatrix)
         sessionQueue.async { [weak self] in
             guard let device = self?.activeDevice else { return }
             let clamped = max(device.minAvailableVideoZoomFactor, min(device.maxAvailableVideoZoomFactor, factor))
@@ -826,7 +888,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                 try device.lockForConfiguration()
                 device.videoZoomFactor = clamped
                 device.unlockForConfiguration()
-                let disp = Self.computeDisplayZoom(device: device, rawZoom: clamped)
+                let disp = Self.computeDisplayZoom(device: device, rawZoom: clamped, teleNominalMultiplier: teleMult)
                 let is8x = device.position != .front && disp >= 6.0
                 Task { @MainActor [weak self] in
                     guard let self else { return }
@@ -842,7 +904,12 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                         self.lastHapticZoomStop = -1
                     }
                 }
-            } catch {}
+            } catch {
+                let msg = error.localizedDescription
+                Task { @MainActor [weak self] in
+                    self?.diagnostics.log(category: .cameraConfig, severity: .warning, message: "Zoom lock failed: \(msg)")
+                }
+            }
         }
     }
 
@@ -850,6 +917,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
     /// Portrait uses hardware depth when within `supportedVideoZoomRangesForDepthDataDelivery`,
     /// seamlessly falling back to Depth Anything V2 + Vision neural depth inside the editor.
     public func setPortrait8xZoom() {
+        let teleMult = Self.teleNominalFactor(from: capabilityMatrix)
         sessionQueue.async { [weak self] in
             guard let device = self?.activeDevice else { return }
             let target: CGFloat
@@ -865,14 +933,19 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                 try device.lockForConfiguration()
                 device.videoZoomFactor = clamped
                 device.unlockForConfiguration()
-                let disp = Self.computeDisplayZoom(device: device, rawZoom: clamped)
+                let disp = Self.computeDisplayZoom(device: device, rawZoom: clamped, teleNominalMultiplier: teleMult)
                 Task { @MainActor [weak self] in
                     self?.zoomFactor = clamped
                     self?.displayZoomFactor = disp
                     self?.isPortrait8xActive = true
                     self?.lastCaptureBanner = "8× (200mm) Portrait — AI Depth ready if outside Apple depth range"
                 }
-            } catch {}
+            } catch {
+                let msg = error.localizedDescription
+                Task { @MainActor [weak self] in
+                    self?.diagnostics.log(category: .cameraConfig, severity: .warning, message: "8x zoom lock failed: \(msg)")
+                }
+            }
         }
     }
 
@@ -922,9 +995,10 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
         }
     }
 
-    /// Switches back to native iPhone Camera continuous Auto Exposure (exact same AE behavior as native Camera).
+    /// Switches back to native iPhone Camera continuous Auto Exposure (resets Tv/Sv priority too).
     public func setAutoExposure() {
         isManualExposureActive = false
+        settings.sessionExposurePriority = .auto
         sessionQueue.async { [weak self] in
             guard let device = self?.activeDevice else { return }
             do {
@@ -933,7 +1007,12 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                     device.exposureMode = .continuousAutoExposure
                 }
                 device.unlockForConfiguration()
-            } catch {}
+            } catch {
+                let msg = error.localizedDescription
+                Task { @MainActor [weak self] in
+                    self?.diagnostics.log(category: .cameraConfig, severity: .warning, message: "Auto exposure lock failed: \(msg)")
+                }
+            }
         }
     }
 
@@ -954,12 +1033,18 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
             let fmt = device.activeFormat
             let dur = min(max(clampedDur, CMTimeGetSeconds(fmt.minExposureDuration)), CMTimeGetSeconds(fmt.maxExposureDuration))
             let hwISO = min(max(clampedISO, fmt.minISO), fmt.maxISO)
-            let cmDur = CMTimeMakeWithSeconds(dur, preferredTimescale: 1_000_000_000)
+            let legalRange = CMTimeRange(start: fmt.minExposureDuration, end: fmt.maxExposureDuration)
+            let cmDur = CMTimeClampToRange(CMTimeMakeWithSeconds(dur, preferredTimescale: 1_000_000_000), range: legalRange)
             do {
                 try device.lockForConfiguration()
                 device.setExposureModeCustom(duration: cmDur, iso: hwISO, completionHandler: nil)
                 device.unlockForConfiguration()
-            } catch {}
+            } catch {
+                let msg = error.localizedDescription
+                Task { @MainActor [weak self] in
+                    self?.diagnostics.log(category: .cameraConfig, severity: .warning, message: "Manual exposure lock failed: \(msg)")
+                }
+            }
         }
     }
 
@@ -973,7 +1058,12 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                     device.focusMode = .continuousAutoFocus
                 }
                 device.unlockForConfiguration()
-            } catch {}
+            } catch {
+                let msg = error.localizedDescription
+                Task { @MainActor [weak self] in
+                    self?.diagnostics.log(category: .cameraConfig, severity: .warning, message: "Auto focus lock failed: \(msg)")
+                }
+            }
         }
     }
 
@@ -982,12 +1072,17 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
         isManualFocusActive = true
         manualFocusPosition = clamped
         sessionQueue.async { [weak self] in
-            guard let device = self?.activeDevice, device.isFocusModeSupported(.locked) else { return }
+            guard let device = self?.activeDevice, device.isLockingFocusWithCustomLensPositionSupported else { return }
             do {
                 try device.lockForConfiguration()
                 device.setFocusModeLocked(lensPosition: clamped, completionHandler: nil)
                 device.unlockForConfiguration()
-            } catch {}
+            } catch {
+                let msg = error.localizedDescription
+                Task { @MainActor [weak self] in
+                    self?.diagnostics.log(category: .cameraConfig, severity: .warning, message: "Manual focus lock failed: \(msg)")
+                }
+            }
         }
     }
 
@@ -999,7 +1094,12 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                 try device.lockForConfiguration()
                 self.applyWhiteBalanceLocked(device: device, setting: wb)
                 device.unlockForConfiguration()
-            } catch {}
+            } catch {
+                let msg = error.localizedDescription
+                Task { @MainActor [weak self] in
+                    self?.diagnostics.log(category: .cameraConfig, severity: .warning, message: "WB lock failed: \(msg)")
+                }
+            }
         }
     }
 
@@ -1008,7 +1108,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
             if device.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) {
                 device.whiteBalanceMode = .continuousAutoWhiteBalance
             }
-        } else if device.isWhiteBalanceModeSupported(.locked) {
+        } else if device.isLockingWhiteBalanceWithCustomDeviceGainsSupported {
             let tempTint = AVCaptureDevice.WhiteBalanceTemperatureAndTintValues(
                 temperature: Float(min(9000, max(2500, setting.manualValue))),
                 tint: 0.0
@@ -1069,19 +1169,39 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
         isAEAFLocked = true
         mediumHaptic.impactOccurred()
         sessionQueue.async { [weak self] in
-            guard let device = self?.activeDevice else { return }
+            guard let self, let device = self.activeDevice else { return }
             do {
                 try device.lockForConfiguration()
-                if device.isFocusPointOfInterestSupported { device.focusPointOfInterest = devicePoint }
-                if device.isExposurePointOfInterestSupported { device.exposurePointOfInterest = devicePoint }
-                if device.isFocusModeSupported(.locked) {
-                    device.focusMode = .locked
+                if device.isFocusPointOfInterestSupported, device.isFocusModeSupported(.autoFocus) {
+                    device.focusPointOfInterest = devicePoint
+                    device.focusMode = .autoFocus
                 }
-                if device.isExposureModeSupported(.locked) {
-                    device.exposureMode = .locked
+                if device.isExposurePointOfInterestSupported, device.isExposureModeSupported(.autoExpose) {
+                    device.exposurePointOfInterest = devicePoint
+                    device.exposureMode = .autoExpose
                 }
                 device.unlockForConfiguration()
-            } catch {}
+            } catch {
+                let msg = error.localizedDescription
+                Task { @MainActor [weak self] in
+                    self?.diagnostics.log(category: .cameraConfig, severity: .warning, message: "AE/AF focus step failed: \(msg)")
+                }
+            }
+            // Allow autofocus/autoexposure to converge on the tapped point before locking (FC-BUG-0079).
+            self.sessionQueue.asyncAfter(deadline: .now() + 0.30) { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, self.isAEAFLocked else { return }
+                    self.sessionQueue.async { [weak self] in
+                        guard let dev = self?.activeDevice, dev === device else { return }
+                        do {
+                            try dev.lockForConfiguration()
+                            if dev.isFocusModeSupported(.locked) { dev.focusMode = .locked }
+                            if dev.isExposureModeSupported(.locked) { dev.exposureMode = .locked }
+                            dev.unlockForConfiguration()
+                        } catch {}
+                    }
+                }
+            }
         }
         lastCaptureBanner = "AE/AF Locked — tap preview to unlock"
     }
@@ -1135,8 +1255,10 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
         let updatedRatio: Double? = {
             switch chosen {
             case .ratio1x1: return 1.0
-            case .ratio3x4, .ratio4x3: return 3.0 / 4.0
-            case .ratio9x16, .ratio16x9: return 9.0 / 16.0
+            case .ratio3x4: return 3.0 / 4.0
+            case .ratio4x3: return 4.0 / 3.0
+            case .ratio9x16: return 9.0 / 16.0
+            case .ratio16x9: return 16.0 / 9.0
             default: return nil
             }
         }()
@@ -1153,12 +1275,122 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                     }
                 } else if let r = updatedRatio {
                     Task { @MainActor [weak self] in
-                        self?.activeSensorAspectRatio = r
+                        guard let self, self.activeCaptureDevice === device else { return }
+                        self.activeSensorAspectRatio = r
                     }
                 }
             }
             device.unlockForConfiguration()
-        } catch {}
+        } catch {
+            let msg = error.localizedDescription
+            Task { @MainActor [weak self] in
+                self?.diagnostics.log(category: .cameraConfig, severity: .warning, message: "Dynamic aspect lock failed: \(msg)")
+            }
+        }
+    }
+
+    // MARK: - iOS 26+ Center Stage Smart Framing Monitor (FC-BUG-0061)
+
+    public func toggleSmartFraming(_ enabled: Bool) {
+        isSmartFramingEnabled = enabled
+        sessionQueue.async { [weak self] in
+            guard let self, let device = self.activeDevice else { return }
+            if enabled {
+                self.startSmartFramingMonitorIfSupported(device: device)
+            } else {
+                self.stopSmartFramingMonitor()
+            }
+        }
+        if !enabled { smartFramingRecommendationTag = "" }
+    }
+
+    nonisolated private func startSmartFramingMonitorIfSupported(device: AVCaptureDevice) {
+        guard #available(iOS 26.0, *),
+              device.activeFormat.isSmartFramingSupported,
+              let monitor = device.smartFramingMonitor else { return }
+        let supported = monitor.supportedFramings
+        guard !supported.isEmpty else { return }
+        monitor.enabledFramings = supported
+        do {
+            try monitor.startMonitoring()
+        } catch {
+            let msg = error.localizedDescription
+            Task { @MainActor [weak self] in
+                self?.diagnostics.log(category: .cameraConfig, severity: .warning, message: "Smart Framing start failed: \(msg)")
+            }
+        }
+    }
+
+    nonisolated private func stopSmartFramingMonitor() {
+        guard #available(iOS 26.0, *),
+              let monitor = activeDevice?.smartFramingMonitor else { return }
+        monitor.stopMonitoring()
+    }
+
+    private func pollSmartFramingRecommendation() {
+        guard isSmartFramingEnabled, #available(iOS 26.0, *),
+              let device = activeCaptureDevice,
+              device.activeFormat.isSmartFramingSupported,
+              let rec = device.smartFramingMonitor?.recommendedFraming else {
+            if !smartFramingRecommendationTag.isEmpty { smartFramingRecommendationTag = "" }
+            return
+        }
+        let ratioLabel: String = {
+            switch rec.aspectRatio {
+            case .ratio1x1: return "1:1"
+            case .ratio3x4: return "3:4"
+            case .ratio4x3: return "4:3"
+            case .ratio9x16: return "9:16"
+            case .ratio16x9: return "16:9"
+            default: return "Auto"
+            }
+        }()
+        smartFramingRecommendationTag = String(format: "%@ · %.1f×", ratioLabel, rec.zoomFactor)
+    }
+
+    public func applyRecommendedSmartFraming() {
+        guard #available(iOS 26.0, *),
+              let device = activeCaptureDevice,
+              let rec = device.smartFramingMonitor?.recommendedFraming else { return }
+        let targetAspect = rec.aspectRatio
+        let targetZoom = CGFloat(rec.zoomFactor)
+        sessionQueue.async { [weak self] in
+            guard let self, self.activeDevice === device else { return }
+            do {
+                try device.lockForConfiguration()
+                if device.activeFormat.supportedDynamicAspectRatios.contains(targetAspect) {
+                    device.setDynamicAspectRatio(targetAspect) { [weak self] _, _ in
+                        Task { @MainActor [weak self] in
+                            guard let self, self.activeCaptureDevice === device else { return }
+                            let r: Double? = {
+                                switch targetAspect {
+                                case .ratio1x1: return 1.0
+                                case .ratio3x4: return 3.0 / 4.0
+                                case .ratio4x3: return 4.0 / 3.0
+                                case .ratio9x16: return 9.0 / 16.0
+                                case .ratio16x9: return 16.0 / 9.0
+                                default: return nil
+                                }
+                            }()
+                            if let r { self.activeSensorAspectRatio = r }
+                        }
+                    }
+                }
+                let clamped = max(device.minAvailableVideoZoomFactor, min(device.maxAvailableVideoZoomFactor, targetZoom))
+                device.videoZoomFactor = clamped
+                device.unlockForConfiguration()
+                Task { @MainActor [weak self] in
+                    let teleMult = Self.teleNominalFactor(from: self.capabilityMatrix)
+                    self.zoomFactor = clamped
+                    self.displayZoomFactor = Self.computeDisplayZoom(device: device, rawZoom: clamped, teleNominalMultiplier: teleMult)
+                }
+            } catch {
+                let msg = error.localizedDescription
+                Task { @MainActor [weak self] in
+                    self?.diagnostics.log(category: .cameraConfig, severity: .warning, message: "Smart Framing apply failed: \(msg)")
+                }
+            }
+        }
     }
 
     public func cancelSelfTimer() {
@@ -1251,8 +1483,9 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
             && (effectiveMode == .photo || effectiveMode == .hdrPlus || effectiveMode == .nightSight || effectiveMode == .portrait)
         let hdrEnhancedMethod = settings.sessionHDREnhancedMethod
 
+        let suppressForProPriority = (effectiveMode == .pro && settings.sessionExposurePriority != .auto)
         let wantsNight: Bool = {
-            if effectiveMode == .processZero || (effectiveMode == .pro && isManualExposureActive) { return false }
+            if effectiveMode == .processZero || (effectiveMode == .pro && (isManualExposureActive || suppressForProPriority)) { return false }
             if effectiveMode == .nightSight || nightInPortraitOn { return true }
             if hdrLabOn && !hdrLabAIRouterOn && hdrLabEngine == .appleSmartHDR { return false }
             switch nightToggle {
@@ -1262,7 +1495,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
             }
         }()
         let wantsHDR: Bool = {
-            if longExpMode != .off || effectiveMode == .processZero || wantsNight || (effectiveMode == .pro && isManualExposureActive) { return false }
+            if longExpMode != .off || effectiveMode == .processZero || wantsNight || (effectiveMode == .pro && (isManualExposureActive || suppressForProPriority)) { return false }
             if hdrLabOn { return hdrLabAIRouterOn ? true : (hdrLabEngine != .appleSmartHDR) }
             if hdrEnhancedOn || effectiveMode == .hdrPlus { return true }
             switch hdrToggle {
@@ -1270,7 +1503,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
             case .off: return false
             case .auto:
                 return motionSnap.scene.isBacklitPortrait
-                    || motionSnap.scene.dynamicRangeStops > 4.2
+                    || motionSnap.scene.dynamicRangeStops >= 7.2
                     || motionSnap.scene.clippedHighlightFraction > 0.02
             }
         }()
@@ -1327,8 +1560,9 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                 }
             }
             let previewAngleDeg = Double(self.previewRotationAngle)
+            let isFrontMirroredNow = lens.isFront && mirrorFront
             let rotatedFaceBoxes = motionSnap.faces.map {
-                MotionMeterMath.rotateNormalizedRect($0, fromAngleDegrees: previewAngleDeg, toAngleDegrees: captureAngleDeg)
+                MotionMeterMath.rotateNormalizedRect($0, fromAngleDegrees: previewAngleDeg, toAngleDegrees: captureAngleDeg, mirrored: isFrontMirroredNow)
             }
 
             let startTime = CFAbsoluteTimeGetCurrent()
@@ -1353,7 +1587,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
             var aiPin: Int? = nil
 
             let bayerDimSafe = hdrLabOn || hdrEnhancedOn || nightInPortraitOn || (resChoice == .auto || resChoice == .mp12)
-            let isZoomAtOne = abs(device.videoZoomFactor - 1.0) < 0.01
+            let isZoomAtOne = Self.isZoomEffectively1x(device: device, rawZoom: device.videoZoomFactor)
             var useBayerForBracket = false
 
             var resolvedHDREnhancedMethod: HDRMethod? = nil
@@ -1367,7 +1601,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
 
             if longExpMode != .off && !isProRAWActive && maxBracket >= 2 {
                 useBayerForBracket = false
-                let targetCount = 15
+                let targetCount = isThermalCap ? min(4, max(2, maxBracket)) : 15
                 plannedEVChunks.append(contentsOf: HDRLabMath.chunkBalanced(Array(repeating: Float(0.0), count: targetCount), maxChunk: maxBracket))
                 stageTags.append("long_exp:\(longExpMode.rawValue)_\(targetCount)f")
             } else if hdrLabOn {
@@ -1403,7 +1637,8 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                     stageTags.append("proraw_pure_single")
                 } else if activeLabEngine == .proRAWRescue {
                     if isProRAWActive && device.exposureMode == .continuousAutoExposure {
-                        pendingProRAWRescueEV = max(device.minExposureTargetBias, min(device.maxExposureTargetBias, -2.5))
+                        // Compute rescue bias RELATIVE to current viewfinder bias (FC-BUG-0063).
+                        pendingProRAWRescueEV = max(device.minExposureTargetBias, min(device.maxExposureTargetBias, exposureBiasEV - 2.5))
                         stageTags.append("proraw_seq_rescue")
                     } else if isProRAWActive {
                         stageTags.append("proraw_rescue_skipped_manual_ae")
@@ -1417,11 +1652,17 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                         hasBrightEmitter: hasEmitter,
                         maxBracket: maxBracket
                     )
-                    let clampedBiases = rawBiases.map { max(device.minExposureTargetBias, min(device.maxExposureTargetBias, $0)) }
-                    // Balanced chunking guarantees [3,2] for 5f AuraHDR, [3,3] for 6f NTIRE, [4,4,4,4] for 16f Indigo!
+                    var clampedBiases = rawBiases.map { max(device.minExposureTargetBias, min(device.maxExposureTargetBias, $0)) }
+                    // Cap non-Bayer Indigo/MFSR to 6 frames up front (FC-BUG-0087) and enforce thermal caps (FC-BUG-0085).
+                    if !useBayerForBracket && (activeLabEngine == .indigoUltraStack || activeLabEngine == .mfsrSuperRes15) {
+                        clampedBiases = Array(clampedBiases.prefix(6))
+                    }
+                    if isThermalCap && clampedBiases.count > 3 {
+                        clampedBiases = [clampedBiases.first!, 0.0, clampedBiases.last!]
+                    }
                     plannedEVChunks.append(contentsOf: HDRLabMath.chunkBalanced(clampedBiases, maxChunk: maxBracket))
                     captureBayerSamples = useBayerForBracket
-                    if activeLabEngine.streamsToDiskDuringCapture {
+                    if activeLabEngine.streamsToDiskDuringCapture || clampedBiases.count >= 6 {
                         let aid = UUID()
                         let tmpBundle = AssetBundleLayout(assetID: aid, assetsContainerURL: self.assetManager.containerURL)
                         try? FileManager.default.createDirectory(at: tmpBundle.burstDirectory, withIntermediateDirectories: true)
@@ -1434,17 +1675,15 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                 }
             } else if nightInPortraitOn && !isProRAWActive && maxBracket >= 2 {
                 useBayerForBracket = bayerAvailable && !device.isVirtualDevice && bayerDimSafe && isZoomAtOne
-                // Physical lens Night-in-Portrait denoised burst (+ AI Depth bokeh);
-                // if still on virtual camera, shoot safe AE bracket keeping Apple Depth intact.
-                let burstCount = max(3, min(6, maxBracket >= 4 ? 4 : maxBracket))
-                let rawBiases = Array(repeating: Float(0.0), count: burstCount)
-                plannedEVChunks.append(rawBiases)
+                let rawCount = max(2, min(6, isThermalCap ? 3 : (maxBracket >= 4 ? 4 : maxBracket)))
+                let rawBiases = Array(repeating: Float(0.0), count: rawCount)
+                plannedEVChunks.append(contentsOf: HDRLabMath.chunkBalanced(rawBiases, maxChunk: maxBracket))
                 if useBayerForBracket {
                     resolvedHDRLabEngineRaw = HDREngineProfile.googleHDRPlus.rawValue
                     captureBayerSamples = true
-                    stageTags.append("night_portrait_bayer:\(burstCount)f")
+                    stageTags.append("night_portrait_bayer:\(rawCount)f")
                 } else {
-                    stageTags.append("night_portrait_ae:\(burstCount)f")
+                    stageTags.append("night_portrait_ae:\(rawCount)f")
                 }
             } else if hdrEnhancedOn {
                 useBayerForBracket = bayerAvailable && !device.isVirtualDevice && bayerDimSafe && isZoomAtOne
@@ -1454,7 +1693,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                     let brightScene = motionSnap.scene.clippedHighlightFraction > 0.015 || motionSnap.scene.isBacklitPortrait
                     if isMoving && isProRAWActive {
                         picked = .proRAWTrueTone
-                    } else if motionSnap.scene.isLowLight || motionSnap.scene.dynamicRangeStops > 5.2 {
+                    } else if motionSnap.scene.isLowLight || motionSnap.scene.dynamicRangeStops >= 7.2 {
                         picked = .multiEVBayerStack
                     } else if brightScene {
                         picked = .dualRawSunRescue
@@ -1470,22 +1709,25 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                 if isMoving && hdrEnhancedMethod == .adaptiveTrueHDR && !isProRAWActive {
                     stageTags.append("tr_moving_single_fallback")
                 } else if !isProRAWActive && maxBracket >= 2 && picked != .proRAWTrueTone {
-                    let rawBiases: [Float]
+                    var rawBiases: [Float]
                     if picked == .dualRawSunRescue {
                         let highlightEV: Float = motionSnap.scene.isLowLight ? -2.5 : -3.0
-                        rawBiases = (motionSnap.scene.dynamicRangeStops > 5.6 && maxBracket >= 3)
+                        rawBiases = (motionSnap.scene.dynamicRangeStops >= 7.6 && maxBracket >= 3 && !isThermalCap)
                             ? [highlightEV, -1.2, 0.0]
                             : [highlightEV, 0.0]
                     } else {
                         if motionSnap.scene.isLowLight {
-                            rawBiases = motionSnap.scene.clippedHighlightFraction > 0.015
+                            rawBiases = (motionSnap.scene.clippedHighlightFraction > 0.015 && !isThermalCap)
                                 ? [-2.2, -0.8, 0.0, 0.0]
-                                : [0.0, 0.0, 0.0, 0.0]
+                                : Array(repeating: Float(0.0), count: isThermalCap ? 2 : 4)
                         } else {
-                            rawBiases = maxBracket >= 4
+                            rawBiases = (maxBracket >= 4 && !isThermalCap)
                                 ? [-3.0, -1.2, 0.0, 1.2]
                                 : [-2.8, 0.0, 1.2]
                         }
+                    }
+                    if isThermalCap && rawBiases.count > 2 {
+                        rawBiases = [rawBiases.first!, 0.0]
                     }
                     let clampedBiases = rawBiases.map { max(device.minExposureTargetBias, min(device.maxExposureTargetBias, $0)) }
                     plannedEVChunks.append(contentsOf: HDRLabMath.chunkBalanced(clampedBiases, maxChunk: maxBracket))
@@ -1494,8 +1736,9 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                     stageTags.append("tr_proraw_single")
                 }
             } else if !isProRAWActive && maxBracket >= 2 {
+                // Include `.photo` when Photo mode forces physical topology for HDR+/Night (FC-BUG-0065).
                 useBayerForBracket = bayerAvailable && !device.isVirtualDevice && bayerDimSafe && isZoomAtOne
-                    && (effectiveMode == .bayerRAW || effectiveMode == .hdrPlus || effectiveMode == .nightSight)
+                    && (effectiveMode == .bayerRAW || effectiveMode == .hdrPlus || effectiveMode == .nightSight || (effectiveMode == .photo && (wantsHDR || wantsNight)))
                 if wantsNight, let cap = lensCap {
                     let plan = self.nightEngine.planCapture(
                         scene: motionSnap.scene,
@@ -1510,7 +1753,15 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                         manualEVOffsets: manualEVMode ? manualEVs : nil
                     )
                     if (plan.chunkSizes.first ?? 0) >= 2 {
-                        // Virtual camera (`builtInTripleCamera` in Portrait) forbids manual exposure brackets -> use AE brackets!
+                        // Stream large Night Sight DNG bursts directly to disk to avoid ~300 MB Jetsam OOM (FC-BUG-0054).
+                        if plan.frameCount >= 6 || useBayerForBracket {
+                            let aid = UUID()
+                            let tmpBundle = AssetBundleLayout(assetID: aid, assetsContainerURL: self.assetManager.containerURL)
+                            try? FileManager.default.createDirectory(at: tmpBundle.burstDirectory, withIntermediateDirectories: true)
+                            streamAssetID = aid
+                            streamBurstURL = tmpBundle.burstDirectory
+                            stageTags.append("stream_disk")
+                        }
                         if device.isVirtualDevice || !device.isExposureModeSupported(.custom) {
                             plannedEVChunks.append(contentsOf: HDRLabMath.chunkBalanced(plan.evOffsets, maxChunk: maxBracket))
                             stageTags.append("night_ae_bracket:\(plan.frameCount)f")
@@ -1525,12 +1776,28 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                     if aiOn {
                         let ai = motionSnap.aiHDR
                         let aiCap = isThermalCap ? min(2, maxBracket) : (framePref.rawValue >= 2 ? min(framePref.rawValue, maxBracket) : maxBracket)
-                        var rawBiases = Array(ai.evBiases.prefix(max(2, aiCap)))
-                        let safePin = min(ai.pinnedMainIndex, max(0, rawBiases.count - 1))
-                        let biases = rawBiases.map {
+                        let clampedAll = ai.evBiases.map {
                             max(device.minExposureTargetBias, min(device.maxExposureTargetBias, $0))
                         }
-                        rawBiases = biases
+                        let anchorIdx = max(0, min(clampedAll.count - 1, ai.pinnedMainIndex))
+                        let rawBiases: [Float]
+                        let safePin: Int
+                        if clampedAll.count <= max(2, aiCap) {
+                            rawBiases = clampedAll
+                            safePin = anchorIdx
+                        } else if aiCap <= 2 {
+                            // Keep anchor (0.0 EV) + furthest extreme EV under thermal cap (FC-BUG-0066).
+                            let anchorEV = clampedAll[anchorIdx]
+                            let extremeIdx = clampedAll.indices.max(by: { abs(clampedAll[$0] - anchorEV) < abs(clampedAll[$1] - anchorEV) }) ?? 0
+                            if extremeIdx < anchorIdx {
+                                rawBiases = [clampedAll[extremeIdx], anchorEV]; safePin = 1
+                            } else {
+                                rawBiases = [anchorEV, clampedAll[extremeIdx]]; safePin = 0
+                            }
+                        } else {
+                            rawBiases = Array(clampedAll.prefix(aiCap))
+                            safePin = min(anchorIdx, max(0, rawBiases.count - 1))
+                        }
                         plan = HDRCapturePlan(
                             strategy: .hybridExposureBracket,
                             evBiases: rawBiases,
@@ -1713,15 +1980,38 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                     Task { @MainActor [weak self] in self?.dispatchNextPhase() }
                     return
                 }
+                let restoreBias: () -> Void = { [weak self] in
+                    self?.sessionQueue.async { [weak self] in
+                        guard let dev = self?.activeDevice, dev === device else { return }
+                        do {
+                            try dev.lockForConfiguration()
+                            dev.setExposureTargetBias(max(dev.minExposureTargetBias, min(dev.maxExposureTargetBias, restoreEV)), completionHandler: nil)
+                            dev.unlockForConfiguration()
+                        } catch {
+                            let msg = error.localizedDescription
+                            Task { @MainActor [weak self] in
+                                self?.diagnostics.log(category: .cameraConfig, severity: .warning, message: "Rescue EV restore failed: \(msg)")
+                            }
+                        }
+                    }
+                }
                 do {
                     try device.lockForConfiguration()
                     device.setExposureTargetBias(max(device.minExposureTargetBias, min(device.maxExposureTargetBias, rescueEV)), completionHandler: nil)
                     device.unlockForConfiguration()
-                } catch {}
+                } catch {
+                    let msg = error.localizedDescription
+                    Task { @MainActor [weak self] in
+                        self?.diagnostics.log(category: .cameraConfig, severity: .warning, message: "Rescue EV lock failed: \(msg)")
+                        self?.dispatchNextPhase()
+                    }
+                    return
+                }
                 // Wait ~0.30s for AE pipeline to settle at -2.5 EV (Apple blocks ProRAW inside AVCapturePhotoBracketSettings!).
                 self.sessionQueue.asyncAfter(deadline: .now() + 0.30) { [weak self] in
                     guard let self else { return }
                     guard self.canFirePhotoCapture() else {
+                        restoreBias()
                         Task { @MainActor [weak self] in self?.dispatchNextPhase() }
                         return
                     }
@@ -1736,18 +2026,9 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                     let uid = req.settings.uniqueID
                     let coord = PhotoCaptureCoordinator(rawKind: req.rawKind, evBiases: [rescueEV], isAnchor: false) { [weak self] result in
                         self?.removeInFlightDelegate(for: uid)
+                        restoreBias()
                         Task { @MainActor [weak self] in
-                            guard let self else { return }
-                            // Restore user's live viewfinder exposure bias immediately!
-                            self.sessionQueue.async { [weak self] in
-                                guard let dev = self?.activeDevice else { return }
-                                do {
-                                    try dev.lockForConfiguration()
-                                    dev.setExposureTargetBias(max(dev.minExposureTargetBias, min(dev.maxExposureTargetBias, restoreEV)), completionHandler: nil)
-                                    dev.unlockForConfiguration()
-                                } catch {}
-                            }
-                            guard var cur = self.activeMultiPhase else { return }
+                            guard let self, var cur = self.activeMultiPhase else { return }
                             cur.dngFrames.append(contentsOf: result.dngFrames)
                             if cur.firstError == nil { cur.firstError = result.error }
                             self.activeMultiPhase = cur
@@ -1891,7 +2172,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
             }
             st.nightManualSpec = nightSpec
             activeMultiPhase = st
-            let doneCount = st.dngFrames.count + st.heicFrames.count
+            let doneCount = st.streamedEntries.count + st.dngFrames.count + st.heicFrames.count
             state = .capturing(progressText: "Night Sight (\(doneCount)f captured)…")
 
             sessionQueue.async { [weak self] in
@@ -1911,7 +2192,8 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                     targetISO: nightSpec.iso,
                     evOffsets: takeEVs,
                     useBayerRAW: st.useBayerForBracket,
-                    maxDimensions: safeDims
+                    maxDimensions: safeDims,
+                    maxHandheldShutterSeconds: max(nightSpec.duration, 1.0 / 15.0)
                 ) else {
                     Task { @MainActor [weak self] in
                         self?.activeMultiPhase?.nightManualSpec?.chunks.removeAll()
@@ -1923,11 +2205,72 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                 let coord = PhotoCaptureCoordinator(
                     rawKind: bracket.rawKind,
                     evBiases: takeEVs.isEmpty ? Array(repeating: 0.0, count: chunkSize) : takeEVs,
-                    isAnchor: false
+                    isAnchor: false,
+                    captureBayerSamples: st.captureBayerSamples
                 ) { [weak self] result in
                     self?.removeInFlightDelegate(for: uid)
                     Task { @MainActor [weak self] in
                         guard let self, var cur = self.activeMultiPhase else { return }
+                        if let burstDir = cur.streamingBurstDirectory {
+                            let startIdx = cur.streamedEntries.count
+                            let refProd = cur.streamedRefExposureProduct
+                            let refEV = cur.streamedRefEVBias
+                            self.processingQueue.async { [weak self] in
+                                var newEntries: [BurstManifest.FrameEntry] = []
+                                var firstRaw: Data? = nil
+                                var firstHeic: Data? = nil
+                                var chosenRefProd = refProd
+                                var chosenRefEV = refEV
+                                for df in result.dngFrames {
+                                    let idx = startIdx + newEntries.count
+                                    let name = String(format: "frame_%02d.dng", idx)
+                                    let url = burstDir.appendingPathComponent(name)
+                                    try? df.data.write(to: url, options: [.atomic])
+                                    if let bf = df.bayer { try? BayerDNGReader.saveBayerSidecar(bf, baseURL: url) }
+                                    if firstRaw == nil { firstRaw = df.data }
+                                    var calEV = df.evBias
+                                    if let prod = df.exposureProduct, prod > 0 {
+                                        if let rp = chosenRefProd, rp > 0 {
+                                            calEV = chosenRefEV + Float(log2(prod / rp))
+                                        } else {
+                                            chosenRefProd = prod; chosenRefEV = df.evBias
+                                        }
+                                    }
+                                    newEntries.append(BurstManifest.FrameEntry(filename: name, evBias: calEV, isDNG: true))
+                                }
+                                for hf in result.heicFrames {
+                                    let idx = startIdx + newEntries.count
+                                    let name = String(format: "frame_%02d.heic", idx)
+                                    let url = burstDir.appendingPathComponent(name)
+                                    try? hf.data.write(to: url, options: [.atomic])
+                                    if firstHeic == nil { firstHeic = hf.data }
+                                    var calEV = hf.evBias
+                                    if let prod = hf.exposureProduct, prod > 0 {
+                                        if let rp = chosenRefProd, rp > 0 {
+                                            calEV = chosenRefEV + Float(log2(prod / rp))
+                                        } else {
+                                            chosenRefProd = prod; chosenRefEV = hf.evBias
+                                        }
+                                    }
+                                    newEntries.append(BurstManifest.FrameEntry(filename: name, evBias: calEV, isDNG: false))
+                                }
+                                Task { @MainActor [weak self] in
+                                    guard let self, var next = self.activeMultiPhase else { return }
+                                    next.streamedEntries.append(contentsOf: newEntries)
+                                    next.streamedCount += newEntries.count
+                                    if next.anchorRAW == nil { next.anchorRAW = firstRaw }
+                                    if next.anchorHEIC == nil { next.anchorHEIC = firstHeic }
+                                    next.streamedRefExposureProduct = chosenRefProd
+                                    next.streamedRefEVBias = chosenRefEV
+                                    if next.rawKind == .none { next.rawKind = result.rawKind }
+                                    if next.firstError == nil { next.firstError = result.error }
+                                    if CameraDiagnostics.currentThermalLevel() == .critical { next.nightManualSpec?.chunks.removeAll() }
+                                    self.activeMultiPhase = next
+                                    self.dispatchNextPhase()
+                                }
+                            }
+                            return
+                        }
                         cur.dngFrames.append(contentsOf: result.dngFrames)
                         cur.heicFrames.append(contentsOf: result.heicFrames)
                         if cur.anchorRAW == nil { cur.anchorRAW = result.dngFrames.first?.data }
@@ -1969,7 +2312,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
         let targetRatio = st.aspectChoice.portraitWidthOverHeight
         let hdrStrength = st.defaults.hdrStrength.isAuto ? 0.80 : st.defaults.hdrStrength.manualValue
         let hasStreamedBurst = !st.streamedEntries.isEmpty
-        let hasProRAWRescuePair = (st.hdrLabEngineRaw == HDREngineProfile.proRAWRescue.rawValue) && st.anchorRAW != nil
+        let hasProRAWRescuePair = (st.hdrLabEngineRaw == HDREngineProfile.proRAWRescue.rawValue) && st.anchorRAW != nil && !st.dngFrames.isEmpty
         let hasMultiBurst = (hasStreamedBurst || (st.dngFrames.count + st.heicFrames.count) >= 2)
             && (st.wantsHDR || st.wantsNight || (st.hdrLabEngineRaw != nil && st.hdrLabEngineRaw != HDREngineProfile.appleSmartHDR.rawValue))
         let hasSingleProRAWEnhanced = st.useTrueRadianceHDR && !hasMultiBurst && st.anchorRAW != nil
@@ -2046,6 +2389,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                     stages.append("crop(\(String(format: "%.2f", ratio)))")
                 }
             }
+            let effectiveBaseInspect = croppedBase.flatMap { MetadataPreservationManager.inspectAuxiliaryData(in: $0) } ?? auxInspect
 
             // Save burst frames with global cross-chunk EV calibration anchored to the nominal 0 EV frame!
             var savedManifest: BurstManifest?
@@ -2103,7 +2447,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                     bundle: bundle,
                     dngFrames: pair,
                     heicFrames: [],
-                    isNightMode: false,
+                    isNightMode: st.wantsNight,
                     isoEstimate: st.isoHint,
                     hdrStrength: hdrStrength,
                     pinnedReferenceIndex: 0,
@@ -2179,9 +2523,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                 return (exifDict?[kCGImagePropertyExifISOSpeedRatings] as? NSNumber)?.doubleValue ?? st.isoHint
             }()
             let metaBias = (exifDict?[kCGImagePropertyExifExposureBiasValue] as? NSNumber)?.doubleValue ?? Double(st.exposureBiasEV)
-            let metaWBKelvin: Double? = (exifDict?[kCGImagePropertyExifWhiteBalance] as? NSNumber)?.intValue == 1 && !st.whiteBalanceSetting.isAuto
-                ? st.whiteBalanceSetting.manualValue
-                : nil
+            let metaWBKelvin: Double? = !st.whiteBalanceSetting.isAuto ? st.whiteBalanceSetting.manualValue : nil
 
             // NO auto-applied preset! Gallery opens untouched ORIGINAL / MERGED ORIGINAL unless user explicitly enables it.
             let seed = MetadataPreservationManager.hashSeed(from: assetID)
@@ -2218,7 +2560,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                 colorSpaceName: "Display P3",
                 pixelDimensions: dims,
                 rawKind: st.rawKind,
-                hasHDRGainMap: (auxInspect?.hasHDRGainMap ?? false) || (auxInspect?.hasISOGainMap ?? false),
+                hasHDRGainMap: (effectiveBaseInspect?.hasHDRGainMap ?? false) || (effectiveBaseInspect?.hasISOGainMap ?? false),
                 depthSource: auxSummary.depthSource,
                 hasPortraitEffectsMatte: auxSummary.hasPortraitEffectsMatte,
                 capturedSemanticMattes: auxSummary.savedSemanticMattes,
@@ -2262,7 +2604,8 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                                 self.lastCaptureBanner = "\(updatedMeta.mode.displayName) merged \(updatedMeta.burstFramesMerged)/\(updatedMeta.burstFramesCaptured)f ✓"
                                 self.handleAutoExportAfterCapture(saved: saved, st: st, bundle: bundle, rawData: rawData, isMergedNow: true)
                             case .failure(let err):
-                                self.lastCaptureBanner = "Merge failed: \(err.localizedDescription)"
+                                self.lastCaptureBanner = "Merge failed: \(err.localizedDescription) (saving original)"
+                                self.handleAutoExportAfterCapture(saved: saved, st: st, bundle: bundle, rawData: rawData, isMergedNow: false)
                             }
                         }
                         return
@@ -2285,6 +2628,9 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                     // For single-frame or deferred-merge captures, handle Styles 3 / Photos export now.
                     self.handleAutoExportAfterCapture(saved: saved, st: st, bundle: bundle, rawData: rawData, isMergedNow: false)
                 } catch {
+                    if st.preallocatedAssetID != nil {
+                        try? FileManager.default.removeItem(at: bundle.rootDirectory)
+                    }
                     self.lastCaptureBanner = "Save failed: \(error.localizedDescription)"
                     self.diagnostics.log(category: .imageSave, severity: .error, message: error.localizedDescription)
                     self.state = .ready
@@ -2313,8 +2659,8 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
             guard let self else { return }
             var compatReady = false
             var usedHybridGraft = false
-            // Always fetch the live asset record so completed background merges are NEVER overwritten back to UNMERGED!
-            var currentRecord = self.assetManager.assets.first(where: { $0.id == saved.id }) ?? saved
+            // Always fetch the live asset record; abort if user deleted the photo mid-merge (FC-BUG-0071).
+            guard var currentRecord = self.assetManager.assets.first(where: { $0.id == saved.id }) else { return }
 
             if wantStyles3 {
                 do {
@@ -2357,7 +2703,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                             from: sourceForPatch,
                             to: bundle.photosCompatExportURL,
                             allowSDR: true,
-                            allowContainerConversion: isMergedExport || st.exportMode == .styles3TextureOnly || st.defaults.allowExperimentalEstimatedPeopleForShalielie,
+                            allowContainerConversion: isMergedExport || st.exportMode == .styles3TextureOnly,
                             allowExperimentalPeopleEstimation: st.defaults.allowExperimentalEstimatedPeopleForShalielie
                         )
                     }
@@ -2387,7 +2733,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                         estimatedSNRBoostDB: m.estimatedSNRBoostDB,
                         captureDurationMS: m.captureDurationMS,
                         processingDurationMS: m.processingDurationMS,
-                        shalielieExportSummary: "\(compat.mode)\(compat.usedContainerConversion ? " [SDR wrap]" : "") · skin:\(compat.hasSkinMatte) portrait:\(compat.hasPortraitMatte): \(compat.textureSummary)"
+                        shalielieExportSummary: "\(compat.mode)\(usedHybridGraft ? " [Hybrid]" : "")\(compat.usedContainerConversion ? " [SDR wrap]" : "") · skin:\(compat.hasSkinMatte) portrait:\(compat.hasPortraitMatte): \(compat.textureSummary)"
                     )
                     try? self.assetManager.updateRecord(currentRecord)
                 } catch {
@@ -2402,8 +2748,8 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                 var exportRAW: URL? = nil
                 switch st.exportMode {
                 case .styles3Native, .styles3TextureOnly, .styles3ExperimentalMerged:
-                    let compatMatches = compatReady && (usedHybridGraft || !isMergedNow || st.exportMode == .styles3ExperimentalMerged)
-                    exportURL = compatMatches ? bundle.photosCompatExportURL : (hasMerged ? bundle.processedBaseURL : bundle.originalImageURL)
+                    // Honor compatReady across all Styles 3 modes so Texture Only & fallback Native exports aren't dropped (FC-BUG-0058).
+                    exportURL = compatReady ? bundle.photosCompatExportURL : (hasMerged ? bundle.processedBaseURL : bundle.originalImageURL)
                 case .mergedHDR:
                     exportURL = hasMerged ? bundle.processedBaseURL : bundle.originalImageURL
                 case .heicAndRAW:
@@ -2415,8 +2761,16 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                     exportRAW = bundle.originalRAWURL
                 }
                 do {
-                    try await self.assetManager.exportToPhotosLibrary(fileURL: exportURL, rawURL: exportRAW, location: st.captureLocation)
+                    try await self.assetManager.exportToPhotosLibrary(
+                        fileURL: exportURL,
+                        rawURL: exportRAW,
+                        location: st.captureLocation,
+                        creationDate: currentRecord.metadata.capturedAt
+                    )
                     var banner = (self.lastCaptureBanner ?? "Saved") + " · Photos ✓"
+                    if wantStyles3 && compatReady && hasMerged && !usedHybridGraft && st.exportMode == .styles3Native {
+                        banner += " (anchor)"
+                    }
                     if st.defaults.autoDeleteAfterExport && !currentRecord.hasPendingBurstMerge && (!wantStyles3 || compatReady) {
                         self.assetManager.deleteAsset(saved.id)
                         banner += " (Removed from Vault)"
@@ -2466,16 +2820,21 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
         }
     }
 
-    nonisolated private func resolveDevice(for effectiveMode: CaptureMode, lens: CameraLens, forcePhysical: Bool = false) -> AVCaptureDevice? {
+    nonisolated private func resolveDevice(for effectiveMode: CaptureMode, lens: CameraLens, resolution: ResolutionPreset = .auto, forcePhysical: Bool = false) -> AVCaptureDevice? {
         if lens.isFront {
             let td = CameraCapabilityDetector.findDevice(type: .builtInTrueDepthCamera, position: .front)
+            let uw = CameraCapabilityDetector.findDevice(type: .builtInUltraWideCamera, position: .front)
             let wide = CameraCapabilityDetector.findDevice(type: .builtInWideAngleCamera, position: .front)
+            // Prefer front UltraWide Center Stage (18 MP / Dynamic Aspect / Smart Framing) when explicitly requested (FC-BUG-0061).
+            if resolution == .mp18, let uw {
+                return uw
+            }
             // On iOS 27, `.builtInTrueDepthCamera` can be virtual or silently ignore custom Shutter/ISO;
             // route non-depth modes (`Pro`, `Night`, `RAW`, `Zero`, or forced physical Lab/Night-Portrait) to `.builtInWideAngleCamera` first.
             if forcePhysical || effectiveMode == .pro || effectiveMode == .nightSight || effectiveMode == .bayerRAW || effectiveMode == .processZero {
-                return wide ?? td
+                return wide ?? uw ?? td
             }
-            return td ?? wide
+            return td ?? uw ?? wide
         }
         if !forcePhysical && effectiveMode.prefersVirtualDepthTopology {
             return CameraCapabilityDetector.findDevice(type: .builtInTripleCamera, position: .back)
@@ -2513,7 +2872,13 @@ extension CameraCaptureEngine: AVCaptureVideoDataOutputSampleBufferDelegate {
         guard let pb = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         lastFXRenderTime = now
 
+        // Downscale preview buffer to <= 480 px long edge BEFORE filtering/segmentation (FC-BUG-0080).
         var ci = CIImage(cvPixelBuffer: pb)
+        let fxLongest = max(ci.extent.width, ci.extent.height)
+        if fxLongest > 480.0 {
+            let s = 480.0 / fxLongest
+            ci = ci.transformed(by: CGAffineTransform(scaleX: s, y: s))
+        }
         // Approximate real-time HDR+ / Night Sight preview (final capture uses multi-frame merge).
         if fx.previewNightBoost {
             ci = ci.applyingFilter("CIExposureAdjust", parameters: [kCIInputEVKey: 0.65])
@@ -2698,8 +3063,14 @@ private final class PhotoCaptureCoordinator: NSObject, AVCapturePhotoCaptureDele
         if isAnchor || referencePhoto == nil {
             referencePhoto = photo
         }
+        // Read exact exposure bias from `photo.bracketSettings` when present instead of relying on sequenceCount (FC-BUG-0076).
         let frameIndex = max(0, photo.sequenceCount - 1)
-        let reqEV = frameIndex < evBiases.count ? evBiases[frameIndex] : (evBiases.first ?? 0.0)
+        let reqEV: Float = {
+            if let ae = photo.bracketSettings as? AVCaptureAutoExposureBracketedStillImageSettings {
+                return ae.exposureTargetBias
+            }
+            return frameIndex < evBiases.count ? evBiases[frameIndex] : (evBiases.first ?? 0.0)
+        }()
         // Read ACTUAL captured ExposureTime * ISO from EXIF so clamped Night Sight brackets
         // never lie to Mertens deghosting about EV deltas!
         let exif = photo.metadata["{Exif}"] as? [String: Any]

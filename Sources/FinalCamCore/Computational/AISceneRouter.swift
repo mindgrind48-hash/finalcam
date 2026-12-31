@@ -84,12 +84,13 @@ public enum AISceneRouter {
 
         let canBayerNow = hasBayerRAW && !isVirtualDevice && isZoomAtOne && !isProRAWActive && !lens.isFront
         let hasEmitter = scene.clippedHighlightFraction >= 0.012 || scene.isBacklitPortrait
-        let isExtremeDR = scene.dynamicRangeStops >= 6.0 || scene.clippedHighlightFraction >= 0.025
+        // Thresholds calibrated for linearized dynamicRangeStops (normal indoor room ~5-6.5 stops, high DR >= 7.2, extreme >= 9.2).
+        let isExtremeDR = scene.dynamicRangeStops >= 9.2 || scene.clippedHighlightFraction >= 0.025
         let isStationary = motion.classification == .staticTripod || motion.globalHandshakePX < 0.75
 
         // 4. Inside active ProRAW session: choose between ProRAW + -2.5 EV Rescue vs Pure single ProRAW.
         if isProRAWActive && !allowTopologySwitch {
-            if isExtremeDR || hasEmitter || scene.dynamicRangeStops >= 4.2 {
+            if isExtremeDR || hasEmitter || scene.dynamicRangeStops >= 7.2 {
                 return AIRouteDecision(
                     engine: .proRAWRescue,
                     reasonTag: "proraw_plus_rescue",
@@ -134,7 +135,7 @@ public enum AISceneRouter {
         }
 
         // 7. Steady backlit or high-DR daylight!
-        if hasEmitter || scene.dynamicRangeStops >= 4.2 {
+        if hasEmitter || scene.dynamicRangeStops >= 7.2 {
             if allowTopologySwitch && supportsProRAW && !lens.isFront && mode != .portrait {
                 return AIRouteDecision(
                     engine: .proRAWRescue,
@@ -159,7 +160,17 @@ public enum AISceneRouter {
             )
         }
 
-        // 8. Normal everyday scene -> Indigo-lite Google HDR+ (6f) on 1x physical Bayer, else native Smart HDR!
+        // 8. Night Sight on non-Bayer lenses still merges multi-frame brackets instead of dropping to 1-frame Smart HDR!
+        if mode == .nightSight && !canBayerNow {
+            return AIRouteDecision(
+                engine: .hdrMergePoisson,
+                reasonTag: "night_nonbayer_poisson",
+                plainEnglishReason: "Night Sight on non-Bayer lens — linear Poisson multi-frame merge.",
+                requiresTopologySwitch: false
+            )
+        }
+
+        // 9. Normal everyday scene -> Indigo-lite Google HDR+ (6f) on 1x physical Bayer, else native Smart HDR!
         if canBayerNow {
             return AIRouteDecision(
                 engine: .googleHDRPlus,

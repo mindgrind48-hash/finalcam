@@ -268,11 +268,25 @@ public enum TrueRadianceMath {
             let c4 = c * c * c * c
             return clamp01(c * (1.0 + 48.0 * c4) / (1.0 + 48.0 * c4 * c))
         }
-        let outR = whiteLift( 1.19687900 * sr - 0.09802088 * sg - 0.09902974 * sb)
-        let outG = whiteLift(-0.05289685 * sr + 1.15190313 * sg - 0.09896118 * sb)
-        let outB = whiteLift(-0.05297164 * sr - 0.09804345 * sg + 1.15107368 * sb)
-
-        return (outR, outG, outB)
+        let rr = clamp01( 1.19687900 * sr - 0.09802088 * sg - 0.09902974 * sb)
+        let rg = clamp01(-0.05289685 * sr + 1.15190313 * sg - 0.09896118 * sb)
+        let rb = clamp01(-0.05297164 * sr - 0.09804345 * sg + 1.15107368 * sb)
+        // Luminance-proportional rational white lift: preserves skin/sunset RGB ratios strictly!
+        let rawL = luma(rr, rg, rb)
+        let liftL = whiteLift(rawL)
+        let lScale = rawL > 1e-6 ? (liftL / rawL) : 1.0
+        var outR = rr * lScale
+        var outG = rg * lScale
+        var outB = rb * lScale
+        let mx = max(outR, max(outG, outB))
+        if mx > 1.0 {
+            outR /= mx; outG /= mx; outB /= mx
+            let t = clamp01((mx - 1.0) / 0.5)
+            outR = outR * (1.0 - t) + liftL * t
+            outG = outG * (1.0 - t) + liftL * t
+            outB = outB * (1.0 - t) + liftL * t
+        }
+        return (clamp01(outR), clamp01(outG), clamp01(outB))
     }
 
     /// Computes clean local shadow-lift EV from guided log-luminance base (never lifts pitch blacks hazy!).

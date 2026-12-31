@@ -244,8 +244,24 @@ public enum SceneAnalyzer {
         }
 
         let safeMax = max(2, min(4, maxFrames))
-        var offsets = Array(rawOffsets.prefix(safeMax))
-        if !offsets.contains(0.0) { offsets[min(mainSlot, offsets.count - 1)] = 0.0 }
+        var offsets: [Float]
+        if safeMax < rawOffsets.count && rawOffsets.count >= 3 && rawOffsets.contains(0.0) {
+            // Preserve extreme highlight-rescue / shadow-lift offset(s) plus 0.0 EV anchor without duplicating 0.0!
+            let minOff = rawOffsets.min() ?? 0.0
+            let maxOff = rawOffsets.max() ?? 0.0
+            if safeMax == 2 {
+                if minOff < -0.05 {
+                    offsets = [minOff, 0.0]
+                } else {
+                    offsets = [0.0, maxOff]
+                }
+            } else {
+                offsets = [minOff, 0.0, maxOff]
+            }
+        } else {
+            offsets = Array(rawOffsets.prefix(safeMax))
+            if !offsets.contains(0.0) { offsets[min(mainSlot, offsets.count - 1)] = 0.0 }
+        }
         let shifted = offsets.map { Float(min(3.0, max(-3.5, Double($0 + anchorEV)))) }
         let pin = offsets.firstIndex(of: 0.0) ?? 0
 
@@ -385,9 +401,11 @@ public enum SceneAnalyzer {
             )
         }
 
-        // Honor explicit user-configured per-frame EV offsets immediately!
+        // Honor explicit user-configured per-frame EV offsets (still bounded under thermal throttling)!
         if let manual = manualEVOffsets, manual.count >= 2 {
-            let clamped = Array(manual.prefix(12)).map { max(-3.0, min(3.0, $0)) }
+            let limit = thermalConstrained ? min(3, max(2, clampedMax)) : 12
+            let src = Array(manual.prefix(limit))
+            let clamped = src.map { max(-3.0, min(3.0, $0)) }
             let span = (clamped.max() ?? 0) - (clamped.min() ?? 0)
             return HDRCapturePlan(
                 strategy: span >= 0.35 ? .hybridExposureBracket : .constantUnderexposedBurst,
@@ -397,16 +415,17 @@ public enum SceneAnalyzer {
             )
         }
 
-        let defaultCount = scene.isBacklitPortrait || scene.dynamicRangeStops > 5.0 ? 4 : 3
+        // Thresholds calibrated for linearized dynamicRangeStops (normal indoor room ~5-6.5 stops, high DR >= 7.2).
+        let defaultCount = scene.isBacklitPortrait || scene.dynamicRangeStops >= 7.2 ? 4 : 3
         let requested = desiredFrameCount >= 2 ? desiredFrameCount : defaultCount
-        let targetCap = thermalConstrained ? min(clampedMax, 3) : min(requested, max(clampedMax, min(requested, 12)))
+        let targetCap = thermalConstrained ? min(requested, min(clampedMax, 3)) : min(requested, max(clampedMax, min(requested, 12)))
 
         // Honor explicit `.burstSameEV` for BOTH RAW and non-RAW frames!
         if strategyPref == .burstSameEV || (strategyPref == .auto && motionMagnitudePX > 3.5) {
             let underBias: Float
             if scene.clippedHighlightFraction > 0.08 {
                 underBias = -1.75
-            } else if scene.clippedHighlightFraction > 0.025 || scene.dynamicRangeStops > 6.5 {
+            } else if scene.clippedHighlightFraction > 0.025 || scene.dynamicRangeStops >= 8.8 {
                 underBias = -1.0
             } else if scene.isLowLight {
                 underBias = 0.0
@@ -422,7 +441,7 @@ public enum SceneAnalyzer {
             )
         }
 
-        let biases = buildBracketBiases(count: targetCap, backlit: scene.isBacklitPortrait || scene.dynamicRangeStops > 4.5)
+        let biases = buildBracketBiases(count: targetCap, backlit: scene.isBacklitPortrait || scene.dynamicRangeStops >= 6.8)
         if !supportsBayerRAW {
             return HDRCapturePlan(
                 strategy: .processedExposureBracket,

@@ -305,6 +305,11 @@ public enum FrameAlignmentMath {
                     }
                 }
 
+                if bestSSD == Double.greatestFiniteMagnitude || !bestSSD.isFinite {
+                    rejected += 1
+                    shifts.append(TileShift(tileX: tx, tileY: ty, dx: Float(baseDX), dy: Float(baseDY), residualError: rejectResidualThreshold + 1.0))
+                    continue
+                }
                 let rmse = Float(sqrt(max(0, bestSSD)))
                 residualSum += Double(rmse)
                 if rmse > rejectResidualThreshold { rejected += 1 }

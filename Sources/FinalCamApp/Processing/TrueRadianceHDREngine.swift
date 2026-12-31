@@ -25,16 +25,24 @@ import Vision
 ///    so iPhone 17 Pro Max's XDR OLED displays real sun & LED highlights with full internal detail!
 public final class TrueRadianceHDREngine: Sendable {
     public struct InputFrame: Sendable {
-        public let data: Data
+        public let data: Data?
+        public let dataURL: URL?
         public let isDNG: Bool
         public let requestedEV: Float
         public let exifExposureProduct: Double?
 
-        public init(data: Data, isDNG: Bool, requestedEV: Float, exifExposureProduct: Double? = nil) {
+        public init(data: Data? = nil, dataURL: URL? = nil, isDNG: Bool, requestedEV: Float, exifExposureProduct: Double? = nil) {
             self.data = data
+            self.dataURL = dataURL
             self.isDNG = isDNG
             self.requestedEV = requestedEV
             self.exifExposureProduct = exifExposureProduct
+        }
+
+        func loadData() -> Data? {
+            if let d = data { return d }
+            if let u = dataURL { return try? Data(contentsOf: u) }
+            return nil
         }
     }
 
@@ -91,15 +99,15 @@ public final class TrueRadianceHDREngine: Sendable {
         useAppleToneMapForSingleShot: Bool = false,
         allowExpandToHDR: Bool = true
     ) -> (texture: MTLTexture, exposureProduct: Double?)? {
-        guard let metal = MetalContext.shared else { return nil }
+        guard let metal = MetalContext.shared, let frameData = frame.loadData() else { return nil }
         let extP3 = CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3) ?? CGColorSpaceCreateDeviceRGB()
 
-        let src = CGImageSourceCreateWithData(frame.data as CFData, nil)
+        let src = CGImageSourceCreateWithData(frameData as CFData, nil)
         let props = src.flatMap { CGImageSourceCopyPropertiesAtIndex($0, 0, nil) as? [CFString: Any] }
         let exifProd = frame.exifExposureProduct ?? Self.extractEXIFExposureProduct(from: props)
 
         let ciOut: CIImage
-        if frame.isDNG, let filter = CIRAWFilter(imageData: frame.data, identifierHint: nil) {
+        if frame.isDNG, let filter = CIRAWFilter(imageData: frameData, identifierHint: nil) {
             filter.isDraftModeEnabled = false
             // Keep Apple's local tone map ONLY on single-frame ProRAW TrueTone;
             // disable it during multi-frame radiance merging so frames remain physically linear!
@@ -116,7 +124,12 @@ public final class TrueRadianceHDREngine: Sendable {
             filter.isGamutMappingEnabled = true
             filter.isLensCorrectionEnabled = true
 
-            let native = filter.nativeSize
+            var native = filter.nativeSize
+            if native.width <= 1 || native.height <= 1,
+               let pw = (props?[kCGImagePropertyPixelWidth] as? NSNumber)?.doubleValue,
+               let ph = (props?[kCGImagePropertyPixelHeight] as? NSNumber)?.doubleValue, pw > 1, ph > 1 {
+                native = CGSize(width: pw, height: ph)
+            }
             let longest = max(native.width, native.height)
             if longest > CGFloat(maxLongEdge) && maxLongEdge > 0 {
                 filter.scaleFactor = Float(CGFloat(maxLongEdge) / longest)
@@ -130,7 +143,7 @@ public final class TrueRadianceHDREngine: Sendable {
             if allowExpandToHDR {
                 opts[.expandToHDR] = true
             }
-            guard var img = CIImage(data: frame.data, options: opts) else { return nil }
+            guard var img = CIImage(data: frameData, options: opts) else { return nil }
             let longest = max(img.extent.width, img.extent.height)
             if longest > CGFloat(maxLongEdge) && maxLongEdge > 0 {
                 let s = CGFloat(maxLongEdge) / longest
@@ -195,11 +208,12 @@ public final class TrueRadianceHDREngine: Sendable {
             } ?? 0
         }()
 
-        // Decode reference frame first.
+        // Decode reference frame first (keep Apple TrueTone ONLY on DNG when auto/appleNative; custom curves decode linearly!).
+        let useAppleBoostForSingleDNG = isSingleShot && frames[refIdx].isDNG && (toneMapper == .auto || toneMapper == .appleNative)
         guard let refDecoded = decodeLinearFrame(
             frames[refIdx],
             maxLongEdge: maxEdge,
-            useAppleToneMapForSingleShot: isSingleShot && frames[refIdx].isDNG,
+            useAppleToneMapForSingleShot: useAppleBoostForSingleDNG,
             allowExpandToHDR: isSingleShot
         ) else { return nil }
         let refTex = refDecoded.texture
@@ -241,9 +255,9 @@ public final class TrueRadianceHDREngine: Sendable {
                 }
             }
 
-            func dispatchAccum(cur: MTLTexture, ratio: Float, dx: Float, dy: Float, isRef: Bool) {
+            func dispatchAccum(cur: MTLTexture, ratio: Float, dx: Float, dy: Float, isRef: Bool) -> Bool {
                 guard let cmd = metal.commandQueue.makeCommandBuffer(),
-                      let enc = cmd.makeComputeCommandEncoder() else { return }
+                      let enc = cmd.makeComputeCommandEncoder() else { return false }
                 var params = RadianceAccumParams(
                     exposureRatio: ratio,
                     shiftDX: dx,
@@ -264,9 +278,10 @@ public final class TrueRadianceHDREngine: Sendable {
                 enc.endEncoding()
                 cmd.commit()
                 cmd.waitUntilCompleted()
+                return cmd.status == .completed && cmd.error == nil
             }
 
-            dispatchAccum(cur: refTex, ratio: 1.0, dx: 0, dy: 0, isRef: true)
+            guard dispatchAccum(cur: refTex, ratio: 1.0, dx: 0, dy: 0, isRef: true) else { return nil }
 
             let scaleX = Float(w) / Float(max(1, pw))
             let scaleY = Float(h) / Float(max(1, ph))
@@ -306,29 +321,33 @@ public final class TrueRadianceHDREngine: Sendable {
                         }
                         return max(0.05, min(16.0, reqRatio))
                     }()
-                    dispatchAccum(cur: altTex, ratio: expRatio, dx: shift.dx * scaleX, dy: shift.dy * scaleY, isRef: false)
+                    guard dispatchAccum(cur: altTex, ratio: expRatio, dx: shift.dx * scaleX, dy: shift.dy * scaleY, isRef: false) else {
+                        rejectedCount += 1
+                        return
+                    }
                     mergedCount += 1
                     stages.append(String(format: "f%d(E=%.2fx,s=%.1f,%.1f)", idx, expRatio, shift.dx * scaleX, shift.dy * scaleY))
                 }
             }
 
-            if let cmd = metal.commandQueue.makeCommandBuffer(),
-               let enc = cmd.makeComputeCommandEncoder() {
-                enc.setComputePipelineState(pipeResolve)
-                enc.setTexture(accumTex, index: 0)
-                enc.setTexture(minFallbackTex, index: 1)
-                enc.setTexture(resolvedTex, index: 2)
-                metal.dispatch(enc, pipeline: pipeResolve, width: w, height: h)
-                enc.endEncoding()
-                cmd.commit()
-                cmd.waitUntilCompleted()
-            }
+            guard let cmd = metal.commandQueue.makeCommandBuffer(),
+                  let enc = cmd.makeComputeCommandEncoder() else { return nil }
+            enc.setComputePipelineState(pipeResolve)
+            enc.setTexture(accumTex, index: 0)
+            enc.setTexture(minFallbackTex, index: 1)
+            enc.setTexture(resolvedTex, index: 2)
+            metal.dispatch(enc, pipeline: pipeResolve, width: w, height: h)
+            enc.endEncoding()
+            cmd.commit()
+            cmd.waitUntilCompleted()
+            guard cmd.status == .completed, cmd.error == nil else { return nil }
             hdrTex = resolvedTex
         }
 
         // Measure scene stats from resolved linear HDR radiance buffer.
         let stats = Self.computeSceneStats(from: hdrTex)
-        let isAppleBoostedSingle = isSingleShot && frames[refIdx].isDNG
+        // Treat both boosted single-shot DNG AND Apple-processed single-shot HEIC as already tone-mapped (zero double AgX!).
+        let isAppleBoostedSingle = isSingleShot && (useAppleBoostForSingleDNG || !frames[refIdx].isDNG)
         let blackFloor: Float = isAppleBoostedSingle ? 0.0 : min(0.004, stats.p01 * 0.45)
 
         // Exposure anchor: EV-aware gain placing scene P50/face cleanly without grey-lifting pitch-black night skies!
@@ -421,7 +440,8 @@ public final class TrueRadianceHDREngine: Sendable {
         let xdrHeadroom: Float = min(8.0, max(2.0, scaledPeak * 1.05))
 
         let tmMode: UInt32
-        if isAppleBoostedSingle && toneMapper == .auto {
+        if isAppleBoostedSingle {
+            // Avoid double tone-mapping already-rendered Apple single-shot HEIC or boosted DNG.
             tmMode = 2
         } else {
             switch toneMapper {
@@ -458,8 +478,7 @@ public final class TrueRadianceHDREngine: Sendable {
 
         cmd.commit()
         cmd.waitUntilCompleted()
-
-        // Convert SDR Display P3 texture -> CGImage (already Display P3 OETF encoded in shader!).
+        guard cmd.status == .completed, cmd.error == nil else { return nil }
         guard var sdrCG = Self.makeDisplayP3CGImage(fromOETFTex: sdrOutTex) else { return nil }
         let p3 = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
         let extP3 = CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3) ?? p3
@@ -472,10 +491,10 @@ public final class TrueRadianceHDREngine: Sendable {
             let origH = sdrCG.height
             let croppedSDR = MetadataPreservationManager.cropToAspectRatio(sdrCG, portraitRatio: ratio)
             if croppedSDR.width != sdrCG.width || croppedSDR.height != sdrCG.height {
-                let cx = floor(Double(sdrCG.width - croppedSDR.width) * 0.5)
-                let cy = floor(Double(origH - croppedSDR.height) * 0.5)
-                let ciY = CGFloat(origH) - CGFloat(cy) - CGFloat(croppedSDR.height)
-                let cropRect = CGRect(x: cx, y: ciY, width: Double(croppedSDR.width), height: Double(croppedSDR.height))
+                let cx = ((sdrCG.width - croppedSDR.width) / 2) & ~1
+                let cy = ((origH - croppedSDR.height) / 2) & ~1
+                let ciY = CGFloat(origH - cy - croppedSDR.height)
+                let cropRect = CGRect(x: CGFloat(cx), y: ciY, width: CGFloat(croppedSDR.width), height: CGFloat(croppedSDR.height))
                 sdrCG = croppedSDR
                 sdrCI = CIImage(cgImage: croppedSDR)
                 hdrCI = hdrCI?.cropped(to: cropRect).transformed(by: CGAffineTransform(translationX: -cropRect.minX, y: -cropRect.minY))

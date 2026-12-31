@@ -19,23 +19,34 @@ public final class NonDestructiveEditManager: ObservableObject {
     public var canRedo: Bool { record.editHistory.canRedo }
 
     public func commit(label: String, renderedPreviewData: Data?) throws {
-        record.editHistory.commit(label: label, recipe: draftRecipe)
-        draftRecipe = record.currentRecipe
-        try assetManager.updateRecord(record, renderedPreviewData: renderedPreviewData)
+        var next = record
+        next.editHistory.commit(label: label, recipe: draftRecipe)
+        try assetManager.updateRecord(next, renderedPreviewData: renderedPreviewData)
+        record = next
+        draftRecipe = next.currentRecipe
     }
 
     public func undo(renderedPreviewData: Data? = nil) throws {
-        draftRecipe = record.editHistory.undo()
-        try assetManager.updateRecord(record, renderedPreviewData: renderedPreviewData)
+        var next = record
+        let undone = next.editHistory.undo()
+        try assetManager.updateRecord(next, renderedPreviewData: renderedPreviewData)
+        record = next
+        draftRecipe = undone
     }
 
     public func redo(renderedPreviewData: Data? = nil) throws {
-        draftRecipe = record.editHistory.redo()
-        try assetManager.updateRecord(record, renderedPreviewData: renderedPreviewData)
+        var next = record
+        let redone = next.editHistory.redo()
+        try assetManager.updateRecord(next, renderedPreviewData: renderedPreviewData)
+        record = next
+        draftRecipe = redone
     }
 
     public func resetToOriginal(renderedPreviewData: Data? = nil) throws {
-        draftRecipe = record.editHistory.resetToOriginal()
-        try assetManager.updateRecord(record, renderedPreviewData: renderedPreviewData)
+        var next = record
+        let orig = next.editHistory.resetToOriginal()
+        try assetManager.updateRecord(next, renderedPreviewData: renderedPreviewData)
+        record = next
+        draftRecipe = orig
     }
 }

@@ -355,9 +355,25 @@ public enum HDRLabMath {
             let c4 = c * c * c * c
             return clamp01(c * (1.0 + 48.0 * c4) / (1.0 + 48.0 * c4 * c))
         }
-        let ar = whiteLift(1.19687900 * ir - 0.09802088 * ig - 0.09902974 * ib)
-        let ag = whiteLift(-0.05289685 * ir + 1.15190313 * ig - 0.09896118 * ib)
-        let ab = whiteLift(-0.05297164 * ir - 0.09804345 * ig + 1.15107368 * ib)
+        let rr = clamp01(1.19687900 * ir - 0.09802088 * ig - 0.09902974 * ib)
+        let rg = clamp01(-0.05289685 * ir + 1.15190313 * ig - 0.09896118 * ib)
+        let rb = clamp01(-0.05297164 * ir - 0.09804345 * ig + 1.15107368 * ib)
+        // Luminance-proportional rational white lift: preserves skin/sunset RGB ratios strictly!
+        let rawL = 0.2126 * rr + 0.7152 * rg + 0.0722 * rb
+        let liftL = whiteLift(rawL)
+        let lScale = rawL > 1e-6 ? (liftL / rawL) : 1.0
+        var ar = rr * lScale
+        var ag = rg * lScale
+        var ab = rb * lScale
+        let mx = max(ar, max(ag, ab))
+        if mx > 1.0 {
+            ar /= mx; ag /= mx; ab /= mx
+            let t = clamp01((mx - 1.0) / 0.5)
+            ar = ar * (1.0 - t) + liftL * t
+            ag = ag * (1.0 - t) + liftL * t
+            ab = ab * (1.0 - t) + liftL * t
+        }
+        ar = clamp01(ar); ag = clamp01(ag); ab = clamp01(ab)
 
         let luOut = 0.2126 * ar + 0.7152 * ag + 0.0722 * ab
         let luIn = max(1e-6, 0.2126 * lr + 0.7152 * lg + 0.0722 * lb)
@@ -522,15 +538,34 @@ public enum HDRLabMath {
         forwardMatrix2: [Float]?,
         colorMatrix1: [Float]?,
         colorMatrix2: [Float]?,
-        asShotNeutral: [Float]?
+        asShotNeutral: [Float]?,
+        calibrationIlluminant1: Int? = nil,
+        calibrationIlluminant2: Int? = nil
     ) -> [Float] {
         let identity: [Float] = [1, 0, 0, 0, 1, 0, 0, 0, 1]
         let nr = (asShotNeutral?.count ?? 0) >= 3 ? max(1e-4, asShotNeutral![0]) : 0.54
         let ng = (asShotNeutral?.count ?? 0) >= 3 ? max(1e-4, asShotNeutral![1]) : 1.0
         let nb = (asShotNeutral?.count ?? 0) >= 3 ? max(1e-4, asShotNeutral![2]) : 0.65
-        // Rough tungsten->daylight blend using R gain (`ng/nr`).
+        // Rough tungsten->daylight weight using R gain (`ng/nr`), respecting illuminant tag order (17=StdA/2856K, 21=D65/6500K).
         let wbR = ng / nr
-        let tDay = min(1.0, max(0.0, (wbR - 1.40) / 0.55))
+        let rawTDay = min(1.0, max(0.0, (wbR - 1.40) / 0.55))
+        let isIlluminant1Warm: Bool = {
+            guard let i1 = calibrationIlluminant1, let i2 = calibrationIlluminant2 else { return true }
+            func approxK(_ tag: Int) -> Int {
+                switch tag {
+                case 17, 3: return 2856 // Standard A / Tungsten
+                case 18: return 4874    // Standard B
+                case 19: return 6774    // Standard C
+                case 20: return 5500    // D55
+                case 21, 1: return 6504 // D65 / Daylight
+                case 22: return 7504    // D75
+                case 23: return 5003    // D50
+                default: return 5000
+                }
+            }
+            return approxK(i1) <= approxK(i2)
+        }()
+        let tDay = isIlluminant1Warm ? rawTDay : (1.0 - rawTDay)
 
         if let fm = blendMatrices(forwardMatrix1, forwardMatrix2, t: tDay) {
             let m = mul3x3(xyzD50ToDisplayP3, fm)
@@ -572,16 +607,18 @@ public enum HDRLabMath {
         // If a requested -EV was clamped by hardware (so baseGain > 1.25 pushed scaledP50 > 0.32),
         // allow trim to pull cleanly back down to ~0.22 so clamped shots never overexpose!
         let targetP50: Float = isNightMode ? 0.13 : 0.18
+        let highCeiling: Float = isNightMode ? 0.24 : 0.28
+        let highTarget: Float = isNightMode ? 0.20 : 0.24
         var trim: Float = 1.0
         if scaledP50 > 0.003 && scaledP50 < targetP50 {
             let t = clamp01((scaledP50 - 0.003) / (0.012 - 0.003))
             let noiseRamp = t * t * (3.0 - 2.0 * t)
             let desired = min(isNightMode ? 4.0 : 3.2, targetP50 / scaledP50)
             trim = 1.0 + (desired - 1.0) * noiseRamp
-        } else if baseGain > 1.25 && scaledP50 > 0.32 {
-            trim = max(1.0 / baseGain, 0.22 / scaledP50)
-        } else if scaledP50 > 0.36 {
-            trim = max(0.68, 0.32 / scaledP50)
+        } else if baseGain > 1.25 && scaledP50 > highCeiling {
+            trim = max(1.0 / baseGain, highTarget / scaledP50)
+        } else if scaledP50 > highCeiling {
+            trim = max(0.68, highTarget / scaledP50)
         }
         let total = baseGain * trim
         return total.isFinite ? min(16.0, max(0.35, total)) : 1.0

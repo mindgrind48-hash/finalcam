@@ -49,21 +49,26 @@ kernel void extractLumaAndSquare(
     if (gid.x >= w || gid.y >= h) {
         return;
     }
-    // Manual bilinear read avoids relying on hardware 32-bit float linear filtering.
+    // Area-averaged downscale prevents aliasing pores/lashes into guided-filter variance on 48 MP inputs!
     uint iw = inputRGB.get_width();
     uint ih = inputRGB.get_height();
-    float fx = ((float(gid.x) + 0.5f) / float(max(1u, w))) * float(max(1u, iw)) - 0.5f;
-    float fy = ((float(gid.y) + 0.5f) / float(max(1u, h))) * float(max(1u, ih)) - 0.5f;
-    fx = clamp(fx, 0.0f, float(max(1u, iw - 1u)));
-    fy = clamp(fy, 0.0f, float(max(1u, ih - 1u)));
-    uint x0 = uint(floor(fx)), y0 = uint(floor(fy));
-    uint x1 = min(iw - 1u, x0 + 1u), y1 = min(ih - 1u, y0 + 1u);
-    float wx = fx - float(x0), wy = fy - float(y0);
-    float3 c00 = inputRGB.read(uint2(x0, y0)).rgb;
-    float3 c10 = inputRGB.read(uint2(x1, y0)).rgb;
-    float3 c01 = inputRGB.read(uint2(x0, y1)).rgb;
-    float3 c11 = inputRGB.read(uint2(x1, y1)).rgb;
-    float3 rgb = mix(mix(c00, c10, wx), mix(c01, c11, wx), wy);
+    float scaleX = float(iw) / float(max(1u, w));
+    float scaleY = float(ih) / float(max(1u, h));
+    int sx0 = clamp(int(floor(float(gid.x) * scaleX)), 0, int(iw) - 1);
+    int sy0 = clamp(int(floor(float(gid.y) * scaleY)), 0, int(ih) - 1);
+    int sx1 = clamp(int(ceil(float(gid.x + 1u) * scaleX)) - 1, sx0, int(iw) - 1);
+    int sy1 = clamp(int(ceil(float(gid.y + 1u) * scaleY)) - 1, sy0, int(ih) - 1);
+    int stepX = max(1, (sx1 - sx0 + 3) / 4);
+    int stepY = max(1, (sy1 - sy0 + 3) / 4);
+    float3 sumRGB = float3(0.0f);
+    float cnt = 0.0f;
+    for (int sy = sy0; sy <= sy1; sy += stepY) {
+        for (int sx = sx0; sx <= sx1; sx += stepX) {
+            sumRGB += inputRGB.read(uint2(uint(sx), uint(sy))).rgb;
+            cnt += 1.0f;
+        }
+    }
+    float3 rgb = sumRGB / max(1.0f, cnt);
     float l = linearToPerceptual(luminance(rgb));
     outLuma.write(float4(l, 0.0f, 0.0f, 1.0f), gid);
     outLumaSq.write(float4(l * l, 0.0f, 0.0f, 1.0f), gid);
@@ -237,15 +242,15 @@ kernel void applyThreeBandSkinAndGrain(
             pRGB.g = mix(pRGB.g, pL, calm * 0.15f);
             pRGB.b = mix(pRGB.b, pL, calm * 0.08f);
         }
-        float evenAmt = maskW * toneAmt * 0.12f;
-        float3 warmNeutral = float3(pL * 1.06f, pL * 0.99f, pL * 0.92f);
-        pRGB = clamp(mix(pRGB, warmNeutral, evenAmt), 0.0f, 1.0f);
-        outRGB = pow(pRGB, float3(2.2f));
+        // Removed hardcoded pale-peach warmNeutral mix so deep Fitzpatrick V-VI skin tones never turn ashy!
+        outRGB = pow(clamp(pRGB, 0.0f, 1.0f), float3(2.2f));
     }
 
-    // Deterministic luminance-weighted film grain in perceptual space (hue-preserving ratio applied).
+    // Resolution-invariant deterministic film grain (sampled on normalized ~1200 px grid so 48 MP == preview!).
     if (params.filmGrainIntensity > 0.001f) {
-        uint seed = params.grainSeed ^ (gid.x * 374761393u) ^ (gid.y * 668265263u);
+        uint gx = uint(clamp(uv.x, 0.0f, 1.0f) * 1200.0f);
+        uint gy = uint(clamp(uv.y, 0.0f, 1.0f) * 1200.0f * (float(max(1u, h)) / float(max(1u, w))));
+        uint seed = params.grainSeed ^ (gx * 374761393u) ^ (gy * 668265263u);
         float u1 = max(1e-6f, pcgHashFloat(seed));
         float u2 = pcgHashFloat(seed ^ 0xA511E9B3u);
         float gauss = sqrt(-2.0f * log(u1)) * cos(6.2831853f * u2);

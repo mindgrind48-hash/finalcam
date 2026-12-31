@@ -35,54 +35,75 @@ public final class PhotoAssetManager: ObservableObject {
             ?? fm.temporaryDirectory
         self.containerURL = appSupport.appendingPathComponent("FinalCam/Vault", isDirectory: true)
         try? fm.createDirectory(at: containerURL, withIntermediateDirectories: true)
-        reloadAssets()
+        reloadAssetsAsync()
     }
 
     public func layout(for assetID: UUID) -> AssetBundleLayout {
         AssetBundleLayout(assetID: assetID, assetsContainerURL: containerURL)
     }
 
+    /// Loads vault records asynchronously off `@MainActor` (FC-BUG-0110).
+    public func reloadAssetsAsync() {
+        let root = containerURL
+        mergeQueue.async { [weak self] in
+            let loaded = Self.scanVaultRecords(containerURL: root)
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.assets = loaded
+            }
+        }
+    }
+
     public func reloadAssets() {
-        guard let entries = try? fm.contentsOfDirectory(at: containerURL, includingPropertiesForKeys: nil) else {
-            assets = []
-            return
+        assets = Self.scanVaultRecords(containerURL: containerURL)
+    }
+
+    nonisolated private static func scanVaultRecords(containerURL: URL) -> [FinalCamAssetRecord] {
+        let fileMgr = FileManager.default
+        let dec = JSONDecoder()
+        dec.dateDecodingStrategy = .iso8601
+        guard let entries = try? fileMgr.contentsOfDirectory(at: containerURL, includingPropertiesForKeys: nil) else {
+            return []
         }
         var loaded: [FinalCamAssetRecord] = []
         for dir in entries where dir.hasDirectoryPath {
             guard let id = UUID(uuidString: dir.lastPathComponent) else { continue }
-            let bundle = layout(for: id)
+            let bundle = AssetBundleLayout(assetID: id, assetsContainerURL: containerURL)
             guard let mData = try? Data(contentsOf: bundle.metadataURL),
-                  let meta = try? decoder.decode(CaptureMetadataRecord.self, from: mData) else {
+                  let meta = try? dec.decode(CaptureMetadataRecord.self, from: mData) else {
                 continue
             }
             let history: EditHistoryStack
             if let hData = try? Data(contentsOf: bundle.editHistoryURL),
-               let parsed = try? decoder.decode(EditHistoryStack.self, from: hData) {
+               let parsed = try? dec.decode(EditHistoryStack.self, from: hData) {
                 history = parsed
             } else {
                 history = EditHistoryStack(originalRecipe: .original(seed: MetadataPreservationManager.hashSeed(from: id)))
             }
             let pendingMerge: Bool = {
-                guard fm.fileExists(atPath: bundle.burstManifestURL.path),
+                guard fileMgr.fileExists(atPath: bundle.burstManifestURL.path),
                       let bData = try? Data(contentsOf: bundle.burstManifestURL),
-                      let manifest = try? decoder.decode(BurstManifest.self, from: bData) else {
+                      let manifest = try? dec.decode(BurstManifest.self, from: bData) else {
                     return false
                 }
                 return !manifest.isMerged
             }()
+            let favURL = bundle.rootDirectory.appendingPathComponent("favorite.flag")
+            let isFav = fileMgr.fileExists(atPath: favURL.path)
             let record = FinalCamAssetRecord(
                 id: id,
                 metadata: meta,
                 editHistory: history,
-                hasOriginalRAW: fm.fileExists(atPath: bundle.originalRAWURL.path),
-                hasProcessedBase: fm.fileExists(atPath: bundle.processedBaseURL.path),
-                hasDepthSidecar: fm.fileExists(atPath: bundle.depthMapURL.path) && fm.fileExists(atPath: bundle.depthHeaderURL.path),
-                hasShalielieCompatCopy: fm.fileExists(atPath: bundle.photosCompatExportURL.path),
-                hasPendingBurstMerge: pendingMerge
+                hasOriginalRAW: fileMgr.fileExists(atPath: bundle.originalRAWURL.path),
+                hasProcessedBase: fileMgr.fileExists(atPath: bundle.processedBaseURL.path),
+                hasDepthSidecar: fileMgr.fileExists(atPath: bundle.depthMapURL.path) && fileMgr.fileExists(atPath: bundle.depthHeaderURL.path),
+                hasShalielieCompatCopy: fileMgr.fileExists(atPath: bundle.photosCompatExportURL.path),
+                hasPendingBurstMerge: pendingMerge,
+                isFavorite: isFav
             )
             loaded.append(record)
         }
-        assets = loaded.sorted { $0.metadata.capturedAt > $1.metadata.capturedAt }
+        return loaded.sorted { $0.metadata.capturedAt > $1.metadata.capturedAt }
     }
 
     /// Saves a new immutable capture bundle atomically.
@@ -97,8 +118,12 @@ public final class PhotoAssetManager: ObservableObject {
         hasPendingBurstMerge: Bool = false
     ) throws -> FinalCamAssetRecord {
         let bundle = layout(for: assetID)
-        try fm.createDirectory(at: bundle.auxDirectory, withIntermediateDirectories: true)
+        let hasRAW = (originalRAWData?.isEmpty == false)
+        let hasProc = (processedBaseData?.isEmpty == false)
+        let history = EditHistoryStack(originalRecipe: initialRecipe)
 
+        // Write files synchronously when called from background capture queue or off main when large.
+        try fm.createDirectory(at: bundle.auxDirectory, withIntermediateDirectories: true)
         try originalHEICData.write(to: bundle.originalImageURL, options: [.atomic])
         if let rawData = originalRAWData, !rawData.isEmpty {
             try rawData.write(to: bundle.originalRAWURL, options: [.atomic])
@@ -108,17 +133,16 @@ public final class PhotoAssetManager: ObservableObject {
             try proc.write(to: bundle.renderedPreviewURL, options: [.atomic])
         }
         if let thumb = thumbnailCGImage {
-            writeThumbnailJPEG(thumb, to: bundle.thumbnailURL)
-        } else if let src = CGImageSourceCreateWithData((processedBaseData ?? originalHEICData) as CFData, nil),
+            Self.writeThumbnailJPEG(thumb, to: bundle.thumbnailURL)
+        } else if let src = CGImageSourceCreateWithData((hasProc ? processedBaseData! : originalHEICData) as CFData, nil),
                   let thumb = CGImageSourceCreateThumbnailAtIndex(src, 0, [
                     kCGImageSourceCreateThumbnailFromImageAlways: true,
                     kCGImageSourceCreateThumbnailWithTransform: true,
                     kCGImageSourceThumbnailMaxPixelSize: 480
                   ] as CFDictionary) {
-            writeThumbnailJPEG(thumb, to: bundle.thumbnailURL)
+            Self.writeThumbnailJPEG(thumb, to: bundle.thumbnailURL)
         }
 
-        let history = EditHistoryStack(originalRecipe: initialRecipe)
         try encoder.encode(metadata).write(to: bundle.metadataURL, options: [.atomic])
         try encoder.encode(history).write(to: bundle.editHistoryURL, options: [.atomic])
 
@@ -126,8 +150,8 @@ public final class PhotoAssetManager: ObservableObject {
             id: assetID,
             metadata: metadata,
             editHistory: history,
-            hasOriginalRAW: originalRAWData != nil,
-            hasProcessedBase: processedBaseData != nil,
+            hasOriginalRAW: hasRAW,
+            hasProcessedBase: hasProc,
             hasDepthSidecar: fm.fileExists(atPath: bundle.depthMapURL.path) && fm.fileExists(atPath: bundle.depthHeaderURL.path),
             hasShalielieCompatCopy: false,
             hasPendingBurstMerge: hasPendingBurstMerge
@@ -138,7 +162,7 @@ public final class PhotoAssetManager: ObservableObject {
             message: "Saved asset \(assetID.uuidString) (\(metadata.mode.displayName)).",
             details: [
                 "dimensions": metadata.pixelDimensions.formatted,
-                "hasRAW": "\(originalRAWData != nil)",
+                "hasRAW": "\(hasRAW)",
                 "hasHDRGainMap": "\(metadata.hasHDRGainMap)",
                 "depthSource": metadata.depthSource.rawValue
             ]
@@ -155,11 +179,13 @@ public final class PhotoAssetManager: ObservableObject {
             if live.hasProcessedBase && !live.hasPendingBurstMerge {
                 safeRecord.hasPendingBurstMerge = false
             }
-            if live.metadata.burstFramesMerged > safeRecord.metadata.burstFramesMerged {
+            if live.hasProcessedBase || live.metadata.burstFramesMerged > safeRecord.metadata.burstFramesMerged {
                 let lm = live.metadata
                 let sm = safeRecord.metadata
+                let preferLiveMerge = (lm.burstFramesMerged > sm.burstFramesMerged) || (live.hasProcessedBase && !live.hasPendingBurstMerge && sm.processingDurationMS < lm.processingDurationMS)
                 safeRecord.metadata = CaptureMetadataRecord(
-                    assetID: sm.assetID, capturedAt: sm.capturedAt, mode: lm.mode, lens: sm.lens,
+                    assetID: sm.assetID, capturedAt: sm.capturedAt,
+                    mode: preferLiveMerge ? lm.mode : sm.mode, lens: sm.lens,
                     deviceModel: sm.deviceModel, focalLengthMM: sm.focalLengthMM,
                     equivalentFocalLength35mm: sm.equivalentFocalLength35mm,
                     physicalApertureFNumber: sm.physicalApertureFNumber,
@@ -167,28 +193,37 @@ public final class PhotoAssetManager: ObservableObject {
                     exposureBiasEV: sm.exposureBiasEV,
                     whiteBalanceTempK: sm.whiteBalanceTempK, whiteBalanceTint: sm.whiteBalanceTint,
                     focusPosition: sm.focusPosition,
-                    orientation: lm.orientation, colorSpaceName: lm.colorSpaceName,
-                    pixelDimensions: lm.pixelDimensions, rawKind: sm.rawKind,
-                    hasHDRGainMap: lm.hasHDRGainMap, depthSource: sm.depthSource,
+                    orientation: preferLiveMerge ? lm.orientation : sm.orientation,
+                    colorSpaceName: sm.colorSpaceName,
+                    pixelDimensions: preferLiveMerge ? lm.pixelDimensions : sm.pixelDimensions,
+                    rawKind: sm.rawKind,
+                    hasHDRGainMap: preferLiveMerge ? lm.hasHDRGainMap : sm.hasHDRGainMap,
+                    depthSource: sm.depthSource,
                     hasPortraitEffectsMatte: sm.hasPortraitEffectsMatte,
                     capturedSemanticMattes: sm.capturedSemanticMattes,
                     estimatedMasksGenerated: sm.estimatedMasksGenerated,
-                    burstFramesCaptured: lm.burstFramesCaptured,
-                    burstFramesMerged: lm.burstFramesMerged,
-                    burstFramesRejected: lm.burstFramesRejected,
-                    appliedStages: lm.appliedStages,
-                    alignmentMeanResidual: lm.alignmentMeanResidual,
-                    estimatedSNRBoostDB: lm.estimatedSNRBoostDB,
+                    burstFramesCaptured: preferLiveMerge ? lm.burstFramesCaptured : sm.burstFramesCaptured,
+                    burstFramesMerged: preferLiveMerge ? lm.burstFramesMerged : sm.burstFramesMerged,
+                    burstFramesRejected: preferLiveMerge ? lm.burstFramesRejected : sm.burstFramesRejected,
+                    appliedStages: preferLiveMerge ? lm.appliedStages : sm.appliedStages,
+                    alignmentMeanResidual: preferLiveMerge ? lm.alignmentMeanResidual : sm.alignmentMeanResidual,
+                    estimatedSNRBoostDB: preferLiveMerge ? lm.estimatedSNRBoostDB : sm.estimatedSNRBoostDB,
                     captureDurationMS: sm.captureDurationMS,
-                    processingDurationMS: lm.processingDurationMS,
-                    shalielieExportSummary: sm.shalielieExportSummary
+                    processingDurationMS: preferLiveMerge ? lm.processingDurationMS : sm.processingDurationMS,
+                    shalielieExportSummary: sm.shalielieExportSummary ?? lm.shalielieExportSummary
                 )
             }
         }
         let bundle = layout(for: safeRecord.id)
         try encoder.encode(safeRecord.metadata).write(to: bundle.metadataURL, options: [.atomic])
         try encoder.encode(safeRecord.editHistory).write(to: bundle.editHistoryURL, options: [.atomic])
-        if let preview = renderedPreviewData {
+        let favURL = bundle.rootDirectory.appendingPathComponent("favorite.flag")
+        if safeRecord.isFavorite {
+            try? Data([1]).write(to: favURL, options: [.atomic])
+        } else if fm.fileExists(atPath: favURL.path) {
+            try? fm.removeItem(at: favURL)
+        }
+        if let preview = renderedPreviewData, !preview.isEmpty {
             try preview.write(to: bundle.renderedPreviewURL, options: [.atomic])
             if let src = CGImageSourceCreateWithData(preview as CFData, nil),
                let thumb = CGImageSourceCreateThumbnailAtIndex(src, 0, [
@@ -196,7 +231,7 @@ public final class PhotoAssetManager: ObservableObject {
                    kCGImageSourceCreateThumbnailWithTransform: true,
                    kCGImageSourceThumbnailMaxPixelSize: 480
                ] as CFDictionary) {
-                writeThumbnailJPEG(thumb, to: bundle.thumbnailURL)
+                Self.writeThumbnailJPEG(thumb, to: bundle.thumbnailURL)
             }
         }
         if let idx = assets.firstIndex(where: { $0.id == safeRecord.id }) {
@@ -206,8 +241,11 @@ public final class PhotoAssetManager: ObservableObject {
 
     public func deleteAsset(_ id: UUID) {
         let bundle = layout(for: id)
-        try? fm.removeItem(at: bundle.rootDirectory)
         assets.removeAll { $0.id == id }
+        // Synchronize physical directory deletion on mergeQueue so active merges never race mid-write (FC-BUG-0111).
+        mergeQueue.async {
+            try? FileManager.default.removeItem(at: bundle.rootDirectory)
+        }
     }
 
     /// Saves captured burst frames to disk so the shutter unlocks immediately and
@@ -300,29 +338,40 @@ public final class PhotoAssetManager: ObservableObject {
         metadata: CaptureMetadataRecord
     ) throws {
         // Avoid resurrecting deleted asset directories if the user deleted a photo while background merge ran.
-        guard assets.contains(where: { $0.id == assetID }) else { return }
+        guard let idx = assets.firstIndex(where: { $0.id == assetID }) else { return }
         let bundle = layout(for: assetID)
         try processedData.write(to: bundle.processedBaseURL, options: [.atomic])
-        try processedData.write(to: bundle.renderedPreviewURL, options: [.atomic])
-        if let thumb = thumbnailCGImage {
-            writeThumbnailJPEG(thumb, to: bundle.thumbnailURL)
+        // Preserve already-edited previews instead of overwriting with unedited merged base (FC-BUG-0112).
+        let hasUserEdits = assets[idx].currentRecipe.hasVisualEdits
+        if !hasUserEdits || !fm.fileExists(atPath: bundle.renderedPreviewURL.path) {
+            try processedData.write(to: bundle.renderedPreviewURL, options: [.atomic])
+            if let thumb = thumbnailCGImage {
+                Self.writeThumbnailJPEG(thumb, to: bundle.thumbnailURL)
+            }
         }
         Self.markBurstMerged(bundle: bundle)
         try encoder.encode(metadata).write(to: bundle.metadataURL, options: [.atomic])
-        if let idx = assets.firstIndex(where: { $0.id == assetID }) {
-            assets[idx].metadata = metadata
-            assets[idx].hasProcessedBase = true
-            assets[idx].hasPendingBurstMerge = false
-        }
+        assets[idx].metadata = metadata
+        assets[idx].hasProcessedBase = true
+        assets[idx].hasPendingBurstMerge = false
     }
 
     /// Runs `HDRMergeEngine.mergeBurstFromDisk` on a background serial utility queue
     /// (safe for both immediate auto-merge and battery-saving "Merge Later" from Gallery/Editor).
     public func mergePendingBurst(assetID: UUID, onComplete: ((Result<CaptureMetadataRecord, Error>) -> Void)? = nil) {
-        guard !mergingAssetIDs.contains(assetID) else { return }
-        guard let existing = assets.first(where: { $0.id == assetID }) else { return }
+        guard !mergingAssetIDs.contains(assetID) else {
+            onComplete?(.failure(NSError(domain: "FinalCam.Merge", code: -10, userInfo: [NSLocalizedDescriptionKey: "Merge already in progress."])))
+            return
+        }
+        guard let existing = assets.first(where: { $0.id == assetID }) else {
+            onComplete?(.failure(NSError(domain: "FinalCam.Merge", code: -11, userInfo: [NSLocalizedDescriptionKey: "Asset not found."])))
+            return
+        }
         let bundle = layout(for: assetID)
-        guard let manifest = Self.loadBurstManifest(bundle: bundle) else { return }
+        guard let manifest = Self.loadBurstManifest(bundle: bundle) else {
+            onComplete?(.failure(NSError(domain: "FinalCam.Merge", code: -12, userInfo: [NSLocalizedDescriptionKey: "Burst manifest missing."])))
+            return
+        }
 
         mergingAssetIDs.insert(assetID)
         let originalHEICURL = bundle.originalImageURL
@@ -403,10 +452,10 @@ public final class PhotoAssetManager: ObservableObject {
                     return
                 }
             } else if runTrueRadiance {
-                let inputs: [TrueRadianceHDREngine.InputFrame] = manifest.frames.compactMap { entry in
+                // Lazy disk-URL frames prevent ~300 MB RAM spikes on 12-frame Night Sight DNG bursts (FC-BUG-0054).
+                let inputs: [TrueRadianceHDREngine.InputFrame] = manifest.frames.map { entry in
                     let url = bundle.burstDirectory.appendingPathComponent(entry.filename)
-                    guard let data = try? Data(contentsOf: url) else { return nil }
-                    return TrueRadianceHDREngine.InputFrame(data: data, isDNG: entry.isDNG, requestedEV: entry.evBias)
+                    return TrueRadianceHDREngine.InputFrame(data: nil, dataURL: url, isDNG: entry.isDNG, requestedEV: entry.evBias)
                 }
                 let trEngine = TrueRadianceHDREngine()
                 let trTone = HDRToneMapperChoice(rawValue: manifest.hdrToneMapperRaw ?? "") ?? .auto
@@ -488,7 +537,13 @@ public final class PhotoAssetManager: ObservableObject {
             }
 
             let procMS = (CFAbsoluteTimeGetCurrent() - procStart) * 1000.0
-            let mergePrefixes = ["hdrlab:", "tone:", "ai_route(", "ai_mask(", "hdrlab_out(", "bayer_", "mfsr_", "proraw_", "rcd_demosaic", "tr_", "linear_nonbayer", "zero_sharpen", "rl_deconv", "supersample_"]
+            let mergePrefixes = [
+                "hdrlab:", "tone:", "ai_route(", "ai_mask(", "hdrlab_out(",
+                "bayer_", "mfsr_", "proraw_", "rcd_demosaic", "tr_",
+                "linear_nonbayer", "zero_sharpen", "rl_deconv", "supersample_",
+                "tiled_", "night_", "hdr_day_", "chroma_safe_", "guided_base",
+                "crop(", "rot(", "single_"
+            ]
             let keptStages = baseMeta.appliedStages.filter { st in !mergePrefixes.contains(where: { st.hasPrefix($0) }) }
             let updatedStages = keptStages + outStages
             let preservedMode: CaptureMode = (baseMeta.mode == .proRAW || baseMeta.mode == .portrait)
@@ -554,7 +609,7 @@ public final class PhotoAssetManager: ObservableObject {
     }
 
     /// Saves a copy of an image (and optional paired RAW DNG) into Apple Photos without modifying FinalCam's vault.
-    public func exportToPhotosLibrary(fileURL: URL, rawURL: URL? = nil, location: CLLocation? = nil) async throws {
+    public func exportToPhotosLibrary(fileURL: URL, rawURL: URL? = nil, location: CLLocation? = nil, creationDate: Date? = nil) async throws {
         let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
         guard status == .authorized || status == .limited else {
             throw NSError(domain: "FinalCam.Photos", code: -1, userInfo: [NSLocalizedDescriptionKey: "Photo Library add permission denied."])
@@ -565,6 +620,9 @@ public final class PhotoAssetManager: ObservableObject {
             if let loc = location {
                 request.location = loc
             }
+            if let date = creationDate {
+                request.creationDate = date
+            }
             if let raw = rawURL, FileManager.default.fileExists(atPath: raw.path) {
                 let opts = PHAssetResourceCreationOptions()
                 opts.shouldMoveFile = false
@@ -573,20 +631,48 @@ public final class PhotoAssetManager: ObservableObject {
         }
     }
 
-    /// Exports an editable FinalCam folder copy (original + sidecars + edit history JSON).
+    /// Exports an editable FinalCam folder copy (original + sidecars + edit history JSON, excluding bulky `burst/`).
     public func exportEditablePackageURL(for id: UUID) throws -> URL {
         let bundle = layout(for: id)
-        let exportRoot = fm.temporaryDirectory.appendingPathComponent("FinalCam_Export_\(id.uuidString)", isDirectory: true)
-        if fm.fileExists(atPath: exportRoot.path) {
-            try fm.removeItem(at: exportRoot)
+        // Clean up any stale prior temp export folders first (FC-BUG-0116).
+        if let tmpItems = try? fm.contentsOfDirectory(at: fm.temporaryDirectory, includingPropertiesForKeys: nil) {
+            for u in tmpItems where u.lastPathComponent.hasPrefix("FinalCam_Export_") {
+                try? fm.removeItem(at: u)
+            }
         }
+        let exportRoot = fm.temporaryDirectory.appendingPathComponent("FinalCam_Export_\(id.uuidString)", isDirectory: true)
         try fm.copyItem(at: bundle.rootDirectory, to: exportRoot)
+        let burstCopy = exportRoot.appendingPathComponent("burst", isDirectory: true)
+        if fm.fileExists(atPath: burstCopy.path) {
+            try? fm.removeItem(at: burstCopy)
+        }
         return exportRoot
     }
 
-    private func writeThumbnailJPEG(_ image: CGImage, to url: URL) {
+    /// Strictly downscales any CGImage to <= 480 px long edge before writing `thumbnail.jpg` (FC-BUG-0108).
+    nonisolated private static func writeThumbnailJPEG(_ image: CGImage, to url: URL, maxLongEdge: Int = 480) {
+        let long = max(image.width, image.height)
+        let thumbCG: CGImage
+        if long > maxLongEdge && maxLongEdge > 0 {
+            let scale = Double(maxLongEdge) / Double(long)
+            let tw = max(1, Int((Double(image.width) * scale).rounded()))
+            let th = max(1, Int((Double(image.height) * scale).rounded()))
+            let space = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
+            if let ctx = CGContext(
+                data: nil, width: tw, height: th, bitsPerComponent: 8, bytesPerRow: tw * 4,
+                space: space, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+            ) {
+                ctx.interpolationQuality = .high
+                ctx.draw(image, in: CGRect(x: 0, y: 0, width: tw, height: th))
+                thumbCG = ctx.makeImage() ?? image
+            } else {
+                thumbCG = image
+            }
+        } else {
+            thumbCG = image
+        }
         guard let dest = CGImageDestinationCreateWithURL(url as CFURL, UTType.jpeg.identifier as CFString, 1, nil) else { return }
-        CGImageDestinationAddImage(dest, image, [kCGImageDestinationLossyCompressionQuality: 0.80] as CFDictionary)
+        CGImageDestinationAddImage(dest, thumbCG, [kCGImageDestinationLossyCompressionQuality: 0.80] as CFDictionary)
         CGImageDestinationFinalize(dest)
     }
 }

@@ -27,6 +27,7 @@ struct CameraView: View {
     @State private var showHDRLabGuide = false
     @State private var activeDeckTab: UpperDeckTab? = nil
     @State private var unavailableReason: String?
+    @State private var cachedGalleryThumb: UIImage?
 
     var body: some View {
         ZStack {
@@ -88,6 +89,13 @@ struct CameraView: View {
                                 Image(uiImage: zebra)
                                     .resizable()
                                     .scaledToFit()
+                                    .mask {
+                                        if let ratio = settings.sessionFrontAspectRatio.portraitWidthOverHeight, !engine.dynamicAspectRatiosAvailable {
+                                            AspectCropInnerMask(containerSize: geo.size, widthOverHeight: ratio, sensorRatio: engine.activeSensorAspectRatio)
+                                        } else {
+                                            Rectangle()
+                                        }
+                                    }
                                     .allowsHitTesting(false)
                             }
 
@@ -98,7 +106,7 @@ struct CameraView: View {
                                     .allowsHitTesting(false)
                             }
 
-                            if let ratio = settings.sessionFrontAspectRatio.portraitWidthOverHeight {
+                            if let ratio = settings.sessionFrontAspectRatio.portraitWidthOverHeight, !engine.dynamicAspectRatiosAvailable {
                                 AspectCropOverlay(
                                     containerSize: geo.size,
                                     widthOverHeight: ratio,
@@ -208,12 +216,30 @@ struct CameraView: View {
         .onChange(of: scenePhase) { _, phase in
             switch phase {
             case .active:
-                engine.resumeSession()
+                if !anyModalPresented { engine.resumeSession() }
+            case .inactive:
+                engine.cancelSelfTimer()
             case .background:
                 engine.pauseSession()
-            default:
+            @unknown default:
                 break
             }
+        }
+        .onChange(of: anyModalPresented) { _, presented in
+            if presented {
+                engine.pauseSession()
+            } else if scenePhase == .active {
+                engine.resumeSession()
+            }
+        }
+        .task(id: "\(assetManager.assets.first?.id.uuidString ?? "none")_\(Int(assetManager.assets.first?.metadata.processingDurationMS ?? 0))") {
+            guard let first = assetManager.assets.first else { cachedGalleryThumb = nil; return }
+            let path = assetManager.layout(for: first.id).thumbnailURL.path
+            let loaded = await Task.detached(priority: .utility) { () -> UIImage? in
+                guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else { return nil }
+                return UIImage(data: data)
+            }.value
+            if !Task.isCancelled { cachedGalleryThumb = loaded }
         }
         .sheet(isPresented: $showGallery) {
             GalleryView()
@@ -225,7 +251,6 @@ struct CameraView: View {
             SettingsView(onApplyToSession: {
                 settings.syncSessionFromDefaults()
                 engine.syncLiveFXParams()
-                engine.setWhiteBalance(settings.sessionWhiteBalance)
                 engine.reconfigure(mode: settings.sessionMode, lens: settings.sessionLens, resolution: settings.sessionResolution)
             })
             .environmentObject(settings)
@@ -329,6 +354,8 @@ struct CameraView: View {
                         .frame(width: 30, height: 30)
                         .background(Color.white.opacity(0.12), in: Circle())
             }
+            .disabled(!(engine.activeCaptureDevice?.hasFlash ?? true))
+            .opacity((engine.activeCaptureDevice?.hasFlash ?? true) ? 1.0 : 0.35)
 
             Menu {
                 ForEach(engine.activeSupportedMPs) { preset in
@@ -342,7 +369,7 @@ struct CameraView: View {
             } label: {
                 Text(resolutionShortLabel)
                     .font(.caption2.monospacedDigit().weight(.bold))
-                    .foregroundColor(settings.sessionResolution == .mp48 ? .yellow : .white)
+                    .foregroundColor(resolutionShortLabel == "48MP" ? .yellow : .white)
                     .padding(.horizontal, 8)
                     .frame(height: 26)
                     .background(Color.white.opacity(0.14), in: Capsule())
@@ -361,7 +388,7 @@ struct CameraView: View {
             } label: {
                 Text(settings.sessionFrontAspectRatio.displayLabel)
                     .font(.caption2.weight(.bold))
-                    .foregroundColor(settings.sessionFrontAspectRatio == .ratio4x3 || settings.sessionFrontAspectRatio == .auto ? .white : .cyan)
+                    .foregroundColor(settings.sessionFrontAspectRatio == .auto || settings.sessionFrontAspectRatio == .ratio4x3 || settings.sessionFrontAspectRatio == .ratio3x4 ? .white : .cyan)
                     .padding(.horizontal, 8)
                     .frame(height: 26)
                     .background(Color.white.opacity(0.14), in: Capsule())
@@ -539,7 +566,15 @@ struct CameraView: View {
                     get: { settings.sessionHDRLabAIRouter },
                     set: { enabled in
                         settings.sessionHDRLabAIRouter = enabled
-                        settings.defaults.hdrLabAIRouterEnabled = enabled
+                        var next = settings.defaults
+                        next.hdrLabAIRouterEnabled = enabled
+                        if enabled {
+                            settings.sessionHDRLabEnabled = false
+                            settings.sessionHDREnhancedEnabled = false
+                            next.hdrLabEnabled = false
+                            next.hdrEnhancedEnabled = false
+                        }
+                        settings.defaults = next
                         engine.reconfigure(mode: settings.sessionMode, lens: settings.sessionLens, resolution: settings.sessionResolution)
                     }
                 ))
@@ -586,11 +621,15 @@ struct CameraView: View {
                     get: { settings.sessionHDRLabEnabled },
                     set: { enabled in
                         settings.sessionHDRLabEnabled = enabled
-                        settings.defaults.hdrLabEnabled = enabled
-                        if enabled && settings.sessionHDRLabAIRouter {
+                        var next = settings.defaults
+                        next.hdrLabEnabled = enabled
+                        if enabled {
                             settings.sessionHDRLabAIRouter = false
-                            settings.defaults.hdrLabAIRouterEnabled = false
+                            settings.sessionHDREnhancedEnabled = false
+                            next.hdrLabAIRouterEnabled = false
+                            next.hdrEnhancedEnabled = false
                         }
+                        settings.defaults = next
                         engine.reconfigure(mode: settings.sessionMode, lens: settings.sessionLens, resolution: settings.sessionResolution)
                     }
                 ))
@@ -691,7 +730,15 @@ struct CameraView: View {
                     get: { settings.sessionHDREnhancedEnabled },
                     set: { enabled in
                         settings.sessionHDREnhancedEnabled = enabled
-                        settings.defaults.hdrEnhancedEnabled = enabled
+                        var next = settings.defaults
+                        next.hdrEnhancedEnabled = enabled
+                        if enabled {
+                            settings.sessionHDRLabAIRouter = false
+                            settings.sessionHDRLabEnabled = false
+                            next.hdrLabAIRouterEnabled = false
+                            next.hdrLabEnabled = false
+                        }
+                        settings.defaults = next
                         engine.reconfigure(mode: settings.sessionMode, lens: settings.sessionLens, resolution: settings.sessionResolution)
                     }
                 ))
@@ -754,11 +801,25 @@ struct CameraView: View {
                     Picker("HDR+", selection: Binding(
                         get: { settings.sessionHDRToggle },
                         set: { next in
-                            let wasOff = (settings.sessionHDRToggle == .off)
+                            let wasForce = HardwareCapabilityMatrix.shouldForcePhysicalTopology(
+                                effectiveMode: settings.sessionMode, lens: settings.sessionLens,
+                                hdrLabEnabled: settings.sessionHDRLabEnabled, hdrLabAIRouterEnabled: settings.sessionHDRLabAIRouter,
+                                hdrLabEngine: settings.sessionHDRLabEngine, hdrEnhancedEnabled: settings.sessionHDREnhancedEnabled,
+                                hdrEnhancedMethod: settings.sessionHDREnhancedMethod, hdrToggle: settings.sessionHDRToggle,
+                                nightToggle: settings.sessionNightToggle, nightInPortraitEnabled: settings.sessionNightInPortrait,
+                                isLowLight: engine.isLowLightDetected
+                            )
                             settings.sessionHDRToggle = next
                             settings.defaults.hdrToggle = next
-                            let isNowOff = (next == .off)
-                            if settings.sessionMode == .photo && wasOff != isNowOff {
+                            let nowForce = HardwareCapabilityMatrix.shouldForcePhysicalTopology(
+                                effectiveMode: settings.sessionMode, lens: settings.sessionLens,
+                                hdrLabEnabled: settings.sessionHDRLabEnabled, hdrLabAIRouterEnabled: settings.sessionHDRLabAIRouter,
+                                hdrLabEngine: settings.sessionHDRLabEngine, hdrEnhancedEnabled: settings.sessionHDREnhancedEnabled,
+                                hdrEnhancedMethod: settings.sessionHDREnhancedMethod, hdrToggle: next,
+                                nightToggle: settings.sessionNightToggle, nightInPortraitEnabled: settings.sessionNightInPortrait,
+                                isLowLight: engine.isLowLightDetected
+                            )
+                            if wasForce != nowForce {
                                 engine.reconfigure(mode: settings.sessionMode, lens: settings.sessionLens, resolution: settings.sessionResolution)
                             }
                             engine.syncLiveFXParams()
@@ -775,11 +836,25 @@ struct CameraView: View {
                     Picker("Night Sight", selection: Binding(
                         get: { settings.sessionNightToggle },
                         set: { next in
-                            let wasOff = (settings.sessionNightToggle == .off)
+                            let wasForce = HardwareCapabilityMatrix.shouldForcePhysicalTopology(
+                                effectiveMode: settings.sessionMode, lens: settings.sessionLens,
+                                hdrLabEnabled: settings.sessionHDRLabEnabled, hdrLabAIRouterEnabled: settings.sessionHDRLabAIRouter,
+                                hdrLabEngine: settings.sessionHDRLabEngine, hdrEnhancedEnabled: settings.sessionHDREnhancedEnabled,
+                                hdrEnhancedMethod: settings.sessionHDREnhancedMethod, hdrToggle: settings.sessionHDRToggle,
+                                nightToggle: settings.sessionNightToggle, nightInPortraitEnabled: settings.sessionNightInPortrait,
+                                isLowLight: engine.isLowLightDetected
+                            )
                             settings.sessionNightToggle = next
                             settings.defaults.nightToggle = next
-                            let isNowOff = (next == .off)
-                            if settings.sessionMode == .photo && wasOff != isNowOff {
+                            let nowForce = HardwareCapabilityMatrix.shouldForcePhysicalTopology(
+                                effectiveMode: settings.sessionMode, lens: settings.sessionLens,
+                                hdrLabEnabled: settings.sessionHDRLabEnabled, hdrLabAIRouterEnabled: settings.sessionHDRLabAIRouter,
+                                hdrLabEngine: settings.sessionHDRLabEngine, hdrEnhancedEnabled: settings.sessionHDREnhancedEnabled,
+                                hdrEnhancedMethod: settings.sessionHDREnhancedMethod, hdrToggle: settings.sessionHDRToggle,
+                                nightToggle: next, nightInPortraitEnabled: settings.sessionNightInPortrait,
+                                isLowLight: engine.isLowLightDetected
+                            )
+                            if wasForce != nowForce {
                                 engine.reconfigure(mode: settings.sessionMode, lens: settings.sessionLens, resolution: settings.sessionResolution)
                             }
                             engine.syncLiveFXParams()
@@ -861,15 +936,19 @@ struct CameraView: View {
             if isAnyHDROverrideActive {
                 Button {
                     settings.sessionHDRLabAIRouter = false
-                    settings.defaults.hdrLabAIRouterEnabled = false
                     settings.sessionHDRLabEnabled = false
-                    settings.defaults.hdrLabEnabled = false
                     settings.sessionHDREnhancedEnabled = false
-                    settings.defaults.hdrEnhancedEnabled = false
+                    settings.sessionNightInPortrait = false
                     settings.sessionHDRToggle = .off
-                    settings.defaults.hdrToggle = .off
                     settings.sessionNightToggle = .off
-                    settings.defaults.nightToggle = .off
+                    var next = settings.defaults
+                    next.hdrLabAIRouterEnabled = false
+                    next.hdrLabEnabled = false
+                    next.hdrEnhancedEnabled = false
+                    next.enableNightInPortrait = false
+                    next.hdrToggle = .off
+                    next.nightToggle = .off
+                    settings.defaults = next
                     if settings.sessionMode == .hdrPlus || settings.sessionMode == .nightSight {
                         settings.sessionMode = .photo
                     }
@@ -961,7 +1040,7 @@ struct CameraView: View {
                     Text("SS").font(.caption2.weight(.bold)).foregroundColor(.yellow).frame(width: 28, alignment: .leading)
                     Slider(
                         value: Binding(
-                            get: { log2(max(engine.minSupportedExposureSeconds, engine.isManualExposureActive ? engine.manualShutterSeconds : engine.liveExposureSeconds)) },
+                            get: { min(maxLog, max(minLog, log2(max(1e-6, engine.isManualExposureActive ? engine.manualShutterSeconds : engine.liveExposureSeconds)))) },
                             set: { engine.setManualExposure(durationSeconds: pow(2.0, $0), iso: engine.isManualExposureActive ? engine.manualISOValue : engine.liveISO) }
                         ),
                         in: minLog...maxLog
@@ -999,7 +1078,7 @@ struct CameraView: View {
                     Text("ISO").font(.caption2.weight(.bold)).foregroundColor(.cyan).frame(width: 28, alignment: .leading)
                     Slider(
                         value: Binding(
-                            get: { log2(max(1.0, Double(engine.isManualExposureActive ? engine.manualISOValue : engine.liveISO))) },
+                            get: { min(isoMaxLog, max(isoMinLog, log2(max(1.0, Double(engine.isManualExposureActive ? engine.manualISOValue : engine.liveISO))))) },
                             set: { engine.setManualExposure(durationSeconds: engine.isManualExposureActive ? engine.manualShutterSeconds : engine.liveExposureSeconds, iso: Float(pow(2.0, $0))) }
                         ),
                         in: isoMinLog...isoMaxLog
@@ -1020,7 +1099,7 @@ struct CameraView: View {
                 .padding(.vertical, 4)
             }
 
-            // EV bias (works in Auto AE)
+            // EV bias (works in Auto AE) + one-tap reset
             HStack(spacing: 6) {
                 Text("EV").font(.caption2.weight(.bold)).foregroundColor(.white).frame(width: 28, alignment: .leading)
                 Slider(value: $settings.sessionExposureEV, in: -2.0...2.0, step: 0.1)
@@ -1028,8 +1107,18 @@ struct CameraView: View {
                     .onChange(of: settings.sessionExposureEV) { _, val in
                         engine.setExposureBias(Float(val))
                     }
+                if abs(settings.sessionExposureEV) > 0.05 {
+                    Button("0") {
+                        settings.sessionExposureEV = 0.0
+                        engine.setExposureBias(0.0)
+                    }
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundColor(.black)
+                    .padding(.horizontal, 6).padding(.vertical, 2)
+                    .background(Color.yellow, in: Capsule())
+                }
                 Text(String(format: "%+.1f", settings.sessionExposureEV))
-                    .font(.caption2.monospacedDigit()).foregroundColor(.yellow).frame(width: 48, alignment: .trailing)
+                    .font(.caption2.monospacedDigit()).foregroundColor(.yellow).frame(width: 38, alignment: .trailing)
             }
 
             autoSliderRow("WB", binding: $settings.sessionWhiteBalance, range: 2800...7800, format: "%.0fK") {
@@ -1039,7 +1128,12 @@ struct CameraView: View {
             HStack(spacing: 6) {
                 Text("FOC").font(.caption2.weight(.bold)).foregroundColor(.white).frame(width: 28, alignment: .leading)
                 Button {
-                    if engine.isManualFocusActive { engine.setAutoFocus() } else { engine.setManualFocus(lensPosition: 0.5) }
+                    if engine.isManualFocusActive {
+                        engine.setAutoFocus()
+                    } else {
+                        let currentPos = engine.activeCaptureDevice?.lensPosition ?? 0.5
+                        engine.setManualFocus(lensPosition: currentPos)
+                    }
                 } label: {
                     Text(engine.isManualFocusActive ? "MAN" : "AF")
                         .font(.system(size: 9, weight: .bold))
@@ -1183,18 +1277,50 @@ struct CameraView: View {
                 }
                 .pickerStyle(.segmented)
             }
+            if settings.sessionLens.isFront && engine.supportsSmartFramingOnActiveDevice {
+                HStack {
+                    Toggle("Smart Framing (18MP Center Stage)", isOn: Binding(
+                        get: { engine.isSmartFramingEnabled },
+                        set: { engine.toggleSmartFraming($0) }
+                    ))
+                    .font(.caption2.weight(.semibold))
+                    .foregroundColor(.cyan)
+                    if engine.isSmartFramingEnabled && !engine.smartFramingRecommendationTag.isEmpty {
+                        Button(engine.smartFramingRecommendationTag) {
+                            engine.applyRecommendedSmartFraming()
+                        }
+                        .font(.system(size: 9, weight: .bold).monospacedDigit())
+                        .foregroundColor(.black)
+                        .padding(.horizontal, 6).padding(.vertical, 3)
+                        .background(Color.cyan, in: Capsule())
+                    }
+                }
+            }
             Toggle("Manual Per-Frame EV + Main Frame Pin", isOn: $settings.sessionManualEVMode)
                 .font(.caption2.weight(.semibold))
                 .foregroundColor(.cyan)
+            if settings.sessionManualEVMode && settings.sessionMode == .photo && settings.sessionHDRToggle == .off && settings.sessionNightToggle == .off {
+                Text("Tip: Turn HDR+ or Night Sight ON (or switch mode) so manual bracket EV offsets run.")
+                    .font(.system(size: 9))
+                    .foregroundColor(.orange)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
             if settings.sessionManualEVMode {
                 HStack {
                     Text("Frames: \(settings.sessionManualEVOffsets.count)").font(.caption2).foregroundColor(.white.opacity(0.85))
                     Spacer()
+                    Button("Reset EV") {
+                        settings.sessionExposureEV = 0.0
+                        engine.setExposureBias(0.0)
+                        settings.sessionManualEVOffsets = CameraSettingsProfile.factoryDefault.manualEVOffsets
+                        settings.sessionPinnedRefIndex = -1
+                    }
+                    .buttonStyle(.bordered).tint(.yellow).font(.caption2)
                     Button("-") {
                         guard settings.sessionManualEVOffsets.count > 2 else { return }
                         settings.sessionManualEVOffsets.removeLast()
                         if settings.sessionPinnedRefIndex >= settings.sessionManualEVOffsets.count {
-                            settings.sessionPinnedRefIndex = settings.sessionManualEVOffsets.count - 1
+                            settings.sessionPinnedRefIndex = -1
                         }
                     }
                     .buttonStyle(.bordered).font(.caption2)
@@ -1274,6 +1400,12 @@ struct CameraView: View {
                 let isSelected = settings.sessionLens == lens && !engine.isPortrait8xActive
                 Button {
                     settings.sessionLens = lens
+                    if let check = engine.capabilityMatrix?.modeAvailability(mode: settings.sessionMode, lens: lens),
+                       !check.available {
+                        settings.sessionMode = .photo
+                        settings.sessionExposurePriority = .auto
+                        unavailableReason = "\(check.reason ?? "Mode unavailable on \(lens.displayLabel)") — switched to Photo."
+                    }
                     engine.reconfigure(mode: settings.sessionMode, lens: lens, resolution: settings.sessionResolution)
                 } label: {
                     Text(lens.displayLabel)
@@ -1287,7 +1419,11 @@ struct CameraView: View {
             if settings.sessionMode == .portrait && !settings.sessionLens.isFront {
                 let is8x = engine.isPortrait8xActive
                 Button {
+                    let wasPhysicalNonTele = (!engine.activeDeviceIsVirtual && settings.sessionLens != .telephoto)
                     settings.sessionLens = .telephoto
+                    if wasPhysicalNonTele {
+                        engine.reconfigure(mode: .portrait, lens: .telephoto, resolution: settings.sessionResolution)
+                    }
                     engine.setPortrait8xZoom()
                 } label: {
                     Text("8×")
@@ -1348,8 +1484,7 @@ struct CameraView: View {
         HStack {
             Button { showGallery = true } label: {
                 Group {
-                    if let first = assetManager.assets.first,
-                       let uiImg = UIImage(contentsOfFile: assetManager.layout(for: first.id).thumbnailURL.path) {
+                    if let uiImg = cachedGalleryThumb {
                         Image(uiImage: uiImg).resizable().scaledToFill()
                     } else {
                         Image(systemName: "photo.on.rectangle")
@@ -1385,10 +1520,10 @@ struct CameraView: View {
             Button {
                 let next: CameraLens = settings.sessionLens.isFront ? .main : .front
                 settings.sessionLens = next
+                settings.sessionExposurePriority = .auto
                 if let check = engine.capabilityMatrix?.modeAvailability(mode: settings.sessionMode, lens: next),
                    !check.available {
                     settings.sessionMode = .photo
-                    settings.sessionExposurePriority = .auto
                     unavailableReason = "\(check.reason ?? "Mode unavailable on \(next.displayLabel)") — switched to Photo."
                 }
                 engine.reconfigure(mode: settings.sessionMode, lens: next, resolution: settings.sessionResolution)
@@ -1448,12 +1583,19 @@ struct CameraView: View {
         .padding(.vertical, 2)
     }
 
+    private var anyModalPresented: Bool {
+        showGallery || showSettings || showDiagnostics || showCameraHelp || showHDRLabGuide
+    }
+
     private var isAnyHDROverrideActive: Bool {
         settings.sessionHDRLabAIRouter
             || settings.sessionHDRLabEnabled
             || settings.sessionHDREnhancedEnabled
+            || settings.sessionNightInPortrait
             || settings.sessionHDRToggle != .off
             || settings.sessionNightToggle != .off
+            || settings.sessionMode == .hdrPlus
+            || settings.sessionMode == .nightSight
     }
 
     private var activeHDRSummaryLabel: String {
@@ -1515,17 +1657,16 @@ struct CameraView: View {
     }
 
     private var resolutionShortLabel: String {
-        let locked12 = engine.isZoomLockedToOneX
-            || settings.sessionHDRLabAIRouter
-            || (settings.sessionHDRLabEnabled && settings.sessionHDRLabEngine.requires12MP)
-            || settings.sessionHDREnhancedEnabled
-        if locked12 { return "12MP" }
+        let labLock12 = settings.sessionHDRLabAIRouter || (settings.sessionHDRLabEnabled && settings.sessionHDRLabEngine.requires12MP)
+        let enhLock12 = !settings.sessionHDRLabEnabled && !settings.sessionHDRLabAIRouter && settings.sessionHDREnhancedEnabled
+        if engine.isZoomLockedToOneX || labLock12 || enhLock12 { return "12MP" }
         let clamped: ResolutionPreset = engine.activeSupportedMPs.contains(settings.sessionResolution)
             ? settings.sessionResolution
             : (engine.activeSupportedMPs.first ?? .mp12)
         switch clamped {
         case .auto: return "AUTO"
         case .mp12: return "12MP"
+        case .mp18: return "18MP"
         case .mp24: return "24MP"
         case .mp48: return "48MP"
         }
@@ -1576,7 +1717,7 @@ private struct AspectCropOverlay: View {
         let cw = containerSize.width
         let ch = containerSize.height
         if cw > 0 && ch > 0 {
-            let safeSensor = max(0.3, min(1.5, sensorRatio))
+            let safeSensor = max(0.3, min(1.85, sensorRatio))
             let containerRatio = Double(cw / ch)
             let sensorW: CGFloat = containerRatio > safeSensor ? ch * CGFloat(safeSensor) : cw
             let sensorH: CGFloat = containerRatio > safeSensor ? ch : cw / CGFloat(safeSensor)
@@ -1596,6 +1737,30 @@ private struct AspectCropOverlay: View {
                     .stroke(Color.white.opacity(0.65), lineWidth: 1)
                     .frame(width: cropW, height: cropH)
             }
+        }
+    }
+}
+
+/// Opaque inner crop rectangle mask matching `AspectCropOverlay` (prevents inverted zebra masking).
+private struct AspectCropInnerMask: View {
+    let containerSize: CGSize
+    let widthOverHeight: Double
+    let sensorRatio: Double
+
+    var body: some View {
+        let cw = containerSize.width
+        let ch = containerSize.height
+        if cw > 0 && ch > 0 {
+            let safeSensor = max(0.3, min(1.85, sensorRatio))
+            let containerRatio = Double(cw / ch)
+            let sensorW: CGFloat = containerRatio > safeSensor ? ch * CGFloat(safeSensor) : cw
+            let sensorH: CGFloat = containerRatio > safeSensor ? ch : cw / CGFloat(safeSensor)
+            let cropW: CGFloat = safeSensor > widthOverHeight ? sensorH * CGFloat(widthOverHeight) : sensorW
+            let cropH: CGFloat = safeSensor > widthOverHeight ? sensorH : sensorW / CGFloat(widthOverHeight)
+            Rectangle()
+                .fill(Color.white)
+                .frame(width: cropW, height: cropH)
+                .position(x: cw * 0.5, y: ch * 0.5)
         }
     }
 }

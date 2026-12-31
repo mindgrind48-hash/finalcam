@@ -23,9 +23,17 @@ public enum SemanticSceneMaskBuilder {
         hintedFaceBoxes: [FinalCamCore.NormalizedRect] = [],
         targetWidth: Int = 256
     ) -> Masks {
-        let w = max(64, min(256, targetWidth))
-        let aspect = Double(max(1, image.height)) / Double(max(1, image.width))
-        let h = max(48, min(256, Int((Double(w) * aspect).rounded())))
+        let longCap = max(64, min(256, targetWidth))
+        let imgW = max(1, image.width), imgH = max(1, image.height)
+        let w: Int
+        let h: Int
+        if imgW >= imgH {
+            w = longCap
+            h = max(48, Int((Double(longCap) * Double(imgH) / Double(imgW)).rounded()))
+        } else {
+            h = longCap
+            w = max(48, Int((Double(longCap) * Double(imgW) / Double(imgH)).rounded()))
+        }
 
         // 1. Downsample upright RGBA8 buffer (tiny: 256×192 = 196 KB!)
         var rgba = [UInt8](repeating: 0, count: w * h * 4)

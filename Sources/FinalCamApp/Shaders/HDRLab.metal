@@ -12,9 +12,11 @@ using namespace metal;
 //    + matched extended-linear XDR HDR output for native iOS 18+ ISO 21496-1 Gain Maps!
 
 struct QuadPackParams {
-    float blackLevel;
+    float4 blackLevel4; // (R, Gr, Gb, B) per-channel DNG BlackLevel
     float invRange;
     uint pattern; // 0=RGGB, 1=BGGR, 2=GRBG, 3=GBRG
+    uint pad0;
+    uint pad1;
 };
 
 struct QuadTierAccumParams {
@@ -98,6 +100,14 @@ struct LanczosDownParams {
     float scaleY;
 };
 
+struct HDRLabGuideParams {
+    float blackFloor;
+    uint hasColorMatrix;
+    float m00; float m01; float m02;
+    float m10; float m11; float m12;
+    float m20; float m21; float m22;
+};
+
 static inline float lumaP3(float3 c) {
     return dot(c, float3(0.2126f, 0.7152f, 0.0722f));
 }
@@ -164,8 +174,8 @@ static inline float4 readQuadRigid(texture2d<float, access::read> tex, float2 co
 static inline float readMaskBilinear(texture2d<float, access::read> tex, float2 uv) {
     uint w = tex.get_width();
     uint h = tex.get_height();
-    float fx = clamp(uv.x, 0.0f, 1.0f) * float(max(1u, w - 1u));
-    float fy = clamp(uv.y, 0.0f, 1.0f) * float(max(1u, h - 1u));
+    float fx = clamp(uv.x * float(max(1u, w)) - 0.5f, 0.0f, float(max(1u, w - 1u)));
+    float fy = clamp(uv.y * float(max(1u, h)) - 0.5f, 0.0f, float(max(1u, h - 1u)));
     uint x0 = uint(floor(fx));
     uint y0 = uint(floor(fy));
     uint x1 = min(w - 1u, x0 + 1u);
@@ -194,16 +204,17 @@ kernel void packBayerToQuadRGBA16F(
     uint by = gid.y * 2u;
     uint bw = rawBayer.get_width();
     uint bh = rawBayer.get_height();
-    float p00 = clamp((rawBayer.read(uint2(min(bx, bw - 1u), min(by, bh - 1u))).r - params.blackLevel) * params.invRange, 0.0f, 1.0f);
-    float p10 = clamp((rawBayer.read(uint2(min(bx + 1u, bw - 1u), min(by, bh - 1u))).r - params.blackLevel) * params.invRange, 0.0f, 1.0f);
-    float p01 = clamp((rawBayer.read(uint2(min(bx, bw - 1u), min(by + 1u, bh - 1u))).r - params.blackLevel) * params.invRange, 0.0f, 1.0f);
-    float p11 = clamp((rawBayer.read(uint2(min(bx + 1u, bw - 1u), min(by + 1u, bh - 1u))).r - params.blackLevel) * params.invRange, 0.0f, 1.0f);
+    float p00 = rawBayer.read(uint2(min(bx, bw - 1u), min(by, bh - 1u))).r;
+    float p10 = rawBayer.read(uint2(min(bx + 1u, bw - 1u), min(by, bh - 1u))).r;
+    float p01 = rawBayer.read(uint2(min(bx, bw - 1u), min(by + 1u, bh - 1u))).r;
+    float p11 = rawBayer.read(uint2(min(bx + 1u, bw - 1u), min(by + 1u, bh - 1u))).r;
 
-    float4 quad;
-    if (params.pattern == 0u)      quad = float4(p00, p10, p01, p11); // RGGB
-    else if (params.pattern == 1u) quad = float4(p11, p01, p10, p00); // BGGR
-    else if (params.pattern == 2u) quad = float4(p10, p00, p11, p01); // GRBG
-    else                           quad = float4(p01, p11, p00, p10); // GBRG
+    float4 rawQ;
+    if (params.pattern == 0u)      rawQ = float4(p00, p10, p01, p11); // RGGB
+    else if (params.pattern == 1u) rawQ = float4(p11, p01, p10, p00); // BGGR
+    else if (params.pattern == 2u) rawQ = float4(p10, p00, p11, p01); // GRBG
+    else                           rawQ = float4(p01, p11, p00, p10); // GBRG
+    float4 quad = clamp((rawQ - params.blackLevel4) * params.invRange, 0.0f, 1.0f);
     quadOut.write(quad, gid);
 }
 
@@ -223,8 +234,8 @@ kernel void quadHotPixelSuppress(
     for (int dy = -1; dy <= 1; ++dy) {
         int ny = clamp(int(gid.y) + dy, 0, h - 1);
         for (int dx = -1; dx <= 1; ++dx) {
-            if (dx == 0 && dy == 0) continue;
             int nx = clamp(int(gid.x) + dx, 0, w - 1);
+            if (nx == int(gid.x) && ny == int(gid.y)) continue;
             float4 nb = src.read(uint2(uint(nx), uint(ny)));
             hi = max(hi, nb);
             lo = min(lo, nb);
@@ -344,7 +355,7 @@ kernel void quadPoissonRadianceMerge(
 
     // Poisson photon-SNR weight proportional to exposure time `e` (squared when preferring least-noisy single tier).
     float lowRamp = smoothstep(params.readFloor * 0.25f, params.readFloor * 2.5f, curMax);
-    float highRamp = smoothstep(params.satCeiling, params.satCeiling - 0.08f, curMax);
+    float highRamp = 1.0f - smoothstep(params.satCeiling - 0.08f, params.satCeiling, curMax);
     float baseW = (params.useStrictMaxUnclipped != 0u) ? (e * e) : e;
     float wt = max(0.0f, baseW * max(0.05f, lowRamp) * highRamp);
 
@@ -448,10 +459,19 @@ static inline float3 agx60HueRestore(float3 lin, float punchPower, float restore
         -0.05289685f * sLin.r + 1.15190313f * sLin.g - 0.09896118f * sLin.b,
         -0.05297164f * sLin.r - 0.09804345f * sLin.g + 1.15107368f * sLin.b
     ), 0.0f, 1.0f);
-    // C-infinity monotonic rational display-white lift: anchors 1.0 white near 242/255 while keeping
-    // blacks deep (0.004->2.5), shadows crisp (0.05->64), mid-grey natural (0.18->125), zero slope kink!
-    float3 o4 = rawOut * rawOut * rawOut * rawOut;
-    float3 agxOut = clamp(rawOut * (1.0f + 48.0f * o4) / (1.0f + 48.0f * o4 * rawOut), 0.0f, 1.0f);
+    // C-infinity luminance-proportional rational display-white lift: anchors 1.0 white near 242/255
+    // while strictly preserving skin/sunset RGB ratios (zero channel distortion or hue shift!).
+    float rawL = lumaP3(rawOut);
+    float r4 = rawL * rawL * rawL * rawL;
+    float liftL = clamp(rawL * (1.0f + 48.0f * r4) / (1.0f + 48.0f * r4 * rawL), 0.0f, 1.0f);
+    float lScale = (rawL > 1e-6f) ? (liftL / rawL) : 1.0f;
+    float3 agxOut = rawOut * lScale;
+    float mx = max(agxOut.r, max(agxOut.g, agxOut.b));
+    if (mx > 1.0f) {
+        float t = clamp((mx - 1.0f) / 0.5f, 0.0f, 1.0f);
+        agxOut = mix(agxOut / mx, float3(liftL), t);
+    }
+    agxOut = clamp(agxOut, 0.0f, 1.0f);
 
     // 60% hue restoration (krojew/AgXHDR math): blend chromaticity back toward original linear hue.
     float luOut = lumaP3(agxOut);
@@ -499,17 +519,17 @@ kernel void renderHDRLabDual(
     float3 lin = (rawL > 1e-5f) ? (rawLin * (anchoredL * gain / rawL)) : float3(0.0f);
     float origL = anchoredL * gain;
 
-    // Halo-free Fast Guided Filter local shadow recovery + backlit face lift (NEVER lifts pure blacks hazy!).
+    // Halo-free Fast Guided Filter local shadow recovery + backlit face lift (targets deep shadows only!).
     float logL = (params.hasGuidedBase != 0u)
         ? (readMaskBilinear(guidedBaseLog, uv) + log2(gain))
         : log2(max(1e-4f, origL));
     float notNoiseFloor = smoothstep(-7.5f, -5.5f, logL);
-    float darkMask = 1.0f - smoothstep(-3.2f, -1.0f, logL);
-    float liftEV = clamp(params.shadowLift, 0.0f, 1.0f) * darkMask * notNoiseFloor * 0.90f;
+    float darkMask = 1.0f - smoothstep(-5.0f, -2.8f, logL);
+    float liftEV = clamp(params.shadowLift, 0.0f, 1.0f) * darkMask * notNoiseFloor * 0.75f;
     if (params.hasFaceMask != 0u && params.faceLiftEV > 0.001f) {
         float fw = clamp(readMaskBilinear(faceMask, uv), 0.0f, 1.0f);
-        float faceDark = 1.0f - smoothstep(-2.4f, -0.6f, logL);
-        liftEV += fw * faceDark * notNoiseFloor * clamp(params.faceLiftEV, 0.0f, 1.50f);
+        float faceDark = 1.0f - smoothstep(-3.8f, -2.0f, logL);
+        liftEV += fw * faceDark * notNoiseFloor * clamp(params.faceLiftEV, 0.0f, 0.85f);
     }
     if (params.hasSkyMask != 0u && params.skyPullEV > 0.001f) {
         float sw = clamp(readMaskBilinear(skyMask, uv), 0.0f, 1.0f);
@@ -701,9 +721,11 @@ kernel void mfsrAnisotropicSplatAccum(
     float3 num = float3(0.0f);
     float3 den = float3(0.0f);
     for (int dy = -2; dy <= 2; ++dy) {
-        int sy = clamp(cy + dy, 0, bh - 1);
+        int sy = cy + dy;
+        if (sy < 0 || sy >= bh) continue;
         for (int dx = -2; dx <= 2; ++dx) {
-            int sx = clamp(cx + dx, 0, bw - 1);
+            int sx = cx + dx;
+            if (sx < 0 || sx >= bw) continue;
             float2 d = float2(float(sx), float(sy)) - srcPos;
             float mahal = d.x * (i00 * d.x + i01 * d.y) + d.y * (i01 * d.x + i11 * d.y);
             float wk = exp(-0.5f * max(0.0f, mahal));
@@ -732,7 +754,46 @@ kernel void mfsrAnisotropicSplatAccum(
     blended.g = (newW.g > 1e-5f) ? ((prevRGB.g * prevW.g + num.g) / newW.g) : ((prevW.g > 1e-5f) ? prevRGB.g : refFallback.g);
     blended.b = (newW.b > 1e-5f) ? ((prevRGB.b * prevW.b + num.b) / newW.b) : ((prevW.b > 1e-5f) ? prevRGB.b : refFallback.b);
     accumRGB.write(float4(clamp(blended, 0.0f, 64.0f), 1.0f), gid);
-    accumW.write(float4(min(newW, float3(64.0f)), 1.0f), gid);
+    accumW.write(float4(min(newW, float3(1024.0f)), 1.0f), gid);
+}
+
+/// Extracts quarter-res log2 Display P3 luminance AFTER `camToDisplayP3` + `blackFloor` subtraction (zero extra full-res copy!).
+kernel void hdrLabLogLumaGuideExtract(
+    texture2d<float, access::read> hdrLinear [[texture(0)]],
+    texture2d<float, access::write> outLogL [[texture(1)]],
+    texture2d<float, access::write> outLogLSq [[texture(2)]],
+    constant HDRLabGuideParams &params [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint qw = outLogL.get_width();
+    uint qh = outLogL.get_height();
+    if (gid.x >= qw || gid.y >= qh) return;
+    uint sw = hdrLinear.get_width();
+    uint sh = hdrLinear.get_height();
+    uint x0 = min(sw - 1u, gid.x * 4u);
+    uint y0 = min(sh - 1u, gid.y * 4u);
+    float sumL = 0.0f;
+    float cnt = 0.0f;
+    for (uint dy = 0u; dy < 4u; ++dy) {
+        uint sy = min(sh - 1u, y0 + dy);
+        for (uint dx = 0u; dx < 4u; ++dx) {
+            uint sx = min(sw - 1u, x0 + dx);
+            float3 c = safeFinite4(hdrLinear.read(uint2(sx, sy))).rgb;
+            if (params.hasColorMatrix != 0u) {
+                c = max(float3(0.0f), float3(
+                    params.m00 * c.r + params.m01 * c.g + params.m02 * c.b,
+                    params.m10 * c.r + params.m11 * c.g + params.m12 * c.b,
+                    params.m20 * c.r + params.m21 * c.g + params.m22 * c.b
+                ));
+            }
+            float l = max(0.0f, lumaP3(c) - max(0.0f, params.blackFloor));
+            sumL += log2(max(1e-4f, l));
+            cnt += 1.0f;
+        }
+    }
+    float avg = sumL / max(1.0f, cnt);
+    outLogL.write(float4(avg, 0.0f, 0.0f, 1.0f), gid);
+    outLogLSq.write(float4(avg * avg, 0.0f, 0.0f, 1.0f), gid);
 }
 
 /// Pass 1 of damped Richardson-Lucy deconvolution: computes clamped ratio d / (u * P).

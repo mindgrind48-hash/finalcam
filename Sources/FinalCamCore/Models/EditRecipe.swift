@@ -262,7 +262,7 @@ public struct EditRecipe: Codable, Equatable, Sendable {
         subjectEdgeRefinement = (try? c.decodeIfPresent(Double.self, forKey: .subjectEdgeRefinement)) ?? d.subjectEdgeRefinement
         bokehProfile = (try? c.decodeIfPresent(OpticalBokehProfile.self, forKey: .bokehProfile)) ?? d.bokehProfile
         toneEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .toneEnabled)) ?? (abs(exposureEV) > 0.001 || hdrBalance > 0.001 || highlightRecovery > 0.001 || shadowLift > 0.001 || abs(contrast) > 0.001 || abs(whiteBalanceShiftK) > 1.0 || abs(tintShift) > 0.1 || abs(vibrance) > 0.001)
-        skinTextureEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .skinTextureEnabled)) ?? (skinSmoothing > 0.001 || abs(textureAdjust) > 0.001 || filmGrainIntensity > 0.001)
+        skinTextureEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .skinTextureEnabled)) ?? (skinSmoothing > 0.001 || abs(textureAdjust) > 0.001 || filmGrainIntensity > 0.001 || skinDetailRecovery > 0.001 || naturalSkinTone > 0.001 || abs(fineDetailPreservation - 0.85) > 0.001)
         virtualFocalLengthMM = (try? c.decodeIfPresent(Double.self, forKey: .virtualFocalLengthMM)) ?? 35
         focusRange = (try? c.decodeIfPresent(Double.self, forKey: .focusRange)) ?? 0
         highlightBoost = (try? c.decodeIfPresent(Double.self, forKey: .highlightBoost)) ?? 3.4
@@ -483,10 +483,11 @@ public struct EditHistoryStack: Codable, Equatable, Sendable {
             entries.removeSubrange((currentIndex + 1)..<entries.count)
         }
         entries.append(EditHistoryEntry(label: label, recipe: clamped))
-        if entries.count > maxEntries {
-            let overflow = entries.count - maxEntries
+        let cap = max(2, maxEntries)
+        if entries.count > cap {
+            let overflow = entries.count - cap
             // Always retain index 0 (Original) by removing oldest non-original entries.
-            entries.removeSubrange(1...(overflow))
+            entries.removeSubrange(1...overflow)
         }
         currentIndex = entries.count - 1
     }

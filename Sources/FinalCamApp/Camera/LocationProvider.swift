@@ -43,15 +43,16 @@ public final class LocationProvider: NSObject, CLLocationManagerDelegate, @unche
     public var currentLocation: CLLocation? {
         lock.lock()
         defer { lock.unlock() }
-        guard isEnabled else { return nil }
-        return latestLocation
+        guard isEnabled, let loc = latestLocation else { return nil }
+        guard loc.horizontalAccuracy >= 0, loc.horizontalAccuracy <= 100.0,
+              abs(loc.timestamp.timeIntervalSinceNow) <= 300.0 else { return nil }
+        return loc
     }
 
-    /// Formats a `CLLocation` into a standard ImageIO `{GPS}` EXIF dictionary.
+    /// Formats a `CLLocation` into a standard ImageIO `{GPS}` EXIF dictionary (omits altitude if vertical accuracy invalid).
     public static func gpsEXIFDictionary(for location: CLLocation) -> [CFString: Any] {
         let lat = location.coordinate.latitude
         let lon = location.coordinate.longitude
-        let alt = location.altitude
         let dfDate = DateFormatter()
         dfDate.locale = Locale(identifier: "en_US_POSIX")
         dfDate.calendar = Calendar(identifier: .gregorian)
@@ -62,16 +63,20 @@ public final class LocationProvider: NSObject, CLLocationManagerDelegate, @unche
         dfTime.calendar = Calendar(identifier: .gregorian)
         dfTime.timeZone = TimeZone(secondsFromGMT: 0)
         dfTime.dateFormat = "HH:mm:ss.SS"
-        return [
+        var dict: [CFString: Any] = [
             kCGImagePropertyGPSLatitude: abs(lat),
             kCGImagePropertyGPSLatitudeRef: lat >= 0 ? "N" : "S",
             kCGImagePropertyGPSLongitude: abs(lon),
             kCGImagePropertyGPSLongitudeRef: lon >= 0 ? "E" : "W",
-            kCGImagePropertyGPSAltitude: abs(alt),
-            kCGImagePropertyGPSAltitudeRef: alt >= 0 ? 0 : 1,
             kCGImagePropertyGPSDateStamp: dfDate.string(from: location.timestamp),
             kCGImagePropertyGPSTimeStamp: dfTime.string(from: location.timestamp)
         ]
+        if location.verticalAccuracy >= 0 {
+            let alt = location.altitude
+            dict[kCGImagePropertyGPSAltitude] = abs(alt)
+            dict[kCGImagePropertyGPSAltitudeRef] = alt >= 0 ? 0 : 1
+        }
+        return dict
     }
 
     /// Injects `{GPS}` into encoded HEIC bytes ONLY when user opted in and a fix is available.
@@ -105,7 +110,10 @@ public final class LocationProvider: NSObject, CLLocationManagerDelegate, @unche
     }
 
     public func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
-        guard let last = locations.last else { return }
+        guard let last = locations.last,
+              last.horizontalAccuracy >= 0,
+              last.horizontalAccuracy <= 100.0,
+              abs(last.timestamp.timeIntervalSinceNow) <= 300.0 else { return }
         lock.lock()
         latestLocation = last
         lock.unlock()

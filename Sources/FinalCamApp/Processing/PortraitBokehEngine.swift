@@ -54,28 +54,76 @@ public final class PortraitBokehEngine: Sendable {
         }
 
         let cleanedDepth = inpaintDepthHoles(depthValues, width: depthWidth, height: depthHeight)
-        let upsampledDepth = resample(cleanedDepth, srcW: depthWidth, srcH: depthHeight, dstW: input.width, dstH: input.height, fallback: 2.0)
-        let upsampledMatte = resample(subjectMatte, srcW: matteWidth, srcH: matteHeight, dstW: input.width, dstH: input.height, fallback: 0.0)
+        let dW = max(1, depthWidth), dH = max(1, depthHeight)
+        let mW = max(1, matteWidth), mH = max(1, matteHeight)
+        let validMatte = (matteWidth > 0 && matteHeight > 0 && subjectMatte.count >= matteWidth * matteHeight)
+            ? subjectMatte : [Float](repeating: 0, count: 1)
+        // Only resample small/preview depth & matte when <= 1600 px; at 48 MP upload native-size buffers to cut RAM ~90%!
+        let useNativeUpload = (input.width > 1600 || input.height > 1600)
+        let depthTexW = useNativeUpload ? dW : input.width
+        let depthTexH = useNativeUpload ? dH : input.height
+        let matteTexW = useNativeUpload ? (validMatte.count > 1 ? mW : 1) : input.width
+        let matteTexH = useNativeUpload ? (validMatte.count > 1 ? mH : 1) : input.height
+        let uploadDepth = useNativeUpload
+            ? cleanedDepth
+            : resample(cleanedDepth, srcW: depthWidth, srcH: depthHeight, dstW: input.width, dstH: input.height, fallback: 2.0)
+        let uploadMatte = useNativeUpload
+            ? validMatte
+            : resample(subjectMatte, srcW: matteWidth, srcH: matteHeight, dstW: input.width, dstH: input.height, fallback: 0.0)
 
-        guard let rawDepthTex = metal.makeR32FloatTexture(values: upsampledDepth, width: input.width, height: input.height),
-              let matteTex = metal.makeR32FloatTexture(values: upsampledMatte, width: input.width, height: input.height) else {
+        guard let rawDepthSrc = metal.makeR32FloatTexture(values: uploadDepth, width: depthTexW, height: depthTexH),
+              let matteSrc = metal.makeR32FloatTexture(values: uploadMatte, width: matteTexW, height: matteTexH) else {
             return nil
         }
 
-        // Sample depth at user's tapped focus point (smoothed 3x3 neighborhood).
-        let fx = max(0, min(input.width - 1, Int((recipe.focusPoint.x * Double(input.width)).rounded())))
-        let fy = max(0, min(input.height - 1, Int((recipe.focusPoint.y * Double(input.height)).rounded())))
+        // Sample depth at user's tapped focus point directly from native cleaned depth (3x3 median, zero 48 MP array!).
+        let fx = max(0, min(dW - 1, Int((recipe.focusPoint.x * Double(dW)).rounded())))
+        let fy = max(0, min(dH - 1, Int((recipe.focusPoint.y * Double(dH)).rounded())))
         var fSamples: [Float] = []
         for dy in -1...1 {
             for dx in -1...1 {
-                let x = max(0, min(input.width - 1, fx + dx))
-                let y = max(0, min(input.height - 1, fy + dy))
-                let d = upsampledDepth[y * input.width + x]
-                if d > 0.1 { fSamples.append(d) }
+                let x = max(0, min(dW - 1, fx + dx))
+                let y = max(0, min(dH - 1, fy + dy))
+                let d = cleanedDepth[y * dW + x]
+                if d > 0.1 && d.isFinite { fSamples.append(d) }
             }
         }
         fSamples.sort()
         let focusDepth = fSamples.isEmpty ? 1.5 : fSamples[fSamples.count / 2]
+
+        // Upsample native depth/matte to GPU working textures when exporting >1600 px (zero 48 MP CPU arrays!).
+        let rawDepthTex: MTLTexture
+        let matteTex: MTLTexture
+        if useNativeUpload {
+            guard let fullD = metal.makeTexture(width: input.width, height: input.height, pixelFormat: .r32Float),
+                  let fullM = metal.makeTexture(width: input.width, height: input.height, pixelFormat: .r32Float),
+                  let upPipe = try? metal.pipeline(named: "upsampleR32Bilinear"),
+                  let upCmd = metal.commandQueue.makeCommandBuffer() else {
+                return nil
+            }
+            if let dEnc = upCmd.makeComputeCommandEncoder() {
+                dEnc.setComputePipelineState(upPipe)
+                dEnc.setTexture(rawDepthSrc, index: 0)
+                dEnc.setTexture(fullD, index: 1)
+                metal.dispatch(dEnc, pipeline: upPipe, width: input.width, height: input.height)
+                dEnc.endEncoding()
+            }
+            if let mEnc = upCmd.makeComputeCommandEncoder() {
+                mEnc.setComputePipelineState(upPipe)
+                mEnc.setTexture(matteSrc, index: 0)
+                mEnc.setTexture(fullM, index: 1)
+                metal.dispatch(mEnc, pipeline: upPipe, width: input.width, height: input.height)
+                mEnc.endEncoding()
+            }
+            upCmd.commit()
+            upCmd.waitUntilCompleted()
+            guard upCmd.status == .completed, upCmd.error == nil else { return nil }
+            rawDepthTex = fullD
+            matteTex = fullM
+        } else {
+            rawDepthTex = rawDepthSrc
+            matteTex = matteSrc
+        }
 
         // Pass 1 & 2: Full-res for <= 1600 px previews; 2-pass half-res + full-res composite for > 1600 px
         // exports so 48 MP photos avoid GPU watchdog timeouts & stippling while keeping hair/eyes razor sharp!
@@ -100,9 +148,10 @@ public final class PortraitBokehEngine: Sendable {
 
         guard let cmd = metal.commandQueue.makeCommandBuffer() else { return nil }
 
-        // Pass 1: Joint-bilateral depth edge refinement guided by full-res RGB image.
+        // Pass 1: Joint-bilateral depth edge refinement guided by full-res RGB image (resolution-scaled radius!).
         if let rEnc = cmd.makeComputeCommandEncoder() {
-            var rParams = RefineParams(radius: 2, rangeSigma: 0.08)
+            let scaledRadius = Int32(max(2, min(8, Int((2.0 * resScaleFull).rounded()))))
+            var rParams = RefineParams(radius: scaledRadius, rangeSigma: 0.08)
             rEnc.setComputePipelineState(refinePipe)
             rEnc.setTexture(rawDepthTex, index: 0)
             rEnc.setTexture(input, index: 1)
@@ -200,6 +249,8 @@ public final class PortraitBokehEngine: Sendable {
     /// across up to 8 passes, then fills any isolated hole with the valid median depth!
     private func inpaintDepthHoles(_ src: [Float], width: Int, height: Int) -> [Float] {
         guard width > 0, height > 0, src.count >= width * height else { return src }
+        let hasHole = src.contains { !($0 > 0.05 && $0.isFinite) }
+        if !hasHole { return src }
         var cur = src
         var next = src
         let maxPasses = 8
@@ -235,7 +286,7 @@ public final class PortraitBokehEngine: Sendable {
                     }
                 }
             }
-            cur = next
+            swap(&cur, &next)
             if holesLeft == 0 { break }
         }
         let valid = cur.filter { $0 > 0.05 && $0.isFinite }.sorted()

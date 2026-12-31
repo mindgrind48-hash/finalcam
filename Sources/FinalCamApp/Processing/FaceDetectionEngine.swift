@@ -69,16 +69,27 @@ public final class FaceDetectionEngine: Sendable {
                 func fillRegion(_ region: VNFaceLandmarkRegion2D?, expand: CGFloat) {
                     guard let region, region.pointCount >= 3 else { return }
                     let pts = region.normalizedPoints.map(convert)
+                    var cx: CGFloat = 0, cy: CGFloat = 0
                     var minX = CGFloat.greatestFiniteMagnitude, maxX = -CGFloat.greatestFiniteMagnitude
                     var minY = CGFloat.greatestFiniteMagnitude, maxY = -CGFloat.greatestFiniteMagnitude
                     for p in pts {
+                        cx += p.x; cy += p.y
                         minX = min(minX, p.x); maxX = max(maxX, p.x)
                         minY = min(minY, p.y); maxY = max(maxY, p.y)
                     }
-                    let padX = (maxX - minX) * expand
-                    let padY = (maxY - minY) * expand
-                    let rect = CGRect(x: minX - padX, y: minY - padY, width: (maxX - minX) + 2 * padX, height: (maxY - minY) + 2 * padY)
-                    ctx.fillEllipse(in: rect)
+                    cx /= CGFloat(pts.count)
+                    cy /= CGFloat(pts.count)
+                    // Closed anatomical polygon expanded radially around its centroid (no cheek/chin bleed!).
+                    let expanded = pts.map { p in
+                        CGPoint(x: cx + (p.x - cx) * (1.0 + expand), y: cy + (p.y - cy) * (1.0 + expand))
+                    }
+                    let strokePad = max(1.5, min(maxX - minX, maxY - minY) * max(0.08, expand * 0.35))
+                    ctx.setLineWidth(strokePad)
+                    ctx.setLineJoin(.round)
+                    ctx.beginPath()
+                    ctx.addLines(between: expanded)
+                    ctx.closePath()
+                    ctx.drawPath(using: .fillStroke)
                 }
 
                 // Expand eyes and eyebrows generously to keep eyelashes & brow hairs razor-sharp.

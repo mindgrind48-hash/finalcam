@@ -677,54 +677,62 @@ extension StylePorter {
         }?.to
         let auxiliaryTargets = templateTargets?.isEmpty == false
             ? templateTargets!
-            : [target.primary]
+            : [manifest.donorPrimaryItem]
         var specs: [HEIF.ItemSpec] = []
 
         if !targetSlots.isEmpty {
             let shared = targetSlots.keys.filter { donorSlots[$0] != nil }.sorted()
             let extra = targetSlots.keys.filter { donorSlots[$0] == nil }.sorted()
             let spare = donorSlots.keys.filter { targetSlots[$0] == nil }.sorted()
-            guard let anyTargetID = targetSlots.sorted(by: { $0.key < $1.key }).first?.value,
-                  let newHVCCBytes = try HEIF.propertyBytes(
-                    targetBytes,
-                    table: target.properties,
-                    itemID: anyTargetID,
-                    type: "hvcC"
-                  ) else {
-                throw StylePortError.unsupportedPhoto
+
+            // Deduplicate appended ipco boxes so per-matte hvcC/ispe/pixi/colr updates stay accurate
+            // without overflowing the 127-property narrow-ipma limit (FC-BUG-0186).
+            var boxCache: [Bytes: Int] = [:]
+            var currentProps = try HEIF.parseProperties(metadata, meta: topBox(metadata, type: "meta"))
+            for existingProp in currentProps.properties where existingProp.index <= 127 {
+                if let existingBytes = try? byteSlice(metadata, existingProp.box.offset, existingProp.box.size) {
+                    boxCache[existingBytes] = existingProp.index
+                }
             }
-            let appended = try HEIF.appendProperty(in: metadata, box: newHVCCBytes)
-            metadata = appended.0
-            let oldHVCCSource = shared.first.flatMap { donorSlots[$0] } ?? templateItemID
-            guard let oldHVCC = HEIF.property(
-                donorProperties,
-                itemID: oldHVCCSource,
-                type: "hvcC"
-            ) else {
-                throw StylePortError.invalidData("Donor matte hvcC property is missing.")
+            func ensureBox(_ box: Bytes) throws -> Int {
+                if let cached = boxCache[box] { return cached }
+                guard currentProps.properties.count < 126 else {
+                    throw StylePortError.invalidData("Donor ipco exceeded 127-property limit while updating mattes.")
+                }
+                let appended = try HEIF.appendProperty(in: metadata, box: box)
+                metadata = appended.0
+                currentProps = try HEIF.parseProperties(metadata, meta: topBox(metadata, type: "meta"))
+                boxCache[box] = appended.1
+                return appended.1
             }
 
             for uri in shared {
                 guard let donorItemID = donorSlots[uri], let targetItemID = targetSlots[uri] else {
                     continue
                 }
-                metadata = try HEIF.repointProperty(
-                    in: metadata,
-                    itemID: donorItemID,
-                    oldIndex: oldHVCC.index,
-                    newIndex: appended.1
-                )
-                metadata = try HEIF.replaceItemProperty(
-                    in: metadata,
-                    itemID: donorItemID,
-                    type: "auxC",
-                    sourceBox: HEIF.propertyBytes(
+                for propType in ["hvcC", "ispe", "pixi", "colr", "auxC"] {
+                    guard let newBox = try HEIF.propertyBytes(
                         targetBytes,
                         table: target.properties,
                         itemID: targetItemID,
-                        type: "auxC"
-                    )
-                )
+                        type: propType
+                    ), let oldProp = HEIF.property(currentProps, itemID: donorItemID, type: propType) else {
+                        continue
+                    }
+                    let oldBox = try? byteSlice(metadata, oldProp.box.offset, oldProp.box.size)
+                    if oldBox != newBox {
+                        let newIdx = try ensureBox(newBox)
+                        if oldProp.index != newIdx {
+                            metadata = try HEIF.repointProperty(
+                                in: metadata,
+                                itemID: donorItemID,
+                                oldIndex: oldProp.index,
+                                newIndex: newIdx
+                            )
+                            currentProps = try HEIF.parseProperties(metadata, meta: topBox(metadata, type: "meta"))
+                        }
+                    }
+                }
                 payloads[donorItemID] = try HEIF.extractItem(
                     targetBytes,
                     locations: target.locations,
@@ -744,27 +752,27 @@ extension StylePorter {
                 }
             }
 
-            let currentProperties = try HEIF.parseProperties(
-                metadata,
-                meta: topBox(metadata, type: "meta")
-            )
-            let templateAssociations = currentProperties.associations[templateItemID] ?? []
-            let templateAuxiliaryIndex = HEIF.property(
-                currentProperties,
-                itemID: templateItemID,
-                type: "auxC"
-            )?.index
-            let matteReuse = templateAssociations.compactMap { association -> (Int, Bool)? in
-                association.index == templateAuxiliaryIndex
-                    ? nil
-                    : (association.index, association.essential)
-            }
+            let templateRotation = HEIF.property(currentProps, itemID: templateItemID, type: "irot")
             for uri in extra {
                 guard let targetItemID = targetSlots[uri] else { continue }
+                var reused: [(Int, Bool)] = []
+                if let rot = templateRotation { reused.append((rot.index, true)) }
+                for propType in ["ispe", "pixi", "colr", "hvcC"] {
+                    if let box = try HEIF.propertyBytes(
+                        targetBytes,
+                        table: target.properties,
+                        itemID: targetItemID,
+                        type: propType
+                    ) {
+                        let idx = try ensureBox(box)
+                        let essential = (propType != "ispe" && propType != "pixi")
+                        reused.append((idx, essential))
+                    }
+                }
                 specs.append(HEIF.ItemSpec(
                     key: uri,
                     uri: uri,
-                    reusedProperties: matteReuse,
+                    reusedProperties: reused,
                     auxiliaryBox: try HEIF.propertyBytes(
                         targetBytes,
                         table: target.properties,

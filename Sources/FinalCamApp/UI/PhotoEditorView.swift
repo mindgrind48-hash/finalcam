@@ -38,6 +38,8 @@ struct PhotoEditorView: View {
     @State private var burstThumbnails: [(index: Int, ev: Float, image: UIImage)] = []
     @State private var selectedBurstRefIndex: Int? = nil
     @State private var renderTask: Task<Void, Never>?
+    @State private var loadTask: Task<Void, Never>?
+    @State private var isExporting = false
     @State private var currentLoadedMaxDim: Int = 1200
     @State private var zoomScale: CGFloat = 1.0
     @State private var lastZoomScale: CGFloat = 1.0
@@ -111,10 +113,20 @@ struct PhotoEditorView: View {
                                         .onChanged { value in
                                             let next = min(8.0, max(1.0, lastZoomScale * value))
                                             zoomScale = next
-                                            if next <= 1.01 { panOffset = .zero; lastPanOffset = .zero }
+                                            if next <= 1.01 {
+                                                panOffset = .zero; lastPanOffset = .zero
+                                            } else {
+                                                let maxX = geo.size.width * (next - 1.0) * 0.5
+                                                let maxY = geo.size.height * (next - 1.0) * 0.5
+                                                panOffset = CGSize(
+                                                    width: min(maxX, max(-maxX, panOffset.width)),
+                                                    height: min(maxY, max(-maxY, panOffset.height))
+                                                )
+                                            }
                                         }
                                         .onEnded { _ in
                                             lastZoomScale = zoomScale
+                                            lastPanOffset = panOffset
                                             if zoomScale > 1.5 && currentLoadedMaxDim < 2400 {
                                                 renderPreview(maxDim: editor.draftRecipe.hasVisualEdits ? 2400 : 3072)
                                             }
@@ -149,17 +161,16 @@ struct PhotoEditorView: View {
                             }
                             .onTapGesture(count: 1) { location in
                                 guard selectedTab == .bokeh, fit.width > 0, fit.height > 0 else { return }
-                                // Map tap through inverse zoom & pan transform into exact photo coordinates!
-                                let cx = geo.size.width * 0.5
-                                let cy = geo.size.height * 0.5
-                                let unpannedX = (location.x - panOffset.width - cx) / max(1.0, zoomScale) + cx
-                                let unpannedY = (location.y - panOffset.height - cy) / max(1.0, zoomScale) + cy
-                                let nx = (unpannedX - fit.minX) / fit.width
-                                let ny = (unpannedY - fit.minY) / fit.height
+                                // Gesture is attached BEFORE `.scaleEffect`/`.offset`, so `location` is already unscaled local coords (FC-BUG-0119).
+                                let nx = (location.x - fit.minX) / fit.width
+                                let ny = (location.y - fit.minY) / fit.height
                                 guard nx >= 0, nx <= 1, ny >= 0, ny <= 1 else { return }
                                 editor.draftRecipe.focusPoint = NormalizedPoint(x: nx, y: ny)
-                                editor.draftRecipe.bokehEnabled = true
-                                renderPreview()
+                                if !editor.draftRecipe.bokehEnabled {
+                                    enableBokehWithDefaults()
+                                } else {
+                                    renderPreview()
+                                }
                             }
                             .clipped()
 
@@ -293,15 +304,15 @@ struct PhotoEditorView: View {
                 HStack(spacing: 12) {
                     Button {
                         try? editor.undo()
-                        renderPreview()
+                        refreshPreviewAndCache()
                     } label: { Image(systemName: "arrow.uturn.backward") }
-                    .disabled(!editor.canUndo)
+                    .disabled(!editor.canUndo || isRendering)
 
                     Button {
                         try? editor.redo()
-                        renderPreview()
+                        refreshPreviewAndCache()
                     } label: { Image(systemName: "arrow.uturn.forward") }
-                    .disabled(!editor.canRedo)
+                    .disabled(!editor.canRedo || isRendering)
 
                     Spacer()
 
@@ -326,10 +337,11 @@ struct PhotoEditorView: View {
 
                     Button("Reset") {
                         try? editor.resetToOriginal()
-                        renderPreview()
+                        refreshPreviewAndCache()
                     }
                     .font(.caption.weight(.semibold))
                     .foregroundColor(.orange)
+                    .disabled(isRendering)
 
                     Button("Save") {
                         saveEditedRecipe()
@@ -338,7 +350,8 @@ struct PhotoEditorView: View {
                     .foregroundColor(.black)
                     .padding(.horizontal, 14)
                     .padding(.vertical, 7)
-                    .background(Color.yellow, in: Capsule())
+                    .background(isRendering ? Color.yellow.opacity(0.5) : Color.yellow, in: Capsule())
+                    .disabled(isRendering)
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)
@@ -414,6 +427,7 @@ struct PhotoEditorView: View {
             }
             .onDisappear {
                 renderTask?.cancel()
+                loadTask?.cancel()
             }
             .onChange(of: assetManager.assets) { _, list in
                 guard let live = list.first(where: { $0.id == editor.record.id }) else { return }
@@ -559,8 +573,21 @@ struct PhotoEditorView: View {
                 HStack {
                     Spacer()
                     Button("Apply Natural Portrait Preset") {
-                        let seed = editor.draftRecipe.filmGrainSeed
-                        editor.draftRecipe = .naturalPortrait(seed: seed, enableBokeh: editor.draftRecipe.bokehEnabled)
+                        // Preserve crop, straighten, film look, RAW source, and focus point (FC-BUG-0130).
+                        let preset = EditRecipe.naturalPortrait(seed: editor.draftRecipe.filmGrainSeed, enableBokeh: editor.draftRecipe.bokehEnabled)
+                        editor.draftRecipe.toneEnabled = preset.toneEnabled
+                        editor.draftRecipe.hdrBalance = preset.hdrBalance
+                        editor.draftRecipe.highlightRecovery = preset.highlightRecovery
+                        editor.draftRecipe.shadowLift = preset.shadowLift
+                        editor.draftRecipe.contrast = preset.contrast
+                        editor.draftRecipe.vibrance = preset.vibrance
+                        editor.draftRecipe.skinTextureEnabled = true
+                        editor.draftRecipe.skinSmoothing = preset.skinSmoothing
+                        editor.draftRecipe.textureAdjust = preset.textureAdjust
+                        editor.draftRecipe.fineDetailPreservation = preset.fineDetailPreservation
+                        editor.draftRecipe.skinDetailRecovery = preset.skinDetailRecovery
+                        editor.draftRecipe.naturalSkinTone = preset.naturalSkinTone
+                        editor.draftRecipe.filmGrainIntensity = preset.filmGrainIntensity
                         renderPreview()
                     }
                     .font(.caption2.weight(.bold))
@@ -581,27 +608,12 @@ struct PhotoEditorView: View {
             Toggle(isOn: Binding(
                 get: { editor.draftRecipe.bokehEnabled },
                 set: { on in
-                    editor.draftRecipe.bokehEnabled = on
-                    if on, settings.defaults.rememberLastBokehSettings, let last = settings.defaults.lastUsedBokehRecipe {
-                        editor.draftRecipe.bokehProfile = last.bokehProfile
-                        editor.draftRecipe.simulatedApertureFStop = last.simulatedApertureFStop
-                        editor.draftRecipe.bokehIntensity = last.bokehIntensity
-                        editor.draftRecipe.foregroundBlur = last.foregroundBlur
-                        editor.draftRecipe.blurFalloff = last.blurFalloff
-                        editor.draftRecipe.depthStrength = last.depthStrength
-                        editor.draftRecipe.subjectEdgeRefinement = last.subjectEdgeRefinement
-                        editor.draftRecipe.virtualFocalLengthMM = last.virtualFocalLengthMM
-                        editor.draftRecipe.focusRange = last.focusRange
-                        editor.draftRecipe.highlightBoost = last.highlightBoost
-                        editor.draftRecipe.bokehRim = last.bokehRim
-                        editor.draftRecipe.bokehSwirl = last.bokehSwirl
-                        editor.draftRecipe.catEye = last.catEye
-                        editor.draftRecipe.colorFringe = last.colorFringe
-                        editor.draftRecipe.flareStrength = last.flareStrength
-                    } else if on {
-                        editor.draftRecipe.applyBokehStyle(settings.defaults.bokehProfile)
+                    if on {
+                        enableBokehWithDefaults()
+                    } else {
+                        editor.draftRecipe.bokehEnabled = false
+                        renderPreview()
                     }
-                    renderPreview()
                 }
             )) {
                 VStack(alignment: .leading, spacing: 2) {
@@ -612,6 +624,33 @@ struct PhotoEditorView: View {
             }
 
             if editor.draftRecipe.bokehEnabled {
+                HStack(spacing: 6) {
+                    // Gallery Bokeh framing zoom (1x, 1.4x, 1.8x, 2x) + combined f/ & mm readout (Section C #5).
+                    Text(String(format: "f/%.1f · %.0fmm", editor.draftRecipe.simulatedApertureFStop, editor.draftRecipe.virtualFocalLengthMM))
+                        .font(.caption2.weight(.bold).monospacedDigit())
+                        .foregroundColor(.black)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Color.cyan, in: Capsule())
+                    Spacer()
+                    ForEach([1.0, 1.4, 1.8, 2.0], id: \.self) { z in
+                        let active = abs(Double(zoomScale) - z) < 0.08
+                        Button(z == 1.0 ? "1×" : String(format: "%.1f×", z)) {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                zoomScale = CGFloat(z)
+                                lastZoomScale = CGFloat(z)
+                                if z <= 1.01 { panOffset = .zero; lastPanOffset = .zero }
+                            }
+                            if z > 1.3 && currentLoadedMaxDim < 2400 {
+                                renderPreview(maxDim: 2400)
+                            }
+                        }
+                        .font(.caption2.weight(.bold).monospacedDigit())
+                        .foregroundColor(active ? .black : .white)
+                        .padding(.horizontal, 7).padding(.vertical, 4)
+                        .background(active ? Color.yellow : Color.white.opacity(0.14), in: Capsule())
+                    }
+                }
                 HStack(spacing: 8) {
                     Button("Save Bokeh Default") {
                         settings.saveLastBokehSettings(from: editor.draftRecipe)
@@ -814,12 +853,13 @@ struct PhotoEditorView: View {
                 .font(.caption.weight(.semibold))
 
                 Button("Export Texture Only (No Depth/Blur)") {
-                    exportShalielieCopy(textureOnly: true)
+                    exportShalielieCopy(textureOnly: true, fromMergedBase: editor.record.hasProcessedBase)
                 }
                 .buttonStyle(.bordered)
                 .tint(.orange)
                 .font(.caption2.weight(.semibold))
             }
+            .disabled(isExporting)
             if let compat = m.shalielieExportSummary {
                 Text("Styles 3 export: \(compat)").font(.caption2).foregroundColor(.green)
             }
@@ -850,13 +890,62 @@ struct PhotoEditorView: View {
         }
     }
 
+    private func enableBokehWithDefaults() {
+        editor.draftRecipe.bokehEnabled = true
+        if settings.defaults.rememberLastBokehSettings, let last = settings.defaults.lastUsedBokehRecipe {
+            editor.draftRecipe.bokehProfile = last.bokehProfile
+            editor.draftRecipe.simulatedApertureFStop = last.simulatedApertureFStop
+            editor.draftRecipe.bokehIntensity = last.bokehIntensity
+            editor.draftRecipe.foregroundBlur = last.foregroundBlur
+            editor.draftRecipe.blurFalloff = last.blurFalloff
+            editor.draftRecipe.depthStrength = last.depthStrength
+            editor.draftRecipe.subjectEdgeRefinement = last.subjectEdgeRefinement
+            editor.draftRecipe.virtualFocalLengthMM = last.virtualFocalLengthMM
+            editor.draftRecipe.focusRange = last.focusRange
+            editor.draftRecipe.highlightBoost = last.highlightBoost
+            editor.draftRecipe.bokehRim = last.bokehRim
+            editor.draftRecipe.bokehSwirl = last.bokehSwirl
+            editor.draftRecipe.catEye = last.catEye
+            editor.draftRecipe.colorFringe = last.colorFringe
+            editor.draftRecipe.flareStrength = last.flareStrength
+        } else {
+            editor.draftRecipe.applyBokehStyle(settings.defaults.bokehProfile)
+        }
+        renderPreview()
+    }
+
+    private func refreshPreviewAndCache() {
+        renderPreview()
+        let recipe = editor.draftRecipe
+        let url = baseURL
+        let lay = layout
+        let focal = editor.record.metadata.focalLengthMM ?? 24.0
+        let depthSrc = editor.record.metadata.depthSource
+        let rawURL = editor.record.hasOriginalRAW ? layout.originalRAWURL : nil
+        let snapRecord = editor.record
+        Task.detached(priority: .utility) {
+            if let data = pipeline.renderForExport(
+                baseURL: url, assetLayout: lay, recipe: recipe,
+                focalLengthMM: focal, existingDepthSource: depthSrc,
+                rawURL: rawURL, maxDimension: 1200
+            )?.encodedHEICData {
+                await MainActor.run {
+                    try? assetManager.updateRecord(snapRecord, renderedPreviewData: data)
+                }
+            }
+        }
+    }
+
     private func loadInitialImages() {
+        loadTask?.cancel()
         let origURL = layout.originalImageURL
         let base = baseURL
-        Task.detached(priority: .userInitiated) {
+        loadTask = Task.detached(priority: .userInitiated) {
             let origCG = ProcessingPipeline.loadDisplayCGImage(from: origURL, maxDimension: 1400)
             let baseCG = ProcessingPipeline.loadDisplayCGImage(from: base, maxDimension: 1400)
+            guard !Task.isCancelled else { return }
             await MainActor.run {
+                guard !Task.isCancelled else { return }
                 self.originalImage = origCG.map { UIImage(cgImage: $0) }
                 self.renderedImage = baseCG.map { UIImage(cgImage: $0) }
                 self.renderPreview()
@@ -931,7 +1020,9 @@ struct PhotoEditorView: View {
     }
 
     private func saveEditedRecipe() {
+        guard !isRendering else { return }
         let recipe = editor.draftRecipe
+        let tabLabel = selectedTab.rawValue
         let url = baseURL
         let lay = layout
         let focal = editor.record.metadata.focalLengthMM ?? 24.0
@@ -953,7 +1044,7 @@ struct PhotoEditorView: View {
             let finalPreviewData = previewData
             await MainActor.run {
                 do {
-                    try editor.commit(label: selectedTab.rawValue, renderedPreviewData: finalPreviewData)
+                    try editor.commit(label: tabLabel, renderedPreviewData: finalPreviewData)
                     if recipe.bokehEnabled { settings.saveLastBokehSettings(from: recipe) }
                     statusMessage = "Saved (Original preserved)"
                 } catch {
@@ -965,20 +1056,22 @@ struct PhotoEditorView: View {
     }
 
     private func exportToPhotos() {
+        guard !isExporting else { return }
+        isExporting = true
         let recipe = editor.draftRecipe
         let hasEdits = recipe.hasVisualEdits
         let base = baseURL
         let lay = layout
         let focal = editor.record.metadata.focalLengthMM ?? 24.0
         let depthSrc = editor.record.metadata.depthSource
+        let capturedAt = editor.record.metadata.capturedAt
         let rawURL = editor.record.hasOriginalRAW ? layout.originalRAWURL : nil
         statusMessage = hasEdits ? "Rendering high-res copy for Photos…" : "Exporting original to Apple Photos…"
 
         Task {
+            defer { isExporting = false }
             do {
                 if hasEdits {
-                    // Render high-resolution export (capped at 3072 px to avoid jetsam in SkinTextureEngine)
-                    // rather than downscaling to the 2048 px gallery preview cache.
                     let exportURL = FileManager.default.temporaryDirectory.appendingPathComponent("FinalCam_Export_\(editor.record.id.uuidString).heic")
                     defer { try? FileManager.default.removeItem(at: exportURL) }
                     let wroteExport = await Task.detached(priority: .userInitiated) { () -> Bool in
@@ -997,9 +1090,9 @@ struct PhotoEditorView: View {
                         statusMessage = "Export render failed."
                         return
                     }
-                    try await assetManager.exportToPhotosLibrary(fileURL: exportURL, rawURL: nil)
+                    try await assetManager.exportToPhotosLibrary(fileURL: exportURL, rawURL: nil, creationDate: capturedAt)
                 } else {
-                    try await assetManager.exportToPhotosLibrary(fileURL: base, rawURL: editor.record.hasProcessedBase ? nil : rawURL)
+                    try await assetManager.exportToPhotosLibrary(fileURL: base, rawURL: editor.record.hasProcessedBase ? nil : rawURL, creationDate: capturedAt)
                 }
                 if settings.defaults.autoDeleteAfterExport {
                     assetManager.deleteAsset(editor.record.id)
@@ -1021,7 +1114,8 @@ struct PhotoEditorView: View {
                   let manifest = try? JSONDecoder().decode(BurstManifest.self, from: data),
                   manifest.frames.count >= 2 else { return }
             var loaded: [(index: Int, ev: Float, image: UIImage)] = []
-            for (idx, entry) in manifest.frames.prefix(12).enumerated() {
+            // Show ALL burst frames (including 16f Adobe Project Indigo stacks — FC-BUG-0131).
+            for (idx, entry) in manifest.frames.enumerated() {
                 let u = bDir.appendingPathComponent(entry.filename)
                 if let cg = ProcessingPipeline.loadDisplayCGImage(from: u, maxDimension: 180) {
                     loaded.append((idx, entry.evBias, UIImage(cgImage: cg)))
@@ -1050,6 +1144,8 @@ struct PhotoEditorView: View {
     }
 
     private func exportShalielieCopy(textureOnly: Bool = false, fromMergedBase: Bool = false, forceOriginalAnchor: Bool = false) {
+        guard !isExporting else { return }
+        isExporting = true
         statusMessage = forceOriginalAnchor
             ? "Preparing Original + Portrait / Styles 3…"
             : (fromMergedBase
@@ -1058,9 +1154,11 @@ struct PhotoEditorView: View {
         let src = (fromMergedBase && !forceOriginalAnchor) ? layout.processedBaseURL : layout.originalImageURL
         let dst = layout.photosCompatExportURL
         let allowEst = allowExperimentalShalieliePeople
-        let allowConv = allowExperimentalShalielieConversion || textureOnly || fromMergedBase
+        let allowConv = allowExperimentalShalielieConversion
         let assetID = editor.record.id
+        let capturedAt = editor.record.metadata.capturedAt
         Task {
+            defer { isExporting = false }
             do {
                 let outcome: ShalielieBridge.ExportOutcome
                 let wantEditedGraft = !forceOriginalAnchor && settings.defaults.exportEditedWithMetadata && editor.draftRecipe.hasVisualEdits
@@ -1096,7 +1194,8 @@ struct PhotoEditorView: View {
                         } else if let editedCG = renderedCG {
                             // Never silently drop the user's Gallery edits on aspect mismatch or non-grid anchor;
                             // wrap the edited image directly while preserving original EXIF properties.
-                            let baseProps = (try? Data(contentsOf: baseSrc))
+                            // Prefer original.heic for base EXIF metadata when wrapping edited pixels (FC-BUG-0128).
+                            let baseProps = ((try? Data(contentsOf: layout.originalImageURL)) ?? (try? Data(contentsOf: baseSrc)))
                                 .flatMap { MetadataPreservationManager.inspectAuxiliaryData(in: $0)?.properties }
                             guard let enc = MetadataPreservationManager.encodeHEIC(cgImage: editedCG, quality: 0.95, baseProperties: baseProps, stripSpatialAux: true) else {
                                 throw ShalielieBridge.BridgeError.decodeValidationFailed
@@ -1165,10 +1264,12 @@ struct PhotoEditorView: View {
                         allowExperimentalPeopleEstimation: allowEst
                     )
                 }
-                editor.record.hasShalielieCompatCopy = true
+                // Merge export summary onto live asset record so concurrent background merges aren't overwritten (FC-BUG-0126).
+                var liveRec = assetManager.assets.first(where: { $0.id == assetID }) ?? editor.record
+                liveRec.hasShalielieCompatCopy = true
                 let editedTag = usedEditedPixels ? " [Edited]" : ""
-                let m = editor.record.metadata
-                editor.record.metadata = CaptureMetadataRecord(
+                let m = liveRec.metadata
+                liveRec.metadata = CaptureMetadataRecord(
                     assetID: m.assetID,
                     capturedAt: m.capturedAt,
                     mode: m.mode,
@@ -1202,8 +1303,9 @@ struct PhotoEditorView: View {
                     processingDurationMS: m.processingDurationMS,
                     shalielieExportSummary: "\(outcome.mode)\(outcome.usedContainerConversion ? " [SDR wrap]" : "") · skin:\(outcome.hasSkinMatte) portrait:\(outcome.hasPortraitMatte): \(outcome.textureSummary)"
                 )
-                try assetManager.updateRecord(editor.record)
-                try await assetManager.exportToPhotosLibrary(fileURL: dst)
+                editor.record = liveRec
+                try assetManager.updateRecord(liveRec)
+                try await assetManager.exportToPhotosLibrary(fileURL: dst, creationDate: capturedAt)
                 if settings.defaults.autoDeleteAfterExport {
                     assetManager.deleteAsset(editor.record.id)
                     dismiss()

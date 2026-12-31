@@ -125,8 +125,13 @@ public final class ProcessingPipeline: Sendable {
         let loadedDepthForAspect: (header: DepthSidecarHeader, values: [Float])? = recipe.bokehEnabled ? assetLayout.flatMap {
             MetadataPreservationManager.loadDepthSidecar(dataURL: $0.depthMapURL, headerURL: $0.depthHeaderURL)
         } : nil
-        let geometryChanged = abs(recipe.straightenDegrees) > 0.05 || recipe.cropAspectPreset != "free" || recipe.autoPerspective
-        let segLayout = (didUseRAW || geometryChanged) ? nil : assetLayout
+        // Stage 2 & 3 run BEFORE Stage 4 geometry, so retain native mattes when source isn't re-decoded from RAW!
+        let segLayout = didUseRAW ? nil : assetLayout
+        let unmappedRecipe: EditRecipe = {
+            var r = recipe
+            r.focusPoint = Self.inverseMapFocusPoint(recipe.focusPoint, imageSize: CGSize(width: workingBase.width, height: workingBase.height), recipe: recipe)
+            return r
+        }()
 
         if needsSkinOrTexture || recipe.bokehEnabled {
             let faces = faceEngine.analyzeFacesWithExclusionMask(in: workingBase, maskWidth: maskW, maskHeight: maskH)
@@ -161,18 +166,18 @@ public final class ProcessingPipeline: Sendable {
                     matteWidth: cachedSeg?.width ?? 0,
                     matteHeight: cachedSeg?.height ?? 0,
                     focalLengthMM: focalLengthMM,
-                    recipe: recipe
+                    recipe: unmappedRecipe
                 ) {
                     currentTex = boked
                 }
             } else if let layout = assetLayout,
-                      let ai = AIDepthEstimator.shared.depth(for: workingBase, key: layout.rootDirectory.path) {
+                      let ai = AIDepthEstimator.shared.depth(for: workingBase, key: "\(layout.rootDirectory.path)_\(didUseRAW ? "raw" : "base")") {
                 depthUsed = .estimatedNeural
                 usedEstimatedSeg = true
                 if let boked = bokehEngine.apply(
                     to: currentTex, depthValues: ai.values, depthWidth: ai.width, depthHeight: ai.height,
                     subjectMatte: cachedSeg?.personMask ?? [], matteWidth: cachedSeg?.width ?? 0,
-                    matteHeight: cachedSeg?.height ?? 0, focalLengthMM: focalLengthMM, recipe: recipe) {
+                    matteHeight: cachedSeg?.height ?? 0, focalLengthMM: focalLengthMM, recipe: unmappedRecipe) {
                     currentTex = boked
                 }
             } else if let seg = cachedSeg, seg.personMask.contains(where: { $0 > 0.25 }) {
@@ -188,7 +193,7 @@ public final class ProcessingPipeline: Sendable {
                     matteWidth: seg.width,
                     matteHeight: seg.height,
                     focalLengthMM: focalLengthMM,
-                    recipe: recipe
+                    recipe: unmappedRecipe
                 ) {
                     currentTex = boked
                 }
@@ -290,10 +295,15 @@ public final class ProcessingPipeline: Sendable {
         }
 
         if outHEIC == nil {
+            let cleanFallbackProps = MetadataPreservationManager.sanitizedCIProperties(
+                from: baseAux?.properties,
+                pixelWidth: res.image.width,
+                pixelHeight: res.image.height
+            )
             outHEIC = MetadataPreservationManager.encodeHEIC(
                 cgImage: res.image,
                 quality: 0.95,
-                baseProperties: baseAux?.properties,
+                baseProperties: cleanFallbackProps,
                 auxiliaryItems: MetadataPreservationManager.removingGainMaps(baseAux?.auxiliaryItems ?? []),
                 stripSpatialAux: true
             )
@@ -317,7 +327,7 @@ public final class ProcessingPipeline: Sendable {
         if filter.isLocalToneMapSupported {
             filter.localToneMapAmount = 0.65
         }
-        filter.extendedDynamicRangeAmount = forExportHDR ? 1.6 : 1.0
+        filter.extendedDynamicRangeAmount = forExportHDR ? 1.6 : 0.0
         filter.isGamutMappingEnabled = true
         filter.isLensCorrectionEnabled = true
         if recipe.toneEnabled {
@@ -418,6 +428,40 @@ public final class ProcessingPipeline: Sendable {
         return ci
     }
 
+    /// Maps a user-tapped focus point on the post-geometry image back onto pre-geometry source coordinates.
+    private static func inverseMapFocusPoint(_ pt: NormalizedPoint, imageSize: CGSize, recipe: EditRecipe) -> NormalizedPoint {
+        var x = pt.x, y = pt.y
+        let targetRatio: Double? = {
+            switch recipe.cropAspectPreset {
+            case "1:1": return 1.0; case "4:3": return 4.0 / 3.0; case "3:4": return 3.0 / 4.0
+            case "16:9": return 16.0 / 9.0; case "9:16": return 9.0 / 16.0; default: return nil
+            }
+        }()
+        if let ratio = targetRatio, imageSize.width > 1, imageSize.height > 1 {
+            let cur = Double(imageSize.width / imageSize.height)
+            if abs(cur - ratio) > 0.015 {
+                if cur > ratio {
+                    let frac = ratio / cur
+                    x = 0.5 + (x - 0.5) * frac
+                } else {
+                    let frac = cur / ratio
+                    y = 0.5 + (y - 0.5) * frac
+                }
+            }
+        }
+        if abs(recipe.straightenDegrees) > 0.05 {
+            let rad = recipe.straightenDegrees * .pi / 180.0
+            let c = abs(cos(rad)), s = abs(sin(rad))
+            let w = max(1.0, Double(imageSize.width)), h = max(1.0, Double(imageSize.height))
+            let scale = max((w * c + h * s) / w, (w * s + h * c) / h)
+            let dx = (x - 0.5) / scale
+            let dy = (y - 0.5) / scale
+            x = 0.5 + dx * cos(-rad) - dy * sin(-rad)
+            y = 0.5 + dx * sin(-rad) + dy * cos(-rad)
+        }
+        return NormalizedPoint(x: x, y: y)
+    }
+
     private static func applyGeometry(to input: CIImage, recipe: EditRecipe) -> CIImage {
         var ci = input
         if recipe.autoPerspective {
@@ -435,18 +479,18 @@ public final class ProcessingPipeline: Sendable {
         }
 
         if abs(recipe.straightenDegrees) > 0.05 {
-            let rad = recipe.straightenDegrees * .pi / 180.0
+            // Core Image uses Y-up space: negate clockwise UI angle so tilt direction matches visual preview.
+            let rad = -recipe.straightenDegrees * .pi / 180.0
             let ext = ci.extent
             let w = ext.width, h = ext.height
             let c = abs(cos(rad)), s = abs(sin(rad))
-            // Compute tightest inscribed zoom factor so straightened photo has ZERO black triangles!
             let scale = max((w * c + h * s) / max(1, w), (w * s + h * c) / max(1, h))
             let cx = ext.midX, cy = ext.midY
             let t = CGAffineTransform(translationX: cx, y: cy)
                 .rotated(by: rad)
                 .scaledBy(x: scale, y: scale)
                 .translatedBy(x: -cx, y: -cy)
-            ci = ci.transformed(by: t).cropped(to: ext).transformed(by: CGAffineTransform(translationX: -ext.minX, y: -ext.minY))
+            ci = ci.clampedToExtent().transformed(by: t).cropped(to: ext).transformed(by: CGAffineTransform(translationX: -ext.minX, y: -ext.minY))
         }
 
         let targetRatio: Double? = {
@@ -466,10 +510,12 @@ public final class ProcessingPipeline: Sendable {
                 let rect: CGRect
                 if cur > ratio {
                     let nw = (Double(ext.height) * ratio).rounded()
-                    rect = CGRect(x: ext.minX + (ext.width - CGFloat(nw)) * 0.5, y: ext.minY, width: CGFloat(nw), height: ext.height)
+                    let ox = ((ext.width - CGFloat(nw)) * 0.5).rounded()
+                    rect = CGRect(x: ext.minX + ox, y: ext.minY, width: CGFloat(nw), height: ext.height)
                 } else {
                     let nh = (Double(ext.width) / ratio).rounded()
-                    rect = CGRect(x: ext.minX, y: ext.minY + (ext.height - CGFloat(nh)) * 0.5, width: ext.width, height: CGFloat(nh))
+                    let oy = ((ext.height - CGFloat(nh)) * 0.5).rounded()
+                    rect = CGRect(x: ext.minX, y: ext.minY + oy, width: ext.width, height: CGFloat(nh))
                 }
                 ci = ci.cropped(to: rect).transformed(by: CGAffineTransform(translationX: -rect.minX, y: -rect.minY))
             }

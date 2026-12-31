@@ -49,7 +49,7 @@ struct CompositionGridOverlay: View {
         GeometryReader { geo in
             let cw = geo.size.width
             let ch = geo.size.height
-            let safeSensor = max(0.3, min(1.5, sensorRatio))
+            let safeSensor = max(0.3, min(1.85, sensorRatio))
             let containerRatio = Double(cw / max(1, ch))
             let sensorW: CGFloat = containerRatio > safeSensor ? ch * CGFloat(safeSensor) : cw
             let sensorH: CGFloat = containerRatio > safeSensor ? ch : cw / CGFloat(safeSensor)

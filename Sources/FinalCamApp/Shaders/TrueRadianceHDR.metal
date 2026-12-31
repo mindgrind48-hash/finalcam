@@ -83,8 +83,8 @@ static inline float3 sampleLinearRigid(texture2d<float, access::read> tex, float
 static inline float sampleBilinearR32(texture2d<float, access::read> tex, float2 uv) {
     uint w = tex.get_width();
     uint h = tex.get_height();
-    float fx = clamp(uv.x, 0.0f, 1.0f) * float(max(1u, w - 1u));
-    float fy = clamp(uv.y, 0.0f, 1.0f) * float(max(1u, h - 1u));
+    float fx = clamp(uv.x * float(max(1u, w)) - 0.5f, 0.0f, float(max(1u, w - 1u)));
+    float fy = clamp(uv.y * float(max(1u, h)) - 0.5f, 0.0f, float(max(1u, h - 1u)));
     uint x0 = uint(floor(fx));
     uint y0 = uint(floor(fy));
     uint x1 = min(w - 1u, x0 + 1u);
@@ -103,7 +103,7 @@ static inline float sensorWellWeight(float rawMax, float expRatio, float readFlo
     float x = max(0.0f, rawMax);
     if (x >= satEnd) return 0.0f;
     float wLow = smoothstep(readFloor * 0.25f, readFloor * 3.25f, x);
-    float wHigh = smoothstep(satEnd, satStart, x);
+    float wHigh = 1.0f - smoothstep(satStart, satEnd, x);
     float d = min(1.0f, fabs(x - 0.45f) / 0.55f);
     float midBias = 0.35f + 0.65f * (1.0f - d * d);
     return max(0.0f, expRatio * wLow * wHigh * midBias);
@@ -191,9 +191,9 @@ kernel void logLumaGuideExtract(
     uint y0 = min(sh - 1u, gid.y * 4u);
     float sumL = 0.0f;
     float cnt = 0.0f;
-    for (uint dy = 0u; dy < 4u; dy += 2u) {
+    for (uint dy = 0u; dy < 4u; ++dy) {
         uint sy = min(sh - 1u, y0 + dy);
-        for (uint dx = 0u; dx < 4u; dx += 2u) {
+        for (uint dx = 0u; dx < 4u; ++dx) {
             uint sx = min(sw - 1u, x0 + dx);
             float l = lumaP3(safeFinite3(hdrLinear.read(uint2(sx, sy)).rgb));
             sumL += log2(max(1e-4f, l));
@@ -313,10 +313,19 @@ static inline float3 agxFilmic(float3 lin, float punchPower) {
         -0.05289685f * sLin.r + 1.15190313f * sLin.g - 0.09896118f * sLin.b,
         -0.05297164f * sLin.r - 0.09804345f * sLin.g + 1.15107368f * sLin.b
     ), 0.0f, 1.0f);
-    // C-infinity monotonic rational display-white lift: anchors 1.0 white near 242/255 while keeping
-    // blacks deep (0.004->2.2), shadows crisp (0.05->63), mid-grey natural (0.18->123), zero slope kink!
-    float3 o4 = rawOut * rawOut * rawOut * rawOut;
-    return clamp(rawOut * (1.0f + 48.0f * o4) / (1.0f + 48.0f * o4 * rawOut), 0.0f, 1.0f);
+    // C-infinity luminance-proportional rational display-white lift: anchors 1.0 white near 242/255
+    // while strictly preserving skin/sunset RGB ratios (zero channel distortion or hue shift!).
+    float rawL = lumaP3(rawOut);
+    float r4 = rawL * rawL * rawL * rawL;
+    float liftL = clamp(rawL * (1.0f + 48.0f * r4) / (1.0f + 48.0f * r4 * rawL), 0.0f, 1.0f);
+    float lScale = (rawL > 1e-6f) ? (liftL / rawL) : 1.0f;
+    float3 lifted = rawOut * lScale;
+    float mx = max(lifted.r, max(lifted.g, lifted.b));
+    if (mx > 1.0f) {
+        float t = clamp((mx - 1.0f) / 0.5f, 0.0f, 1.0f);
+        lifted = mix(lifted / mx, float3(liftL), t);
+    }
+    return clamp(lifted, 0.0f, 1.0f);
 }
 
 static inline float linearToDisplayP3OETF(float x) {
@@ -386,20 +395,21 @@ kernel void renderTrueRadianceDual(
     float2 uv = (float2(gid) + 0.5f) / float2(float(max(1u, w)), float(max(1u, h)));
 
     // === 1. Edge-preserving Guided Filter log-luminance local adaptation (ZERO halos!) ===
-    float baseLog = sampleBilinearR32(guidedBaseLog, uv) + log2(gain);
+    float baseRaw = exp2(sampleBilinearR32(guidedBaseLog, uv));
+    float baseLog = log2(max(1e-4f, max(0.0f, baseRaw - veil))) + log2(gain);
     float fullLog = log2(max(1e-4f, origL));
     float detailLog = clamp(fullLog - baseLog, -1.25f, 1.25f);
 
     float fw = (params.hasFaceMask != 0u) ? clamp(sampleBilinearR32(faceMask, uv), 0.0f, 1.0f) : 0.0f;
-    // Shadow lift strictly fades to 0 in pitch blacks (<-7.5 EV) AND in midtones/highlights (>-1.0 EV)!
+    // Shadow lift strictly targets deep shadows (-5.0..-2.8 EV) and fades to 0 in pitch black & midtones!
     float notNoiseFloor = smoothstep(-7.5f, -5.5f, baseLog);
-    float darkMask = 1.0f - smoothstep(-3.2f, -1.0f, baseLog);
-    float liftEV = clamp(params.shadowLift, 0.0f, 1.0f) * darkMask * notNoiseFloor * 0.90f;
+    float darkMask = 1.0f - smoothstep(-5.0f, -2.8f, baseLog);
+    float liftEV = clamp(params.shadowLift, 0.0f, 1.0f) * darkMask * notNoiseFloor * 0.75f;
     if (fw > 0.001f && params.faceLiftEV > 0.001f) {
-        float faceDark = 1.0f - smoothstep(-2.4f, -0.6f, baseLog);
-        liftEV += fw * faceDark * notNoiseFloor * clamp(params.faceLiftEV, 0.0f, 1.65f);
+        float faceDark = 1.0f - smoothstep(-3.8f, -2.0f, baseLog);
+        liftEV += fw * faceDark * notNoiseFloor * clamp(params.faceLiftEV, 0.0f, 0.85f);
     }
-    liftEV = min(2.0f, liftEV);
+    liftEV = min(1.35f, liftEV);
 
     // Highlight compression acts ONLY on bright base above +0.2 EV so midtones stay crisp & dimensional!
     float compEV = 0.0f;
@@ -426,7 +436,10 @@ kernel void renderTrueRadianceDual(
         float luIn = max(1e-6f, lumaP3(adaptedForSDR));
         sdrLin = clamp(mix(perCh, clamp(adaptedForSDR * (luOut / luIn), 0.0f, 1.0f), 0.25f), 0.0f, 1.0f);
     } else if (params.toneMapperMode == 2u) {
-        sdrLin = clamp(adaptedForSDR, 0.0f, 1.0f);
+        // Apple native / linear passthrough with smooth tanh highlight shoulder above 0.92.
+        float l = lumaP3(adaptedForSDR);
+        float targetL = (l > 0.92f) ? (0.92f + 0.08f * tanh((l - 0.92f) / 0.08f)) : l;
+        sdrLin = (l > 1e-5f) ? clamp(adaptedForSDR * (targetL / l), 0.0f, 1.0f) : float3(0.0f);
     } else if (params.toneMapperMode == 3u) {
         sdrLin = trCrispFilmic(adaptedForSDR);
     } else {

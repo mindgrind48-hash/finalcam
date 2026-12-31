@@ -60,10 +60,14 @@ public enum DemosaicMath {
             return LinearRGBImage(width: width, height: height, pixels: rgb)
         }
 
+        func mirrorParity(_ i: Int, _ limit: Int) -> Int {
+            var v = i
+            if v < 0 { v = -v }
+            if v >= limit { v = 2 * limit - 2 - v }
+            return min(max(v, 0), limit - 1)
+        }
         func at(_ x: Int, _ y: Int) -> Float {
-            let cx = min(max(x, 0), width - 1)
-            let cy = min(max(y, 0), height - 1)
-            return bayer[cy * width + cx]
+            return bayer[mirrorParity(y, height) * width + mirrorParity(x, width)]
         }
 
         // Pass 1: Gradient-directed green interpolation (RCD-inspired directional weighting).

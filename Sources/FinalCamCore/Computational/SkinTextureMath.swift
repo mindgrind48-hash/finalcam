@@ -156,10 +156,43 @@ public enum SkinTextureMath {
         var mask = [Float](repeating: 0, count: count)
         guard !models.isEmpty else { return mask }
 
+        // When personMask is nil, gate skin smoothing strictly to expanded face ellipses so walls/wood stay untouched!
+        var faceGate: [Float]? = nil
+        if personMask == nil {
+            var g = [Float](repeating: 0, count: count)
+            for box in faceBoxes {
+                let cx = box.x + box.width * 0.5
+                let cy = box.y + box.height * 0.5
+                let rx = max(0.02, box.width * 0.68)
+                let ry = max(0.02, box.height * 0.78)
+                let x0 = max(0, Int((cx - rx * 1.15) * Double(image.width)))
+                let x1 = min(image.width, Int((cx + rx * 1.15) * Double(image.width)))
+                let y0 = max(0, Int((cy - ry * 1.15) * Double(image.height)))
+                let y1 = min(image.height, Int((cy + ry * 1.15) * Double(image.height)))
+                for y in y0..<y1 {
+                    let ny = (Double(y) / Double(max(1, image.height)) - cy) / ry
+                    for x in x0..<x1 {
+                        let nx = (Double(x) / Double(max(1, image.width)) - cx) / rx
+                        let d = sqrt(nx * nx + ny * ny)
+                        let w = max(0.0, min(1.0, (1.15 - d) / 0.30))
+                        let sm = Float(w * w * (3.0 - 2.0 * w))
+                        if sm > g[y * image.width + x] { g[y * image.width + x] = sm }
+                    }
+                }
+            }
+            faceGate = g
+        }
+
         for i in 0..<count {
-            let pWeight = (personMask != nil && i < personMask!.count) ? min(max(personMask![i], 0), 1) : 1.0
+            let pWeight: Float
+            if let pm = personMask, i < pm.count {
+                pWeight = min(max(pm[i], 0), 1)
+            } else if let fg = faceGate {
+                pWeight = fg[i]
+            } else {
+                pWeight = 0.0
+            }
             guard pWeight > 0.01 else { continue }
-            let exWeight = (exclusionMask != nil && i < exclusionMask!.count) ? min(max(exclusionMask![i], 0), 1) : 0.0
             let base = i * 3
             let c = toYCbCr(r: image.pixels[base], g: image.pixels[base + 1], b: image.pixels[base + 2])
             guard c.y > 0.04 else { continue }
@@ -172,10 +205,17 @@ public enum SkinTextureMath {
                 if gVal > best { best = gVal }
             }
             let likelihood = min(max((best - 0.12) / 0.55, 0.0), 1.0)
-            mask[i] = Float(likelihood) * pWeight * (1.0 - exWeight)
+            mask[i] = Float(likelihood) * pWeight
         }
 
-        return boxFilter(mask, width: image.width, height: image.height, radius: 1)
+        // Feather BEFORE applying exclusion mask so eyes/brows/lips never get blurred bleed!
+        var feathered = boxFilter(mask, width: image.width, height: image.height, radius: 1)
+        if let ex = exclusionMask {
+            for i in 0..<min(count, ex.count) {
+                feathered[i] *= (1.0 - min(max(ex[i], 0), 1))
+            }
+        }
+        return feathered
     }
 
     /// Three-band frequency separation skin smoothing & texture engine:
@@ -252,11 +292,12 @@ public enum SkinTextureMath {
                 newL += nextUnitGaussian() * gInt * 0.032 * max(0.15, midWeight)
             }
 
-            let deltaL = newL - origL
+            // Hue-preserving luminance ratio scaling matching SkinTexture.metal.
             let bIdx = i * 3
-            var rOut = min(max(image.pixels[bIdx] + deltaL, 0.0), 1.0)
-            var gOut = min(max(image.pixels[bIdx + 1] + deltaL, 0.0), 1.0)
-            var bOut = min(max(image.pixels[bIdx + 2] + deltaL, 0.0), 1.0)
+            let lScale = origL > 1e-4 ? min(4.0, max(0.0, newL / origL)) : 1.0
+            var rOut = min(max(origL > 1e-4 ? image.pixels[bIdx] * lScale : max(0.0, newL), 0.0), 1.0)
+            var gOut = min(max(origL > 1e-4 ? image.pixels[bIdx + 1] * lScale : max(0.0, newL), 0.0), 1.0)
+            var bOut = min(max(origL > 1e-4 ? image.pixels[bIdx + 2] * lScale : max(0.0, newL), 0.0), 1.0)
 
             // Independent Fitzpatrick-safe perceptual redness calming (works even when skinSmoothing == 0!).
             if nTone > 0.001 && w > 0.001 {

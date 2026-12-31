@@ -217,4 +217,17 @@ public struct FinalCamAssetRecord: Codable, Identifiable, Equatable, Sendable {
     }
 
     public var currentRecipe: EditRecipe { editHistory.currentRecipe }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        metadata = try c.decode(CaptureMetadataRecord.self, forKey: .metadata)
+        editHistory = (try? c.decode(EditHistoryStack.self, forKey: .editHistory)) ?? EditHistoryStack(originalRecipe: .original())
+        hasOriginalRAW = (try? c.decodeIfPresent(Bool.self, forKey: .hasOriginalRAW)) ?? false
+        hasProcessedBase = (try? c.decodeIfPresent(Bool.self, forKey: .hasProcessedBase)) ?? false
+        hasDepthSidecar = (try? c.decodeIfPresent(Bool.self, forKey: .hasDepthSidecar)) ?? false
+        hasShalielieCompatCopy = (try? c.decodeIfPresent(Bool.self, forKey: .hasShalielieCompatCopy)) ?? false
+        hasPendingBurstMerge = (try? c.decodeIfPresent(Bool.self, forKey: .hasPendingBurstMerge)) ?? false
+        isFavorite = (try? c.decodeIfPresent(Bool.self, forKey: .isFavorite)) ?? false
+    }
 }

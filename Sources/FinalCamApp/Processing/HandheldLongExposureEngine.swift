@@ -48,30 +48,36 @@ public final class HandheldLongExposureEngine: Sendable {
                 }
                 let dx = shift.dx * sxScale
                 let dy = shift.dy * syScale
-                let idxX = Int(dx.rounded())
-                let idxY = Int(dy.rounded())
+                @inline(__always) func sampleBilinear(_ src: [Float], sx: Float, sy: Float) -> (Float, Float, Float) {
+                    let cx = max(0.0, min(Float(w - 1), sx))
+                    let cy = max(0.0, min(Float(h - 1), sy))
+                    let x0 = Int(floor(cx)), y0 = Int(floor(cy))
+                    let x1 = min(w - 1, x0 + 1), y1 = min(h - 1, y0 + 1)
+                    let wx = cx - Float(x0), wy = cy - Float(y0)
+                    let i00 = (y0 * w + x0) * 3, i10 = (y0 * w + x1) * 3
+                    let i01 = (y1 * w + x0) * 3, i11 = (y1 * w + x1) * 3
+                    let r = (src[i00] * (1 - wx) + src[i10] * wx) * (1 - wy) + (src[i01] * (1 - wx) + src[i11] * wx) * wy
+                    let g = (src[i00 + 1] * (1 - wx) + src[i10 + 1] * wx) * (1 - wy) + (src[i01 + 1] * (1 - wx) + src[i11 + 1] * wx) * wy
+                    let b = (src[i00 + 2] * (1 - wx) + src[i10 + 2] * wx) * (1 - wy) + (src[i01 + 2] * (1 - wx) + src[i11 + 2] * wx) * wy
+                    return (r, g, b)
+                }
 
                 if mode == .waterCrowdAvg {
                     for y in 0..<h {
-                        let sy = max(0, min(h - 1, y + idxY))
                         for x in 0..<w {
-                            let sx = max(0, min(w - 1, x + idxX))
+                            let (r, g, b) = sampleBilinear(curBytes, sx: Float(x) + dx, sy: Float(y) + dy)
                             let d = (y * w + x) * 3
-                            let s = (sy * w + sx) * 3
-                            accum[d] += curBytes[s]
-                            accum[d + 1] += curBytes[s + 1]
-                            accum[d + 2] += curBytes[s + 2]
+                            accum[d] += r
+                            accum[d + 1] += g
+                            accum[d + 2] += b
                         }
                     }
                 } else if var mL = maxLuma {
                     maxLuma = nil // Drop extra CoW retain before mutating so 12 MP buffer isn't deep-copied per frame.
                     for y in 0..<h {
-                        let sy = max(0, min(h - 1, y + idxY))
                         for x in 0..<w {
-                            let sx = max(0, min(w - 1, x + idxX))
+                            let (r, g, b) = sampleBilinear(curBytes, sx: Float(x) + dx, sy: Float(y) + dy)
                             let p = y * w + x
-                            let s = (sy * w + sx) * 3
-                            let r = curBytes[s], g = curBytes[s + 1], b = curBytes[s + 2]
                             let l = 0.2126 * r + 0.7152 * g + 0.0722 * b
                             if l > mL[p] {
                                 mL[p] = l
@@ -111,12 +117,15 @@ public final class HandheldLongExposureEngine: Sendable {
             return true
         }
         guard drew else { return nil }
+        func srgbToLinear(_ x: Float) -> Float {
+            return x <= 0.04045 ? (x / 12.92) : pow((x + 0.055) / 1.055, 2.4)
+        }
         var out = [Float](repeating: 0, count: w * h * 3)
         for i in 0..<(w * h) {
             let s = i * 4, d = i * 3
-            out[d] = pow(Float(u8[s]) / 255.0, 2.2)
-            out[d + 1] = pow(Float(u8[s + 1]) / 255.0, 2.2)
-            out[d + 2] = pow(Float(u8[s + 2]) / 255.0, 2.2)
+            out[d] = srgbToLinear(Float(u8[s]) / 255.0)
+            out[d + 1] = srgbToLinear(Float(u8[s + 1]) / 255.0)
+            out[d + 2] = srgbToLinear(Float(u8[s + 2]) / 255.0)
         }
         return out
     }
@@ -132,25 +141,47 @@ public final class HandheldLongExposureEngine: Sendable {
 
     private static func makeGrayProxy(from rgb: [Float], srcW: Int, srcH: Int, dstW: Int, dstH: Int) -> [Float] {
         var out = [Float](repeating: 0, count: dstW * dstH)
+        let sxF = Float(srcW) / Float(max(1, dstW))
+        let syF = Float(srcH) / Float(max(1, dstH))
         for y in 0..<dstH {
-            let sy = min(srcH - 1, (y * srcH) / max(1, dstH))
+            let y0 = min(srcH - 1, Int(Float(y) * syF))
+            let y1 = min(srcH - 1, max(y0, Int(Float(y + 1) * syF) - 1))
+            let yStep = max(1, (y1 - y0 + 2) / 3)
             for x in 0..<dstW {
-                let sx = min(srcW - 1, (x * srcW) / max(1, dstW))
-                let s = (sy * srcW + sx) * 3
-                let l = 0.2126 * rgb[s] + 0.7152 * rgb[s + 1] + 0.0722 * rgb[s + 2]
-                out[y * dstW + x] = min(1, pow(max(0, l), 1.0 / 2.2))
+                let x0 = min(srcW - 1, Int(Float(x) * sxF))
+                let x1 = min(srcW - 1, max(x0, Int(Float(x + 1) * sxF) - 1))
+                let xStep = max(1, (x1 - x0 + 2) / 3)
+                var sumL: Float = 0; var cnt: Float = 0
+                var sy = y0
+                while sy <= y1 {
+                    var sx = x0
+                    while sx <= x1 {
+                        let s = (sy * srcW + sx) * 3
+                        sumL += 0.2126 * rgb[s] + 0.7152 * rgb[s + 1] + 0.0722 * rgb[s + 2]
+                        cnt += 1
+                        sx += xStep
+                    }
+                    sy += yStep
+                }
+                let l = max(0, sumL / max(1, cnt))
+                let oetf = l <= 0.0031308 ? (l * 12.92) : (1.055 * pow(l, 1.0 / 2.4) - 0.055)
+                out[y * dstW + x] = min(1, max(0, oetf))
             }
         }
         return out
     }
 
     private static func makeDisplayP3CGImage(from rgb: [Float], width: Int, height: Int) -> CGImage? {
+        func linearToOETF(_ x: Float) -> Float {
+            let v = min(1, max(0, x))
+            return v <= 0.0031308 ? (v * 12.92) : (1.055 * pow(v, 1.0 / 2.4) - 0.055)
+        }
         var u8 = [UInt8](repeating: 255, count: width * height * 4)
         for i in 0..<(width * height) {
             let s = i * 3, d = i * 4
-            u8[d] = UInt8(min(255, max(0, (pow(max(0, rgb[s]), 1.0 / 2.2) * 255.0).rounded())))
-            u8[d + 1] = UInt8(min(255, max(0, (pow(max(0, rgb[s + 1]), 1.0 / 2.2) * 255.0).rounded())))
-            u8[d + 2] = UInt8(min(255, max(0, (pow(max(0, rgb[s + 2]), 1.0 / 2.2) * 255.0).rounded())))
+            u8[d] = UInt8(min(255, max(0, (linearToOETF(rgb[s]) * 255.0).rounded())))
+            u8[d + 1] = UInt8(min(255, max(0, (linearToOETF(rgb[s + 1]) * 255.0).rounded())))
+            u8[d + 2] = UInt8(min(255, max(0, (linearToOETF(rgb[s + 2]) * 255.0).rounded())))
             u8[d + 3] = 255
         }
         let data = Data(u8)

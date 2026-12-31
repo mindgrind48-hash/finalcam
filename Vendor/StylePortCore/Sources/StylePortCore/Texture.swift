@@ -123,10 +123,13 @@ enum Texture {
 
     /// v0.6.1: the per-photo FilmGrainSeed, the CRC-32 of the first primary tile mod 256.
     static func filmGrainSeed(_ data: Bytes, _ discovery: HEIF.Discovery) throws -> Int {
+        guard let firstTile = discovery.primaryTiles.first else {
+            throw StylePortError.unsupportedPhoto
+        }
         let tile = try HEIF.extractItem(
             data,
             locations: discovery.locations,
-            itemID: discovery.primaryTiles[0]
+            itemID: firstTile
         )
         return Int(crc32(tile) % 256)
     }
@@ -183,7 +186,7 @@ enum Texture {
                     roll: angle("AngleInfoRoll")
                 ))
             }
-            return faces
+            if !faces.isEmpty { return faces }
         }
         return []
     }

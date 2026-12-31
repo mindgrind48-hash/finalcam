@@ -31,8 +31,8 @@ static inline float luma709(float3 c) {
 static inline float sampleMaskBilinearR32(texture2d<float, access::read> tex, float2 uv) {
     uint w = tex.get_width();
     uint h = tex.get_height();
-    float fx = clamp(uv.x, 0.0f, 1.0f) * float(max(1u, w - 1u));
-    float fy = clamp(uv.y, 0.0f, 1.0f) * float(max(1u, h - 1u));
+    float fx = clamp(uv.x * float(max(1u, w)) - 0.5f, 0.0f, float(max(1u, w - 1u)));
+    float fy = clamp(uv.y * float(max(1u, h)) - 0.5f, 0.0f, float(max(1u, h - 1u)));
     uint x0 = uint(floor(fx));
     uint y0 = uint(floor(fy));
     uint x1 = min(w - 1u, x0 + 1u);
@@ -127,21 +127,24 @@ kernel void applyBalancedToneMap(
     float3 rgb = max(float3(0.0f), src.rgb * gain);
     float lumaIn = luma709(rgb);
 
-    // Adaptive shadow lift keeping true blacks anchored.
-    float shadowMask = pow(clamp(1.0f - lumaIn, 0.0f, 1.0f), 2.4f);
+    // Adaptive shadow lift keeping pure blacks quiet (no dark-noise boost) and true shadows rich.
+    float blackGuard = smoothstep(0.0f, 0.03f, lumaIn);
+    float shadowMask = pow(clamp(1.0f - lumaIn, 0.0f, 1.0f), 2.4f) * blackGuard;
     float shadowGain = 1.0f + (params.shadowLift * 0.65f + params.hdrBalance * 0.25f) * shadowMask;
     rgb *= shadowGain;
 
-    // Smooth highlight recovery before shoulder roll-off.
-    float hlMask = smoothstep(0.45f, 1.25f, lumaIn);
+    // Smooth highlight recovery evaluated on POST-shadow-lift luminance.
+    float lumaPostShadow = luma709(rgb);
+    float hlMask = smoothstep(0.45f, 1.25f, lumaPostShadow);
     float hlAmt = clamp(params.highlightRecovery, 0.0f, 1.0f);
     float hlCompress = mix(1.0f, 0.72f, hlAmt * hlMask);
     rgb *= hlCompress;
 
-    // Continuous monotonic shoulder (blends smoothly from raw clamp to soft-knee — ZERO discontinuity at 1.001!).
+    // C0-continuous monotonic shoulder (engages smoothly on lifted highlights, exposureEV > 0, or hlAmt > 0).
     float lumaMid = luma709(rgb);
     float lumaShoulder = highlightShoulder(lumaMid, max(1.5f, params.highlightWhitePoint));
-    float lumaBlend = clamp(hlAmt + (params.exposureEV > 0.05f ? min(1.0f, params.exposureEV * 0.6f) : 0.0f) + params.hdrBalance * 0.5f, 0.0f, 1.0f);
+    float liftEngage = smoothstep(0.75f, 1.05f, lumaMid) * min(1.0f, params.shadowLift * 1.5f);
+    float lumaBlend = clamp(hlAmt + smoothstep(0.0f, 0.35f, params.exposureEV) * 0.6f + params.hdrBalance * 0.5f + liftEngage * 0.75f, 0.0f, 1.0f);
     float lumaOut = mix(clamp(lumaMid, 0.0f, 1.0f), lumaShoulder, lumaBlend);
     float scale = lumaMid > 1e-6f ? (lumaOut / lumaMid) : 1.0f;
     rgb *= scale;

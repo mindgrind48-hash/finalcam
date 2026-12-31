@@ -67,12 +67,12 @@ public enum OpticalBokehMath {
                     weight = d <= 1.0 ? exp(-2.2 * d * d) : 0.0
 
                 case .swirlyVintage:
-                    // Cat-eye tangential elongation increases smoothly near frame corners.
+                    // Cat-eye radial squeeze elongates discs tangentially around frame center (matches OpticalBokeh.metal).
                     let ca = cos(-swirlAngle), sa = sin(-swirlAngle)
                     let rx = ux * ca - uy * sa
                     let ry = ux * sa + uy * ca
                     let squeeze = 1.0 + radialDist * 0.85
-                    let d = hypot(rx * squeeze, ry)
+                    let d = hypot(rx, ry * squeeze)
                     weight = d <= 1.0 ? smoothstep(1.0, 0.78, d) : 0.0
 
                 case .hexSpatial:

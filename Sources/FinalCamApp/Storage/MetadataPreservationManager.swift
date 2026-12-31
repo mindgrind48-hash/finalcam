@@ -205,22 +205,23 @@ public enum MetadataPreservationManager {
         return out as Data
     }
 
-    /// Centered lossless aspect-ratio crop on an upright CGImage.
+    /// Centered lossless aspect-ratio crop on an upright CGImage using integer even-aligned origins matching sidecars.
     public static func cropToAspectRatio(_ cgImage: CGImage, portraitRatio: Double?) -> CGImage {
         guard let targetRatio = portraitRatio, targetRatio > 0.1 else { return cgImage }
-        let w = Double(cgImage.width)
-        let h = Double(cgImage.height)
+        let w = cgImage.width
+        let h = cgImage.height
         guard w > 0, h > 0 else { return cgImage }
-        // Interpret aspect ratio relative to upright display orientation.
-        let current = w / h
+        let current = Double(w) / Double(h)
         if abs(current - targetRatio) < 0.02 { return cgImage }
         let cropRect: CGRect
         if current > targetRatio {
-            let newW = (h * targetRatio).rounded()
-            cropRect = CGRect(x: ((w - newW) * 0.5).rounded(), y: 0, width: newW, height: h)
+            let newW = max(2, min(w, Int((Double(h) * targetRatio).rounded()) & ~1))
+            let x0 = ((w - newW) / 2) & ~1
+            cropRect = CGRect(x: x0, y: 0, width: newW, height: h)
         } else {
-            let newH = (w / targetRatio).rounded()
-            cropRect = CGRect(x: 0, y: ((h - newH) * 0.5).rounded(), width: w, height: newH)
+            let newH = max(2, min(h, Int((Double(w) / targetRatio).rounded()) & ~1))
+            let y0 = ((h - newH) / 2) & ~1
+            cropRect = CGRect(x: 0, y: y0, width: w, height: newH)
         }
         return cgImage.cropping(to: cropRect) ?? cgImage
     }
@@ -265,15 +266,15 @@ public enum MetadataPreservationManager {
         let outW: Int
         let outH: Int
         if current > targetRatio {
-            outW = max(1, min(srcW, Int((Double(srcH) * targetRatio).rounded())))
+            outW = max(2, min(srcW, Int((Double(srcH) * targetRatio).rounded()) & ~1))
             outH = srcH
-            x0 = (srcW - outW) / 2
+            x0 = ((srcW - outW) / 2) & ~1
             y0 = 0
         } else {
             outW = srcW
-            outH = max(1, min(srcH, Int((Double(srcW) / targetRatio).rounded())))
+            outH = max(2, min(srcH, Int((Double(srcW) / targetRatio).rounded()) & ~1))
             x0 = 0
-            y0 = (srcH - outH) / 2
+            y0 = ((srcH - outH) / 2) & ~1
         }
         var out = [Float](repeating: 0, count: outW * outH)
         for y in 0..<outH {
@@ -351,8 +352,10 @@ public enum MetadataPreservationManager {
         var scanned = scanBuffer(pb)
         CVPixelBufferUnlockBaseAddress(pb, .readOnly)
 
-        // Stereo Portrait disparity buffers without metric calibration may convert to all-zeros in DepthFloat32.
-        if (scanned?.validCount ?? 0) < 16 {
+        // Stereo Portrait disparity buffers without metric calibration may convert to all-zeros or near-empty in DepthFloat32 (FC-BUG-0105).
+        let rawPixelsTotal = max(1, CVPixelBufferGetWidth(pb) * CVPixelBufferGetHeight(pb))
+        let minMeaningfulValid = max(64, Int(Double(rawPixelsTotal) * 0.05))
+        if (scanned?.validCount ?? 0) < minMeaningfulValid {
             converted = depthData.converting(toDepthDataType: kCVPixelFormatType_DisparityFloat32)
             pb = converted.depthDataMap
             isDisparity = true
@@ -418,9 +421,12 @@ public enum MetadataPreservationManager {
               let raw = try? Data(contentsOf: dataURL) else {
             return nil
         }
-        let count = header.width * header.height
-        let byteCount = count * MemoryLayout<Float>.size
-        guard raw.count >= byteCount else { return nil }
+        let w = header.width, h = header.height
+        guard w > 0, h > 0, w <= 16384, h <= 16384 else { return nil }
+        let (count, mulOverflow) = w.multipliedReportingOverflow(by: h)
+        guard !mulOverflow else { return nil }
+        let (byteCount, byteOverflow) = count.multipliedReportingOverflow(by: MemoryLayout<Float>.size)
+        guard !byteOverflow, raw.count >= byteCount else { return nil }
         var floats = [Float](repeating: 0, count: count)
         _ = floats.withUnsafeMutableBytes { dst in
             raw.copyBytes(to: dst, count: byteCount)

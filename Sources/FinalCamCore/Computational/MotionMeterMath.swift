@@ -96,25 +96,32 @@ public enum MotionMeterMath {
     }
 
     /// Rotates a normalized top-left-origin rect between two `videoRotationAngle` values
-    /// (e.g., from `videoDataOutput` preview angle into `photoOutput` capture angle).
+    /// (e.g., from `videoDataOutput` preview angle into `photoOutput` capture angle),
+    /// accounting for optional horizontal mirroring on front-camera buffers.
     public static func rotateNormalizedRect(
         _ r: NormalizedRect,
         fromAngleDegrees fromAngle: Double,
-        toAngleDegrees toAngle: Double
+        toAngleDegrees toAngle: Double,
+        mirrored: Bool = false
     ) -> NormalizedRect {
+        let base = mirrored ? NormalizedRect(x: 1.0 - (r.x + r.width), y: r.y, width: r.width, height: r.height) : r
         let rawDelta = (toAngle - fromAngle).truncatingRemainder(dividingBy: 360.0)
         let normDelta = rawDelta < 0 ? (rawDelta + 360.0) : rawDelta
         let snapped = (Int((normDelta / 90.0).rounded()) % 4 + 4) % 4
+        let rotated: NormalizedRect
         switch snapped {
         case 1: // +90° clockwise
-            return NormalizedRect(x: 1.0 - (r.y + r.height), y: r.x, width: r.height, height: r.width)
+            rotated = NormalizedRect(x: 1.0 - (base.y + base.height), y: base.x, width: base.height, height: base.width)
         case 2: // 180°
-            return NormalizedRect(x: 1.0 - (r.x + r.width), y: 1.0 - (r.y + r.height), width: r.width, height: r.height)
+            rotated = NormalizedRect(x: 1.0 - (base.x + base.width), y: 1.0 - (base.y + base.height), width: base.width, height: base.height)
         case 3: // 270° clockwise (90° CCW)
-            return NormalizedRect(x: r.y, y: 1.0 - (r.x + r.width), width: r.height, height: r.width)
+            rotated = NormalizedRect(x: base.y, y: 1.0 - (base.x + base.width), width: base.height, height: base.width)
         default:
-            return r
+            rotated = base
         }
+        return mirrored
+            ? NormalizedRect(x: 1.0 - (rotated.x + rotated.width), y: rotated.y, width: rotated.width, height: rotated.height)
+            : rotated
     }
 
     /// Estimates global camera handshake and residual local subject motion between two grayscale frames.
@@ -290,7 +297,7 @@ public enum MotionMeterMath {
             rationale = "Night processing turned off by user."
         }
 
-        if desiredFrameCount >= 2 {
+        if behavior != .off && desiredFrameCount >= 2 {
             desiredFrames = min(12, desiredFrameCount)
             rationale += " (User \(desiredFrames)f)"
         }
@@ -342,8 +349,15 @@ public enum MotionMeterMath {
 
         // Build per-frame EV offsets so bright streetlights/neon don't clip while dark shadows gather photons.
         var evs: [Float] = []
-        if let manual = manualEVOffsets, manual.count >= 2 {
-            let clamped = Array(manual.prefix(12)).map { max(-3.0, min(3.0, $0)) }
+        if behavior != .off, let manual = manualEVOffsets, manual.count >= 2 {
+            let thermalCap: Int = {
+                switch thermal {
+                case .serious: return 4
+                case .critical: return 2
+                case .nominal, .fair: return 12
+                }
+            }()
+            let clamped = Array(manual.prefix(thermalCap)).map { max(-3.0, min(3.0, $0)) }
             evs = clamped
             desiredFrames = clamped.count
             chunks = balancedChunks(total: desiredFrames, maxChunk: clampedBracket)

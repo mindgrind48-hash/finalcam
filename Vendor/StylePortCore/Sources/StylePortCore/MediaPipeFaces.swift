@@ -31,7 +31,41 @@ enum MediaPipeFaces {
         DonorProfileLoader.resourceBundle.url(forResource: name, withExtension: nil, subdirectory: "Models")?.path
     }
 
+    private static let modelLock = NSLock()
+    private static let inferLock = NSLock()
+    private static var cachedSegmenter: ImageSegmenter?
+    private static var cachedLandmarker: FaceLandmarker?
+
     static var available: Bool { modelPath(faceModel) != nil && modelPath(segmenterModel) != nil }
+
+    private static func getSegmenter(path: String) throws -> ImageSegmenter {
+        modelLock.lock()
+        defer { modelLock.unlock() }
+        if let existing = cachedSegmenter { return existing }
+        let segmenterOptions = ImageSegmenterOptions()
+        segmenterOptions.baseOptions.modelAssetPath = path
+        segmenterOptions.runningMode = .image
+        segmenterOptions.shouldOutputConfidenceMasks = true
+        segmenterOptions.shouldOutputCategoryMask = false
+        let created = try ImageSegmenter(options: segmenterOptions)
+        cachedSegmenter = created
+        return created
+    }
+
+    private static func getLandmarker(path: String) throws -> FaceLandmarker {
+        modelLock.lock()
+        defer { modelLock.unlock() }
+        if let existing = cachedLandmarker { return existing }
+        let faceOptions = FaceLandmarkerOptions()
+        faceOptions.baseOptions.modelAssetPath = path
+        faceOptions.runningMode = .image
+        faceOptions.numFaces = 5
+        faceOptions.minFaceDetectionConfidence = 0.35
+        faceOptions.minFacePresenceConfidence = 0.35
+        let created = try FaceLandmarker(options: faceOptions)
+        cachedLandmarker = created
+        return created
+    }
 
     private struct Candidate {
         let points: [(Double, Double)]   // normalized, upright, top-left origin
@@ -60,35 +94,28 @@ enum MediaPipeFaces {
         guard let analysis = scaled(upright, longEdge: 1024) else { return .failure(.unreadable) }
         do {
             // Six confidence planes: 0 background, 1 hair, 2 body skin, 3 face skin, 4 clothes, 5 others.
-            let segmenterOptions = ImageSegmenterOptions()
-            segmenterOptions.baseOptions.modelAssetPath = segmenterPath
-            segmenterOptions.runningMode = .image
-            segmenterOptions.shouldOutputConfidenceMasks = true
-            segmenterOptions.shouldOutputCategoryMask = false
-            let segmenter = try ImageSegmenter(options: segmenterOptions)
+            inferLock.lock()
+            defer { inferLock.unlock() }
+            let segmenter = try getSegmenter(path: segmenterPath)
             let segmentation = try segmenter.segment(image: MPImage(uiImage: UIImage(cgImage: analysis)))
             guard let masks = segmentation.confidenceMasks, masks.count == 6 else {
                 return .failure(.segmentation)
             }
+            let planeWidth = masks[0].width, planeHeight = masks[0].height
+            guard planeWidth > 0, planeHeight > 0 else { return .failure(.segmentation) }
             var planes: [[Float]] = []
             for mask in masks {
+                guard mask.width == planeWidth, mask.height == planeHeight else { return .failure(.segmentation) }
                 let data = mask.float32Data
                 planes.append(Array(UnsafeBufferPointer(start: data, count: mask.width * mask.height)))
             }
-            let planeWidth = masks[0].width, planeHeight = masks[0].height
             let person = planes[0].map { 1 - $0 }
             var skin = [Float](repeating: 0, count: planes[2].count)
             for index in skin.indices { skin[index] = min(1, planes[2][index] + planes[3][index]) }
 
             var faces = known
             if faces.isEmpty {
-                let faceOptions = FaceLandmarkerOptions()
-                faceOptions.baseOptions.modelAssetPath = facePath
-                faceOptions.runningMode = .image
-                faceOptions.numFaces = 5
-                faceOptions.minFaceDetectionConfidence = 0.35
-                faceOptions.minFacePresenceConfidence = 0.35
-                let landmarker = try FaceLandmarker(options: faceOptions)
+                let landmarker = try getLandmarker(path: facePath)
                 let found = try candidates(landmarker, analysis)
                 faces = found.prefix(Texture.softSkinInstanceKeys.count).map {
                     storedFace($0, aspect: Double(analysis.width) / Double(analysis.height), irot: irot)

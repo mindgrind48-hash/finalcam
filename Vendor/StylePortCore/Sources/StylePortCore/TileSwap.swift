@@ -49,6 +49,7 @@ enum TileSwap {
 
         let irot = try HEIF.rotationAngle(data, table: discovery.properties, itemID: discovery.primary)
         let imir = try HEIF.mirrorAxis(data, table: discovery.properties, itemID: discovery.primary)
+        let transformOrder = HEIF.transformOrder(discovery.properties, itemID: discovery.primary)
         let (dispW, dispH) = HEIF.displayDimensions(width: storedW, height: storedH, angle: irot)
         let srcRatio = Double(mergedUpright.width) / Double(max(1, mergedUpright.height))
         let dstRatio = Double(dispW) / Double(max(1, dispH))
@@ -63,6 +64,7 @@ enum TileSwap {
             storedHeight: storedH,
             irot: irot,
             imir: imir,
+            transformOrder: transformOrder,
             colorSpace: colorSpace
         ) else {
             throw StylePortError.invalidData("Could not reorient merged image to Anchor stored coordinates.")
@@ -86,12 +88,14 @@ enum TileSwap {
         let th = max(2, thumbDims.1 ?? 312)
         let thumbIrot = try HEIF.rotationAngle(data, table: discovery.properties, itemID: thumbID)
         let thumbImir = try HEIF.mirrorAxis(data, table: discovery.properties, itemID: thumbID)
+        let thumbOrder = HEIF.transformOrder(discovery.properties, itemID: thumbID)
         guard let thumbCG = orientToStored(
             mergedUpright,
             storedWidth: tw,
             storedHeight: th,
             irot: thumbIrot,
             imir: thumbImir,
+            transformOrder: thumbOrder,
             colorSpace: colorSpace
         ) else {
             throw StylePortError.invalidData("Failed to render merged thumbnail.")
@@ -192,13 +196,14 @@ enum TileSwap {
     }
 
     /// Maps an upright `CGImage` back into the Anchor HEIC's stored pixel space `(storedWidth, storedHeight)`
-    /// matching `PeopleDetection.toStored` / `HEIF.rotationAngle` & optional `imir` mirror axis.
+    /// by forwarding `irot`/`imir` in exact `ipma` property order (ISO/IEC 23008-12 §6.5.9, FC-BUG-0169).
     private static func orientToStored(
         _ upright: CGImage,
         storedWidth: Int,
         storedHeight: Int,
         irot: Int,
         imir: Int?,
+        transformOrder: [String],
         colorSpace: CGColorSpace
     ) -> CGImage? {
         let (upW, upH) = HEIF.displayDimensions(width: storedWidth, height: storedHeight, angle: irot)
@@ -217,24 +222,36 @@ enum TileSwap {
         }
         guard ok else { return nil }
 
+        let steps: [String] = transformOrder.isEmpty ? ["irot", "imir"] : transformOrder
         var dst = [UInt8](repeating: 0, count: storedWidth * storedHeight * bpp)
         for y in 0..<storedHeight {
             for x in 0..<storedWidth {
-                // First undo irot (exact match with PeopleDetection.toStored), then undo imir if present.
-                var dx: Int
-                var dy: Int
-                switch irot {
-                case 90:
-                    dx = y; dy = storedWidth - 1 - x
-                case 180:
-                    dx = storedWidth - 1 - x; dy = storedHeight - 1 - y
-                case 270:
-                    dx = storedHeight - 1 - y; dy = x
-                default:
-                    dx = x; dy = y
-                }
-                if let axis = imir {
-                    if axis == 1 { dx = upW - 1 - dx } else { dy = upH - 1 - dy }
+                // Evaluate stored(x,y) = upright(forward(x,y)) by applying ipma transforms in exact forward order
+                // (equivalent to inverting them in reverse ipma order).
+                var dx = x
+                var dy = y
+                var curW = storedWidth
+                var curH = storedHeight
+                for step in steps {
+                    if step == "irot", irot != 0 {
+                        let nx: Int
+                        let ny: Int
+                        switch irot {
+                        case 90:
+                            nx = dy; ny = curW - 1 - dx
+                            swap(&curW, &curH)
+                        case 180:
+                            nx = curW - 1 - dx; ny = curH - 1 - dy
+                        case 270:
+                            nx = curH - 1 - dy; ny = dx
+                            swap(&curW, &curH)
+                        default:
+                            nx = dx; ny = dy
+                        }
+                        dx = nx; dy = ny
+                    } else if step == "imir", let axis = imir {
+                        if axis == 1 { dx = curW - 1 - dx } else { dy = curH - 1 - dy }
+                    }
                 }
                 dx = max(0, min(upW - 1, dx))
                 dy = max(0, min(upH - 1, dy))

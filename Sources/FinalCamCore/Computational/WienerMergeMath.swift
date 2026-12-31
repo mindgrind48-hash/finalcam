@@ -168,11 +168,13 @@ public enum WienerMergeMath {
         }
         let safeRef = min(max(referenceIndex, 0), frames.count - 1)
         let ref = frames[safeRef]
-        guard frames.count > 1, width >= tileSize, height >= tileSize else {
+        let requestedTile = max(4, tileSize)
+        var pow2Tile = 4
+        while pow2Tile * 2 <= requestedTile { pow2Tile <<= 1 }
+        let N = pow2Tile
+        guard frames.count > 1, width >= N, height >= N else {
             return WienerMergeOutput(merged: ref, averageGhostRejectionWeight: 0, mergedFrameCount: 1)
         }
-
-        let N = tileSize
         let stride = N / 2
         let win = raisedCosineWindow(size: N)
         let count = frames.count

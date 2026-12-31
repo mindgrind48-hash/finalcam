@@ -321,7 +321,7 @@ public struct CameraSettingsProfile: Codable, Equatable, Sendable {
         nightBehavior: NightCaptureBehavior = .auto,
         textureIntensity: AutoOrManual<Double> = .auto(fallback: 0.0),
         skinSmoothingIntensity: AutoOrManual<Double> = .auto(fallback: 0.25),
-        grainIntensity: AutoOrManual<Double> = .manual(0.0),
+        grainIntensity: AutoOrManual<Double> = .auto(fallback: 0.0),
         depthStrength: AutoOrManual<Double> = .auto(fallback: 1.0),
         bokehIntensity: AutoOrManual<Double> = .auto(fallback: 0.45),
         simulatedAperture: AutoOrManual<Double> = .auto(fallback: 2.8),

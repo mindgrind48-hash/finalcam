@@ -104,7 +104,9 @@ public enum AppleExif {
               String(bytes: makerNote.prefix(9), encoding: .ascii) == "Apple iOS" else {
             return nil
         }
-        let littleEndian = String(bytes: makerNote[12..<14], encoding: .ascii) == "II"
+        let makerOrder = String(bytes: makerNote[12..<14], encoding: .ascii)
+        guard makerOrder == "II" || makerOrder == "MM" else { return nil }
+        let littleEndian = makerOrder == "II"
         let entryCount = try tiffUInt(makerNote, at: 14, count: 2, littleEndian: littleEndian)
         for index in 0..<entryCount {
             let position = 16 + index * 12
@@ -144,10 +146,11 @@ public enum AppleExif {
               String(bytes: oldMakerNote.prefix(9), encoding: .ascii) == "Apple iOS" else {
             throw StylePortError.invalidData("Unsupported Apple MakerNote.")
         }
-        let makerLittleEndian = String(
-            bytes: oldMakerNote[12..<14],
-            encoding: .ascii
-        ) == "II"
+        let makerOrder = String(bytes: oldMakerNote[12..<14], encoding: .ascii)
+        guard makerOrder == "II" || makerOrder == "MM" else {
+            throw StylePortError.invalidData("Unknown Apple MakerNote byte order.")
+        }
+        let makerLittleEndian = makerOrder == "II"
         let entryCount = try tiffUInt(
             oldMakerNote,
             at: 14,
@@ -210,11 +213,13 @@ public enum AppleExif {
         let newNext = growth > 0 && oldNext >= oldDataStart && oldNext != 0
             ? oldNext + growth
             : oldNext
-        let oldData = try byteSlice(
+        let oldDataRaw = try byteSlice(
             oldMakerNote,
             oldDataStart,
             oldMakerNote.count - oldDataStart
         )
+        // Ensure appended tag payload starts on an even byte offset per TIFF 6.0 (FC-BUG-0177).
+        let oldData = oldDataRaw.count % 2 == 1 ? (oldDataRaw + [0]) : oldDataRaw
         let newCount = found ? entryCount : entryCount + 1
         let newDataStart = tableStart + newCount * 12 + 4
         let payloadOffset = newDataStart + oldData.count

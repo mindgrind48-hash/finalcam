@@ -57,6 +57,11 @@ struct DiagnosticsView: View {
                                     .foregroundColor(.secondary)
                             }
                             Text(ev.message).font(.caption2)
+                            if !ev.details.isEmpty {
+                                Text(ev.details.sorted(by: { $0.key < $1.key }).map { "\($0.key)=\($0.value)" }.joined(separator: " · "))
+                                    .font(.system(size: 10).monospaced())
+                                    .foregroundColor(.secondary)
+                            }
                         }
                     }
                 }
@@ -80,7 +85,10 @@ struct DiagnosticsView: View {
                     }
                 }
             }
-            .sheet(isPresented: Binding(get: { shareURL != nil }, set: { if !$0 { shareURL = nil } })) {
+            .sheet(isPresented: Binding(get: { shareURL != nil }, set: { if !$0 {
+                if let u = shareURL { try? FileManager.default.removeItem(at: u) }
+                shareURL = nil
+            } })) {
                 if let url = shareURL {
                     ActivityShareSheet(items: [url])
                 }

@@ -129,6 +129,8 @@ public enum LinearThumbnailEncoder {
             var scaled: CVPixelBuffer?
             try check(CVPixelBufferPoolCreatePixelBuffer(nil, pool, &scaled), "allocate a frame")
             guard let scaled else { throw StylePortError.invalidData("No frame.") }
+            // Always propagate color-space attachments even when aperture is nil (FC-BUG-0182).
+            CVBufferPropagateAttachments(image, scaled)
             if let aperture {
                 let w = CVPixelBufferGetWidth(image), h = CVPixelBufferGetHeight(image)
                 let alreadyCropped = abs(Double(w) - aperture.cleanWidth) < 0.000001
@@ -176,9 +178,15 @@ public enum LinearThumbnailEncoder {
                 if failure == noErr { failure = status == noErr ? -1 : status }
                 return
             }
-            var bytes = Data(count: CMBlockBufferGetDataLength(block))
-            let copied = bytes.withUnsafeMutableBytes {
-                CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: $0.count, destination: $0.baseAddress!)
+            let length = CMBlockBufferGetDataLength(block)
+            guard length > 0 else {
+                if failure == noErr { failure = -1 }
+                return
+            }
+            var bytes = Data(count: length)
+            let copied = bytes.withUnsafeMutableBytes { dst -> OSStatus in
+                guard let addr = dst.baseAddress else { return kCMBlockBufferBadPointerParameterErr }
+                return CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: dst.count, destination: addr)
             }
             guard copied == noErr else {
                 if failure == noErr { failure = copied }

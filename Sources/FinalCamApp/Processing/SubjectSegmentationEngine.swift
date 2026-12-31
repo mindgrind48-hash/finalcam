@@ -40,6 +40,9 @@ public final class SubjectSegmentationEngine: Sendable {
               let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
             return nil
         }
+        let srcAspect = Double(max(1, cg.width)) / Double(max(1, cg.height))
+        let dstAspect = Double(max(1, width)) / Double(max(1, height))
+        guard abs(srcAspect - dstAspect) <= 0.05 else { return nil }
         return loadResizedGrayFloats(from: cg, width: width, height: height)
     }
 

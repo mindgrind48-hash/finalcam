@@ -306,4 +306,37 @@ final class ComputationalTests: XCTestCase {
         XCTAssertGreaterThan(HDRLabMath.computeLabExposureGain(p50: 0.015, refFrameEVBias: -1.7, dngBaselineEV: 2.0), 12.0)
         XCTAssertEqual(HDRLabMath.computeLabExposureGain(p50: 0.015, refFrameEVBias: 0.0, isNightMode: true), 4.0, accuracy: 0.05)
     }
+
+    func testBuild50VerifiedRepairs() throws {
+        // FC-BUG-0001: Luminance-proportional rational white lift preserves warm skin/sunset RGB order.
+        let aSkin = HDRLabMath.agxHDRHueRestored(r: 0.55, g: 0.36, b: 0.25)
+        XCTAssertGreaterThan(aSkin.r, aSkin.g)
+        XCTAssertGreaterThan(aSkin.g, aSkin.b)
+        let tSun = TrueRadianceMath.agxFilmicMap(r: 3.0, g: 1.1, b: 0.20)
+        XCTAssertGreaterThan(tSun.r, tSun.g)
+        XCTAssertGreaterThan(tSun.g, tSun.b)
+
+        // FC-BUG-0002: Bright daylight p50 = 0.30 pulls down <= 0.245.
+        let brightGain = HDRLabMath.computeLabExposureGain(p50: 0.30, refFrameEVBias: 0.0, isNightMode: false)
+        XCTAssertLessThanOrEqual(brightGain * 0.30, 0.245)
+
+        // FC-BUG-0162: Non-Bayer Night Sight chooses multi-frame Poisson merge instead of 1-frame Smart HDR.
+        let indoor = SceneAnalyzer.analyzeLuma(luma: [Float](repeating: 0.09, count: 32 * 32), width: 32, height: 32)
+        let staticM = MotionEstimate(globalHandshakePX: 0.1, localSubjectMotionPX: 0.0, classification: .staticTripod)
+        let route = AISceneRouter.route(mode: .nightSight, lens: .telephoto, isZoomAtOne: false, isVirtualDevice: false, isProRAWActive: false, hasBayerRAW: false, supportsProRAW: true, scene: indoor, motion: staticM, thermal: .nominal)
+        XCTAssertEqual(route.engine, .hdrMergePoisson)
+
+        // FC-BUG-0075 + 0096 + 0160 + mp18
+        let mRot = MotionMeterMath.rotateNormalizedRect(NormalizedRect(x: 0.1, y: 0.2, width: 0.2, height: 0.2), fromAngleDegrees: 90, toAngleDegrees: 180, mirrored: true)
+        XCTAssertEqual(mRot.x, 0.2, accuracy: 1e-6)
+        XCTAssertEqual(mRot.y, 0.7, accuracy: 1e-6)
+        let legacySkin = try JSONDecoder().decode(EditRecipe.self, from: "{\"naturalSkinTone\":0.4}".data(using: .utf8)!)
+        XCTAssertTrue(legacySkin.skinTextureEnabled && legacySkin.hasVisualEdits)
+        let rep = DiagnosticReport(deviceModel: "iPhone18,2", osVersion: "27.0", thermalStateLabel: "nominal", capabilityMatrix: nil, events: [DiagnosticEvent(category: .imageSave, severity: .info, message: "ok", details: ["gps_lat": "1", "bundleURL": "x", "relativeExposure": "0.5"])], stripLocationAndMedia: true)
+        XCTAssertFalse(rep.events[0].details.keys.contains("gps_lat"))
+        XCTAssertFalse(rep.events[0].details.keys.contains("bundleURL"))
+        XCTAssertTrue(rep.events[0].details.keys.contains("relativeExposure"))
+        let mp18 = HardwareCapabilityMatrix.resolveDimension(preset: .mp18, supported: [PhotoDimension(width: 4032, height: 3024), PhotoDimension(width: 4928, height: 3696)], requireBayerSafeCap: false)
+        XCTAssertEqual(mp18?.width, 4928)
+    }
 }

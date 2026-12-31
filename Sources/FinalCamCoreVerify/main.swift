@@ -754,6 +754,79 @@ runTest("v16.4 Candidate #101 exposure calibration & crisp-white tone curves") {
     check(sigW >= 240.0 && sigW <= 246.0 && sigS >= 52.0 && sigS <= 65.0, "Sigmoid curve out of spec: w=\(sigW) s=\(sigS)")
 }
 
+runTest("Build #50 verified repairs (ratio lift, EV clamp, routes, privacy, mp18, mirrored rect)") {
+    // 1. FC-BUG-0001: Luminance-proportional rational white lift preserves skin/sunset RGB ratios.
+    let aSkin = HDRLabMath.agxHDRHueRestored(r: 0.55, g: 0.36, b: 0.25)
+    let aSun = HDRLabMath.agxHDRHueRestored(r: 3.0, g: 1.1, b: 0.20)
+    check(aSkin.r > aSkin.g && aSkin.g > aSkin.b && aSkin.b > 0.05, "AgX60 skin ratio broken: \(aSkin)")
+    check(aSun.r > aSun.g && aSun.g > aSun.b && aSun.r > 0.65, "AgX60 sunset ratio broken: \(aSun)")
+    let tSkin = TrueRadianceMath.agxFilmicMap(r: 0.55, g: 0.36, b: 0.25)
+    let tSun = TrueRadianceMath.agxFilmicMap(r: 3.0, g: 1.1, b: 0.20)
+    check(tSkin.r > tSkin.g && tSkin.g > tSkin.b && tSkin.b > 0.05, "AgXTR skin ratio broken: \(tSkin)")
+    check(tSun.r > tSun.g && tSun.g > tSun.b && tSun.r > 0.65, "AgXTR sunset ratio broken: \(tSun)")
+
+    // 2. FC-BUG-0002: Bright daylight scene (p50 = 0.30) pulls back cleanly to <= 0.24 instead of lifting.
+    let brightGain = HDRLabMath.computeLabExposureGain(p50: 0.30, refFrameEVBias: 0.0, dngBaselineEV: 0.0, isNightMode: false)
+    check(brightGain * 0.30 <= 0.245, "bright daylight p50=0.30 not trimmed: \(brightGain * 0.30)")
+    let nightBrightGain = HDRLabMath.computeLabExposureGain(p50: 0.28, refFrameEVBias: 0.0, dngBaselineEV: 0.0, isNightMode: true)
+    check(nightBrightGain * 0.28 <= 0.205, "bright night p50=0.28 not trimmed: \(nightBrightGain * 0.28)")
+
+    // 3. FC-BUG-0017: Illuminant tag order (D65=21 first, StdA=17 second) flips tDay properly.
+    let fmA: [Float] = [0.70, 0.16, 0.10422, 0.24, 0.70, 0.06, 0.04, 0.03, 0.75521]
+    let fmD: [Float] = [0.60, 0.24, 0.12422, 0.26, 0.66, 0.08, 0.06, 0.01, 0.75521]
+    let mOrder1 = HDRLabMath.dngCamWBToDisplayP3(forwardMatrix1: fmA, forwardMatrix2: fmD, colorMatrix1: nil, colorMatrix2: nil, asShotNeutral: [0.50, 1.0, 0.65], calibrationIlluminant1: 17, calibrationIlluminant2: 21)
+    let mOrder2 = HDRLabMath.dngCamWBToDisplayP3(forwardMatrix1: fmD, forwardMatrix2: fmA, colorMatrix1: nil, colorMatrix2: nil, asShotNeutral: [0.50, 1.0, 0.65], calibrationIlluminant1: 21, calibrationIlluminant2: 17)
+    check(zip(mOrder1, mOrder2).allSatisfy { abs($0 - $1) < 1e-4 }, "illuminant tag swap must yield identical P3 matrix")
+
+    // 4. FC-BUG-0025 + 0162: Calibrated DR thresholds & non-Bayer Night Sight multi-frame route.
+    let w = 32, h = 32
+    var indoorRoom = [Float](repeating: 0.09, count: w * h)
+    for y in 0..<4 { for x in 0..<w { indoorRoom[y * w + x] = 0.70 } }
+    let indoorScene = SceneAnalyzer.analyzeLuma(luma: indoorRoom, width: w, height: h)
+    let staticM = MotionEstimate(globalHandshakePX: 0.1, localSubjectMotionPX: 0.0, classification: .staticTripod)
+    let nonBayerNight = AISceneRouter.route(mode: .nightSight, lens: .telephoto, isZoomAtOne: false, isVirtualDevice: false, isProRAWActive: false, hasBayerRAW: false, supportsProRAW: true, scene: indoorScene, motion: staticM, thermal: .nominal)
+    check(nonBayerNight.engine == .hdrMergePoisson, "non-Bayer Night Sight must pick hdrMergePoisson, got \(nonBayerNight)")
+    // Verify safeMax=2 on darkBG keeps [0.0, lift] instead of [0.0, 0.0].
+    var darkBG = [Float](repeating: 0.04, count: w * h)
+    for y in 12..<20 { for x in 12..<20 { darkBG[y * w + x] = 0.45 } }
+    let darkPlan2 = SceneAnalyzer.planAIHDR(luma: darkBG, width: w, height: h, faceBoxes: [NormalizedRect(x: 12.0/32.0, y: 12.0/32.0, width: 8.0/32.0, height: 8.0/32.0)], maxFrames: 2)
+    check(darkPlan2.evBiases.count == 2 && (darkPlan2.evBiases[1] - darkPlan2.evBiases[0]) > 1.0, "darkBG maxFrames=2 duplicated 0.0 EV: \(darkPlan2.evBiases)")
+
+    // 5. FC-BUG-0046..0049: OpticalBokeh swirl axis, Wiener pow2 tile, ExposureFusion small guard, Night off bypass.
+    let psf = OpticalBokehMath.generatePSFKernel(profile: .swirlyVintage, radius: 7, normalizedScreenX: 0.95, normalizedScreenY: 0.5)
+    let side = 15
+    var varX = 0.0, varY = 0.0
+    for y in 0..<side { for x in 0..<side { let wgt = Double(psf[y * side + x]); varX += wgt * Double((x - 7) * (x - 7)); varY += wgt * Double((y - 7) * (y - 7)) } }
+    check(varY > varX * 1.4, "swirlyVintage at right edge must elongate tangentially (Y > X): varX=\(varX) varY=\(varY)")
+    let tiny = ExposureFusionMath.fuse(frames: [LinearRGBImage(width: 2, height: 2, pixels: [Float](repeating: 0.5, count: 12)), LinearRGBImage(width: 2, height: 2, pixels: [Float](repeating: 0.2, count: 12))], levels: 5)
+    check(tiny.width == 2 && tiny.height == 2, "tiny ExposureFusion failed")
+    let nightOff = MotionMeterMath.planNightBurst(scene: indoorScene, motion: staticM, behavior: .off, minExposureSeconds: 0.0001, maxExposureSeconds: 1.0, minISO: 32, maxISO: 6400, maxSingleBracketCount: 4, thermal: .nominal, desiredFrameCount: 8, manualEVOffsets: [-2, 0, 1])
+    check(nightOff.frameCount == 1, "behavior == .off must never override to multi-frame: \(nightOff)")
+
+    // 6. FC-BUG-0075: Mirrored normalized rect rotation (front camera 90->180).
+    let fRect = NormalizedRect(x: 0.1, y: 0.2, width: 0.2, height: 0.2)
+    let mSame = MotionMeterMath.rotateNormalizedRect(fRect, fromAngleDegrees: 90, toAngleDegrees: 90, mirrored: true)
+    check(abs(mSame.x - fRect.x) < 1e-6 && abs(mSame.y - fRect.y) < 1e-6, "mirrored identity mismatch: \(mSame)")
+    let mRot = MotionMeterMath.rotateNormalizedRect(fRect, fromAngleDegrees: 90, toAngleDegrees: 180, mirrored: true)
+    check(abs(mRot.x - 0.2) < 1e-6 && abs(mRot.y - 0.7) < 1e-6, "mirrored 90->180 mismatch: \(mRot)")
+
+    // 7. FC-BUG-0096 + 0160 + 0156 + mp18: Legacy skin flags, compound privacy stripping (keeping benign keys!), grain auto default, .mp18.
+    let legacySkin = try JSONDecoder().decode(EditRecipe.self, from: "{\"naturalSkinTone\":0.4}".data(using: .utf8)!)
+    check(legacySkin.skinTextureEnabled && legacySkin.hasVisualEdits, "legacy naturalSkinTone must enable skinTextureEnabled")
+    let diagEv = DiagnosticEvent(category: .imageSave, severity: .info, message: "ok", details: ["gps_lat": "1", "userFilePath": "/tmp/a", "bundleURL": "file:///x", "relativeExposure": "0.5", "platform": "iOS"])
+    let diagRep = DiagnosticReport(deviceModel: "iPhone18,2", osVersion: "27.0", thermalStateLabel: "nominal", capabilityMatrix: nil, events: [diagEv], stripLocationAndMedia: true)
+    let dKeys = Set(diagRep.events[0].details.keys)
+    check(!dKeys.contains("gps_lat") && !dKeys.contains("userFilePath") && !dKeys.contains("bundleURL") && dKeys.contains("relativeExposure") && dKeys.contains("platform"), "privacy filter mismatch: \(dKeys)")
+    if case .auto(let fb) = CameraSettingsProfile.factoryDefault.grainIntensity {
+        check(fb == 0.0, "grainIntensity auto fallback must be 0.0")
+    } else {
+        check(false, "grainIntensity factory default must be .auto(fallback: 0.0)")
+    }
+    let mp18Dims = [PhotoDimension(width: 4032, height: 3024), PhotoDimension(width: 4928, height: 3696)]
+    check(HardwareCapabilityMatrix.resolveDimension(preset: .mp18, supported: mp18Dims, requireBayerSafeCap: false)?.width == 4928, ".mp18 resolution mismatch")
+    check(HardwareCapabilityMatrix.resolveDimension(preset: .mp18, supported: mp18Dims, requireBayerSafeCap: true)?.width == 4032, ".mp18 Bayer safe cap mismatch")
+}
+
 print("SUMMARY: \(passed) passed, \(failed) failed")
 fflush(stdout)
 exit(failed == 0 ? 0 : 1)

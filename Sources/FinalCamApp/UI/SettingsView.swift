@@ -39,7 +39,15 @@ struct SettingsView: View {
                 }
 
                 Section("HDR Engine Lab (AI Auto-Route or Manual Engines)") {
-                    Toggle("AI Auto-Route HDR (Pre-Shutter Brain)", isOn: $settings.defaults.hdrLabAIRouterEnabled)
+                    Toggle("AI Auto-Route HDR (Pre-Shutter Brain)", isOn: Binding(
+                        get: { settings.defaults.hdrLabAIRouterEnabled },
+                        set: { on in
+                            var next = settings.defaults
+                            next.hdrLabAIRouterEnabled = on
+                            if on { next.hdrLabEnabled = false; next.hdrEnhancedEnabled = false }
+                            settings.defaults = next
+                        }
+                    ))
                     if settings.defaults.hdrLabAIRouterEnabled {
                         Text("AI reads live motion, faces, clipping & heat to route between Smart HDR (moving/hot), ProRAW Rescue (backlit), Indigo 16f (dark shadows), NTIRE 3×2f (night LEDs), and AuraHDR 5f (stationary extreme DR) — all inside one zero-wait safe topology.")
                             .font(.caption2)
@@ -55,7 +63,15 @@ struct SettingsView: View {
                     Text("Beats 18 Pro HEIC micro-detail on shared 0.5×/4×/1× optics by eliminating watercolor NR & crunch halos (RAM-guarded at 48 MP).")
                         .font(.caption2)
                         .foregroundColor(.secondary)
-                    Toggle("Enable Manual HDR Engine Lab", isOn: $settings.defaults.hdrLabEnabled)
+                    Toggle("Enable Manual HDR Engine Lab", isOn: Binding(
+                        get: { settings.defaults.hdrLabEnabled },
+                        set: { on in
+                            var next = settings.defaults
+                            next.hdrLabEnabled = on
+                            if on { next.hdrLabAIRouterEnabled = false; next.hdrEnhancedEnabled = false }
+                            settings.defaults = next
+                        }
+                    ))
                     if settings.defaults.hdrLabEnabled && !settings.defaults.hdrLabAIRouterEnabled {
                         HStack {
                             Picker("HDR Engine", selection: $settings.defaults.hdrLabEngine) {
@@ -132,7 +148,15 @@ struct SettingsView: View {
                 }
 
                 Section("HDR Enhanced (12 MP · TrueRadiance + XDR Gain Map)") {
-                    Toggle("Enable HDR Enhanced (12 MP)", isOn: $settings.defaults.hdrEnhancedEnabled)
+                    Toggle("Enable HDR Enhanced (12 MP)", isOn: Binding(
+                        get: { settings.defaults.hdrEnhancedEnabled },
+                        set: { on in
+                            var next = settings.defaults
+                            next.hdrEnhancedEnabled = on
+                            if on { next.hdrLabAIRouterEnabled = false; next.hdrLabEnabled = false }
+                            settings.defaults = next
+                        }
+                    ))
                     if settings.defaults.hdrEnhancedEnabled {
                         HStack {
                             Picker("HDR Enhanced Method", selection: $settings.defaults.hdrEnhancedMethod) {
@@ -151,11 +175,9 @@ struct SettingsView: View {
                         Text(settings.defaults.hdrEnhancedMethod.capabilitySummary)
                             .font(.caption2)
                             .foregroundColor(.secondary)
-                        Picker("Tone Curve (HDR Enhanced)", selection: $settings.defaults.hdrToneMapper) {
-                            ForEach(HDRToneMapperChoice.allCases) { tm in
-                                Text(tm.displayName).tag(tm)
-                            }
-                        }
+                        Text("Tone Curve uses the shared Tone Mapper above: \(settings.defaults.hdrToneMapper.displayName).")
+                            .font(.caption2)
+                            .foregroundColor(.yellow)
                     } else {
                         Text("OFF — uses standard camera capture. Turn ON to enable real multi-EV linear radiance merging + AgX filmic tone + iOS 18+ ISO 21496-1 XDR Gain Maps at 12 MP.")
                             .font(.caption2)
@@ -199,13 +221,15 @@ struct SettingsView: View {
                     autoManualSlider("White Balance (K)", binding: $settings.defaults.whiteBalanceKelvin, range: 2800...7800, format: "%.0f K")
                     Button("Reset Processing Auto/Manual to Factory") {
                         let d = CameraSettingsProfile.factoryDefault
-                        settings.defaults.hdrStrength = d.hdrStrength
-                        settings.defaults.skinSmoothingIntensity = d.skinSmoothingIntensity
-                        settings.defaults.textureIntensity = d.textureIntensity
-                        settings.defaults.grainIntensity = d.grainIntensity
-                        settings.defaults.bokehIntensity = d.bokehIntensity
-                        settings.defaults.whiteBalanceKelvin = d.whiteBalanceKelvin
-                        settings.defaults.exposureCompensationEV = d.exposureCompensationEV
+                        var next = settings.defaults
+                        next.hdrStrength = d.hdrStrength
+                        next.skinSmoothingIntensity = d.skinSmoothingIntensity
+                        next.textureIntensity = d.textureIntensity
+                        next.grainIntensity = d.grainIntensity
+                        next.bokehIntensity = d.bokehIntensity
+                        next.whiteBalanceKelvin = d.whiteBalanceKelvin
+                        next.exposureCompensationEV = d.exposureCompensationEV
+                        settings.defaults = next
                     }
                     .font(.caption)
                 }
@@ -224,6 +248,7 @@ struct SettingsView: View {
                     }
                     Toggle("Auto-Save Copy to Apple Photos", isOn: $settings.defaults.saveCopyToPhotosLibrary)
                     Toggle("Auto-Delete from Vault After Export", isOn: $settings.defaults.autoDeleteAfterExport)
+                        .disabled(!settings.defaults.saveCopyToPhotosLibrary)
                     Text("OFF = Keep all photos in FinalCam Gallery. When ON, deletes from FinalCam ONLY after Apple Photos save succeeds.")
                         .font(.caption2)
                         .foregroundColor(.secondary)
@@ -270,13 +295,16 @@ struct SettingsView: View {
                 Section("Session Actions") {
                     Button("Save Current Session as Defaults") {
                         settings.saveSessionAsDefault()
+                        initialDefaults = settings.defaults
                     }
                     Button("Reset Current Session to Defaults") {
                         settings.resetCurrentSessionToDefaults()
+                        initialDefaults = settings.defaults
                         onApplyToSession()
                     }
                     Button("Reset All Settings to Factory Defaults", role: .destructive) {
                         settings.resetAllToFactoryDefaults()
+                        initialDefaults = settings.defaults
                         onApplyToSession()
                     }
                 }
@@ -353,7 +381,6 @@ struct SettingsView: View {
             }
             .onDisappear {
                 if let initial = initialDefaults, settings.defaults != initial {
-                    settings.syncSessionFromDefaults()
                     onApplyToSession()
                 }
             }

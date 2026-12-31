@@ -396,6 +396,14 @@ enum HEIF {
         return Int(bytes[8] & 1)
     }
 
+    static func transformOrder(_ table: PropertyTable, itemID: Int) -> [String] {
+        let byIndex = Dictionary(uniqueKeysWithValues: table.properties.map { ($0.index, $0.type) })
+        return (table.associations[itemID] ?? []).compactMap { assoc in
+            guard let type = byIndex[assoc.index], type == "irot" || type == "imir" else { return nil }
+            return type
+        }
+    }
+
     static func displayDimensions(width: Int, height: Int, angle: Int) -> (Int, Int) {
         angle == 90 || angle == 270 ? (height, width) : (width, height)
     }
@@ -413,7 +421,7 @@ enum HEIF {
         let primary = try parsePrimaryItem(data, meta: meta)
         var derivedImages: [Int: [Int]] = [:]
         for reference in references where reference.type == "dimg" {
-            derivedImages[reference.from] = reference.to
+            derivedImages[reference.from, default: []].append(contentsOf: reference.to)
         }
         let primaryTiles = derivedImages[primary] ?? []
         guard !primaryTiles.isEmpty else {
@@ -435,11 +443,15 @@ enum HEIF {
             }
         }
 
+        // Deterministic lookup preferring Exif item referenced by `cdsc -> primary` (FC-BUG-0188).
         var stylesItem: Int?
-        var exifItem: Int?
-        for (itemID, info) in infos {
-            if info.type == "uri ", info.uri == stylesURI { stylesItem = itemID }
-            if info.type == "Exif" { exifItem = itemID }
+        var exifItem: Int? = references.first { ref in
+            ref.type == "cdsc" && ref.to.contains(primary) && infos[ref.from]?.type == "Exif"
+        }?.from
+        for itemID in infos.keys.sorted() {
+            guard let info = infos[itemID] else { continue }
+            if stylesItem == nil, info.type == "uri ", info.uri == stylesURI { stylesItem = itemID }
+            if exifItem == nil, info.type == "Exif" { exifItem = itemID }
         }
         return Discovery(
             meta: meta,
@@ -821,6 +833,9 @@ extension HEIF {
                         throw StylePortError.invalidData(
                             "Cannot move idat items without iloc offset fields."
                         )
+                    }
+                    guard extent.offset + delta >= 0 else {
+                        throw StylePortError.invalidData("Negative idat offset after splice.")
                     }
                     try writeBytes(
                         bigEndianBytes(extent.offset + delta, count: locations.offsetSize),

@@ -48,7 +48,9 @@ enum BinaryPlist {
         let objectCount = try readUInt(data, trailer + 8, 8)
         let topObject = try readUInt(data, trailer + 16, 8)
         let offsetTableStart = try readUInt(data, trailer + 24, 8)
-        guard offsetSize > 0, referenceSize > 0, objectCount > 0 else {
+        guard offsetSize > 0, referenceSize > 0, objectCount > 0,
+              objectCount <= data.count,
+              offsetTableStart + objectCount * offsetSize <= trailer else {
             throw StylePortError.invalidData("Invalid binary property-list trailer.")
         }
 
@@ -70,6 +72,9 @@ enum BinaryPlist {
                     throw StylePortError.invalidData("Truncated binary property-list length.")
                 }
                 let integerMarker = data[cursor]
+                guard (integerMarker & 0xf0) == 0x10 else {
+                    throw StylePortError.invalidData("Invalid binary property-list length marker.")
+                }
                 let byteCount = 1 << Int(integerMarker & 0x0f)
                 count = try readUInt(data, cursor + 1, byteCount)
                 cursor += 1 + byteCount
@@ -89,10 +94,16 @@ enum BinaryPlist {
             return Double(bitPattern: raw)
         }
 
-        func readObject(_ index: Int) throws -> BinaryPlistValue {
+        var activeStack: Set<Int> = []
+        func readObject(_ index: Int, depth: Int = 0) throws -> BinaryPlistValue {
+            guard depth <= 64, !activeStack.contains(index) else {
+                throw StylePortError.invalidData("Cyclic or excessively deep binary property list.")
+            }
             guard index >= 0, index < offsets.count, offsets[index] < data.count else {
                 throw StylePortError.invalidData("Invalid binary property-list object reference.")
             }
+            activeStack.insert(index)
+            defer { activeStack.remove(index) }
             let position = offsets[index]
             let marker = data[position]
             let high = marker & 0xf0
@@ -142,7 +153,7 @@ enum BinaryPlist {
                 values.reserveCapacity(count)
                 for item in 0..<count {
                     let reference = try readUInt(data, cursor + item * referenceSize, referenceSize)
-                    values.append(try readObject(reference))
+                    values.append(try readObject(reference, depth: depth + 1))
                 }
                 return .array(values)
             case 0xd0:
@@ -160,10 +171,10 @@ enum BinaryPlist {
                         cursor + count * referenceSize + item * referenceSize,
                         referenceSize
                     )
-                    guard case .string(let key) = try readObject(keyReference) else {
+                    guard case .string(let key) = try readObject(keyReference, depth: depth + 1) else {
                         throw StylePortError.invalidData("A binary-plist dictionary key is not a string.")
                     }
-                    values.append((key, try readObject(valueReference)))
+                    values.append((key, try readObject(valueReference, depth: depth + 1)))
                 }
                 return .dictionary(values)
             default:

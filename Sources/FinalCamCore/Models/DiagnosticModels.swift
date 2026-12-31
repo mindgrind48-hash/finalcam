@@ -67,8 +67,19 @@ public struct DiagnosticReport: Codable, Sendable {
     public let events: [DiagnosticEvent]
 
     public static let sensitiveKeys: Set<String> = [
-        "gps", "latitude", "longitude", "location", "altitude", "address", "imageData", "photoBytes"
+        "gps", "lat", "lon", "lng", "latitude", "longitude", "location", "altitude", "address", "imagedata", "photobytes"
     ]
+    private static let sensitiveSubstrings: [String] = [
+        "gps", "latitude", "longitude", "coord", "location", "altitude", "address", "imagedata", "photobytes", "filepath", "bundleurl"
+    ]
+
+    private static func isSensitiveKey(_ key: String) -> Bool {
+        let low = key.lowercased()
+        if sensitiveKeys.contains(low) { return true }
+        if sensitiveSubstrings.contains(where: { low.contains($0) }) { return true }
+        let tokens = low.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
+        return tokens.contains("lat") || tokens.contains("lon") || tokens.contains("lng")
+    }
 
     public init(
         generatedAt: Date = Date(),
@@ -93,7 +104,7 @@ public struct DiagnosticReport: Codable, Sendable {
         if stripLocationAndMedia {
             self.events = events.map { event in
                 let filtered = event.details.filter { key, _ in
-                    !Self.sensitiveKeys.contains(key.lowercased())
+                    !Self.isSensitiveKey(key)
                 }
                 return DiagnosticEvent(
                     id: event.id,

@@ -9,6 +9,7 @@ import UIKit
 /// `_PhotographicStyle.HEIC` preserving creation date, GPS location, favorite flag, and albums.
 struct PhotoStylesImporterView: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
 
     @State private var authStatus: PHAuthorizationStatus = PHPhotoLibrary.authorizationStatus(for: .readWrite)
     @State private var photoAssets: [PHAsset] = []
@@ -59,6 +60,9 @@ struct PhotoStylesImporterView: View {
                             }
                         Toggle("Texture Only (Strip Depth Copy)", isOn: $textureOnlyNoDepth)
                             .font(.caption.weight(.semibold))
+                            .onChange(of: textureOnlyNoDepth) { _, _ in
+                                if let a = selectedAsset { checkEligibility(a) }
+                            }
 
                         if let selected = selectedAsset {
                             HStack {
@@ -112,25 +116,29 @@ struct PhotoStylesImporterView: View {
                                     selectedAsset = asset
                                     checkEligibility(asset)
                                 } label: {
-                                    ZStack(alignment: .topTrailing) {
-                                        if let img = thumbnails[asset.localIdentifier] {
-                                            Image(uiImage: img)
-                                                .resizable()
-                                                .scaledToFill()
-                                                .aspectRatio(1, contentMode: .fill)
-                                                .clipped()
-                                        } else {
-                                            Color.gray.opacity(0.25)
-                                                .aspectRatio(1, contentMode: .fill)
-                                                .onAppear { fetchThumb(asset) }
-                                        }
-                                        if isSel {
-                                            Image(systemName: "checkmark.circle.fill")
-                                                .foregroundColor(.yellow)
-                                                .background(Color.black.opacity(0.6), in: Circle())
-                                                .padding(4)
+                                    GeometryReader { cellGeo in
+                                        ZStack(alignment: .topTrailing) {
+                                            if let img = thumbnails[asset.localIdentifier] {
+                                                Image(uiImage: img)
+                                                    .resizable()
+                                                    .scaledToFill()
+                                                    .frame(width: cellGeo.size.width, height: cellGeo.size.width)
+                                                    .clipped()
+                                            } else {
+                                                Color.gray.opacity(0.25)
+                                                    .frame(width: cellGeo.size.width, height: cellGeo.size.width)
+                                                    .onAppear { fetchThumb(asset) }
+                                            }
+                                            if isSel {
+                                                Image(systemName: "checkmark.circle.fill")
+                                                    .foregroundColor(.yellow)
+                                                    .background(Color.black.opacity(0.6), in: Circle())
+                                                    .padding(4)
+                                            }
                                         }
                                     }
+                                    .aspectRatio(1, contentMode: .fit)
+                                    .clipped()
                                     .overlay(
                                         Rectangle()
                                             .stroke(isSel ? Color.yellow : Color.clear, lineWidth: 2)
@@ -170,12 +178,25 @@ struct PhotoStylesImporterView: View {
                 }
             }
             .onAppear {
+                authStatus = PHPhotoLibrary.authorizationStatus(for: .readWrite)
                 if authStatus == .authorized || authStatus == .limited {
                     loadLibraryAssets()
                 }
             }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .active {
+                    let next = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+                    if next != authStatus {
+                        authStatus = next
+                        if next == .authorized || next == .limited {
+                            loadLibraryAssets()
+                        }
+                    }
+                }
+            }
             .onDisappear {
                 eligibilityTask?.cancel()
+                thumbnails.removeAll()
             }
         }
     }
@@ -217,6 +238,7 @@ struct PhotoStylesImporterView: View {
         eligibilityTask?.cancel()
         selectedEligibility = "Checking…"
         let allowAny = allowAnyImage
+        let texOnly = textureOnlyNoDepth
         let targetID = asset.localIdentifier
         eligibilityTask = Task.detached(priority: .userInitiated) {
             guard !Task.isCancelled else { return }
@@ -230,11 +252,11 @@ struct PhotoStylesImporterView: View {
                 return
             }
             guard !Task.isCancelled else { return }
-            let e = bridge.checkEligibility(of: data, allowSDR: true, allowAnyImage: allowAny)
+            let e = bridge.checkEligibility(of: data, allowSDR: true, allowAnyImage: allowAny || texOnly)
             let label: String
             switch e {
-            case .port: label = "Ready (Full Styles 3 Port)"
-            case .addTexture: label = "Ready (Add Soft Skin + Glow/Grain)"
+            case .port: label = texOnly ? "Ready (Texture Only — Depth Stripped)" : "Ready (Full Styles 3 Port)"
+            case .addTexture: label = texOnly ? "Ready (Texture Only — Depth Stripped)" : "Ready (Add Soft Skin + Glow/Grain)"
             case .alreadyStyled: label = "Already has Styles 3 Texture"
             case .unsupported: label = "Unsupported (enable Any Image)"
             }

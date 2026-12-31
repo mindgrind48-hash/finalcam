@@ -75,11 +75,9 @@ struct GalleryView: View {
                                 .padding(.vertical, 6)
                                 .background(Color.yellow, in: Capsule())
                                 .padding(.bottom, 12)
-                                .onAppear {
-                                    Task { @MainActor in
-                                        try? await Task.sleep(nanoseconds: 1_800_000_000)
-                                        if galleryToast == toast { galleryToast = nil }
-                                    }
+                                .task(id: toast) {
+                                    try? await Task.sleep(nanoseconds: 1_800_000_000)
+                                    if !Task.isCancelled && galleryToast == toast { galleryToast = nil }
                                 }
                         }
                     }
@@ -120,7 +118,26 @@ struct GalleryView: View {
         r.filmGrainSeed = target.editHistory.currentRecipe.filmGrainSeed
         updated.editHistory.commit(label: "Pasted Recipe", recipe: r)
         try? assetManager.updateRecord(updated)
-        galleryToast = "Pasted edit recipe ✓"
+        galleryToast = "Pasted recipe — re-rendering thumb…"
+        let bundle = assetManager.layout(for: target.id)
+        let focalMM = target.metadata.equivalentFocalLength35mm ?? target.metadata.focalLengthMM ?? 24.0
+        let depthSrc = target.metadata.depthSource
+        let baseURL = (target.hasProcessedBase && FileManager.default.fileExists(atPath: bundle.processedBaseURL.path)) ? bundle.processedBaseURL : bundle.originalImageURL
+        let rawURL: URL? = target.hasOriginalRAW ? bundle.originalRAWURL : nil
+        Task {
+            let renderedData = await Task.detached(priority: .utility) { () -> Data? in
+                let pipe = ProcessingPipeline()
+                return pipe.renderForExport(
+                    baseURL: baseURL, assetLayout: bundle, recipe: r,
+                    focalLengthMM: focalMM, existingDepthSource: depthSrc,
+                    rawURL: rawURL, maxDimension: 1200
+                )?.heicData
+            }.value
+            if let d = renderedData {
+                try? assetManager.updateRecord(updated, renderedPreviewData: d)
+            }
+            galleryToast = "Pasted edit recipe ✓"
+        }
     }
 }
 
@@ -131,7 +148,7 @@ private struct GalleryCell: View {
     @State private var thumb: UIImage?
 
     private var thumbKey: String {
-        "\(record.id.uuidString)_\(record.hasProcessedBase)_\(record.metadata.burstFramesMerged)_\(record.editHistory.currentRecipe.updatedAt.timeIntervalSince1970)"
+        "\(record.id.uuidString)_\(record.hasProcessedBase)_\(record.metadata.burstFramesMerged)_\(Int(record.metadata.processingDurationMS))_\(record.editHistory.currentRecipe.updatedAt.timeIntervalSince1970)"
     }
 
     var body: some View {

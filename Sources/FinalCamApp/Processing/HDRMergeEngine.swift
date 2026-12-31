@@ -53,14 +53,14 @@ public final class HDRMergeEngine: Sendable {
         let maxPixels = (Double(usableMB) * 1024.0 * 1024.0) / bytesPerPixelPeak
         // For 4:3 frames, longEdge ≈ sqrt(maxPixels * 4/3).
         let rawLongEdge = Int(sqrt(max(1.0, maxPixels) * (4.0 / 3.0)))
-        // Allow up to exact 12 MP Anchor size (4032 px) when available RAM safely fits streaming merge,
-        // so Hybrid Tile Swap preserves 100% of Apple's Depth/Portrait/Semantic mattes without downscaling!
         // Keep full 12 MP (4032 px) whenever RAM safely allows streaming merge (never throw away half the sensor!).
         let defaultCap: Int
         if !isMultiExposure && availMB >= 950 {
             defaultCap = 4032
         } else if frameCount >= 8 {
-            defaultCap = availMB >= 1400 ? 3200 : 2400
+            defaultCap = availMB >= 1400 ? 3024 : 2400
+        } else if frameCount >= 6 {
+            defaultCap = availMB >= 1400 ? 3024 : 2400
         } else if frameCount >= 5 {
             defaultCap = availMB >= 1200 ? 3600 : 2800
         } else {
@@ -97,7 +97,14 @@ public final class HDRMergeEngine: Sendable {
         filter.isLensCorrectionEnabled = true
 
         if let maxEdge = maxLongEdge {
-            let native = filter.nativeSize
+            var native = filter.nativeSize
+            if native.width <= 1 || native.height <= 1,
+               let src = CGImageSourceCreateWithData(dngData as CFData, nil),
+               let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+               let pw = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.doubleValue,
+               let ph = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.doubleValue, pw > 1, ph > 1 {
+                native = CGSize(width: pw, height: ph)
+            }
             let longest = max(native.width, native.height)
             if longest > CGFloat(maxEdge) && maxEdge > 0 {
                 filter.scaleFactor = Float(CGFloat(maxEdge) / longest)
@@ -231,6 +238,17 @@ public final class HDRMergeEngine: Sendable {
             nativeW = swapped ? h : w
             nativeH = swapped ? w : h
             anchorLongEdge = max(w, h)
+        } else if let firstFrame = manifest.frames.first {
+            let fURL = bundle.burstDirectory.appendingPathComponent(firstFrame.filename)
+            if let src = CGImageSourceCreateWithURL(fURL as CFURL, nil),
+               let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+               let w = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
+               let h = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue, w > 0, h > 0 {
+                let ori = (props[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
+                let swapped = (ori >= 5 && ori <= 8)
+                nativeW = swapped ? h : w
+                nativeH = swapped ? w : h
+            }
         }
         var dngs: [(data: Data, evBias: Float)] = []
         var heics: [(data: Data, evBias: Float)] = []
@@ -322,6 +340,7 @@ public final class HDRMergeEngine: Sendable {
         var pw = 0
         var ph = 0
         var proxies: [[Float]] = []
+        var rawRefProxies: [Int: [Float]] = [:]
         var sharpness: [Double] = []
         var validIndices: [Int] = []
 
@@ -345,7 +364,9 @@ public final class HDRMergeEngine: Sendable {
                     pw = max(24, Int((Double(targetW) * pScale).rounded()))
                     ph = max(24, Int((Double(targetH) * pScale).rounded()))
                 }
-                var p = grayProxy(img, width: pw, height: ph) ?? [Float](repeating: 0.5, count: pw * ph)
+                let rawP = grayProxy(img, width: pw, height: ph) ?? [Float](repeating: 0.5, count: pw * ph)
+                rawRefProxies[k] = rawP
+                var p = rawP
                 if hasDistinctExposures {
                     let comp = pow(2.0, -Double(evList[k]) * 0.55)
                     let cf = Float(min(4.0, max(0.25, comp)))
@@ -444,19 +465,46 @@ public final class HDRMergeEngine: Sendable {
             }
 
             if var fusedRGB = mergedPerceptualRGB {
-                let scene = SceneAnalyzer.analyzeLuma(luma: proxies[refSlot], width: pw, height: ph, faceBoxes: faceBoxes)
+                let sceneLuma = rawRefProxies[refSourceIdx] ?? proxies[refSlot]
+                let scene = SceneAnalyzer.analyzeLuma(luma: sceneLuma, width: pw, height: ph, faceBoxes: faceBoxes)
                 if isNightMode {
-                    // Night Sight multi-EV: brighten dark shadows cleanly above preview without clipping!
+                    // Apply gentle low-light AWB matching single-EV Night Sight so multi-EV Night doesn't shift green/amber.
+                    var linPx = fusedRGB.pixels.map(srgbToLinear)
+                    let awb = ToneMappingMath.estimateLowLightWhiteBalance(
+                        image: LinearRGBImage(width: targetW, height: targetH, pixels: linPx),
+                        blendWithNeutral: 0.20
+                    )
+                    let gR = min(1.10, max(0.90, awb.r))
+                    let gB = min(1.10, max(0.90, awb.b))
                     let nightLiftEV = computeNightLiftEV(sceneP50: scene.p50Luma)
-                    if nightLiftEV > 0.05 {
-                        fusedRGB = applyNaturalNightLift(perceptualRGB: fusedRGB, liftEV: nightLiftEV)
-                        stages.append("night_soft_knee_lift(+\(String(format: "%.2f", nightLiftEV))EV)")
+                    let liftGain = Float(pow(2.0, nightLiftEV))
+                    for i in 0..<(targetW * targetH) {
+                        let b = i * 3
+                        let r = linPx[b] * gR * liftGain
+                        let g = linPx[b + 1] * liftGain
+                        let bl = linPx[b + 2] * gB * liftGain
+                        let lIn = 0.2126 * r + 0.7152 * g + 0.0722 * bl
+                        let lOut = Float(ToneMappingMath.highlightShoulder(Double(lIn), whitePoint: 5.0))
+                        let sc = lIn > 1e-6 ? (lOut / lIn) : 1.0
+                        linPx[b] = linearToSRGB(min(1.0, max(0.0, r * sc)))
+                        linPx[b + 1] = linearToSRGB(min(1.0, max(0.0, g * sc)))
+                        linPx[b + 2] = linearToSRGB(min(1.0, max(0.0, bl * sc)))
                     }
-                } else if scene.isBacklitPortrait {
-                    let liftEV = min(0.70, ToneMappingMath.computeBacklitFaceLiftEV(faceMeanLuma: scene.primaryFaceMeanLuma))
-                    if liftEV > 0.06 {
-                        fusedRGB = applyChromaSafeFaceLift(image: fusedRGB, faceBoxes: faceBoxes, liftEV: liftEV)
-                        stages.append("chroma_safe_face_lift(+\(String(format: "%.2f", liftEV))EV)")
+                    fusedRGB = LinearRGBImage(width: targetW, height: targetH, pixels: linPx)
+                    stages.append("night_awb_soft_knee(+\(String(format: "%.2f", nightLiftEV))EV)")
+                } else {
+                    if refEV < -0.15 {
+                        // Daytime underexposed HDR+ recovery with unit-preserving soft-knee shoulder (FC-BUG-0028).
+                        let recEV = min(1.80, Double(-refEV) * 0.85)
+                        fusedRGB = applyNaturalNightLift(perceptualRGB: fusedRGB, liftEV: recEV)
+                        stages.append("hdr_day_ev_recovery(+\(String(format: "%.2f", recEV))EV)")
+                    }
+                    if scene.isBacklitPortrait {
+                        let liftEV = min(0.70, ToneMappingMath.computeBacklitFaceLiftEV(faceMeanLuma: scene.primaryFaceMeanLuma))
+                        if liftEV > 0.06 {
+                            fusedRGB = applyChromaSafeFaceLift(image: fusedRGB, faceBoxes: faceBoxes, liftEV: liftEV)
+                            stages.append("chroma_safe_face_lift(+\(String(format: "%.2f", liftEV))EV)")
+                        }
                     }
                 }
                 mergedPerceptualRGB = fusedRGB
@@ -553,7 +601,8 @@ public final class HDRMergeEngine: Sendable {
                 let awb = ToneMappingMath.estimateLowLightWhiteBalance(image: mergedLin, blendWithNeutral: 0.20)
                 let gR = min(1.10, max(0.90, awb.r))
                 let gB = min(1.10, max(0.90, awb.b))
-                let scene = SceneAnalyzer.analyzeLuma(luma: proxies[refSlot], width: pw, height: ph, faceBoxes: faceBoxes)
+                let sceneLuma = rawRefProxies[refSourceIdx] ?? proxies[refSlot]
+                let scene = SceneAnalyzer.analyzeLuma(luma: sceneLuma, width: pw, height: ph, faceBoxes: faceBoxes)
                 let liftEV = computeNightLiftEV(sceneP50: scene.p50Luma)
                 let liftGain = Float(pow(2.0, liftEV))
                 var px = mergedLin.pixels
@@ -571,6 +620,25 @@ public final class HDRMergeEngine: Sendable {
                 }
                 mergedLin.pixels = px
                 stages.append("night_soft_knee_lift(+\(String(format: "%.2f", liftEV))EV)")
+            } else if refEV < -0.15 {
+                // Daytime constant-underexposed HDR+ burst recovery (FC-BUG-0028).
+                let recEV = min(1.80, Double(-refEV) * 0.85)
+                let recGain = Float(pow(2.0, recEV))
+                var px = mergedLin.pixels
+                for i in 0..<(targetW * targetH) {
+                    let b = i * 3
+                    let r = px[b] * recGain
+                    let g = px[b + 1] * recGain
+                    let bl = px[b + 2] * recGain
+                    let lIn = 0.2126 * r + 0.7152 * g + 0.0722 * bl
+                    let lOut = Float(ToneMappingMath.highlightShoulder(Double(lIn), whitePoint: 5.0))
+                    let sc = lIn > 1e-6 ? (lOut / lIn) : 1.0
+                    px[b] = min(1.0, max(0.0, r * sc))
+                    px[b + 1] = min(1.0, max(0.0, g * sc))
+                    px[b + 2] = min(1.0, max(0.0, bl * sc))
+                }
+                mergedLin.pixels = px
+                stages.append("hdr_day_ev_recovery(+\(String(format: "%.2f", recEV))EV)")
             }
 
             let percPixels = mergedLin.pixels.map(linearToSRGB)
@@ -659,7 +727,7 @@ public final class HDRMergeEngine: Sendable {
         let dy = dyTop * (1 - wy) + dyBot * wy
         let res = (s00.residualError * (1 - wx) + s10.residualError * wx) * (1 - wy)
             + (s01.residualError * (1 - wx) + s11.residualError * wx) * wy
-        return (Int((dx * scaleX).rounded()), Int((dy * scaleY).rounded()), res > 0.28)
+        return (Int((dx * scaleX).rounded()), Int((dy * scaleY).rounded()), res > 0.22)
     }
 
     /// Strictly rigid exposure-compensated alignment for legacy HEIC Mertens fusion (ZERO fake grey, ZERO stretch!).

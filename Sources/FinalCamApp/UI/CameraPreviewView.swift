@@ -51,16 +51,20 @@ struct CameraPreviewView: UIViewRepresentable {
         uiView.onPreviewRotationAngle = onPreviewRotationAngle
         uiView.updateRotationCoordinator(for: device)
         if let conn = uiView.previewLayer.connection, conn.isVideoMirroringSupported {
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            conn.automaticallyAdjustsVideoMirroring = false
             let isFront = (device?.position == .front)
-            conn.isVideoMirrored = isFront && isFrontMirrored
-            CATransaction.commit()
+            let wantMirror = isFront && isFrontMirrored
+            if conn.automaticallyAdjustsVideoMirroring || conn.isVideoMirrored != wantMirror {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                conn.automaticallyAdjustsVideoMirroring = false
+                conn.isVideoMirrored = wantMirror
+                CATransaction.commit()
+            }
         }
-        // Hide transient wrong-angle frames while switching lenses (prevents 90°/180° flash!).
+        // Hide transient wrong-angle frames & disable gestures while switching lenses (FC-BUG-0152).
+        uiView.isUserInteractionEnabled = !isReconfiguring
         uiView.setTransitionHidden(isReconfiguring)
-        uiView.setHardwareShutterEnabled(isHardwareShutterEnabled)
+        uiView.setHardwareShutterEnabled(isHardwareShutterEnabled && !isReconfiguring)
         uiView.fxImageView.image = liveFXOverlay
         uiView.fxImageView.isHidden = isReconfiguring || (liveFXOverlay == nil)
     }
@@ -97,6 +101,7 @@ struct CameraPreviewView: UIViewRepresentable {
                 CATransaction.begin()
                 CATransaction.setDisableActions(true)
                 previewLayer.opacity = 0.0
+                fxImageView.alpha = 0.0
                 CATransaction.commit()
             } else {
                 applyCurrentPreviewAngle()
@@ -107,6 +112,9 @@ struct CameraPreviewView: UIViewRepresentable {
                     CATransaction.setAnimationDuration(0.14)
                     self.previewLayer.opacity = 1.0
                     CATransaction.commit()
+                    UIView.animate(withDuration: 0.14) {
+                        self.fxImageView.alpha = 1.0
+                    }
                 }
             }
         }
@@ -135,20 +143,21 @@ struct CameraPreviewView: UIViewRepresentable {
 
         private func applyCurrentPreviewAngle() {
             guard let conn = previewLayer.connection else { return }
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
             let targetAngle: CGFloat?
             if let angle = rotationCoordinator?.videoRotationAngleForHorizonLevelPreview,
                conn.isVideoRotationAngleSupported(angle) {
-                conn.videoRotationAngle = angle
                 targetAngle = angle
             } else if conn.isVideoRotationAngleSupported(90) {
-                conn.videoRotationAngle = 90
                 targetAngle = 90
             } else {
                 targetAngle = nil
             }
-            CATransaction.commit()
+            if let a = targetAngle, abs(conn.videoRotationAngle - a) > 0.5 {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                conn.videoRotationAngle = a
+                CATransaction.commit()
+            }
             if let a = targetAngle, lastReportedPreviewAngle.map({ abs($0 - a) > 0.5 }) ?? true {
                 lastReportedPreviewAngle = a
                 onPreviewRotationAngle?(a)

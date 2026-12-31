@@ -52,7 +52,7 @@ public final class CameraControlBridge: NSObject {
                 session.addControl(evSlider)
             }
 
-            if device.isFocusModeSupported(.locked) {
+            if device.isLockingFocusWithCustomLensPositionSupported {
                 let focusSlider = AVCaptureSlider("Focus", symbolName: "viewfinder", in: 0.0...1.0)
                 focusSlider.value = min(1.0, max(0.0, device.lensPosition))
                 focusSlider.setActionQueue(queue) { [weak self] value in

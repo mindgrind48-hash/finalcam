@@ -10,6 +10,7 @@ final class AIDepthEstimator: @unchecked Sendable {
     static let shared = AIDepthEstimator()
     typealias Depth = (values: [Float], width: Int, height: Int)
     private let lock = NSLock()
+    private let compileLock = NSLock()
     private var cache: [String: Depth] = [:]
     private var model: VNCoreMLModel?
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
@@ -22,31 +23,44 @@ final class AIDepthEstimator: @unchecked Sendable {
         }
         lock.unlock()
 
+        compileLock.lock()
+        defer { compileLock.unlock() }
+        lock.lock()
+        if let existing = model {
+            lock.unlock()
+            return existing
+        }
+        lock.unlock()
+
+        let fm = FileManager.default
         let name = "DepthAnythingV2SmallF16"
         var url = Bundle.main.url(forResource: name, withExtension: "mlmodelc")
-        var cleanupURL: URL? = nil
         if url == nil {
-            let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            let caches = fm.urls(for: .cachesDirectory, in: .userDomainMask).first
             let cachedCompiled = caches?.appendingPathComponent("\(name).mlmodelc", isDirectory: true)
-            if let cc = cachedCompiled, FileManager.default.fileExists(atPath: cc.path) {
+            if let cc = cachedCompiled, fm.fileExists(atPath: cc.path) {
                 url = cc
             } else if let pkg = Bundle.main.url(forResource: name, withExtension: "mlpackage"),
                       let compiledTmp = try? MLModel.compileModel(at: pkg) {
                 if let cc = cachedCompiled {
-                    try? FileManager.default.removeItem(at: cc)
-                    if (try? FileManager.default.copyItem(at: compiledTmp, to: cc)) != nil {
+                    let stageURL = caches!.appendingPathComponent("\(name).stage-\(UUID().uuidString).mlmodelc", isDirectory: true)
+                    defer { try? fm.removeItem(at: stageURL) }
+                    do {
+                        try fm.copyItem(at: compiledTmp, to: stageURL)
+                        if fm.fileExists(atPath: cc.path) {
+                            _ = try fm.replaceItemAt(cc, withItemAt: stageURL)
+                        } else {
+                            try fm.moveItem(at: stageURL, to: cc)
+                        }
+                        try? fm.removeItem(at: compiledTmp)
                         url = cc
-                        cleanupURL = compiledTmp
-                    } else {
-                        url = compiledTmp
+                    } catch {
+                        url = fm.fileExists(atPath: cc.path) ? cc : compiledTmp
                     }
                 } else {
                     url = compiledTmp
                 }
             }
-        }
-        defer {
-            if let tmp = cleanupURL { try? FileManager.default.removeItem(at: tmp) }
         }
         guard let url, let ml = try? MLModel(contentsOf: url),
               let loaded = try? VNCoreMLModel(for: ml) else { return nil }
@@ -58,9 +72,9 @@ final class AIDepthEstimator: @unchecked Sendable {
     }
 
     func depth(for image: CGImage, key: String) -> Depth? {
-        // Key by asset path + rounded aspect ratio so preview/zoom/export reuse 1 Core ML run while crops invalidate cleanly (Build #31).
+        // Key by source identifier + exact aspect bucket + size tier so crops/RAW toggles never return stale depth.
         let aspectBucket = Int((Double(image.width) / Double(max(1, image.height)) * 100.0).rounded())
-        let cacheKey = "\(key)_\(aspectBucket)"
+        let cacheKey = "\(key)_\(image.width)x\(image.height)_\(aspectBucket)"
         lock.lock()
         if let hit = cache[cacheKey] {
             lock.unlock()

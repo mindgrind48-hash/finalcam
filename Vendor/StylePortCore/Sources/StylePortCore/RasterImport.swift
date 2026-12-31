@@ -53,6 +53,9 @@ public enum RasterImport {
     /// The HEIC for an upright picture (orientation already applied). `source` is the original
     /// file, whose Exif (location, camera, lens, dates) is carried over when it can be read.
     public static func heic(from image: CGImage, captureDate: Date?, source: Data? = nil) throws -> Data {
+        guard image.width > 0, image.height > 0 else {
+            throw StylePortError.invalidData("Image dimensions must be positive.")
+        }
         let (width, height) = scaledSize(width: image.width, height: image.height)
         guard let canvas = drawSRGB(image, width: width, height: height) else {
             throw StylePortError.invalidData("Could not draw the picture.")
@@ -96,7 +99,7 @@ public enum RasterImport {
     }
 
     static func drawSRGB(_ image: CGImage, width: Int, height: Int) -> CGImage? {
-        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+        guard let space = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpace(name: CGColorSpace.sRGB),
               let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
                                       bytesPerRow: 0, space: space,
                                       bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
@@ -111,8 +114,9 @@ public enum RasterImport {
     static func tileImage(_ canvas: CGImage, x: Int, y: Int) -> CGImage? {
         let width = min(512, canvas.width - x)
         let height = min(512, canvas.height - y)
-        guard let part = canvas.cropping(to: CGRect(x: x, y: y, width: width, height: height)),
-              let space = CGColorSpace(name: CGColorSpace.sRGB),
+        guard width > 0, height > 0,
+              let part = canvas.cropping(to: CGRect(x: x, y: y, width: width, height: height)),
+              let space = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpace(name: CGColorSpace.sRGB),
               let context = CGContext(data: nil, width: 512, height: 512, bitsPerComponent: 8,
                                       bytesPerRow: 0, space: space,
                                       bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
@@ -175,9 +179,18 @@ public enum RasterImport {
     static func sourceTIFF(in data: Bytes) -> Bytes? {
         if data.starts(with: [0xFF, 0xD8]) {
             var cursor = 2
-            while cursor + 4 <= data.count, data[cursor] == 0xFF {
+            while cursor + 1 < data.count {
+                // Skip 0xFF fill bytes and standalone parameterless markers per ITU-T T.81 (FC-BUG-0175).
+                guard data[cursor] == 0xFF else { break }
+                while cursor + 1 < data.count && data[cursor + 1] == 0xFF { cursor += 1 }
+                guard cursor + 1 < data.count else { break }
                 let marker = data[cursor + 1]
                 if marker == 0xDA || marker == 0xD9 { break }   // image data: no more metadata
+                if marker == 0x00 || marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7) {
+                    cursor += 2
+                    continue
+                }
+                guard cursor + 4 <= data.count else { break }
                 let length = Int(data[cursor + 2]) << 8 | Int(data[cursor + 3])
                 let start = cursor + 4
                 guard length >= 2, start + length - 2 <= data.count else { break }
@@ -309,6 +322,7 @@ public enum RasterImport {
         if let date {
             let formatter = DateFormatter()
             formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.calendar = Calendar(identifier: .gregorian)
             formatter.dateFormat = "yyyy:MM:dd HH:mm:ss"
             entries.append((0x9003, 2, 20, Bytes(formatter.string(from: date).utf8.prefix(19)) + [0]))
         }
@@ -359,7 +373,7 @@ public enum RasterImport {
         let rows = (height + 511) / 512
         let primary = 1
         let tileIDs = Array(2..<(2 + tiles.count))
-        let thumbnailID = tileIDs.last! + 1
+        let thumbnailID = (tileIDs.last ?? primary) + 1
         let exifID = thumbnailID + 1
 
         // The encoder's own colour description, which matches how it encoded the samples.

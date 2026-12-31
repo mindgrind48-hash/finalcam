@@ -90,7 +90,7 @@ public final class ShalielieBridge: Sendable {
         return try await patchAndWrite(
             rawSourceData: rawSourceData,
             to: outputURL,
-            captureDate: Date(),
+            captureDate: Self.extractCaptureDate(from: rawSourceData) ?? Date(),
             allowSDR: allowSDR,
             allowContainerConversion: allowContainerConversion,
             allowExperimentalPeopleEstimation: allowExperimentalPeopleEstimation
@@ -135,7 +135,7 @@ public final class ShalielieBridge: Sendable {
         return try await patchAndWrite(
             rawSourceData: swappedData,
             to: outputURL,
-            captureDate: Date(),
+            captureDate: Self.extractCaptureDate(from: anchorData) ?? Date(),
             allowSDR: true,
             allowContainerConversion: false,
             allowExperimentalPeopleEstimation: allowExperimentalPeopleEstimation,
@@ -164,12 +164,15 @@ public final class ShalielieBridge: Sendable {
             throw BridgeError.originalResourceUnavailable
         }
         var rawData = try await Self.readResourceData(photoRes)
-        if textureOnly, let stripped = MetadataPreservationManager.stripDepthAuxiliary(from: rawData) {
+        let origEligibility = StylePorter.eligibility(of: rawData, allowSDR: allowSDR)
+        let isAddTex = origEligibility == .addTexture
+        // Only strip depth AFTER verifying source is readable & eligible (or Any Image enabled) (FC-BUG-0165).
+        if textureOnly, (origEligibility != .unsupported || allowAnyImage),
+           let stripped = MetadataPreservationManager.stripDepthAuxiliary(from: rawData) {
             rawData = stripped
         }
 
         let baseName = (photoRes.originalFilename as NSString).deletingPathExtension
-        let isAddTex = StylePorter.eligibility(of: rawData, allowSDR: allowSDR) == .addTexture
         let outName = baseName + (isAddTex ? "_TextureGrain.HEIC" : "_PhotographicStyle.HEIC")
         let outURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("FinalCam_Import_\(UUID().uuidString)_\(outName)")
@@ -232,23 +235,43 @@ public final class ShalielieBridge: Sendable {
     }
 
     public static func readResourceData(_ resource: PHAssetResource, allowNetwork: Bool = true) async throws -> Data {
-        try await withCheckedThrowingContinuation { continuation in
-            let options = PHAssetResourceRequestOptions()
-            options.isNetworkAccessAllowed = allowNetwork
-            let box = DataCollectorBox()
-            PHAssetResourceManager.default().requestData(
-                for: resource,
-                options: options,
-                dataReceivedHandler: { chunk in box.data.append(chunk) },
-                completionHandler: { error in
-                    if let error {
-                        continuation.resume(throwing: error)
-                    } else {
-                        continuation.resume(returning: box.data)
+        let reqBox = RequestIDBox()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let options = PHAssetResourceRequestOptions()
+                options.isNetworkAccessAllowed = allowNetwork
+                let box = DataCollectorBox()
+                let rid = PHAssetResourceManager.default().requestData(
+                    for: resource,
+                    options: options,
+                    dataReceivedHandler: { chunk in box.append(chunk) },
+                    completionHandler: { error in
+                        if let error {
+                            continuation.resume(throwing: error)
+                        } else {
+                            continuation.resume(returning: box.snapshot())
+                        }
                     }
-                }
-            )
+                )
+                reqBox.set(rid)
+            }
+        } onCancel: {
+            if let rid = reqBox.get() {
+                PHAssetResourceManager.default().cancelDataRequest(rid)
+            }
         }
+    }
+
+    private static func extractCaptureDate(from data: Data) -> Date? {
+        guard let src = CGImageSourceCreateWithData(data as CFData, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+              let exif = props[kCGImagePropertyExifDictionary] as? [CFString: Any],
+              let raw = exif[kCGImagePropertyExifDateTimeOriginal] as? String else { return nil }
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.calendar = Calendar(identifier: .gregorian)
+        df.dateFormat = "yyyy:MM:dd HH:mm:ss"
+        return df.date(from: raw)
     }
 
     private func patchAndWrite(
@@ -296,10 +319,11 @@ public final class ShalielieBridge: Sendable {
         var result = try StylePorter().patch(workingData, options: options)
         var extraWarnings: [String] = []
 
-        // Front mirrored selfie Soft Skin fix: RasterImport.convertedForPort returns nil for eligible HEICs,
-        // so explicitly bake upright mirrored pixels via RasterImport.heic(from:) ONLY when container conversion is allowed.
+        // Front mirrored selfie Soft Skin fix: NEVER destroy intact native Depth/HDR with an SDR wrap (FC-BUG-0166).
+        let sourceHasNativeDepthOrHDR = (beforeAux?.hasDepthData ?? false) || (beforeAux?.hasHDRGainMap ?? false) || (beforeAux?.hasISOGainMap ?? false)
         if allowExperimentalPeopleEstimation,
            allowContainerConversion,
+           !sourceHasNativeDepthOrHDR,
            !usedConversion,
            result.report.findFacesSkipped == "the picture is mirrored",
            let src = CGImageSourceCreateWithData(workingData as CFData, nil) {
@@ -335,11 +359,9 @@ public final class ShalielieBridge: Sendable {
         }
 
         let afterAux = MetadataPreservationManager.inspectAuxiliaryData(in: result.data)
-        // Build #31 face-data fix: detect Soft Skin semantic person instances written by StylePortCore/MediaPipe.
-        let softSkinPopulated = result.report.texture.contains("Soft Skin for ")
-            || result.data.range(of: Data("semanticpersoninstances".utf8)) != nil
-        let imageIOHasSkin = (afterAux?.semanticMatteTypes.contains("skin") ?? false) || softSkinPopulated
-        let imageIOHasPortrait = (afterAux?.hasPortraitEffectsMatte ?? false) || softSkinPopulated
+        // Report ImageIO auxiliary matte presence honestly (never lie about PortraitEffectsMatte — FC-BUG-0167).
+        let imageIOHasSkin = afterAux?.semanticMatteTypes.contains("skin") ?? false
+        let imageIOHasPortrait = afterAux?.hasPortraitEffectsMatte ?? false
         var lost: [String] = []
         if !usedConversion, let b = beforeAux, let a = afterAux {
             let bHasGM = b.hasHDRGainMap || b.hasISOGainMap
@@ -413,7 +435,21 @@ public final class ShalielieBridge: Sendable {
 }
 
 private final class DataCollectorBox: @unchecked Sendable {
-    var data = Data()
+    private let lock = NSLock()
+    private var buffer = Data()
+    func append(_ chunk: Data) {
+        lock.lock(); buffer.append(chunk); lock.unlock()
+    }
+    func snapshot() -> Data {
+        lock.lock(); defer { lock.unlock() }; return buffer
+    }
+}
+
+private final class RequestIDBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var id: PHAssetResourceDataRequestID?
+    func set(_ value: PHAssetResourceDataRequestID) { lock.lock(); id = value; lock.unlock() }
+    func get() -> PHAssetResourceDataRequestID? { lock.lock(); defer { lock.unlock() }; return id }
 }
 
 private final class CreatedIDBox: @unchecked Sendable {

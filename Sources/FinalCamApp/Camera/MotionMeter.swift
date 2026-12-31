@@ -112,6 +112,16 @@ public final class MotionMeter: @unchecked Sendable {
         return (lastMotion, lastScene, lastFaceBoxes, lastAIHDR)
     }
 
+    /// Clears temporal motion/face state after lens or camera switches (FC-BUG-0072).
+    public func reset() {
+        lock.lock()
+        previousLuma = nil
+        lastFaceBoxes = []
+        lastSubjectMask = nil
+        lastMotion = .steady
+        lock.unlock()
+    }
+
     public func processSampleBuffer(_ sampleBuffer: CMSampleBuffer) {
         let now = CFAbsoluteTimeGetCurrent()
         let dt = now - lastAnalyzeTime
@@ -214,11 +224,13 @@ public final class MotionMeter: @unchecked Sendable {
         guard width > 0, height > 0, luma.count >= width * height else { return nil }
         var px = [UInt8](repeating: 0, count: width * height * 4)
         var any = false
-        for y in 0..<height {
-            for x in 0..<width {
-                if luma[y * width + x] >= threshold && ((x + y) % 4 < 2) {
-                    let d = (y * width + x) * 4
-                    px[d] = 255; px[d + 1] = 48; px[d + 2] = 48; px[d + 3] = 175
+        let pxW = width, pxH = height
+        for y in 0..<pxH {
+            for x in 0..<pxW {
+                if luma[y * pxW + x] >= threshold && ((x + y) % 4 < 2) {
+                    let d = (y * pxW + x) * 4
+                    // Premultiplied sRGB (alpha 175/255 ≈ 0.686) avoids per-frame CPU premultiply (FC-BUG-0102).
+                    px[d] = 175; px[d + 1] = 33; px[d + 2] = 33; px[d + 3] = 175
                     any = true
                 }
             }
@@ -227,7 +239,7 @@ public final class MotionMeter: @unchecked Sendable {
         return CGImage(
             width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
             bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
-            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.last.rawValue),
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
             provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent
         )
     }
@@ -244,8 +256,11 @@ public final class MotionMeter: @unchecked Sendable {
                 let mag = sqrt(gx * gx + gy * gy)
                 if mag > 0.55 {
                     let d = (y0 + x) * 4
-                    let alpha = UInt8(min(230, max(110, Int((mag * 190.0).rounded()))))
-                    px[d] = 52; px[d + 1] = 255; px[d + 2] = 96; px[d + 3] = alpha
+                    let alpha = min(230, max(110, Int((mag * 190.0).rounded())))
+                    px[d] = UInt8((52 * alpha) / 255)
+                    px[d + 1] = UInt8(alpha)
+                    px[d + 2] = UInt8((96 * alpha) / 255)
+                    px[d + 3] = UInt8(alpha)
                     any = true
                 }
             }
@@ -254,7 +269,7 @@ public final class MotionMeter: @unchecked Sendable {
         return CGImage(
             width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
             bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
-            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.last.rawValue),
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
             provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent
         )
     }

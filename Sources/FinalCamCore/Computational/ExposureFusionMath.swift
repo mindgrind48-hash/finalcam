@@ -90,10 +90,12 @@ public enum ExposureFusionMath {
             return LinearRGBImage(width: 0, height: 0, pixels: [])
         }
         if frames.count == 1 { return first }
-        let weights = computeWeights(frames: frames)
         let w = first.width
         let h = first.height
-        let maxLevels = max(1, min(levels, Int(floor(log2(Double(min(w, h))))) - 1))
+        guard w > 0 && h > 0 else { return first }
+        let weights = computeWeights(frames: frames)
+        let minDim = min(w, h)
+        let maxLevels = minDim >= 4 ? max(1, min(levels, Int(floor(log2(Double(minDim)))) - 1)) : 1
 
         // Build Gaussian pyramids for weights and Laplacian pyramids for RGB images.
         var fusedLap: [LinearRGBImage] = []

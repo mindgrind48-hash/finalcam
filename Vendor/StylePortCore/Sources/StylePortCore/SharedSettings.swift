@@ -5,7 +5,7 @@ import Foundation
 /// read the app's UserDefaults. Without the App Group (an install that was signed without it)
 /// the suite is private to each process and the extension simply uses the defaults.
 public enum SharedSettings {
-    public static let groupID = "group.com.nathanhanapps.styleport"
+    public static let groupID = "group.com.mindgrind.freshcam"
     static let analyzePhotoKey = "analyzePhoto"
     static let textureKey = "addTexture"
     static let anyImageKey = "experimentalAnyImage"
