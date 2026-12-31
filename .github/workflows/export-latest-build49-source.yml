@@ -1,0 +1,165 @@
+name: Export latest FinalCam source into 3 TXT files
+
+on:
+  push:
+    branches:
+      - export/finalcam-latest-run49-source-txt
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  export-source:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out exact latest successful iOS build source
+        uses: actions/checkout@v4
+        with:
+          ref: a692de9a465a3d3cf4e77c3cfa8c3da651db3f17
+          path: source
+
+      - name: Split complete text source into three balanced TXT files
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p exported
+          python3 - <<'PY'
+          import os, hashlib, json
+          from pathlib import Path
+
+          ROOT = Path("source")
+          OUT = Path("exported")
+          COMMIT = "a692de9a465a3d3cf4e77c3cfa8c3da651db3f17"
+          RUN = "#49 (53041614365), successful"
+          BINARY_EXT = {".bin", ".png", ".jpg", ".jpeg", ".gif", ".heic", ".mov", ".mp4",
+                        ".car", ".pdf", ".zip", ".a", ".dylib", ".framework", ".ttf", ".otf"}
+
+          text_files = []
+          binary_files = []
+          for p in sorted(ROOT.rglob("*")):
+              if not p.is_file() or ".git" in p.parts:
+                  continue
+              rel = p.relative_to(ROOT).as_posix()
+              if p.suffix.lower() in BINARY_EXT:
+                  raw = p.read_bytes()
+                  binary_files.append((rel, len(raw), hashlib.sha256(raw).hexdigest()))
+                  continue
+              raw = p.read_bytes()
+              try:
+                  content = raw.decode("utf-8")
+              except UnicodeDecodeError:
+                  binary_files.append((rel, len(raw), hashlib.sha256(raw).hexdigest()))
+                  continue
+              if b"\x00" in raw:
+                  binary_files.append((rel, len(raw), hashlib.sha256(raw).hexdigest()))
+                  continue
+              text_files.append({
+                  "path": rel, "content": content, "size": len(raw),
+                  "sha256": hashlib.sha256(raw).hexdigest()
+              })
+
+          if not text_files:
+              raise SystemExit("No text source files discovered; refusing to create empty exports.")
+
+          # Greedy size balancing, then sort each part by path for deterministic output.
+          groups = [[], [], []]
+          totals = [0, 0, 0]
+          for item in sorted(text_files, key=lambda x: x["size"], reverse=True):
+              idx = min(range(3), key=lambda n: totals[n])
+              groups[idx].append(item)
+              totals[idx] += item["size"]
+          for group in groups:
+              group.sort(key=lambda x: x["path"])
+
+          source_total = sum(x["size"] for x in text_files)
+          binary_manifest = [
+              "BINARY / NON-TEXT REPOSITORY ASSETS (listed, not converted to text):",
+              *[f'{p}\t{size} bytes\tSHA256 {digest}' for p, size, digest in binary_files],
+              ""
+          ]
+
+          names = [
+              "FinalCam_Latest_Build49_Source_Part1.txt",
+              "FinalCam_Latest_Build49_Source_Part2.txt",
+              "FinalCam_Latest_Build49_Source_Part3.txt"
+          ]
+
+          for idx, group in enumerate(groups):
+              header = [
+                  "FINALCAM — COMPLETE TEXT SOURCE EXPORT",
+                  f"Source snapshot commit: {COMMIT}",
+                  f"Latest successful iOS workflow run: {RUN}",
+                  "Source branch: antigravity/finalcam-verified-repairs",
+                  f"Text source files across all parts: {len(text_files)}",
+                  f"Text source bytes across all parts: {source_total}",
+                  f"Binary/non-text files listed in Part 1: {len(binary_files)}",
+                  f"PART {idx+1} OF 3",
+                  f"Text files in this part: {len(group)}",
+                  f"Repository text bytes in this part: {totals[idx]}",
+                  "Every text file appears in exactly one part.",
+                  ""
+              ]
+              sections = []
+              for item in group:
+                  sections.append(
+                      "\n==================== BEGIN FILE ====================\n"
+                      f'PATH: {item["path"]}\n'
+                      f'SIZE: {item["size"]} bytes\n'
+                      f'SHA256: {item["sha256"]}\n'
+                      "==================== FILE CONTENT ====================\n"
+                      + item["content"]
+                      + ("" if item["content"].endswith("\n") else "\n")
+                      + "==================== END FILE ====================\n"
+                  )
+              content = "\n".join(header)
+              if idx == 0:
+                  content += "\n".join(binary_manifest) + "\n"
+              content += "".join(sections)
+              (OUT / names[idx]).write_text(content, encoding="utf-8", newline="\n")
+
+          # Verify every text file path is exported once and all delimiters are balanced.
+          exported_paths = []
+          for name in names:
+              data = (OUT / name).read_text(encoding="utf-8")
+              exported_paths.extend(
+                  line[6:] for line in data.splitlines() if line.startswith("PATH: ")
+              )
+              if data.count("BEGIN FILE") != data.count("END FILE"):
+                  raise SystemExit(f"Unbalanced file delimiters in {name}")
+          expected = {x["path"] for x in text_files}
+          actual = exported_paths
+          if len(actual) != len(expected) or set(actual) != expected:
+              raise SystemExit(
+                  f"Completeness check failed: expected {len(expected)}, "
+                  f"got {len(actual)} entries, {len(set(actual))} unique"
+              )
+
+          summary = {
+              "source_commit": COMMIT,
+              "text_files": len(text_files),
+              "text_bytes": source_total,
+              "binary_files_listed": len(binary_files),
+              "parts": [
+                  {"name": names[i], "files": len(groups[i]), "bytes": totals[i]}
+                  for i in range(3)
+              ],
+              "all_text_files_present_once": True
+          }
+          (OUT / "EXPORT_VERIFICATION.json").write_text(
+              json.dumps(summary, indent=2), encoding="utf-8"
+          )
+          print(json.dumps(summary, indent=2))
+          PY
+
+      - name: Upload three TXT files
+        uses: actions/upload-artifact@v4
+        with:
+          name: FinalCam-Latest-Build49-Source-TXT
+          path: |
+            exported/FinalCam_Latest_Build49_Source_Part1.txt
+            exported/FinalCam_Latest_Build49_Source_Part2.txt
+            exported/FinalCam_Latest_Build49_Source_Part3.txt
+            exported/EXPORT_VERIFICATION.json
+          if-no-files-found: error
+          retention-days: 30
