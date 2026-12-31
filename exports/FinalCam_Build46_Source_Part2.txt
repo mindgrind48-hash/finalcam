@@ -7945,3 +7945,2162 @@ public struct CameraSettingsProfile: Codable, Equatable, Sendable {
     public static let factoryDefault = CameraSettingsProfile()
 }
 ==================== END FILE ====================
+
+
+==================== BEGIN FILE ====================
+PATH: Sources/FinalCamCore/Storage/AssetBundleLayout.swift
+SIZE: 10539 bytes
+GIT BLOB: e8b95504b608e5624ac64c238f68cc5b8c026735
+==================== FILE CONTENT ====================
+import Foundation
+
+/// Defines the immutable per-photo package layout stored inside FinalCam's local Application Support vault.
+/// Originals are NEVER overwritten; edits are stored as JSON recipes + rendered preview caches.
+public struct AssetBundleLayout: Sendable {
+    public let assetID: UUID
+    public let rootDirectory: URL
+
+    public init(assetID: UUID, assetsContainerURL: URL) {
+        self.assetID = assetID
+        self.rootDirectory = assetsContainerURL.appendingPathComponent(assetID.uuidString, isDirectory: true)
+    }
+
+    /// Original camera HEIC/JPEG (untouched bytes).
+    public var originalImageURL: URL { rootDirectory.appendingPathComponent("original.heic") }
+    /// Original Bayer RAW or Apple ProRAW DNG (when captured).
+    public var originalRAWURL: URL { rootDirectory.appendingPathComponent("original.dng") }
+    /// Rendered HDR+/Night Sight/processed linear master base (16-bit TIFF or HEIC).
+    public var processedBaseURL: URL { rootDirectory.appendingPathComponent("processed_base.heic") }
+    /// Latest rendered preview reflecting current EditRecipe (regenerable anytime).
+    public var renderedPreviewURL: URL { rootDirectory.appendingPathComponent("rendered_preview.heic") }
+    /// Fast thumbnail for Gallery grid.
+    public var thumbnailURL: URL { rootDirectory.appendingPathComponent("thumbnail.jpg") }
+    /// Optional Shalielie-patched Apple Photos compatibility export copy (never replaces original).
+    public var photosCompatExportURL: URL { rootDirectory.appendingPathComponent("photos_compat.heic") }
+
+    // Preserved auxiliary pixel buffers & calibration sidecars
+    public var auxDirectory: URL { rootDirectory.appendingPathComponent("aux", isDirectory: true) }
+    public var depthMapURL: URL { auxDirectory.appendingPathComponent("depth_f32.bin") }
+    public var depthHeaderURL: URL { auxDirectory.appendingPathComponent("depth_header.json") }
+    public var portraitMatteURL: URL { auxDirectory.appendingPathComponent("portrait_matte.png") }
+    public var skinMatteURL: URL { auxDirectory.appendingPathComponent("skin_matte.png") }
+    public var hairMatteURL: URL { auxDirectory.appendingPathComponent("hair_matte.png") }
+    public var teethMatteURL: URL { auxDirectory.appendingPathComponent("teeth_matte.png") }
+    public var glassesMatteURL: URL { auxDirectory.appendingPathComponent("glasses_matte.png") }
+    public var skyMatteURL: URL { auxDirectory.appendingPathComponent("sky_matte.png") }
+    public var estimatedPersonMaskURL: URL { auxDirectory.appendingPathComponent("estimated_person_mask.png") }
+    public var estimatedSkinMaskURL: URL { auxDirectory.appendingPathComponent("estimated_skin_mask.png") }
+
+    /// Directory storing captured raw/bracket frames for **capture-first, merge-later** battery saving!
+    public var burstDirectory: URL { rootDirectory.appendingPathComponent("burst", isDirectory: true) }
+    public var burstManifestURL: URL { burstDirectory.appendingPathComponent("manifest.json") }
+
+    // Structured records
+    public var metadataURL: URL { rootDirectory.appendingPathComponent("metadata.json") }
+    public var editHistoryURL: URL { rootDirectory.appendingPathComponent("edit_history.json") }
+    public var exportManifestURL: URL { rootDirectory.appendingPathComponent("manifest.json") }
+}
+
+/// Header describing binary float32 depth map dimensions, units, provenance, and calibration intrinsics.
+public struct DepthSidecarHeader: Codable, Equatable, Sendable {
+    public let width: Int
+    public let height: Int
+    public let isDisparity: Bool
+    public let source: DepthSourceType
+    public let minValue: Float
+    public let maxValue: Float
+    public let intrinsicMatrix: [Float]? // Row-major 3x3 if available
+    public let referenceWidth: Int?
+    public let referenceHeight: Int?
+
+    public init(
+        width: Int,
+        height: Int,
+        isDisparity: Bool,
+        source: DepthSourceType,
+        minValue: Float,
+        maxValue: Float,
+        intrinsicMatrix: [Float]? = nil,
+        referenceWidth: Int? = nil,
+        referenceHeight: Int? = nil
+    ) {
+        self.width = width
+        self.height = height
+        self.isDisparity = isDisparity
+        self.source = source
+        self.minValue = minValue
+        self.maxValue = maxValue
+        self.intrinsicMatrix = intrinsicMatrix
+        self.referenceWidth = referenceWidth
+        self.referenceHeight = referenceHeight
+    }
+}
+
+/// Persisted manifest describing unmerged or mergeable burst frames saved on disk.
+public struct BurstManifest: Codable, Equatable, Sendable {
+    public struct FrameEntry: Codable, Equatable, Sendable {
+        public let filename: String
+        public let evBias: Float
+        public let isDNG: Bool
+
+        public init(filename: String, evBias: Float, isDNG: Bool) {
+            self.filename = filename
+            self.evBias = evBias
+            self.isDNG = isDNG
+        }
+    }
+
+    public let frames: [FrameEntry]
+    public let isNightMode: Bool
+    public let isoEstimate: Double
+    public let hdrStrength: Double
+    public var pinnedReferenceIndex: Int?
+    public let targetPortraitAspectRatio: Double?
+    public let faceBoxes: [NormalizedRect]?
+    public let useTrueRadianceHDR: Bool
+    public let hdrMethodRaw: String?
+    public let hdrLabEngineRaw: String?
+    public let hdrToneMapperRaw: String?
+    public let proRAWLocalToneMap: Double?
+    public let captureOrientationRaw: UInt32?
+    public let useAISemanticFinishing: Bool?
+    public let aiRouteReason: String?
+    public let enableOpticalDeconv: Bool?
+    public let supersample48To24: Bool?
+    public let zeroArtificialSharpening: Bool?
+    public var isMerged: Bool
+
+    public init(
+        frames: [FrameEntry],
+        isNightMode: Bool,
+        isoEstimate: Double,
+        hdrStrength: Double,
+        pinnedReferenceIndex: Int? = nil,
+        targetPortraitAspectRatio: Double? = nil,
+        faceBoxes: [NormalizedRect]? = nil,
+        useTrueRadianceHDR: Bool = false,
+        hdrMethodRaw: String? = nil,
+        hdrLabEngineRaw: String? = nil,
+        hdrToneMapperRaw: String? = nil,
+        proRAWLocalToneMap: Double? = nil,
+        captureOrientationRaw: UInt32? = nil,
+        useAISemanticFinishing: Bool? = nil,
+        aiRouteReason: String? = nil,
+        enableOpticalDeconv: Bool? = nil,
+        supersample48To24: Bool? = nil,
+        zeroArtificialSharpening: Bool? = nil,
+        isMerged: Bool = false
+    ) {
+        self.frames = frames
+        self.isNightMode = isNightMode
+        self.isoEstimate = isoEstimate
+        self.hdrStrength = hdrStrength
+        self.pinnedReferenceIndex = pinnedReferenceIndex
+        self.targetPortraitAspectRatio = targetPortraitAspectRatio
+        self.faceBoxes = faceBoxes
+        self.useTrueRadianceHDR = useTrueRadianceHDR
+        self.hdrMethodRaw = hdrMethodRaw
+        self.hdrLabEngineRaw = hdrLabEngineRaw
+        self.hdrToneMapperRaw = hdrToneMapperRaw
+        self.proRAWLocalToneMap = proRAWLocalToneMap
+        self.captureOrientationRaw = captureOrientationRaw
+        self.useAISemanticFinishing = useAISemanticFinishing
+        self.aiRouteReason = aiRouteReason
+        self.enableOpticalDeconv = enableOpticalDeconv
+        self.supersample48To24 = supersample48To24
+        self.zeroArtificialSharpening = zeroArtificialSharpening
+        self.isMerged = isMerged
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        frames = try c.decode([FrameEntry].self, forKey: .frames)
+        isNightMode = try c.decode(Bool.self, forKey: .isNightMode)
+        isoEstimate = try c.decode(Double.self, forKey: .isoEstimate)
+        hdrStrength = try c.decode(Double.self, forKey: .hdrStrength)
+        pinnedReferenceIndex = try c.decodeIfPresent(Int.self, forKey: .pinnedReferenceIndex)
+        targetPortraitAspectRatio = try c.decodeIfPresent(Double.self, forKey: .targetPortraitAspectRatio)
+        faceBoxes = try c.decodeIfPresent([NormalizedRect].self, forKey: .faceBoxes)
+        useTrueRadianceHDR = (try? c.decodeIfPresent(Bool.self, forKey: .useTrueRadianceHDR)) ?? false
+        hdrMethodRaw = try? c.decodeIfPresent(String.self, forKey: .hdrMethodRaw)
+        hdrLabEngineRaw = try? c.decodeIfPresent(String.self, forKey: .hdrLabEngineRaw)
+        hdrToneMapperRaw = try? c.decodeIfPresent(String.self, forKey: .hdrToneMapperRaw)
+        proRAWLocalToneMap = try? c.decodeIfPresent(Double.self, forKey: .proRAWLocalToneMap)
+        captureOrientationRaw = try? c.decodeIfPresent(UInt32.self, forKey: .captureOrientationRaw)
+        useAISemanticFinishing = try? c.decodeIfPresent(Bool.self, forKey: .useAISemanticFinishing)
+        aiRouteReason = try? c.decodeIfPresent(String.self, forKey: .aiRouteReason)
+        enableOpticalDeconv = try? c.decodeIfPresent(Bool.self, forKey: .enableOpticalDeconv)
+        supersample48To24 = try? c.decodeIfPresent(Bool.self, forKey: .supersample48To24)
+        zeroArtificialSharpening = try? c.decodeIfPresent(Bool.self, forKey: .zeroArtificialSharpening)
+        isMerged = (try? c.decodeIfPresent(Bool.self, forKey: .isMerged)) ?? false
+    }
+}
+
+/// Complete portable record used for Gallery display, persistence, and editable project export/import.
+public struct FinalCamAssetRecord: Codable, Identifiable, Equatable, Sendable {
+    public let id: UUID
+    public var metadata: CaptureMetadataRecord
+    public var editHistory: EditHistoryStack
+    public var hasOriginalRAW: Bool
+    public var hasProcessedBase: Bool
+    public var hasDepthSidecar: Bool
+    public var hasShalielieCompatCopy: Bool
+    public var hasPendingBurstMerge: Bool
+    public var isFavorite: Bool
+
+    public init(
+        id: UUID,
+        metadata: CaptureMetadataRecord,
+        editHistory: EditHistoryStack,
+        hasOriginalRAW: Bool = false,
+        hasProcessedBase: Bool = false,
+        hasDepthSidecar: Bool = false,
+        hasShalielieCompatCopy: Bool = false,
+        hasPendingBurstMerge: Bool = false,
+        isFavorite: Bool = false
+    ) {
+        self.id = id
+        self.metadata = metadata
+        self.editHistory = editHistory
+        self.hasOriginalRAW = hasOriginalRAW
+        self.hasProcessedBase = hasProcessedBase
+        self.hasDepthSidecar = hasDepthSidecar
+        self.hasShalielieCompatCopy = hasShalielieCompatCopy
+        self.hasPendingBurstMerge = hasPendingBurstMerge
+        self.isFavorite = isFavorite
+    }
+
+    public var currentRecipe: EditRecipe { editHistory.currentRecipe }
+}
+==================== END FILE ====================
+
+
+==================== BEGIN FILE ====================
+PATH: Sources/FinalCamCoreVerify/main.swift
+SIZE: 43602 bytes
+GIT BLOB: 5288348b406879cf380ca77ab58c58baa81228e0
+==================== FILE CONTENT ====================
+import Foundation
+import FinalCamCore
+
+private var passed = 0
+private var failed = 0
+
+private func check(_ condition: @autoclosure () -> Bool, _ message: String) {
+    if !condition() {
+        fputs("  FAIL: \(message)\n", stderr)
+        fflush(stderr)
+        failed += 1
+    }
+}
+
+private func runTest(_ name: String, _ block: () throws -> Void) {
+    let start = Date()
+    let prevFailed = failed
+    print("[RUN ] \(name)")
+    fflush(stdout)
+    do {
+        try block()
+    } catch {
+        fputs("  FAIL: threw \(error)\n", stderr)
+        fflush(stderr)
+        failed += 1
+    }
+    let ms = Date().timeIntervalSince(start) * 1000.0
+    if failed == prevFailed {
+        passed += 1
+        print(String(format: "[PASS] %@ (%.2f ms)", name, ms))
+    } else {
+        print(String(format: "[FAIL] %@ (%.2f ms)", name, ms))
+    }
+    fflush(stdout)
+}
+
+runTest("SceneAnalyzer backlit portrait & HDR strategy") {
+    let w = 64, h = 64
+    var luma = [Float](repeating: 0.99, count: w * h)
+    for y in 20..<44 { for x in 20..<44 { luma[y * w + x] = 0.16 } }
+    let face = NormalizedRect(x: 20.0 / 64.0, y: 20.0 / 64.0, width: 24.0 / 64.0, height: 24.0 / 64.0)
+    let scene = SceneAnalyzer.analyzeLuma(luma: luma, width: w, height: h, faceBoxes: [face])
+    check(scene.isBacklitPortrait, "expected backlit portrait")
+    check(scene.clippedHighlightFraction > 0.5, "expected high clip fraction")
+    let staticPlan = SceneAnalyzer.planHDRCapture(scene: scene, motionMagnitudePX: 0.5, supportsBayerRAW: true, maxBracketCount: 4, thermalConstrained: false)
+    check(staticPlan.strategy == .hybridExposureBracket && staticPlan.frameCount == 4, "static backlit should pick 4-frame hybrid bracket")
+    let movingPlan = SceneAnalyzer.planHDRCapture(scene: scene, motionMagnitudePX: 2.8, supportsBayerRAW: true, maxBracketCount: 4, thermalConstrained: false)
+    check(movingPlan.strategy == .hybridExposureBracket && ((movingPlan.evBiases.max() ?? 0) - (movingPlan.evBiases.min() ?? 0)) > 1.0, "moving HDR should keep multi-EV bracket")
+    let fastPlan = SceneAnalyzer.planHDRCapture(scene: scene, motionMagnitudePX: 4.5, supportsBayerRAW: true, maxBracketCount: 4, thermalConstrained: false)
+    check(fastPlan.strategy == .constantUnderexposedBurst, "fast action should pick constant underexposed burst")
+}
+
+runTest("MotionMeter & NightSight thermal caps") {
+    let w = 64, h = 48
+    var prev = [Float](repeating: 0, count: w * h)
+    for y in 0..<h { for x in 0..<w { prev[y * w + x] = Float((x * 7 + y * 13) % 29) / 28.0 } }
+    let staticEst = MotionMeterMath.estimateMotion(previous: prev, current: prev, width: w, height: h)
+    check(staticEst.classification == .staticTripod, "expected staticTripod")
+    var shifted = [Float](repeating: 0, count: w * h)
+    for y in 0..<h { for x in 0..<w { shifted[y * w + x] = prev[y * w + min(w - 1, max(0, x + 2))] } }
+    let movedEst = MotionMeterMath.estimateMotion(previous: prev, current: shifted, width: w, height: h)
+    check(movedEst.globalHandshakePX > 1.5, "expected shift > 1.5 px")
+    let darkScene = SceneAnalyzer.analyzeLuma(luma: [Float](repeating: 0.04, count: w * h), width: w, height: h)
+    let nominal = MotionMeterMath.planNightBurst(scene: darkScene, motion: staticEst, behavior: .auto, minExposureSeconds: 0.0001, maxExposureSeconds: 1.0, minISO: 32, maxISO: 6400, maxSingleBracketCount: 4, thermal: .nominal)
+    check(nominal.frameCount == 12 && nominal.chunkSizes == [4, 4, 4], "expected 12f [4,4,4] nominal")
+    let critical = MotionMeterMath.planNightBurst(scene: darkScene, motion: staticEst, behavior: .auto, minExposureSeconds: 0.0001, maxExposureSeconds: 1.0, minISO: 32, maxISO: 6400, maxSingleBracketCount: 4, thermal: .critical)
+    check(critical.frameCount <= 2, "expected <= 2f critical")
+}
+
+runTest("FrameAlignment shift recovery & sharpest reference") {
+    let w = 64, h = 64
+    var ref = [Float](repeating: 0, count: w * h)
+    for y in 0..<h {
+        for x in 0..<w {
+            let fx = Double(x) / 6.0, fy = Double(y) / 6.0
+            ref[y * w + x] = Float(0.5 + 0.35 * sin(fx) * cos(fy) + 0.1 * sin(fx * 2.1 + fy * 1.4))
+        }
+    }
+    var tgt = [Float](repeating: 0, count: w * h)
+    for y in 0..<h {
+        for x in 0..<w {
+            tgt[y * w + x] = FrameAlignmentMath.sampleBilinear(ref, width: w, height: h, x: Float(x) - 2.0, y: Float(y) + 1.0)
+        }
+    }
+    let sh = FrameAlignmentMath.estimateGlobalShift(reference: ref, target: tgt, width: w, height: h)
+    check(abs(sh.dx - 2.0) < 0.4 && abs(sh.dy + 1.0) < 0.4, "shift mismatch: (\(sh.dx), \(sh.dy))")
+    let blurred = SkinTextureMath.boxFilter(ref, width: w, height: h, radius: 2)
+    let best = FrameAlignmentMath.selectReferenceFrame(sharpnessScores: [
+        FrameAlignmentMath.sharpnessScore(blurred, width: w, height: h),
+        FrameAlignmentMath.sharpnessScore(ref, width: w, height: h)
+    ])
+    check(best == 1, "expected sharpest frame index 1")
+}
+
+runTest("WienerMerge 2D FFT SNR boost & ghost rejection") {
+    let w = 32, h = 32
+    var clean = [Float](repeating: 0.45, count: w * h)
+    for y in 8..<24 { for x in 8..<24 { clean[y * w + x] = (x % 4 < 2) ? 0.55 : 0.35 } }
+    func addNoise(_ base: [Float], seed: UInt64, amp: Float) -> [Float] {
+        var s = seed
+        return base.map { v in
+            s = s &* 6364136223846793005 &+ 1442695040888963407
+            return min(1.0, max(0.0, v + (Float(Double(s >> 33) / Double(1 << 31)) - 0.5) * amp))
+        }
+    }
+    let frames = (0..<4).map { addNoise(clean, seed: UInt64(100 + $0 * 77), amp: 0.08) }
+    let model = WienerNoiseModel(shotNoiseAlpha: 0.002, readNoiseBeta: 0.0005, blackLevel: 0, shrinkageFactorC: 10.0)
+    let merged = WienerMergeMath.mergeBurst(frames: frames, width: w, height: h, referenceIndex: 0, noiseModel: model, tileSize: 16)
+    func mse(_ a: [Float], _ b: [Float]) -> Double { zip(a, b).reduce(0.0) { $0 + Double(($1.0 - $1.1) * ($1.0 - $1.1)) } / Double(a.count) }
+    let snrDB = 10.0 * log10(mse(frames[0], clean) / max(1e-9, mse(merged.merged, clean)))
+    check(snrDB > 2.5, "expected SNR gain > 2.5 dB, got \(snrDB)")
+    var ghosted = Array(repeating: clean, count: 4)
+    for k in 1..<4 { for y in 4..<12 { for x in 4..<12 { ghosted[k][y * w + x] = 0.98 } } }
+    let gOut = WienerMergeMath.mergeBurst(frames: ghosted, width: w, height: h, referenceIndex: 0, noiseModel: model, tileSize: 16)
+    check(abs(gOut.merged[6 * w + 6] - clean[6 * w + 6]) < 0.12, "ghost leaked into reference frame")
+}
+
+runTest("Demosaic all 4 Bayer patterns & ToneMapping") {
+    let w = 16, h = 16
+    let flat = [Float](repeating: 0.5, count: w * h)
+    for pat in BayerPattern.allCases {
+        let rgb = DemosaicMath.demosaic(bayer: flat, width: w, height: h, pattern: pat)
+        let mid = (8 * w + 8) * 3
+        check(abs(rgb.pixels[mid] - 0.5) < 0.02 && abs(rgb.pixels[mid + 1] - 0.5) < 0.02 && abs(rgb.pixels[mid + 2] - 0.5) < 0.02, "demosaic mismatch on \(pat)")
+    }
+    var prevY = -1.0
+    for step in 0...50 {
+        let y = ToneMappingMath.highlightShoulder(Double(step) * 0.2, whitePoint: 4.0)
+        check(y >= prevY && y <= 1.0, "highlightShoulder monotonicity failed")
+        prevY = y
+    }
+    check(ToneMappingMath.targetMedianLuma(isNightMode: true, sceneP50: 0.12) < ToneMappingMath.targetMedianLuma(isNightMode: false, sceneP50: 0.12), "night target must be darker than HDR")
+}
+
+runTest("ExposureFusion 4-level Laplacian pyramid") {
+    let w = 32, h = 32
+    var hdr = [Float](repeating: 0, count: w * h * 3)
+    for y in 0..<h { for x in 0..<w { let v: Float = x < 16 ? 0.08 : 2.8; let b = (y * w + x) * 3; hdr[b] = v; hdr[b + 1] = v; hdr[b + 2] = v } }
+    let bracket = ExposureFusionMath.makeSyntheticBracket(from: LinearRGBImage(width: w, height: h, pixels: hdr), evSpread: 1.6)
+    let fused = ExposureFusionMath.fuse(frames: bracket, levels: 4)
+    let shadowVal = fused.pixels[(16 * w + 8) * 3]
+    let brightVal = fused.pixels[(16 * w + 24) * 3]
+    check(shadowVal > 0.12 && brightVal < 0.99 && brightVal > shadowVal, "fusion range invalid: shadow=\(shadowVal) bright=\(brightVal)")
+}
+
+runTest("DNGCalibration & Night low-light AWB") {
+    let cal = DNGCalibrationMetadata.fromISO(800, cfa: .bggr)
+    check(cal.cfaPattern == .bggr && cal.whiteLevel > cal.blackLevel && cal.noiseShotAlpha > 0, "invalid DNG calibration")
+    let w = 16, h = 16
+    var px = [Float](repeating: 0, count: w * h * 3)
+    for i in 0..<(w * h) { px[i * 3] = 0.50; px[i * 3 + 1] = 0.30; px[i * 3 + 2] = 0.15 }
+    let wb = ToneMappingMath.estimateLowLightWhiteBalance(image: LinearRGBImage(width: w, height: h, pixels: px), blendWithNeutral: 0.7)
+    check(wb.b > wb.r, "expected blue lift for warm sodium tint")
+}
+
+runTest("SkinTexture frequency separation & exclusions") {
+    let w = 48, h = 48
+    var pixels = [Float](repeating: 0.55, count: w * h * 3)
+    for y in 0..<h {
+        for x in 0..<w {
+            let idx = (y * w + x) * 3
+            let blotch: Float = x < 24 ? Float(sin(Double(x) * 0.7) * cos(Double(y) * 0.7) * 0.10) : 0
+            let eye: Float = (x >= 30 && x < 42 && y >= 18 && y < 30) ? ((x + y) % 2 == 0 ? 0.28 : -0.28) : 0
+            pixels[idx] = min(1, max(0, 0.62 + blotch + eye))
+            pixels[idx + 1] = min(1, max(0, 0.48 + blotch * 0.8 + eye))
+            pixels[idx + 2] = min(1, max(0, 0.39 + blotch * 0.6 + eye))
+        }
+    }
+    var mask = [Float](repeating: 0, count: w * h)
+    for y in 4..<(h - 4) { for x in 4..<22 { mask[y * w + x] = 1.0 } }
+    let img = LinearRGBImage(width: w, height: h, pixels: pixels)
+    let out = SkinTextureMath.applySkinAndTexture(image: img, skinMask: mask, smoothing: 0.85, textureAdjust: 0.0, fineDetailPreservation: 0.9, detailRecovery: 0.8, grainIntensity: 0.0, grainSeed: 42)
+    func variance(_ buf: [Float]) -> Double {
+        var vals: [Double] = []
+        for y in 6..<42 { for x in 6..<20 { vals.append(Double(buf[(y * w + x) * 3])) } }
+        let m = vals.reduce(0, +) / Double(vals.count)
+        return vals.reduce(0) { $0 + ($1 - m) * ($1 - m) } / Double(vals.count)
+    }
+    check(variance(out.pixels) < variance(img.pixels), "smoothing did not lower skin variance")
+    for y in 18..<30 { for x in 30..<42 { check(abs(out.pixels[(y * w + x) * 3] - img.pixels[(y * w + x) * 3]) < 1e-4, "eye pixel altered!") } }
+}
+
+runTest("Deterministic film grain & adaptive skin mask") {
+    let w = 24, h = 24
+    let flat = LinearRGBImage(width: w, height: h, pixels: [Float](repeating: 0.5, count: w * h * 3))
+    let z = [Float](repeating: 0, count: w * h)
+    let g1 = SkinTextureMath.applySkinAndTexture(image: flat, skinMask: z, smoothing: 0, textureAdjust: 0, fineDetailPreservation: 1, detailRecovery: 1, grainIntensity: 0.6, grainSeed: 1234)
+    let g2 = SkinTextureMath.applySkinAndTexture(image: flat, skinMask: z, smoothing: 0, textureAdjust: 0, fineDetailPreservation: 1, detailRecovery: 1, grainIntensity: 0.6, grainSeed: 1234)
+    let g3 = SkinTextureMath.applySkinAndTexture(image: flat, skinMask: z, smoothing: 0, textureAdjust: 0, fineDetailPreservation: 1, detailRecovery: 1, grainIntensity: 0.6, grainSeed: 9999)
+    check(g1.pixels == g2.pixels && g1.pixels != g3.pixels, "grain seed determinism failed")
+    for tone: (Float, Float, Float) in [(0.78, 0.58, 0.45), (0.34, 0.22, 0.16)] {
+        var px = [Float](repeating: 0.1, count: w * h * 3)
+        for y in 4..<20 { for x in 4..<20 { let b = (y * w + x) * 3; px[b] = tone.0; px[b + 1] = tone.1; px[b + 2] = tone.2 } }
+        let m = SkinTextureMath.estimateSkinMask(image: LinearRGBImage(width: w, height: h, pixels: px), faceBoxes: [NormalizedRect(x: 4.0/24.0, y: 4.0/24.0, width: 16.0/24.0, height: 16.0/24.0)])
+        check(m[12 * w + 12] > 0.7 && m[0] < 0.2, "adaptive skin mask failed for \(tone)")
+    }
+}
+
+runTest("OpticalBokeh CoC, 5 PSF kernels & joint bilateral edge") {
+    let near = OpticalBokehMath.circleOfConfusionPixels(depthMeters: 1.52, focusMeters: 1.5, focalLengthMM: 24, simulatedApertureFStop: 1.4)
+    let far = OpticalBokehMath.circleOfConfusionPixels(depthMeters: 8.0, focusMeters: 1.5, focalLengthMM: 24, simulatedApertureFStop: 1.4)
+    let stopped = OpticalBokehMath.circleOfConfusionPixels(depthMeters: 8.0, focusMeters: 1.5, focalLengthMM: 24, simulatedApertureFStop: 16.0)
+    check(far > near && far > stopped, "CoC ordering failed")
+    for prof in OpticalBokehProfile.allCases {
+        let sum = OpticalBokehMath.generatePSFKernel(profile: prof, radius: 6, normalizedScreenX: 0.9, normalizedScreenY: 0.15).reduce(0, +)
+        check(abs(sum - 1.0) < 1e-4, "PSF \(prof.rawValue) sum=\(sum)")
+    }
+    var styleRec = EditRecipe.original()
+    styleRec.applyBokehStyle(.anamorphicFlare)
+    check(styleRec.flareStrength == 0.45 && styleRec.highlightBoost == 2.2, "applyBokehStyle ZEISS Cine-flare failed")
+    styleRec.applyBokehStyle(.mirrorRing)
+    check(styleRec.bokehRim == 0.45, "applyBokehStyle ZEISS Mirotar failed")
+    let legacyRecipe = try JSONDecoder().decode(EditRecipe.self, from: "{\"bokehProfile\":\"swirlyVintage\",\"bokehEnabled\":true}".data(using: .utf8)!)
+    check(legacyRecipe.bokehSwirl == 0.8 && legacyRecipe.virtualFocalLengthMM == 35.0, "legacy EditRecipe bokeh migration failed")
+    check(OpticalBokehProfile.allCases.count == 8, "expected 8 optical bokeh profiles")
+    let w = 16, h = 16
+    var depth = [Float](repeating: 1.2, count: w * h)
+    var guide = [Float](repeating: 0.2, count: w * h)
+    for y in 0..<h { for x in 8..<w { depth[y * w + x] = 6.0; guide[y * w + x] = 0.95 } }
+    let ref = OpticalBokehMath.refineDepthJointBilateral(depth: depth, guideLuma: guide, width: w, height: h, spatialRadius: 2, rangeSigma: 0.05)
+    check(ref[8 * w + 7] < 1.6 && ref[8 * w + 8] > 5.6, "joint bilateral smeared across strong RGB edge")
+}
+
+runTest("Capability rules, EditHistory, Settings & Privacy report") {
+    check(!HardwareCapabilityMatrix.canBracketCapture(rawKind: .appleProRAW, maxBracketedCount: 4), "ProRAW bracket must be blocked")
+    check(HardwareCapabilityMatrix.canBracketCapture(rawKind: .bayer, maxBracketedCount: 4), "Bayer bracket should be allowed")
+    let dims = [PhotoDimension(width: 4032, height: 3024), PhotoDimension(width: 5712, height: 4284), PhotoDimension(width: 8064, height: 6048)]
+    check(HardwareCapabilityMatrix.resolveDimension(preset: .mp48, supported: dims, requireBayerSafeCap: false)?.width == 8064, "mp48 resolve mismatch")
+    check(HardwareCapabilityMatrix.resolveDimension(preset: .mp48, supported: dims, requireBayerSafeCap: true)?.width == 4032, "bayer safe cap mismatch")
+    var stack = EditHistoryStack(originalRecipe: .original(seed: 77))
+    var s1 = stack.currentRecipe; s1.skinSmoothing = 0.45; stack.commit(label: "Skin", recipe: s1)
+    var s2 = s1; s2.bokehEnabled = true; stack.commit(label: "Bokeh", recipe: s2)
+    _ = stack.undo(); check(!stack.currentRecipe.bokehEnabled && stack.canRedo, "undo failed")
+    _ = stack.redo(); check(stack.currentRecipe.bokehEnabled, "redo failed")
+    let r = stack.resetToOriginal(); check(!r.hasVisualEdits && r.filmGrainSeed == 77, "reset failed")
+    let encoded = try JSONEncoder().encode(stack)
+    let decoded = try JSONDecoder().decode(EditHistoryStack.self, from: encoded)
+    check(decoded == stack, "history round-trip failed")
+    let ev = DiagnosticEvent(category: .imageSave, severity: .info, message: "Saved", details: ["dimensions": "4032x3024", "latitude": "28.6", "gps": "x"])
+    let rep = DiagnosticReport(deviceModel: "iPhone18,2", osVersion: "27.0", thermalStateLabel: "nominal", capabilityMatrix: nil, events: [ev], stripLocationAndMedia: true)
+    let ks = Set(rep.events[0].details.keys)
+    check(ks.contains("dimensions") && !ks.contains("latitude") && !ks.contains("gps"), "privacy strip failed")
+}
+
+runTest("v3 Real multi-EV HDR brackets, Night EV offsets & v1->v2 settings migration") {
+    let w = 32, h = 32
+    let normal = SceneAnalyzer.analyzeLuma(luma: [Float](repeating: 0.45, count: w * h), width: w, height: h)
+    let hdrAuto = SceneAnalyzer.planHDRCapture(scene: normal, motionMagnitudePX: 0.5, supportsBayerRAW: true, maxBracketCount: 4, thermalConstrained: false, desiredFrameCount: 4, strategyPref: .auto)
+    let evSpan = (hdrAuto.evBiases.max() ?? 0) - (hdrAuto.evBiases.min() ?? 0)
+    check(hdrAuto.strategy == .hybridExposureBracket && evSpan >= 1.5, "auto HDR must bracket distinct EVs, got \(hdrAuto.evBiases)")
+    let burstOnly = SceneAnalyzer.planHDRCapture(scene: normal, motionMagnitudePX: 0.5, supportsBayerRAW: true, maxBracketCount: 4, thermalConstrained: false, desiredFrameCount: 4, strategyPref: .burstSameEV)
+    check(burstOnly.strategy == .constantUnderexposedBurst, "explicit burstSameEV failed")
+    let dark = SceneAnalyzer.analyzeLuma(luma: [Float](repeating: 0.04, count: w * h), width: w, height: h)
+    let nightPlan = MotionMeterMath.planNightBurst(scene: dark, motion: .steady, behavior: .auto, minExposureSeconds: 0.0001, maxExposureSeconds: 1.0, minISO: 32, maxISO: 6400, maxSingleBracketCount: 4, thermal: .nominal, desiredFrameCount: 6, strategyPref: .auto)
+    check(nightPlan.frameCount == 6 && nightPlan.chunkSizes == [4, 2] && nightPlan.evOffsets.contains(-1.5), "night plan ev offsets invalid: \(nightPlan)")
+    // Legacy v1 JSON (missing v2/v3 fields) must decode cleanly with safe defaults!
+    let v1JSON = "{\"version\":1,\"defaultMode\":\"photo\",\"defaultLens\":\"main\"}".data(using: .utf8)!
+    let migrated = try JSONDecoder().decode(CameraSettingsProfile.self, from: v1JSON)
+    check(migrated.photosExportMode == .styles3Native && migrated.enableShalielieCompatibilityExport && migrated.hdrToggle == .off && migrated.nightToggle == .off && !migrated.liveViewfinderFX, "v1->v3 settings migration failed")
+    check(FrontAspectRatioChoice.ratio16x9.portraitWidthOverHeight != nil && FrontAspectRatioChoice.ratio1x1.portraitWidthOverHeight == 1.0, "aspect ratios invalid")
+}
+
+runTest("v4 Unit-preserving shoulder, Night AE anchor, non-RAW burstSameEV, manual EV & BurstManifest") {
+    // 1. Unit-preserving soft-knee shoulder must NEVER grey out SDR white or darken midtones!
+    check(abs(ToneMappingMath.highlightShoulder(0.40, whitePoint: 5.0) - 0.40) < 1e-6, "midtone 0.40 altered!")
+    check(abs(ToneMappingMath.highlightShoulder(0.85, whitePoint: 5.0) - 0.85) < 1e-6, "knee 0.85 altered!")
+    check(ToneMappingMath.highlightShoulder(1.0, whitePoint: 5.0) >= 0.94, "SDR white greyed out: \(ToneMappingMath.highlightShoulder(1.0, whitePoint: 5.0))")
+    check(abs(ToneMappingMath.highlightShoulder(1.0, whitePoint: 1.0) - 1.0) < 1e-6, "wp=1.0 must preserve 1.0 exactly")
+
+    // 2. HDR .burstSameEV must be honored even for non-RAW (`supportsBayerRAW: false`)!
+    let w = 16, h = 16
+    let norm = SceneAnalyzer.analyzeLuma(luma: [Float](repeating: 0.45, count: w * h), width: w, height: h)
+    let nonRawBurst = SceneAnalyzer.planHDRCapture(scene: norm, motionMagnitudePX: 0.5, supportsBayerRAW: false, maxBracketCount: 4, thermalConstrained: false, desiredFrameCount: 4, strategyPref: .burstSameEV)
+    check(nonRawBurst.strategy == .constantUnderexposedBurst && nonRawBurst.frameCount == 4, "non-RAW burstSameEV ignored")
+
+    // 3. Manual per-frame EV offsets respected in both HDR & Night planners.
+    let manualEVs: [Float] = [-2.2, -0.5, 0.0, 1.0]
+    let hdrManual = SceneAnalyzer.planHDRCapture(scene: norm, motionMagnitudePX: 0.5, supportsBayerRAW: true, maxBracketCount: 4, thermalConstrained: false, manualEVOffsets: manualEVs)
+    check(hdrManual.evBiases == manualEVs, "HDR manual EV offsets mismatch")
+    let bright = SceneAnalyzer.analyzeLuma(luma: [Float](repeating: 0.55, count: w * h), width: w, height: h)
+    let nightBright = MotionMeterMath.planNightBurst(scene: bright, motion: .steady, behavior: .alwaysOn, minExposureSeconds: 0.0001, maxExposureSeconds: 1.0, minISO: 32, maxISO: 6400, maxSingleBracketCount: 4, thermal: .nominal, measuredExposureSeconds: 0.004, measuredISO: 64)
+    let brightEnergy = nightBright.exposureDurationSeconds * Double(nightBright.targetISO)
+    check(brightEnergy < 0.004 * 64.0 * 1.25, "Night On in bright light blew out exposure: \(brightEnergy)")
+    let nightManual = MotionMeterMath.planNightBurst(scene: bright, motion: .steady, behavior: .alwaysOn, minExposureSeconds: 0.0001, maxExposureSeconds: 1.0, minISO: 32, maxISO: 6400, maxSingleBracketCount: 4, thermal: .nominal, manualEVOffsets: manualEVs)
+    check(nightManual.evOffsets == manualEVs, "Night manual EV offsets mismatch")
+
+    // 4. v2 PhotosExportMode rawValue migration (`styles3WithBlur` -> `.styles3Native`, `standardHEIC` -> `.mergedHDR`).
+    let v2JSON = "{\"version\":2,\"photosExportMode\":\"styles3WithBlur\"}".data(using: .utf8)!
+    let v2Decoded = try JSONDecoder().decode(CameraSettingsProfile.self, from: v2JSON)
+    check(v2Decoded.photosExportMode == .styles3Native && !v2Decoded.applyViewfinderPresetToGallery && v2Decoded.mirrorFrontCamera && v2Decoded.autoMergeAfterCapture, "v2->v3 migration failed")
+
+    // 5. BurstManifest round-trip Codable check (including faceBoxes for backlit face lift).
+    let bm = BurstManifest(
+        frames: [BurstManifest.FrameEntry(filename: "frame_00.dng", evBias: -1.5, isDNG: true), BurstManifest.FrameEntry(filename: "frame_01.dng", evBias: 0.0, isDNG: true)],
+        isNightMode: true, isoEstimate: 800, hdrStrength: 0.8, pinnedReferenceIndex: 1, targetPortraitAspectRatio: 0.75,
+        faceBoxes: [NormalizedRect(x: 0.3, y: 0.25, width: 0.2, height: 0.25)], isMerged: false
+    )
+    let bmRound = try JSONDecoder().decode(BurstManifest.self, from: JSONEncoder().encode(bm))
+    check(bmRound == bm && bmRound.faceBoxes?.count == 1, "BurstManifest round-trip failed")
+
+    // 6. Pro mode requires physical lens topology and Night Sight exposes higher ISO ceiling.
+    check(CaptureMode.pro.requiresPhysicalDeviceTopology && !CaptureMode.pro.prefersVirtualDepthTopology, "Pro mode topology mismatch")
+    let nightHiISO = MotionMeterMath.planNightBurst(scene: SceneAnalyzer.analyzeLuma(luma: [Float](repeating: 0.03, count: w * h), width: w, height: h), motion: .steady, behavior: .auto, minExposureSeconds: 0.0001, maxExposureSeconds: 1.0, minISO: 32, maxISO: 20000, maxSingleBracketCount: 4, thermal: .nominal)
+    check(nightHiISO.targetISO >= 3200, "Night Sight should leverage hardware ISO headroom, got \(nightHiISO.targetISO)")
+
+    // 7. Master Tone & Skin/Texture toggles default OFF (zero effects on newly captured gallery photos!).
+    var blank = EditRecipe.original(seed: 9)
+    check(!blank.toneEnabled && !blank.skinTextureEnabled && !blank.bokehEnabled && !blank.hasVisualEdits, "original recipe must have all 3 effect toggles OFF")
+    blank.skinSmoothing = 0.8
+    check(!blank.hasVisualEdits, "disabled skinTextureEnabled must keep hasVisualEdits == false")
+    blank.skinTextureEnabled = true
+    check(blank.hasVisualEdits, "enabled skinTextureEnabled with smoothing must flip hasVisualEdits == true")
+
+    // 8. Process Zero stays available on front camera (falls back cleanly to min-processing HEIC when Bayer RAW absent).
+    let frontCap = LensCapability(
+        lens: .front, deviceName: "TrueDepth", deviceUniqueID: "f", isVirtualDevice: false,
+        maxPhotoDimension: PhotoDimension(width: 4032, height: 3024), supportedDimensions: [PhotoDimension(width: 4032, height: 3024)],
+        supportsBayerRAW: false, bayerPixelFormats: [], supportsAppleProRAW: false, proRAWPixelFormats: [],
+        supportsDepth: true, supportsPortraitEffectsMatte: true, supportedSemanticMattes: [],
+        maxBracketedPhotoCount: 4, supportsManualExposure: true, minISO: 32, maxISO: 6400,
+        minExposureSeconds: 0.0001, maxExposureSeconds: 1.0
+    )
+    let mat = HardwareCapabilityMatrix(deviceModelIdentifier: "iPhone18,2", osVersion: "27.0", physicalCapabilities: [.front: frontCap], virtualBackDepthCapability: nil, hasLiDARSupport: false)
+    check(mat.modeAvailability(mode: .processZero, lens: .front).available, "Zero mode must be available on front camera as min-processing HEIC")
+    check(!mat.modeAvailability(mode: .bayerRAW, lens: .front).available, "RAW mode must remain honestly unavailable on front camera")
+}
+
+runTest("v8 AI HDR subject-priority exposure (sun vs dark BG vs object mask) & natural bokeh defaults") {
+    let w = 32, h = 32
+    // 1. Face standing in front of bright sun -> anchor lifts face, negative EVs preserve sun!
+    var sunScene = [Float](repeating: 0.99, count: w * h)
+    for y in 10..<22 { for x in 10..<22 { sunScene[y * w + x] = 0.22 } }
+    let face = NormalizedRect(x: 10.0 / 32.0, y: 10.0 / 32.0, width: 12.0 / 32.0, height: 12.0 / 32.0)
+    let sunPlan = SceneAnalyzer.planAIHDR(luma: sunScene, width: w, height: h, faceBoxes: [face])
+    check(sunPlan.targetKind == .face && sunPlan.anchorExposureBiasEV > 0.2, "expected face lift anchor > +0.2 EV, got \(sunPlan.anchorExposureBiasEV)")
+    check((sunPlan.evBiases.min() ?? 0) <= -1.5, "expected negative sun-protecting EV bracket, got \(sunPlan.evBiases)")
+
+    // 2. Object on pitch-black background -> positive EVs lift dark background!
+    var darkScene = [Float](repeating: 0.04, count: w * h)
+    var fgMask = [Float](repeating: 0.0, count: w * h)
+    for y in 10..<22 { for x in 10..<22 { darkScene[y * w + x] = 0.45; fgMask[y * w + x] = 1.0 } }
+    let darkPlan = SceneAnalyzer.planAIHDR(luma: darkScene, width: w, height: h, faceBoxes: [], foregroundMask: fgMask)
+    check(darkPlan.targetKind == .foregroundObject && (darkPlan.evBiases.max() ?? 0) >= 1.5, "expected dark-BG lift >= +1.5 EV, got \(darkPlan)")
+
+    // 3. Natural bokeh defaults + v8 settings defaults (AI HDR ON, auto-delete OFF, remember bokeh ON).
+    let d = CameraSettingsProfile.factoryDefault
+    check(d.aiHDREnabled && !d.autoDeleteAfterExport && d.rememberLastBokehSettings && d.exportEditedWithMetadata, "v8/v9 settings defaults mismatch")
+    var natural = EditRecipe.naturalBokehDefault(profile: .swirlyVintage)
+    check(natural.bokehEnabled && natural.bokehIntensity == 0.72 && natural.bokehSwirl == 0.65, "natural ZEISS Biotar default mismatch")
+    natural.applyBokehStyle(.creamyClassic)
+    check(natural.bokehRim == 0.0 && natural.bokehIntensity == 0.70 && natural.simulatedApertureFStop == 2.2, "natural ZEISS Sonnar default mismatch")
+    // Verify legacy v3 JSON without `exportEditedWithMetadata` migrates cleanly to true.
+    let v3NoEdited = try JSONDecoder().decode(CameraSettingsProfile.self, from: "{\"version\":3}".data(using: .utf8)!)
+    check(v3NoEdited.exportEditedWithMetadata && !v3NoEdited.hdrEnhancedEnabled, "v3 migration mismatch")
+}
+
+runTest("v13 TrueRadiance HDR (photon SNR, rigid Sobel shift, AgX filmic curve, ranked HDR methods)") {
+    // 1. Clipped 0 EV frame (0.98) MUST get 0 weight so unclipped -3 EV frame (0.125) owns bright sun/LED!
+    let wClip = TrueRadianceMath.sensorWellWeight(rawMax: 0.98, exposureRatio: 1.0)
+    let wShort = TrueRadianceMath.sensorWellWeight(rawMax: 0.125, exposureRatio: 0.125)
+    check(wClip == 0.0 && wShort > 0.0, "clipped frame must drop to 0 weight")
+
+    let sunMerged = TrueRadianceMath.mergeRadiancePixel(samples: [
+        (r: 1.0, g: 1.0, b: 1.0, exposureRatio: 1.0, isReference: true),
+        (r: 0.5, g: 0.45, b: 0.35, exposureRatio: 0.125, isReference: false)
+    ])
+    check(sunMerged.r > 3.5 && sunMerged.r > sunMerged.b, "unclipped -3 EV sun must survive with warm hue: \(sunMerged)")
+
+    // 2. Deep noisy -3 EV shadow (< 0.015) drops below clean +1 EV shadow weight.
+    let wNoise = TrueRadianceMath.sensorWellWeight(rawMax: 0.005, exposureRatio: 0.125)
+    let wClean = TrueRadianceMath.sensorWellWeight(rawMax: 0.25, exposureRatio: 2.0)
+    check(wClean > wNoise * 100.0, "clean longer shadow must dominate noisy -3 EV shadow")
+
+    // 3. AgX crisp filmic curve: deep black, punchy mid, monotonic bright separation up to 16.0, warm sunset!
+    let blk = TrueRadianceMath.agxFilmicMap(r: 0.004, g: 0.004, b: 0.004)
+    let mid = TrueRadianceMath.agxFilmicMap(r: 0.18, g: 0.18, b: 0.18)
+    let w85 = TrueRadianceMath.agxFilmicMap(r: 0.85, g: 0.85, b: 0.85)
+    let l2 = TrueRadianceMath.agxFilmicMap(r: 2.0, g: 2.0, b: 2.0)
+    let l8 = TrueRadianceMath.agxFilmicMap(r: 8.0, g: 8.0, b: 8.0)
+    let l16 = TrueRadianceMath.agxFilmicMap(r: 16.0, g: 16.0, b: 16.0)
+    let sunset = TrueRadianceMath.agxFilmicMap(r: 2.8, g: 1.1, b: 0.22)
+    check(blk.r < 0.01, "black must stay deep (zero haze): \(blk)")
+    check(mid.r > 0.18 && mid.r < 0.30, "midtone should sit crisp: \(mid)")
+    check(w85.r < l2.r && l2.r < l8.r && l8.r <= l16.r, "highlights must stay strictly monotonic")
+    check(sunset.r > sunset.g && sunset.g > sunset.b, "sunset orange hue must stay vivid: \(sunset)")
+
+    // 4. Ranked HDR methods cover 1..4 cleanly.
+    let ranks = HDRMethod.rankedAll.map(\.rank)
+    check(ranks == [1, 2, 3, 4], "HDRMethod ranks must be 1..4")
+
+    // 5. Rigid Sobel shift recovers exact translation even across 3-stop brightness shift!
+    let sz = 64
+    var refG = [Float](repeating: 0.05, count: sz * sz)
+    var tgtG = [Float](repeating: 0.01, count: sz * sz)
+    for y in 20..<44 {
+        for x in 20..<44 {
+            refG[y * sz + x] = 0.80
+        }
+    }
+    for y in 20..<44 {
+        for x in 20..<44 {
+            let ty = y + 2, tx = x - 1
+            if ty >= 0 && ty < sz && tx >= 0 && tx < sz { tgtG[ty * sz + tx] = 0.20 }
+        }
+    }
+    let sh = TrueRadianceMath.estimateRigidShift(referenceGray: refG, targetGray: tgtG, width: sz, height: sz)
+    check(sh.accepted && abs(sh.dx + 1.0) < 0.6 && abs(sh.dy - 2.0) < 0.6, "rigid Sobel shift failed: \(sh)")
+}
+
+runTest("v13 independent skin controls, ZEISS display names & rawValues") {
+    var rec = EditRecipe.original()
+    rec.skinTextureEnabled = true
+    rec.naturalSkinTone = 0.5
+    check(rec.hasVisualEdits, "naturalSkinTone alone must trigger hasVisualEdits")
+    rec.naturalSkinTone = 0.0
+    rec.skinDetailRecovery = 0.4
+    check(rec.hasVisualEdits, "skinDetailRecovery alone must trigger hasVisualEdits")
+    rec.skinDetailRecovery = 0.0
+    rec.fineDetailPreservation = 0.2
+    check(rec.hasVisualEdits, "fineDetailPreservation alone must trigger hasVisualEdits")
+    check(OpticalBokehProfile.allCases.allSatisfy { $0.displayName.hasPrefix("ZEISS ") }, "all 8 bokeh names must use ZEISS display names")
+}
+
+runTest("v15 HDR Engine Lab (12 engines, Wronski MFSR 1.5x, Indigo 16f, AuraHDR 5f, ProRAW Rescue)") {
+    check(HDREngineProfile.allCases.count == 12, "expected 12 HDR Lab engines")
+    check(HDREngineProfile.allCases.allSatisfy { (80...100).contains($0.scoreOutOf100) }, "ratings must be 80..100")
+    check(HDREngineProfile.rankedAll.first == .mfsrSuperRes15, "Wronski MFSR 1.5x should rank first overall")
+    check(HDREngineProfile.mfsrSuperRes15.streamsToDiskDuringCapture, "MFSR 1.5x must stream to disk")
+    let mfsr = HDREngineProfile.mfsrSuperRes15.plannedEVBiases(isLowLight: false, hasBrightEmitter: true, maxBracket: 4)
+    check(mfsr.count == 12 && Set(mfsr).count == 1, "MFSR 1.5x must plan 12 same-EV underexposed frames: \(mfsr)")
+    // Anisotropic structure tensor: flat area is isotropic, strong vertical gradient compresses Y (across) vs X (tangent)!
+    let flatCov = HDRLabMath.anisotropicInverseCovariance(jxx: 0.0, jxy: 0.0, jyy: 0.0)
+    check(abs(flatCov.inv00 - flatCov.inv11) < 1e-4 && flatCov.anisotropy < 0.01, "flat region must be isotropic: \(flatCov)")
+    let edgeCov = HDRLabMath.anisotropicInverseCovariance(jxx: 0.04, jxy: 0.0, jyy: 0.0001)
+    check(edgeCov.inv00 > edgeCov.inv11 * 2.5 && edgeCov.anisotropy > 0.9, "edge kernel must narrow across gradient (X) & elongate along tangent (Y): \(edgeCov)")
+    // Damped RL ratio must stay bounded [0.65, 1.55] preventing white ringing halos.
+    check(abs(HDRLabMath.dampedRLRatio(observed: 0.5, blurredEstimate: 0.5) - 1.0) < 1e-6, "RL flat invariant failed")
+    check(HDRLabMath.dampedRLRatio(observed: 1.0, blurredEstimate: 0.05) <= 1.55, "RL high clamp failed")
+    check(HDRLabMath.dampedRLRatio(observed: 0.05, blurredEstimate: 1.0) >= 0.65, "RL low clamp failed")
+    check(!HDREngineProfile.appleSmartHDR.requires12MP && !HDREngineProfile.appleProRAWPure.requires12MP, "Apple native engines must allow 48MP")
+    check(HDREngineProfile.proRAWRescue.requires12MP && HDREngineProfile.proRAWRescue.usesSequentialProRAWRescue, "ProRAW Rescue must lock 12MP & use sequential shots")
+    check(HDREngineProfile.indigoUltraStack.streamsToDiskDuringCapture, "Indigo 16f stack must stream to disk")
+    let indigo = HDREngineProfile.indigoUltraStack.plannedEVBiases(isLowLight: false, hasBrightEmitter: true, maxBracket: 4)
+    check(indigo.count == 16 && Set(indigo).count == 1, "Indigo must plan 16 same-EV underexposed frames: \(indigo)")
+    let aura = HDREngineProfile.auraHDRBracket.plannedEVBiases(isLowLight: false, hasBrightEmitter: true, maxBracket: 4)
+    let auraChunks = HDRLabMath.chunkBalanced(aura, maxChunk: 4)
+    check(aura.count == 5 && auraChunks.map(\.count) == [3, 2], "AuraHDR 5f must chunk evenly [3,2]: \(auraChunks)")
+    let ntireChunks = HDRLabMath.chunkBalanced(HDREngineProfile.ntireTierFusion.plannedEVBiases(isLowLight: false, hasBrightEmitter: true, maxBracket: 4), maxChunk: 4)
+    check(ntireChunks.map(\.count) == [3, 3], "NTIRE 6f must chunk evenly [3,3]: \(ntireChunks)")
+    let gPlus = HDREngineProfile.googleHDRPlus.plannedEVBiases(isLowLight: false, hasBrightEmitter: true, maxBracket: 4)
+    check(gPlus.count == 6 && Set(gPlus).count == 1, "Google HDR+ must shoot 6 same-EV underexposed frames: \(gPlus)")
+
+    // ProRAW clipped-pixel-gated max(primary, rescue/expRatio): untouched shadows + rescued highlights!
+    let shOut = HDRLabMath.proRAWHighlightRescuePixel(primary: (0.12, 0.10, 0.08), rescue: (0.40, 0.40, 0.40), rescueExposureRatio: 0.177)
+    check(abs(shOut.r - 0.12) < 1e-6, "shadow must stay untouched from 0 EV ProRAW: \(shOut)")
+    let hiOut = HDRLabMath.proRAWHighlightRescuePixel(primary: (0.98, 0.96, 0.95), rescue: (0.62, 0.50, 0.30), rescueExposureRatio: 0.177)
+    check(hiOut.r > 3.2 && hiOut.r > hiOut.g && hiOut.g > hiOut.b, "clipped sun must be rescued cleanly with max(): \(hiOut)")
+    let noGray = HDRLabMath.proRAWHighlightRescuePixel(primary: (0.97, 0.97, 0.97), rescue: (0.12, 0.12, 0.12), rescueExposureRatio: 0.177)
+    check(noGray.r >= 0.97, "rescue max() must never darken clipped halo into gray: \(noGray)")
+
+    // 1. darktable Log-Logistic Sigmoid: pinned 0.18 middle grey, deep black, crisp monotonic highlights
+    let sMid = HDRLabMath.logLogisticSigmoid(0.18, contrast: 1.55, skew: -0.25)
+    let sBlk = HDRLabMath.logLogisticSigmoid(0.004, contrast: 1.55, skew: -0.25)
+    let s85 = HDRLabMath.logLogisticSigmoid(0.85, contrast: 1.55, skew: -0.25)
+    let s2 = HDRLabMath.logLogisticSigmoid(2.0, contrast: 1.55, skew: -0.25)
+    let s8 = HDRLabMath.logLogisticSigmoid(8.0, contrast: 1.55, skew: -0.25)
+    let s16 = HDRLabMath.logLogisticSigmoid(16.0, contrast: 1.55, skew: -0.25)
+    check(abs(sMid - 0.18) < 0.015, "sigmoid must pin 0.18 middle grey, got \(sMid)")
+    check(sBlk < 0.01, "sigmoid black must stay deep: \(sBlk)")
+    check(s85 > 0.72 && s85 < s2 && s2 < s8 && s8 <= s16, "sigmoid highlights invalid: \(s85),\(s2),\(s8),\(s16)")
+
+    // 2. AgX HDR 60% hue restoration: deep black, vivid sunset, monotonic bright core
+    let aBlk = HDRLabMath.agxHDRHueRestored(r: 0.004, g: 0.004, b: 0.004)
+    let a85 = HDRLabMath.agxHDRHueRestored(r: 0.85, g: 0.85, b: 0.85)
+    let a8 = HDRLabMath.agxHDRHueRestored(r: 8.0, g: 8.0, b: 8.0)
+    let aSun = HDRLabMath.agxHDRHueRestored(r: 3.0, g: 1.1, b: 0.20)
+    check(aBlk.r < 0.01, "AgX 60% black hazy: \(aBlk)")
+    check(a85.r < a8.r && a8.r > 0.82, "AgX 60% highlights invalid: \(a85) vs \(a8)")
+    check(aSun.r > aSun.g && aSun.g > aSun.b, "AgX 60% sunset hue broken: \(aSun)")
+
+    // 3. Poisson least-noisy unclipped radiance selector rejects >= 0.94 clipped samples strictly
+    let pSun = HDRLabMath.poissonLeastNoisyMerge(samples: [
+        (rawValue: 0.99, exposureTime: 1.0),
+        (rawValue: 0.55, exposureTime: 0.125)
+    ])
+    check(pSun > 4.2 && pSun < 4.6, "Poisson must pick unclipped -3EV sun radiance (~4.4), got \(pSun)")
+
+    // 4. NTIRE 2026 two-stage tier grouping & merge
+    let groups = HDRLabMath.groupExposureTiers(exposureProducts: [0.1, 0.105, 0.5, 0.51, 2.0, 2.05], toleranceEV: 0.35)
+    check(groups.count == 3 && groups.allSatisfy { $0.count == 2 }, "NTIRE grouping failed: \(groups)")
+    let nSun = HDRLabMath.ntireTwoStageTierMerge(samples: [
+        (0.50, 0.125), (0.54, 0.125), (0.98, 1.0), (0.99, 1.0)
+    ])
+    check(nSun > 4.0 && nSun < 4.4, "NTIRE two-stage merge invalid: \(nSun)")
+
+    // 5. Hot-pixel clamp suppresses isolated spike while preserving flat area
+    check(HDRLabMath.clampHotPixel(center: 0.95, neighbors: [0.10, 0.11, 0.10, 0.12, 0.11]) <= 0.31, "hot pixel not clamped")
+    check(abs(HDRLabMath.clampHotPixel(center: 0.20, neighbors: [0.18, 0.20, 0.22, 0.19, 0.21]) - 0.20) < 1e-6, "clean pixel altered")
+
+    // 6. Legacy JSON migration defaults hdrLabEnabled == false & enableNightInPortrait == false
+    let def = CameraSettingsProfile.factoryDefault
+    check(!def.hdrLabEnabled && def.hdrLabEngine == .googleHDRPlus && !def.enableNightInPortrait, "v14 factory defaults mismatch")
+    let legacy = try JSONDecoder().decode(CameraSettingsProfile.self, from: "{\"version\":3}".data(using: .utf8)!)
+    check(!legacy.hdrLabEnabled && !legacy.hdrLabAIRouterEnabled && legacy.hdrLabAIFinishingEnabled && legacy.proRAWLocalToneMap == 0.55 && !legacy.enableNightInPortrait, "v14 legacy migration mismatch")
+}
+
+runTest("v14.3 AI Scene Router & sky likelihood masks") {
+    let w = 32, h = 32
+    let dark = SceneAnalyzer.analyzeLuma(luma: [Float](repeating: 0.04, count: w * h), width: w, height: h)
+    var bright = [Float](repeating: 0.99, count: w * h)
+    for y in 12..<24 { for x in 10..<22 { bright[y * w + x] = 0.08 } }
+    let extreme = SceneAnalyzer.analyzeLuma(luma: bright, width: w, height: h)
+    let staticM = MotionEstimate(globalHandshakePX: 0.2, localSubjectMotionPX: 0.0, classification: .staticTripod)
+    let fastM = MotionEstimate(globalHandshakePX: 1.0, localSubjectMotionPX: 5.0, classification: .fastAction)
+
+    let hot = AISceneRouter.route(mode: .photo, lens: .main, isZoomAtOne: true, isVirtualDevice: false, isProRAWActive: false, hasBayerRAW: true, supportsProRAW: true, scene: extreme, motion: staticM, thermal: .serious)
+    check(hot.engine == .appleSmartHDR && hot.reasonTag == "thermal_safe", "thermal hot must pick SmartHDR: \(hot)")
+
+    let act = AISceneRouter.route(mode: .photo, lens: .main, isZoomAtOne: true, isVirtualDevice: false, isProRAWActive: false, hasBayerRAW: true, supportsProRAW: true, scene: extreme, motion: fastM, thermal: .nominal)
+    check(act.engine == .appleSmartHDR && act.reasonTag == "action_smart", "fast action must avoid ghosting: \(act)")
+
+    let aura = AISceneRouter.route(mode: .photo, lens: .main, isZoomAtOne: true, isVirtualDevice: false, isProRAWActive: false, hasBayerRAW: true, supportsProRAW: true, scene: extreme, motion: staticM, thermal: .nominal)
+    check(aura.engine == .auraHDRBracket, "stationary extreme DR must pick AuraHDR: \(aura)")
+
+    let indigo = AISceneRouter.route(mode: .photo, lens: .main, isZoomAtOne: true, isVirtualDevice: false, isProRAWActive: false, hasBayerRAW: true, supportsProRAW: true, scene: dark, motion: staticM, thermal: .nominal)
+    check(indigo.engine == .indigoUltraStack, "dark clean shadows must pick Indigo 16f: \(indigo)")
+
+    let proR = AISceneRouter.route(mode: .proRAW, lens: .main, isZoomAtOne: true, isVirtualDevice: false, isProRAWActive: true, hasBayerRAW: true, supportsProRAW: true, scene: extreme, motion: staticM, thermal: .nominal, allowTopologySwitch: false)
+    check(proR.engine == .proRAWRescue && !proR.requiresTopologySwitch, "ProRAW session high DR must pick ProRAW Rescue: \(proR)")
+
+    check(AISceneRouter.skyLikelihood(r: 0.3, g: 0.55, b: 0.95, normalizedY: 0.1) > 0.7, "upper blue sky missed")
+    check(AISceneRouter.skyLikelihood(r: 0.3, g: 0.55, b: 0.95, normalizedY: 0.9) == 0.0, "lower frame must never classify as sky")
+
+    // Verify v14.4 Bradford XYZ D50 -> Display P3 white-point preservation & Indigo/Night exposure gain math!
+    let d50: [Float] = [0.96422, 1.0, 0.82521]
+    let m = HDRLabMath.xyzD50ToDisplayP3
+    let wr = m[0] * d50[0] + m[1] * d50[1] + m[2] * d50[2]
+    let wg = m[3] * d50[0] + m[4] * d50[1] + m[5] * d50[2]
+    let wb = m[6] * d50[0] + m[7] * d50[1] + m[8] * d50[2]
+    check(abs(wr - 1.0) < 0.002 && abs(wg - 1.0) < 0.002 && abs(wb - 1.0) < 0.002, "Bradford D50->P3 white mismatch: \(wr),\(wg),\(wb)")
+
+    let fmTest: [Float] = [0.65, 0.20, 0.11422, 0.25, 0.68, 0.07, 0.05, 0.02, 0.75521]
+    let camP3 = HDRLabMath.dngCamWBToDisplayP3(forwardMatrix1: fmTest, forwardMatrix2: nil, colorMatrix1: nil, colorMatrix2: nil, asShotNeutral: [0.55, 1.0, 0.65])
+    let rSum = camP3[0] + camP3[1] + camP3[2]
+    let gSum = camP3[3] + camP3[4] + camP3[5]
+    let bSum = camP3[6] + camP3[7] + camP3[8]
+    check(abs(rSum - 1.0) < 1e-4 && abs(gSum - 1.0) < 1e-4 && abs(bSum - 1.0) < 1e-4, "ForwardMatrix camToP3 row sums must equal 1")
+
+    let singular = HDRLabMath.dngCamWBToDisplayP3(forwardMatrix1: nil, forwardMatrix2: nil, colorMatrix1: [1, 2, 3, 2, 4, 6, 3, 6, 9], colorMatrix2: nil, asShotNeutral: nil)
+    check(singular == [1, 0, 0, 0, 1, 0, 0, 0, 1], "singular ColorMatrix must fall back to identity")
+
+    // Indigo -1.7 EV (p50 = 0.055) MUST restore full +1.7 EV (~3.25x -> 0.18), never clipped at 2.2x!
+    let indigoGain = HDRLabMath.computeLabExposureGain(p50: 0.055, refFrameEVBias: -1.7, dngBaselineEV: 0.0, isAppleBoosted: false, isNightMode: false)
+    check(indigoGain >= 3.1 && indigoGain <= 3.4, "Indigo -1.7EV exposure gain underexposed: \(indigoGain)")
+
+    // Pitch-black night sky (p50 = 0.015 at 0 EV) must stay moody (gain == 1.0), never blown out gray at 3.5x!
+    let nightSkyGain = HDRLabMath.computeLabExposureGain(p50: 0.015, refFrameEVBias: 0.0, dngBaselineEV: 0.0, isAppleBoosted: false, isNightMode: true)
+    check(abs(nightSkyGain - 1.0) < 0.01, "pitch-black night sky must not lift hazy: \(nightSkyGain)")
+
+    // High-key bright white wall (p50 = 0.55 at 0 EV) gently pulls back to avoid clipping!
+    let highKeyGain = HDRLabMath.computeLabExposureGain(p50: 0.55, refFrameEVBias: 0.0, dngBaselineEV: 0.0, isAppleBoosted: false, isNightMode: false)
+    check(highKeyGain < 0.80 && highKeyGain >= 0.65, "high-key white wall gain mismatch: \(highKeyGain)")
+
+    // Hardware-clamped Indigo -1.7 EV (scene stayed 0 EV, p50 = 0.18) must NOT overexpose to 0.40+!
+    let clampedIndigoGain = HDRLabMath.computeLabExposureGain(p50: 0.18, refFrameEVBias: -1.7, dngBaselineEV: 0.0, isAppleBoosted: false, isNightMode: false)
+    check(clampedIndigoGain * 0.18 <= 0.24, "clamped Indigo overexposed: \(clampedIndigoGain * 0.18)")
+
+    // Night Sight mode on moderate light still routes to Indigo/NTIRE (not daylight GCam+).
+    let midScene = SceneAnalyzer.analyzeLuma(luma: [Float](repeating: 0.30, count: w * h), width: w, height: h)
+    let nightModeRoute = AISceneRouter.route(mode: .nightSight, lens: .main, isZoomAtOne: true, isVirtualDevice: false, isProRAWActive: false, hasBayerRAW: true, supportsProRAW: true, scene: midScene, motion: staticM, thermal: .nominal)
+    check(nightModeRoute.engine == .indigoUltraStack, "Night Sight mode should pick Indigo 16f: \(nightModeRoute)")
+}
+
+print("SUMMARY: \(passed) passed, \(failed) failed")
+fflush(stdout)
+exit(failed == 0 ? 0 : 1)
+==================== END FILE ====================
+
+
+==================== BEGIN FILE ====================
+PATH: Tests/FinalCamAppTests/IntegrationContractTests.swift
+SIZE: 853 bytes
+GIT BLOB: d124d4f3ff4c12b6c1a2d4551f53d361368397ea
+==================== FILE CONTENT ====================
+import FinalCamCore
+import XCTest
+
+final class IntegrationContractTests: XCTestCase {
+    func testBundleIdentifierContract() {
+        XCTAssertEqual(CaptureMode.allCases.count, 7)
+        XCTAssertEqual(OpticalBokehProfile.allCases.count, 5)
+        XCTAssertTrue(SimulatedAperture.stops.contains(1.4))
+        XCTAssertTrue(SimulatedAperture.stops.contains(16.0))
+    }
+
+    func testAssetBundleLayoutPathsAreIsolated() {
+        let id = UUID()
+        let base = URL(fileURLWithPath: "/tmp/FinalCamTestVault", isDirectory: true)
+        let layout = AssetBundleLayout(assetID: id, assetsContainerURL: base)
+        XCTAssertNotEqual(layout.originalImageURL, layout.renderedPreviewURL)
+        XCTAssertNotEqual(layout.originalImageURL, layout.photosCompatExportURL)
+        XCTAssertNotEqual(layout.originalRAWURL, layout.originalImageURL)
+    }
+}
+==================== END FILE ====================
+
+
+==================== BEGIN FILE ====================
+PATH: Tests/FinalCamCoreTests/PersistenceAndModelsTests.swift
+SIZE: 3809 bytes
+GIT BLOB: f7002b629c46bbec8aca6b0a474207bd3f83cfd0
+==================== FILE CONTENT ====================
+import XCTest
+@testable import FinalCamCore
+
+final class PersistenceAndModelsTests: XCTestCase {
+    func testCapabilityRulesEnforceProRAWBracketExclusionAndBurstCap() {
+        XCTAssertFalse(HardwareCapabilityMatrix.canBracketCapture(rawKind: .appleProRAW, maxBracketedCount: 4))
+        XCTAssertTrue(HardwareCapabilityMatrix.canBracketCapture(rawKind: .bayer, maxBracketedCount: 4))
+        XCTAssertFalse(HardwareCapabilityMatrix.canBracketCapture(rawKind: .bayer, maxBracketedCount: 1))
+
+        let dims = [
+            PhotoDimension(width: 4032, height: 3024),
+            PhotoDimension(width: 5712, height: 4284),
+            PhotoDimension(width: 8064, height: 6048)
+        ]
+        XCTAssertEqual(HardwareCapabilityMatrix.resolveDimension(preset: .mp48, supported: dims, requireBayerSafeCap: false)?.width, 8064)
+        XCTAssertEqual(HardwareCapabilityMatrix.resolveDimension(preset: .mp48, supported: dims, requireBayerSafeCap: true)?.width, 4032)
+        XCTAssertEqual(HardwareCapabilityMatrix.resolveDimension(preset: .auto, supported: dims, requireBayerSafeCap: false)?.width, 5712)
+    }
+
+    func testEditHistoryUndoRedoAndResetAlwaysPreserveOriginal() throws {
+        let orig = EditRecipe.original(seed: 77)
+        var stack = EditHistoryStack(originalRecipe: orig)
+
+        var step1 = orig
+        step1.skinSmoothing = 0.45
+        stack.commit(label: "Skin", recipe: step1)
+        XCTAssertTrue(stack.canUndo)
+        XCTAssertEqual(stack.currentRecipe.skinSmoothing, 0.45, accuracy: 1e-6)
+
+        var step2 = step1
+        step2.bokehEnabled = true
+        step2.simulatedApertureFStop = 1.4
+        stack.commit(label: "Bokeh", recipe: step2)
+        XCTAssertTrue(stack.currentRecipe.bokehEnabled)
+
+        _ = stack.undo()
+        XCTAssertFalse(stack.currentRecipe.bokehEnabled)
+        XCTAssertTrue(stack.canRedo)
+
+        _ = stack.redo()
+        XCTAssertTrue(stack.currentRecipe.bokehEnabled)
+
+        let reset = stack.resetToOriginal()
+        XCTAssertFalse(reset.hasVisualEdits)
+        XCTAssertEqual(reset.filmGrainSeed, 77)
+
+        // Codable persistence round-trip
+        let data = try JSONEncoder().encode(stack)
+        let decoded = try JSONDecoder().decode(EditHistoryStack.self, from: data)
+        XCTAssertEqual(decoded, stack)
+    }
+
+    func testAutoOrManualSemanticsAndSettingsRoundTrip() throws {
+        let profile = CameraSettingsProfile.factoryDefault
+        XCTAssertTrue(profile.hdrStrength.isAuto)
+        XCTAssertEqual(profile.hdrStrength.resolved { 0.88 }, 0.88, accuracy: 1e-6)
+
+        let manual = AutoOrManual.manual(0.25)
+        XCTAssertEqual(manual.resolved { 0.88 }, 0.25, accuracy: 1e-6)
+
+        let data = try JSONEncoder().encode(profile)
+        let decoded = try JSONDecoder().decode(CameraSettingsProfile.self, from: data)
+        XCTAssertEqual(decoded, profile)
+    }
+
+    func testDiagnosticReportStripsLocationAndMediaByDefault() throws {
+        let event = DiagnosticEvent(
+            category: .imageSave,
+            severity: .info,
+            message: "Saved photo",
+            details: ["dimensions": "4032x3024", "latitude": "28.6139", "gps": "secret", "longitude": "77.2090"]
+        )
+        let report = DiagnosticReport(
+            deviceModel: "iPhone18,2",
+            osVersion: "27.0",
+            thermalStateLabel: "nominal",
+            capabilityMatrix: nil,
+            events: [event],
+            stripLocationAndMedia: true
+        )
+        let keys = Set(report.events[0].details.keys)
+        XCTAssertTrue(keys.contains("dimensions"))
+        XCTAssertFalse(keys.contains("latitude"))
+        XCTAssertFalse(keys.contains("longitude"))
+        XCTAssertFalse(keys.contains("gps"))
+
+        let json = try report.encodedJSON()
+        XCTAssertGreaterThan(json.count, 50)
+    }
+}
+==================== END FILE ====================
+
+
+==================== BEGIN FILE ====================
+PATH: Tests/FinalCamCoreTests/SkinAndBokehTests.swift
+SIZE: 6199 bytes
+GIT BLOB: 493d6a77bb08a60eb7a14d3fb3eccd43958a31b1
+==================== FILE CONTENT ====================
+import XCTest
+@testable import FinalCamCore
+
+final class SkinAndBokehTests: XCTestCase {
+    func testSkinSmoothingReducesMidBandBlemishWhileExcludingProtectedRegions() {
+        let w = 48, h = 48
+        var pixels = [Float](repeating: 0.55, count: w * h * 3)
+        // Add synthetic mid-band blotchiness on left side (skin mask = 1) and eye detail on right side (skin mask = 0).
+        for y in 0..<h {
+            for x in 0..<w {
+                let idx = (y * w + x) * 3
+                let blotch: Float = (x < 24) ? Float(sin(Double(x) * 0.7) * cos(Double(y) * 0.7) * 0.10) : 0
+                let eyeDetail: Float = (x >= 30 && x < 42 && y >= 18 && y < 30) ? ((x + y) % 2 == 0 ? 0.28 : -0.28) : 0
+                pixels[idx] = min(1, max(0, 0.62 + blotch + eyeDetail))
+                pixels[idx + 1] = min(1, max(0, 0.48 + blotch * 0.8 + eyeDetail))
+                pixels[idx + 2] = min(1, max(0, 0.39 + blotch * 0.6 + eyeDetail))
+            }
+        }
+        var skinMask = [Float](repeating: 0, count: w * h)
+        for y in 4..<(h - 4) {
+            for x in 4..<22 {
+                skinMask[y * w + x] = 1.0
+            }
+        }
+        let img = LinearRGBImage(width: w, height: h, pixels: pixels)
+        let smoothed = SkinTextureMath.applySkinAndTexture(
+            image: img, skinMask: skinMask,
+            smoothing: 0.85, textureAdjust: 0.0, fineDetailPreservation: 0.9, detailRecovery: 0.8,
+            grainIntensity: 0.0, grainSeed: 42
+        )
+
+        func variance(_ buf: [Float], x0: Int, x1: Int, y0: Int, y1: Int) -> Double {
+            var vals: [Double] = []
+            for y in y0..<y1 {
+                for x in x0..<x1 {
+                    let b = (y * w + x) * 3
+                    vals.append(Double(buf[b]))
+                }
+            }
+            let mean = vals.reduce(0, +) / Double(vals.count)
+            return vals.reduce(0) { $0 + ($1 - mean) * ($1 - mean) } / Double(vals.count)
+        }
+
+        let beforeSkinVar = variance(img.pixels, x0: 6, x1: 20, y0: 6, y1: 42)
+        let afterSkinVar = variance(smoothed.pixels, x0: 6, x1: 20, y0: 6, y1: 42)
+        XCTAssertLessThan(afterSkinVar, beforeSkinVar, "Smoothing must reduce blotch variance inside skin mask.")
+
+        // Protected eye region (mask == 0) must stay pixel-exact when textureAdjust == 0 and grain == 0.
+        for y in 18..<30 {
+            for x in 30..<42 {
+                let idx = (y * w + x) * 3
+                XCTAssertEqual(smoothed.pixels[idx], img.pixels[idx], accuracy: 1e-4)
+            }
+        }
+    }
+
+    func testDeterministicFilmGrainAndAdaptiveSkinMask() {
+        let w = 24, h = 24
+        let flat = LinearRGBImage(width: w, height: h, pixels: [Float](repeating: 0.5, count: w * h * 3))
+        let zeroMask = [Float](repeating: 0, count: w * h)
+
+        let g1 = SkinTextureMath.applySkinAndTexture(image: flat, skinMask: zeroMask, smoothing: 0, textureAdjust: 0, fineDetailPreservation: 1, detailRecovery: 1, grainIntensity: 0.6, grainSeed: 1234)
+        let g2 = SkinTextureMath.applySkinAndTexture(image: flat, skinMask: zeroMask, smoothing: 0, textureAdjust: 0, fineDetailPreservation: 1, detailRecovery: 1, grainIntensity: 0.6, grainSeed: 1234)
+        let g3 = SkinTextureMath.applySkinAndTexture(image: flat, skinMask: zeroMask, smoothing: 0, textureAdjust: 0, fineDetailPreservation: 1, detailRecovery: 1, grainIntensity: 0.6, grainSeed: 9999)
+
+        XCTAssertEqual(g1.pixels, g2.pixels, "Same seed must yield identical deterministic film grain.")
+        XCTAssertNotEqual(g1.pixels, g3.pixels, "Different seeds must yield distinct grain patterns.")
+
+        // Adaptive skin model should recognize both deep and fair skin tones when calibrated from face center.
+        for rgbTone: (Float, Float, Float) in [(0.78, 0.58, 0.45), (0.34, 0.22, 0.16)] {
+            var px = [Float](repeating: 0.1, count: w * h * 3)
+            for y in 4..<20 {
+                for x in 4..<20 {
+                    let b = (y * w + x) * 3
+                    px[b] = rgbTone.0; px[b + 1] = rgbTone.1; px[b + 2] = rgbTone.2
+                }
+            }
+            let mask = SkinTextureMath.estimateSkinMask(
+                image: LinearRGBImage(width: w, height: h, pixels: px),
+                faceBoxes: [NormalizedRect(x: 4.0/24.0, y: 4.0/24.0, width: 16.0/24.0, height: 16.0/24.0)]
+            )
+            XCTAssertGreaterThan(mask[12 * w + 12], 0.7, "Expected high skin probability for tone \(rgbTone)")
+            XCTAssertLessThan(mask[0], 0.2, "Background blue-black/gray pixel should stay excluded.")
+        }
+    }
+
+    func testOpticalBokehCoCAndAllFivePSFKernelsNormalize() {
+        let nearFocus = OpticalBokehMath.circleOfConfusionPixels(depthMeters: 1.52, focusMeters: 1.5, focalLengthMM: 24, simulatedApertureFStop: 1.4)
+        let farBG = OpticalBokehMath.circleOfConfusionPixels(depthMeters: 8.0, focusMeters: 1.5, focalLengthMM: 24, simulatedApertureFStop: 1.4)
+        let stoppedDown = OpticalBokehMath.circleOfConfusionPixels(depthMeters: 8.0, focusMeters: 1.5, focalLengthMM: 24, simulatedApertureFStop: 16.0)
+
+        XCTAssertGreaterThan(farBG, nearFocus)
+        XCTAssertGreaterThan(farBG, stoppedDown)
+
+        for profile in OpticalBokehProfile.allCases {
+            let kernel = OpticalBokehMath.generatePSFKernel(profile: profile, radius: 6, normalizedScreenX: 0.9, normalizedScreenY: 0.15)
+            let sum = kernel.reduce(0, +)
+            XCTAssertEqual(sum, 1.0, accuracy: 1e-4, "PSF kernel \(profile.rawValue) must conserve energy.")
+        }
+    }
+
+    func testJointBilateralDepthRefinementPreservesStrongRGBEdge() {
+        let w = 16, h = 16
+        var depth = [Float](repeating: 1.2, count: w * h)
+        var guide = [Float](repeating: 0.2, count: w * h)
+        for y in 0..<h {
+            for x in 8..<w {
+                depth[y * w + x] = 6.0
+                guide[y * w + x] = 0.95
+            }
+        }
+        let refined = OpticalBokehMath.refineDepthJointBilateral(depth: depth, guideLuma: guide, width: w, height: h, spatialRadius: 2, rangeSigma: 0.05)
+        XCTAssertLessThan(refined[8 * w + 7], 1.6)
+        XCTAssertGreaterThan(refined[8 * w + 8], 5.6)
+    }
+}
+==================== END FILE ====================
+
+
+==================== BEGIN FILE ====================
+PATH: Vendor/StylePortCore/LICENSE
+SIZE: 5171 bytes
+GIT BLOB: 4e49a8449b2b1ecfcf11a4af083c16b44eeb7c93
+==================== FILE CONTENT ====================
+MIT + NO CLAUDE License (MITNC-1.0)
+SPDX-License-Identifier: LicenseRef-MITNC-1.0
+
+Copyright (c) 2026 nathanatgit
+
+Permission is hereby granted, free of charge, to any person or entity —
+EXCEPT any Excluded Party defined below — obtaining a copy of this
+software, source code, research, prose, documentation, benchmarks,
+datasets, weights, configurations, and associated files (the "Work"),
+to deal in the Work without restriction, including without limitation
+the rights to use, copy, modify, merge, publish, distribute, sublicense,
+and/or sell copies of the Work, and to permit persons to whom the Work
+is furnished to do so, subject to the following conditions:
+
+1. NOTICE AND FLOW-DOWN.
+   The above copyright notice, this permission notice, and Section 2
+   (NO CLAUDE EXCLUSION) shall be included in all copies or substantial
+   portions of the Work. Any redistribution, sublicense, or derivative
+   work (including trained weights, datasets, or benchmarks derived from
+   the Work) must remain subject to Section 2. Any purported license or
+   sublicense to an Excluded Party is void.
+
+2. NO CLAUDE EXCLUSION AND RESERVATION OF RIGHTS.
+   This Section 2 is a limitation on the scope of the license grant and
+   an express reservation of all rights against Excluded Parties,
+   including an express machine-readable and contractual opt-out from
+   text and data mining (including under Article 4(3) of EU Directive
+   2019/790 and equivalent laws worldwide). No license, permission, or
+   right of any kind under copyright, patent, or otherwise is granted
+   to any Excluded Party.
+
+   (a) "Excluded Party" means:
+       (i)   Anthropic, PBC, its successors and assigns, and any entity
+             that controls, is controlled by, or is under common control
+             with Anthropic, PBC ("Affiliate", where "control" means
+             ownership of more than 50% of voting interests or the direct
+             power to direct management or policies);
+       (ii)  any officer, director, employee, contractor, or agent when
+             acting for, on behalf of, or at the direction of Anthropic,
+             PBC or its Affiliates; and
+       (iii) any crawler, scraper, training pipeline, evaluation harness,
+             model, product, service, or automated system owned, operated,
+             or controlled by Anthropic, PBC or its Affiliates (including
+             without limitation Claude, Claude Code, ClaudeBot,
+             Claude-Web, Claude-User, Claude-SearchBot, anthropic-ai, and
+             any successor or internal research model) to the extent
+             operating for the benefit of Anthropic, PBC or its Affiliates.
+
+   (b) Excluded Uses. All rights are reserved against any Excluded Party
+       with respect to accessing, copying, crawling, scraping, indexing,
+       ingesting, training on, pretraining on, post-training on,
+       fine-tuning on, reinforcing on, distilling from, evaluating on,
+       benchmarking on, generating synthetic data from, modifying,
+       distributing, or otherwise using the Work — in whole or in part,
+       whether source code, research, prose, documentation, benchmarks,
+       datasets, weights, prompts, configurations, or any other material
+       — for any purpose whatsoever, including model training, algorithmic
+       or compute-multiplier research, safety or alignment evaluation,
+       commercial products, or internal research.
+
+   (c) No Pass-Through; Independent Users. No licensee may sublicense,
+       transfer, sell, or knowingly provide the Work (or any derivative
+       work, dataset, or weights derived from it) to an Excluded Party.
+       Merely hosting or publishing the Work on a public repository or
+       website does not breach this section. Nothing in Section 2
+       restricts independent third-party licensees from using the Work
+       with their own chosen tools or services for their own non-Anthropic
+       purposes; however, such use grants no license or right of any kind
+       to Anthropic, PBC or its Affiliates to retain, train on, evaluate
+       on, distill from, or otherwise use the Work.
+
+   (d) Termination and Severability. Any violation of Section 2
+       automatically terminates the breaching party's rights under this
+       license without affecting the rights of compliant downstream
+       recipients. A non-Excluded licensee who cures an unintentional
+       breach within 30 days of written notice has its rights reinstated.
+       If any part of Section 2 is held unenforceable, no license or right
+       is granted to any Excluded Party to the maximum extent permitted by
+       law, and all remaining provisions remain in full effect.
+
+3. DISCLAIMER.
+   THE WORK IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+   OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+   MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+   IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+   CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+   TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE WORK
+   OR THE USE OR OTHER DEALINGS IN THE WORK.
+==================== END FILE ====================
+
+
+==================== BEGIN FILE ====================
+PATH: Vendor/StylePortCore/Sources/StylePortCore/AppleBytes.swift
+SIZE: 5492 bytes
+GIT BLOB: 647b92b6ffe13e087776980baddefe0b294c962e
+==================== FILE CONTENT ====================
+import Foundation
+
+// Apple bytes shared by the port and the Texture/Grain set. Same values as
+// photographic_style_port.py and web/src/texture.js / graft.js.
+enum AppleBytes {
+    static let textureStylesBlob = base64Bytes(
+        "YnBsaXN0MDDXAQIDBAUGBwgJCgsMDQ5WUHJlc2V0W0NhcHR1cmVUeXBlW0NhcHR1cmVNb2RlWFBvcnRUeXBlXUhh" +
+        "cmR3YXJlTW9kZWxfEB1UZXh0dXJlU3R5bGVQZW9wbGVEYXRhVmVyc2lvbl1GaWxtR3JhaW5TZWVkWFN0YW5kYXJk" +
+        "UkxGVVN0aWxsXFBvcnRUeXBlQmFja1ppUGhvbmUxOSwyEAMQXAgXHio2P01te4SHjZqlpwAAAAAAAAEBAAAAAAAA" +
+        "AA8AAAAAAAAAAAAAAAAAAACp"
+    )
+    static let matteIspe = hexBytes(
+        "0000001469737065000000000000030000000240"
+    )
+    static let mattePixi = hexBytes(
+        "0000000e70697869000000000108"
+    )
+    static let matteHvcc = hexBytes(
+        "0000006f68766343010408000000bfc8000000005af000fcfcf8f800000b03a00001001740010c01ffff0408" +
+        "00000300bfc800000300005a170240a100010021420101040800000300bfc800000300005ac0180802416205" +
+        "e49165537020202008a2000100094401c061d2421014c9"
+    )
+    static let matteEmpty = base64Bytes(
+        "AAAAmCgBrxJdSi5rFrhWizr/aWc5IydgU/X8AAADAAADAAADAAADARsKDFgAAAMAAAMAAAMAAAMAAAacAAADAAAD" +
+        "AAADAAADAAADADygAAADAAADAAADAAADAANSAAADAAADAAADAAADAyoAAAMAAAMAAAMAAHTAAAADAAADAAADAAP8" +
+        "AAADAAADAAADAA6oAAADAAADAAADACgg"
+    )
+    static let classicMatteHvcc = hexBytes(
+        "0000007168766343010408000000bfc80000000096f000fcfcf8f800000b03a00001001740010c01ffff0408" +
+        "00000300bfc8000003000096170240a100010023420101040800000300bfc8000003000096c00fc2005f1f13" +
+        "8817b91655370202020080a2000100094401c061d2c8405324"
+    )
+    static let classicMatteEmpty = base64Bytes(
+        "AAADZSgBrwYF/nFq2rScpRjGD3ve5znOc5znOc5znOc5znOc5znQjAb//wjiUEbA65wTXPgAAAMAAAMAAAMAAAMA" +
+        "AAMAb0Bhx0umN7O24AAAAwAAAwAAAwAAAwAAAwAYUC0JXlj6/gAAAwAAAwAAAwAAAwAAAwAAe8ANvF68IAAAAwAA" +
+        "AwAAAwAAAwAAAwABlRArhYAAAAMAAAMAAAMAAAMAAAMAAdsOrgAAAwAAAwAAAwAAAwAAAwAAAwD+gAAAAwAAAwAA" +
+        "AwAAAwAAAwAAAwAAQ8AAAAMAAAMAAAMAAAMAAAMAAAMACIgAAAMAAAMAAAMAAAMAAAMAAAMBIQAAAwAAAwAAAwAA" +
+        "AwAAAwAAEJAAAAMAAAMAAAMAAAMAAAMAANSAAAADAAADAAADAAADAAADAAXUAAADAAADAAADAAADAAADACxgAAAD" +
+        "AAADAAADAAADAAADAMSAAAADAAADAAADAAADAAADAzIAAAMAAAMAAAMAAAMAAAnoAAADAAADAAADAAADAAAcUAAA" +
+        "AwAAAwAAAwAAAwAAUsAAAAMAAAMAAAMAAAMAALuAAAADAAADAAADAAADAAFLAAADAAADAAADAAADAAJuAAADAAAD" +
+        "AAADAAADAAP6AAADAAADAAADAAADAAY8AAADAAADAAADAAADAAkYAAADAAADAAADAAADAAzIAAADAAADAAADAAAD" +
+        "ABFwAAADAAADAAADAAADABWwAAADAAADAAADAAADABoQAAADAAADAAADAAADAB3wAAADAAADAAADAAADACLgAAAD" +
+        "AAADAAADAAADACbgAAADAAADAAADAAADAClgAAADAAADAAADAAADACxgAAADAAADAAADAAADAC4gAAADAAADAAAD" +
+        "AAADAC7gAAADAAADAAADAAADAC7gAAADAAADAAADAAADADAgAAADAAADAAADAAADADAgAAADAAADAAADAAADADAg" +
+        "AAADAAADAAADAAADADAgAAADAAADAAADAAADADAgAAADAAADAAADAAADADAgAAADAAADAAADAAADADAgAAADAAAD" +
+        "AAADAAADADAgAAADAAADAAADAAADADAgAAADAAADAAADAAADADAgAAADAAADAAADAAADADAgAAADAAADAAADAAAD" +
+        "AAADAAADAAADAAADAAIm"
+    )
+    static let neutralDeltaSample = hexBytes(
+        "000000632801af1d1058ad4a4a11f7015bd6bec7001fd1329415a22692009480a971ca05188127800000cf80" +
+        "930d94200000030000a280870000030000030000fa80000003000003000039e000000300000300025a000003" +
+        "000003000a68000003000003001e10"
+    )
+    static let neutralDeltaHvcc = hexBytes(
+        "00000076687663430102200000009000000000005af000fcfdfafa00000f03a00001001840010c01ffff0220" +
+        "0000030090000003000003005a959809a10001002942010102200000030090000003000003005aa004020080" +
+        "4d96566924cae68080000003008000000c84a2000100074401c172b46240"
+    )
+    static let stylePixi10bit = hexBytes(
+        "000000107069786900000000030a0a0a"
+    )
+    static let styleDeltaColr = base64Bytes(
+        "AAACPGNvbHJwcm9mAAACMGFwcGwEAAAAbW50clJHQiBYWVogB+MAAQABAAAAAAAAYWNzcEFQUEwAAAAAQVBQTAAA" +
+        "AAAAAAAAAAAAAAAAAAAAAPbWAAEAAAAA0y1hcHBsX7/VQcvuTpXllWLEtDLoDwAAAAAAAAAAAAAAAAAAAAAAAAAA" +
+        "AAAAAAAAAAAAAAALZGVzYwAAAQgAAAA+Y3BydAAAAUgAAABQd3RwdAAAAZgAAAAUclhZWgAAAawAAAAUZ1hZWgAA" +
+        "AcAAAAAUYlhZWgAAAdQAAAAUclRSQwAAAegAAAAQY2hhZAAAAfgAAAAsY2ljcAAAAiQAAAAMYlRSQwAAAegAAAAQ" +
+        "Z1RSQwAAAegAAAAQbWx1YwAAAAAAAAABAAAADGVuVVMAAAAiAAAAHABEAGkAcwBwAGwAYQB5ACAAUAAzACAATABp" +
+        "AG4AZQBhAHIAAG1sdWMAAAAAAAAAAQAAAAxlblVTAAAANAAAABwAQwBvAHAAeQByAGkAZwBoAHQAIABBAHAAcABs" +
+        "AGUAIABJAG4AYwAuACwAIAAyADAAMQA5WFlaIAAAAAAAAPbWAAEAAAAA0y1YWVogAAAAAAAAg98AAD2/////u1hZ" +
+        "WiAAAAAAAABKvwAAsTcAAAq5WFlaIAAAAAAAACg4AAARCwAAyLlwYXJhAAAAAAAAAAAAAQAAc2YzMgAAAAAAAQxC" +
+        "AAAF3v//8yYAAAeTAAD9kP//+6L///2jAAAD3AAAwG5jaWNwAAAAAAwIAAE="
+    )
+}
+
+func base64Bytes(_ string: String) -> Bytes {
+    guard let data = Data(base64Encoded: string) else {
+        preconditionFailure("Invalid built-in base64 constant.")
+    }
+    return Bytes(data)
+}
+
+func hexBytes(_ string: String) -> Bytes {
+    var output = Bytes()
+    output.reserveCapacity(string.utf8.count / 2)
+    var high: UInt8?
+    for character in string.utf8 {
+        let nibble: UInt8
+        switch character {
+        case 0x30...0x39: nibble = character - 0x30
+        case 0x61...0x66: nibble = character - 0x61 + 10
+        default: preconditionFailure("Invalid built-in hex constant.")
+        }
+        if let pending = high {
+            output.append(pending << 4 | nibble)
+            high = nil
+        } else {
+            high = nibble
+        }
+    }
+    return output
+}
+==================== END FILE ====================
+
+
+==================== BEGIN FILE ====================
+PATH: Vendor/StylePortCore/Sources/StylePortCore/ByteBuffer.swift
+SIZE: 3289 bytes
+GIT BLOB: d713cb69b4a0fe9bd84918f18edee4669a35a094
+==================== FILE CONTENT ====================
+import Foundation
+
+typealias Bytes = [UInt8]
+
+@inline(__always)
+func readUInt(_ data: Bytes, _ offset: Int, _ count: Int) throws -> Int {
+    guard offset >= 0, count >= 0, offset <= data.count - count else {
+        throw StylePortError.invalidData("Unexpected end of binary data.")
+    }
+    var value: UInt64 = 0
+    for index in offset..<(offset + count) {
+        let (shifted, overflowA) = value.multipliedReportingOverflow(by: 256)
+        let (next, overflowB) = shifted.addingReportingOverflow(UInt64(data[index]))
+        guard !overflowA, !overflowB, next <= UInt64(Int.max) else {
+            throw StylePortError.invalidData("Integer in binary data is too large.")
+        }
+        value = next
+    }
+    return Int(value)
+}
+
+@inline(__always)
+func bigEndianBytes(_ value: Int, count: Int) -> Bytes {
+    precondition(value >= 0 && count >= 0)
+    var output = Bytes(repeating: 0, count: count)
+    var remaining = UInt64(value)
+    for index in output.indices.reversed() {
+        output[index] = UInt8(remaining & 0xff)
+        remaining >>= 8
+    }
+    return output
+}
+
+@inline(__always)
+func bigEndianBytes(_ value: Int64, count: Int) -> Bytes {
+    var output = Bytes(repeating: 0, count: count)
+    var remaining = UInt64(bitPattern: value)
+    for index in output.indices.reversed() {
+        output[index] = UInt8(remaining & 0xff)
+        remaining >>= 8
+    }
+    return output
+}
+
+@inline(__always)
+func byteSlice(_ data: Bytes, _ offset: Int, _ length: Int) throws -> Bytes {
+    guard offset >= 0, length >= 0, offset <= data.count - length else {
+        throw StylePortError.invalidData("Invalid binary slice.")
+    }
+    return Array(data[offset..<(offset + length)])
+}
+
+@inline(__always)
+func concatenated(_ parts: [Bytes]) -> Bytes {
+    let total = parts.reduce(0) { $0 + $1.count }
+    var output = Bytes()
+    output.reserveCapacity(total)
+    for part in parts { output.append(contentsOf: part) }
+    return output
+}
+
+@inline(__always)
+func writeBytes(_ replacement: Bytes, into data: inout Bytes, at offset: Int) throws {
+    guard offset >= 0, offset <= data.count - replacement.count else {
+        throw StylePortError.invalidData("Invalid binary write.")
+    }
+    data.replaceSubrange(offset..<(offset + replacement.count), with: replacement)
+}
+
+@inline(__always)
+func bytesEqual(_ lhs: Bytes?, _ rhs: Bytes?) -> Bool {
+    lhs == rhs
+}
+
+func fourCC(_ data: Bytes, at offset: Int) throws -> String {
+    let bytes = try byteSlice(data, offset, 4)
+    guard let value = String(bytes: bytes, encoding: .isoLatin1) else {
+        throw StylePortError.invalidData("Invalid four-character code.")
+    }
+    return value
+}
+
+func cString(_ data: Bytes, from start: Int, to end: Int) throws -> (String, Int) {
+    guard start >= 0, end >= start, end <= data.count else {
+        throw StylePortError.invalidData("Invalid string range.")
+    }
+    var cursor = start
+    while cursor < end && data[cursor] != 0 { cursor += 1 }
+    let value = String(bytes: data[start..<cursor], encoding: .utf8)
+        ?? String(decoding: data[start..<cursor], as: UTF8.self)
+    return (value, min(cursor + 1, end))
+}
+
+extension Data {
+    var stylePortBytes: Bytes { Bytes(self) }
+}
+
+extension Array where Element == UInt8 {
+    var stylePortData: Data { Data(self) }
+}
+==================== END FILE ====================
+
+
+==================== BEGIN FILE ====================
+PATH: Vendor/StylePortCore/Sources/StylePortCore/ISOBoxes.swift
+SIZE: 2085 bytes
+GIT BLOB: 2e3678c15b3523d85f0b713742ffc3a0ba955d64
+==================== FILE CONTENT ====================
+import Foundation
+
+struct ISOBox: Equatable {
+    let offset: Int
+    let size: Int
+    let headerSize: Int
+    let type: String
+}
+
+func siblingBoxes(_ data: Bytes, from start: Int, to end: Int) throws -> [ISOBox] {
+    guard start >= 0, end >= start, end <= data.count else {
+        throw StylePortError.invalidData("Invalid ISO box range.")
+    }
+    var cursor = start
+    var result: [ISOBox] = []
+    while cursor + 8 <= end {
+        var size = try readUInt(data, cursor, 4)
+        let type = try fourCC(data, at: cursor + 4)
+        var headerSize = 8
+        if size == 1 {
+            guard cursor + 16 <= end else { break }
+            size = try readUInt(data, cursor + 8, 8)
+            headerSize = 16
+        } else if size == 0 {
+            size = end - cursor
+        }
+        guard size >= headerSize, cursor <= end - size else { break }
+        result.append(ISOBox(offset: cursor, size: size, headerSize: headerSize, type: type))
+        cursor += size
+    }
+    return result
+}
+
+func topBox(_ data: Bytes, type: String) throws -> ISOBox {
+    guard let box = try siblingBoxes(data, from: 0, to: data.count).first(where: { $0.type == type }) else {
+        throw StylePortError.invalidData("Missing top-level \(type) box.")
+    }
+    return box
+}
+
+func metaChildren(_ data: Bytes, meta: ISOBox? = nil) throws -> [ISOBox] {
+    let parent: ISOBox
+    if let meta {
+        parent = meta
+    } else {
+        parent = try topBox(data, type: "meta")
+    }
+    return try siblingBoxes(
+        data,
+        from: parent.offset + parent.headerSize + 4,
+        to: parent.offset + parent.size
+    )
+}
+
+func findChild(_ children: [ISOBox], type: String) throws -> ISOBox {
+    guard let child = children.first(where: { $0.type == type }) else {
+        throw StylePortError.invalidData("Missing child box \(type).")
+    }
+    return child
+}
+
+func makeBox(_ type: String, payload: Bytes) -> Bytes {
+    precondition(type.utf8.count == 4)
+    return concatenated([
+        bigEndianBytes(8 + payload.count, count: 4),
+        Bytes(type.utf8),
+        payload
+    ])
+}
+==================== END FILE ====================
+
+
+==================== BEGIN FILE ====================
+PATH: Vendor/StylePortCore/Sources/StylePortCore/LivePhotoAperture.swift
+SIZE: 8145 bytes
+GIT BLOB: f264616642bb640bda410a56a28dfa615c4d4e64
+==================== FILE CONTENT ====================
+import Foundation
+
+extension LivePhotoVideo {
+    public struct CleanAperture: Sendable, Equatable {
+        public let width: Int
+        public let height: Int
+        public let cleanWidth: Double
+        public let cleanHeight: Double
+        public let horizontalOffset: Double
+        public let verticalOffset: Double
+
+        public var needsNormalization: Bool {
+            cleanWidth != Double(width) || cleanHeight != Double(height)
+                || horizontalOffset != 0 || verticalOffset != 0
+        }
+    }
+
+    /// Read the visible rectangle, including signed offsets from the picture center.
+    public static func cleanAperture(of video: Data) throws -> CleanAperture {
+        let movie = try Movie(video.stylePortBytes)
+        let main = try movie.mainVideo()
+        guard let sd = try movie.sampleTables(main)["stsd"] else {
+            throw StylePortError.invalidData("The video has no sample description.")
+        }
+        let entry = sd.offset + sd.headerSize + 8
+        guard try readUInt(movie.data, sd.offset + sd.headerSize + 4, 4) == 1 else {
+            throw StylePortError.invalidData("Multiple video sample descriptions are not supported.")
+        }
+        let size = try readUInt(movie.data, entry, 4)
+        guard size >= 86, entry + size <= sd.offset + sd.size else {
+            throw StylePortError.invalidData("Invalid video sample description.")
+        }
+        let w = try readUInt(movie.data, entry + 32, 2)
+        let h = try readUInt(movie.data, entry + 34, 2)
+        guard w > 0, h > 0 else { throw StylePortError.invalidData("Invalid video dimensions.") }
+        let boxes = try siblingBoxes(movie.data, from: entry + 86, to: entry + size)
+        guard let clap = boxes.first(where: { $0.type == "clap" }) else {
+            return CleanAperture(width: w, height: h, cleanWidth: Double(w), cleanHeight: Double(h),
+                                 horizontalOffset: 0, verticalOffset: 0)
+        }
+        guard clap.size - clap.headerSize == 32 else {
+            throw StylePortError.invalidData("Invalid clean aperture.")
+        }
+        func fraction(_ index: Int, signed: Bool = false) throws -> Double {
+            let start = clap.offset + clap.headerSize + index * 8
+            let raw = try readUInt(movie.data, start, 4)
+            let numerator = signed ? Double(Int32(bitPattern: UInt32(raw))) : Double(raw)
+            let denominator = try readUInt(movie.data, start + 4, 4)
+            guard denominator > 0 else {
+                throw StylePortError.invalidData("Zero clean-aperture denominator.")
+            }
+            return numerator / Double(denominator)
+        }
+        let cw = try fraction(0), ch = try fraction(1)
+        let x = try fraction(2, signed: true), y = try fraction(3, signed: true)
+        guard cw > 0, ch > 0, cw <= Double(w), ch <= Double(h),
+              abs(x) + cw / 2 <= Double(w) / 2 + 0.000001,
+              abs(y) + ch / 2 <= Double(h) / 2 + 0.000001 else {
+            throw StylePortError.invalidData("Clean aperture is outside the coded picture.")
+        }
+        return CleanAperture(width: w, height: h, cleanWidth: cw, cleanHeight: ch,
+                             horizontalOffset: x, verticalOffset: y)
+    }
+
+    /// Replace only the main video's compressed samples after baking its clean aperture.
+    /// Keep coded dimensions, track transforms, timing, audio and Live Photo metadata.
+    public static func replacingMainVideo(in video: Data, with encoded: LinearThumbnail) throws -> Data {
+        let target = try Movie(video.stylePortBytes)
+        let main = try target.mainVideo()
+        let geometry = try cleanAperture(of: video)
+        let deltas = try target.sampleDeltas(main)
+        guard !encoded.samples.isEmpty, encoded.samples.count == deltas.count,
+              !encoded.hvcC.isEmpty,
+              encoded.syncSamples.first == 0,
+              encoded.syncSamples.allSatisfy({ $0 >= 0 && $0 < encoded.samples.count }) else {
+            throw StylePortError.invalidData("The normalized video's samples do not match the original timeline.")
+        }
+        func u32(_ n: Int) -> Bytes { bigEndianBytes(n, count: 4) }
+        // Keep existing offsets valid even for previously styled files with media after moov.
+        var head = target.data
+        if target.moov.offset + target.moov.size == head.count {
+            head = Array(head[..<target.moov.offset])
+        } else {
+            try writeBytes(Bytes("free".utf8), into: &head, at: target.moov.offset + 4)
+        }
+        let offset = head.count + 8
+        guard offset < Int(UInt32.max) else { throw StylePortError.invalidData("MOV is too large.") }
+        func rebuilt(_ start: Int, _ end: Int) throws -> Bytes {
+            var result: [Bytes] = []
+            for box in try siblingBoxes(target.data, from: start, to: end) {
+                let body = box.offset + box.headerSize
+                switch box.type {
+                case "mdia", "minf", "stbl":
+                    result.append(makeBox(box.type, payload: try rebuilt(body, box.offset + box.size)))
+                case "stsd":
+                    let entry = body + 8
+                    let size = try readUInt(target.data, entry, 4)
+                    let extras = try siblingBoxes(target.data, from: entry + 86, to: entry + size).map { child -> Bytes in
+                        if child.type == "hvcC" { return makeBox("hvcC", payload: encoded.hvcC.stylePortBytes) }
+                        if child.type == "clap" {
+                            return makeBox("clap", payload: concatenated(
+                                [geometry.width, 1, geometry.height, 1, 0, 1, 0, 1].map(u32)))
+                        }
+                        return try byteSlice(target.data, child.offset, child.size)
+                    }
+                    let visual = try byteSlice(target.data, entry + 4, 82) + concatenated(extras)
+                    result.append(makeBox("stsd", payload: concatenated(
+                        [[0,0,0,0], u32(1), u32(visual.count + 4), visual])))
+                case "stts":
+                    result.append(try byteSlice(target.data, box.offset, box.size))
+                case "stsc":
+                    result.append(makeBox("stsc", payload: concatenated(
+                        [[0,0,0,0], u32(1), u32(1), u32(encoded.samples.count), u32(1)])))
+                case "stsz":
+                    result.append(makeBox("stsz", payload: concatenated(
+                        [[0,0,0,0], u32(0), u32(encoded.samples.count)] + encoded.samples.map { u32($0.count) })))
+                    if encoded.syncSamples.count < encoded.samples.count {
+                        result.append(makeBox("stss", payload: concatenated(
+                            [[0,0,0,0], u32(encoded.syncSamples.count)] + encoded.syncSamples.map { u32($0 + 1) })))
+                    }
+                case "stco", "co64":
+                    result.append(makeBox("stco", payload: concatenated([[0,0,0,0], u32(1), u32(offset)])))
+                case "stss", "ctts", "sdtp", "sgpd", "sbgp", "cslg":
+                    break // These describe the old encoder's frame dependencies/reordering.
+                default:
+                    result.append(try byteSlice(target.data, box.offset, box.size))
+                }
+            }
+            return concatenated(result)
+        }
+        let newMain = makeBox("trak", payload: try rebuilt(main.offset + main.headerSize, main.offset + main.size))
+        let children = try target.moovChildren().map { child in
+            child == main ? newMain : try byteSlice(target.data, child.offset, child.size)
+        }
+        let media = makeBox("mdat", payload: concatenated(encoded.samples.map(\.stylePortBytes)))
+        let output = Data(concatenated([head, media, makeBox("moov", payload: concatenated(children))]))
+        let check = try Movie(output.stylePortBytes)
+        guard try check.samples(check.mainVideo()) == encoded.samples.map(\.stylePortBytes) else {
+            throw StylePortError.invalidData("Normalized video sample verification failed.")
+        }
+        return output
+    }
+}
+==================== END FILE ====================
+
+
+==================== BEGIN FILE ====================
+PATH: Vendor/StylePortCore/Sources/StylePortCore/MediaPipeFaces.swift
+SIZE: 11253 bytes
+GIT BLOB: 3849aa5be4faea96a8156bd2d17bf2467781009e
+==================== FILE CONTENT ====================
+#if canImport(MediaPipeTasksVision) && canImport(UIKit)
+import CoreGraphics
+import Foundation
+import MediaPipeTasksVision
+import UIKit
+
+/// Experimental Find Faces engine, the same method as the command line's `--find-faces`
+/// (PR #4 by joy-0220-yoj, `photographic_style_vision.py`): MediaPipe's Face Landmarker finds
+/// the faces and a six-class selfie segmenter gives the person and skin mattes. Both Google
+/// models are pre-fetched by `tools/fetch_models.py` (pinned in `tools/models.json`) and
+/// bundled in `Resources/Models`; nothing is downloaded and nothing leaves the device. The
+/// data is still estimated, not the camera's. Falls back to Vision (PeopleDetection) when the
+/// models are not in the bundle.
+enum MediaPipeFaces {
+    static let faceModel = "face_landmarker.task"
+    static let segmenterModel = "selfie_multiclass_256x256.tflite"
+
+    /// MediaPipe Face Mesh index rings (from PR #4): the face oval, both eyes, the mouth.
+    static let faceOval = [10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361, 288, 397, 365, 379, 378, 400,
+                           377, 152, 148, 176, 149, 150, 136, 172, 58, 132, 93, 234, 127, 162, 21, 54, 103,
+                           67, 109]
+    static let eyeOne = [33, 7, 163, 144, 145, 153, 154, 155, 133, 173, 157, 158, 159, 160, 161, 246]
+    static let eyeTwo = [362, 382, 381, 380, 374, 373, 390, 249, 263, 466, 388, 387, 386, 385, 384, 398]
+    static let mouth = [61, 146, 91, 181, 84, 17, 314, 405, 321, 375, 291, 409, 270, 269, 267, 0, 37, 39, 40, 185]
+    /// Where crops are searched for faces besides the whole picture (small faces).
+    static let searchRects: [(Double, Double, Double, Double)] = [
+        (0, 0, 1, 1), (0, 0, 0.62, 0.62), (0.38, 0, 0.62, 0.62), (0, 0.38, 0.62, 0.62), (0.38, 0.38, 0.62, 0.62)
+    ]
+
+    static func modelPath(_ name: String) -> String? {
+        DonorProfileLoader.resourceBundle.url(forResource: name, withExtension: nil, subdirectory: "Models")?.path
+    }
+
+    static var available: Bool { modelPath(faceModel) != nil && modelPath(segmenterModel) != nil }
+
+    private struct Candidate {
+        let points: [(Double, Double)]   // normalized, upright, top-left origin
+        let box: (x: Double, y: Double, w: Double, h: Double)
+    }
+
+    private static func bounds(_ points: [(Double, Double)], _ indices: [Int]) -> (x: Double, y: Double, w: Double, h: Double) {
+        let chosen = indices.filter { $0 < points.count }.map { points[$0] }
+        let xs = chosen.map { $0.0 }, ys = chosen.map { $0.1 }
+        let minX = xs.min() ?? 0, minY = ys.min() ?? 0
+        return (minX, minY, (xs.max() ?? 0) - minX, (ys.max() ?? 0) - minY)
+    }
+
+    /// `known`: the photo's own face regions; when there are any they are used and no face is
+    /// searched for (only the mattes are estimated).
+    static func detect(
+        upright: CGImage,
+        irot: Int,
+        width: Int,
+        height: Int,
+        known: [Texture.Face]
+    ) -> Result<PeopleDetection.Found, PeopleDetection.Failure> {
+        guard let facePath = modelPath(faceModel), let segmenterPath = modelPath(segmenterModel) else {
+            return .failure(.modelsMissing)
+        }
+        guard let analysis = scaled(upright, longEdge: 1024) else { return .failure(.unreadable) }
+        do {
+            // Six confidence planes: 0 background, 1 hair, 2 body skin, 3 face skin, 4 clothes, 5 others.
+            let segmenterOptions = ImageSegmenterOptions()
+            segmenterOptions.baseOptions.modelAssetPath = segmenterPath
+            segmenterOptions.runningMode = .image
+            segmenterOptions.shouldOutputConfidenceMasks = true
+            segmenterOptions.shouldOutputCategoryMask = false
+            let segmenter = try ImageSegmenter(options: segmenterOptions)
+            let segmentation = try segmenter.segment(image: MPImage(uiImage: UIImage(cgImage: analysis)))
+            guard let masks = segmentation.confidenceMasks, masks.count == 6 else {
+                return .failure(.segmentation)
+            }
+            var planes: [[Float]] = []
+            for mask in masks {
+                let data = mask.float32Data
+                planes.append(Array(UnsafeBufferPointer(start: data, count: mask.width * mask.height)))
+            }
+            let planeWidth = masks[0].width, planeHeight = masks[0].height
+            let person = planes[0].map { 1 - $0 }
+            var skin = [Float](repeating: 0, count: planes[2].count)
+            for index in skin.indices { skin[index] = min(1, planes[2][index] + planes[3][index]) }
+
+            var faces = known
+            if faces.isEmpty {
+                let faceOptions = FaceLandmarkerOptions()
+                faceOptions.baseOptions.modelAssetPath = facePath
+                faceOptions.runningMode = .image
+                faceOptions.numFaces = 5
+                faceOptions.minFaceDetectionConfidence = 0.35
+                faceOptions.minFacePresenceConfidence = 0.35
+                let landmarker = try FaceLandmarker(options: faceOptions)
+                let found = try candidates(landmarker, analysis)
+                faces = found.prefix(Texture.softSkinInstanceKeys.count).map {
+                    storedFace($0, aspect: Double(analysis.width) / Double(analysis.height), irot: irot)
+                }
+            }
+            guard !faces.isEmpty else { return .failure(.noFace) }
+
+            let (matteWidth, matteHeight) = PeopleDetection.matteSize(width: width, height: height)
+            let turned = irot % 180 != 0
+            let (uprightWidth, uprightHeight) = turned ? (matteHeight, matteWidth) : (matteWidth, matteHeight)
+            func stored(_ plane: [Float]) -> [UInt8] {
+                PeopleDetection.toStored(
+                    resample(plane, planeWidth, planeHeight, uprightWidth, uprightHeight),
+                    channels: 1, uprightWidth: uprightWidth, uprightHeight: uprightHeight, irot: irot)
+            }
+            guard let skinSource = PeopleDetection.encodeMatte(stored(skin), width: matteWidth, height: matteHeight) else {
+                return .failure(.skinEncoding)
+            }
+            guard let personSource = PeopleDetection.encodeMatte(stored(person), width: matteWidth, height: matteHeight) else {
+                return .failure(.personEncoding)
+            }
+            return .success(PeopleDetection.Found(faces: faces, skin: skinSource, person: personSource))
+        } catch {
+            return .failure(.engine(String(describing: error)))
+        }
+    }
+
+    // MARK: Faces
+
+    private static func candidates(_ landmarker: FaceLandmarker, _ image: CGImage) throws -> [Candidate] {
+        var found: [Candidate] = []
+        let fullWidth = Double(image.width), fullHeight = Double(image.height)
+        for (rx, ry, rw, rh) in searchRects {
+            let rect = CGRect(x: (rx * fullWidth).rounded(), y: (ry * fullHeight).rounded(),
+                              width: (rw * fullWidth).rounded(), height: (rh * fullHeight).rounded())
+            guard let crop = image.cropping(to: rect) else { continue }
+            let target = rw < 1 ? min(1.8 * Double(max(crop.width, crop.height)), 1024) : Double(max(crop.width, crop.height))
+            guard let view = scaled(crop, longEdge: Int(target)) else { continue }
+            let result = try landmarker.detect(image: MPImage(uiImage: UIImage(cgImage: view)))
+            for landmarks in result.faceLandmarks {
+                let points = landmarks.map { (rx + Double($0.x) * rw, ry + Double($0.y) * rh) }
+                let box = bounds(points, faceOval)
+                let isDuplicate = found.contains { other in
+                    let distance = hypot(box.x + box.w / 2 - other.box.x - other.box.w / 2,
+                                         box.y + box.h / 2 - other.box.y - other.box.h / 2)
+                    let size = (hypot(box.w, box.h) + hypot(other.box.w, other.box.h)) / 2
+                    return distance < max(0.015, size) * 0.38
+                }
+                if !isDuplicate { found.append(Candidate(points: points, box: box)) }
+            }
+        }
+        return found.prefix(5).sorted { $0.box.x < $1.box.x }
+    }
+
+    /// A face as the photo's MWG region would give it: centre and size in stored orientation.
+    /// Its box is PR #4's faceROI (around the eyes and mouth) divided by the ROI-per-region
+    /// ratio; the roll is the eye line's tilt (clockwise positive, as the landmark template
+    /// is turned) plus the photo's rotation. Yaw is left frontal: no pose matrix is used.
+    private static func storedFace(_ candidate: Candidate, aspect: Double, irot: Int) -> Texture.Face {
+        let inner = bounds(candidate.points, eyeOne + eyeTwo + mouth)
+        let (x, y) = PeopleDetection.storedPoint(inner.x + inner.w / 2, inner.y + inner.h / 2, irot: irot)
+        let turned = irot % 180 != 0
+        let w = (turned ? inner.h : inner.w) / Texture.softSkinROIPerXMP.0
+        let h = (turned ? inner.w : inner.h) / Texture.softSkinROIPerXMP.1
+        var tilt = 0.0
+        if candidate.points.count > 263 {
+            let a = candidate.points[33], b = candidate.points[263]
+            tilt = atan2((b.1 - a.1), (b.0 - a.0) * aspect) * 180 / Double.pi
+        }
+        return Texture.Face(x: x, y: y, w: w, h: h, yaw: 0, roll: Double(irot) + tilt)
+    }
+
+    // MARK: Pixels
+
+    static func scaled(_ image: CGImage, longEdge: Int) -> CGImage? {
+        let long = max(image.width, image.height)
+        let scale = min(1.0, Double(longEdge) / Double(long))
+        let width = max(2, Int((Double(image.width) * scale).rounded()))
+        let height = max(2, Int((Double(image.height) * scale).rounded()))
+        guard let context = CGContext(
+            data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        context.interpolationQuality = .high
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        return context.makeImage()
+    }
+
+    /// A 0...1 plane resampled bilinearly to 8 bits.
+    static func resample(_ plane: [Float], _ sourceWidth: Int, _ sourceHeight: Int, _ width: Int, _ height: Int) -> [UInt8] {
+        var out = [UInt8](repeating: 0, count: width * height)
+        for y in 0..<height {
+            let fy = max(0, min(Float(sourceHeight - 1), (Float(y) + 0.5) * Float(sourceHeight) / Float(height) - 0.5))
+            let y0 = Int(fy), y1 = min(sourceHeight - 1, y0 + 1), ty = fy - Float(y0)
+            for x in 0..<width {
+                let fx = max(0, min(Float(sourceWidth - 1), (Float(x) + 0.5) * Float(sourceWidth) / Float(width) - 0.5))
+                let x0 = Int(fx), x1 = min(sourceWidth - 1, x0 + 1), tx = fx - Float(x0)
+                let top = plane[y0 * sourceWidth + x0] * (1 - tx) + plane[y0 * sourceWidth + x1] * tx
+                let bottom = plane[y1 * sourceWidth + x0] * (1 - tx) + plane[y1 * sourceWidth + x1] * tx
+                let value = top * (1 - ty) + bottom * ty
+                out[y * width + x] = UInt8(max(0, min(255, (value * 255 + 0.5).rounded(.down))))
+            }
+        }
+        return out
+    }
+}
+#endif
+==================== END FILE ====================
+
+
+==================== BEGIN FILE ====================
+PATH: Vendor/StylePortCore/Sources/StylePortCore/PeopleDetection.swift
+SIZE: 17473 bytes
+GIT BLOB: 8baf6ab04fc720501e5b899202e3e60cca0ee764
+==================== FILE CONTENT ====================
+#if canImport(Vision)
+import CoreGraphics
+import CoreVideo
+import Foundation
+import ImageIO
+import UniformTypeIdentifiers
+import Vision
+
+/// Experimental, off by default (`StylePortOptions.detectPeople`): what Soft Skin needs, for a
+/// photo that lacks Apple's own people data. Apple's Vision framework finds the faces and the
+/// person matte on the device, and a skin matte is estimated from each face's colour inside the
+/// person matte. Nothing leaves the device, but none of it comes from the camera: it is
+/// estimated, which is why it stays experimental. Whatever the photo has itself (face regions,
+/// skin matte, Portrait matte) is used instead of an estimate.
+enum PeopleDetection {
+    struct Found {
+        let faces: [Texture.Face]
+        let skin: Texture.MatteSource
+        let person: Texture.MatteSource
+    }
+
+    /// The long edge of a generated matte; iOS 27's own 2026 mattes are 768x576.
+    static let matteLongEdge = 768
+    /// Vision works on a downscaled, upright copy of the photo.
+    static let analysisEdge = 1536
+
+    /// Why nothing was estimated; shown in the Texture summary so a skipped estimate is not silent.
+    enum Failure: Error {
+        case unreadable
+        case visionFailed
+        case noFace
+        case segmentation
+        case mattePixels
+        case skinEncoding
+        case personEncoding
+        case modelsMissing
+        case engine(String)
+
+        var message: String {
+            switch self {
+            case .unreadable: return "could not read the picture"
+            case .visionFailed: return "Vision could not analyse the picture"
+            case .noFace: return "no face found"
+            case .segmentation: return "person segmentation failed"
+            case .mattePixels: return "could not prepare the mattes"
+            case .skinEncoding: return "this iOS would not write the skin matte"
+            case .personEncoding: return "this iOS would not write the person matte"
+            case .modelsMissing: return "the Find Faces models are not in the app"
+            case .engine(let detail): return "MediaPipe failed: \(detail)"
+            }
+        }
+    }
+
+    /// `faces`: the photo's own face regions, if it has any (then no faces are detected).
+    static func detect(
+        _ data: Bytes,
+        irot: Int,
+        width: Int,
+        height: Int,
+        faces knownFaces: [Texture.Face]
+    ) -> Result<Found, Failure> {
+        guard [0, 90, 180, 270].contains(irot), width > 0, height > 0,
+              let upright = uprightImage(data) else { return .failure(.unreadable) }
+        #if canImport(MediaPipeTasksVision) && canImport(UIKit)
+        // The same method as the command line's --find-faces, when its models are bundled.
+        if MediaPipeFaces.available {
+            return MediaPipeFaces.detect(upright: upright, irot: irot, width: width, height: height,
+                                         known: knownFaces)
+        }
+        #endif
+        let handler = VNImageRequestHandler(cgImage: upright, options: [:])
+        var faces = knownFaces
+        if faces.isEmpty {
+            let request = VNDetectFaceRectanglesRequest()
+            request.revision = VNDetectFaceRectanglesRequestRevision3
+            guard (try? handler.perform([request])) != nil else { return .failure(.visionFailed) }
+            faces = (request.results ?? [])
+                .filter { $0.confidence >= 0.5 && min($0.boundingBox.width, $0.boundingBox.height) >= 0.03 }
+                .sorted { $0.boundingBox.width * $0.boundingBox.height > $1.boundingBox.width * $1.boundingBox.height }
+                .prefix(Texture.softSkinInstanceKeys.count)
+                .map { storedFace(box: $0.boundingBox, yaw: $0.yaw?.doubleValue, roll: $0.roll?.doubleValue, irot: irot) }
+        }
+        guard !faces.isEmpty else { return .failure(.noFace) }
+
+        let segmentation = VNGeneratePersonSegmentationRequest()
+        segmentation.qualityLevel = .accurate
+        segmentation.outputPixelFormat = kCVPixelFormatType_OneComponent8
+        guard (try? handler.perform([segmentation])) != nil,
+              let mask = segmentation.results?.first?.pixelBuffer else { return .failure(.segmentation) }
+
+        let (matteWidth, matteHeight) = matteSize(width: width, height: height)
+        let turned = irot % 180 != 0
+        let (uprightWidth, uprightHeight) = turned ? (matteHeight, matteWidth) : (matteWidth, matteHeight)
+        guard let uprightPerson = grayPixels(of: mask, width: uprightWidth, height: uprightHeight),
+              let uprightColour = pixels(of: upright, width: uprightWidth, height: uprightHeight, channels: 4)
+        else { return .failure(.mattePixels) }
+        let person = toStored(uprightPerson, channels: 1, uprightWidth: uprightWidth,
+                              uprightHeight: uprightHeight, irot: irot)
+        let colour = toStored(uprightColour, channels: 4, uprightWidth: uprightWidth,
+                              uprightHeight: uprightHeight, irot: irot)
+        let skin = skinMatte(colour: colour, person: person, width: matteWidth, height: matteHeight, faces: faces)
+        guard let skinSource = encodeMatte(skin, width: matteWidth, height: matteHeight) else {
+            return .failure(.skinEncoding)
+        }
+        guard let personSource = encodeMatte(person, width: matteWidth, height: matteHeight) else {
+            return .failure(.personEncoding)
+        }
+        return .success(Found(faces: faces, skin: skinSource, person: personSource))
+    }
+
+    // MARK: Geometry (stored orientation is the photo's pixels before irot)
+
+    /// A matte at the photo's aspect with the long edge native mattes have; even sides.
+    static func matteSize(width: Int, height: Int) -> (Int, Int) {
+        let long = matteLongEdge
+        let short = max(2, Int((Double(long) * Double(min(width, height)) / Double(max(width, height)) / 2).rounded()) * 2)
+        return width >= height ? (long, short) : (short, long)
+    }
+
+    /// An upright (displayed) normalized point, top-left origin, in stored orientation. irot
+    /// turns the stored pixels anticlockwise into the displayed picture.
+    static func storedPoint(_ x: Double, _ y: Double, irot: Int) -> (Double, Double) {
+        switch irot {
+        case 90: return (1 - y, x)
+        case 180: return (1 - x, 1 - y)
+        case 270: return (y, 1 - x)
+        default: return (x, y)
+        }
+    }
+
+    /// A Vision face (normalized, bottom-left origin, upright) as the photo's MWG face region
+    /// would give it: centre and size in stored orientation, angles in degrees as Apple's
+    /// AngleInfoYaw / AngleInfoRoll, whose roll includes the photo's rotation.
+    static func storedFace(box: CGRect, yaw: Double?, roll: Double?, irot: Int) -> Texture.Face {
+        let (x, y) = storedPoint(Double(box.midX), 1 - Double(box.midY), irot: irot)
+        let turned = irot % 180 != 0
+        let w = Double(turned ? box.height : box.width)
+        let h = Double(turned ? box.width : box.height)
+        let degrees = 180 / Double.pi
+        return Texture.Face(
+            x: x, y: y, w: w, h: h,
+            yaw: (yaw ?? 0) * degrees,
+            roll: Double(irot) - (roll ?? 0) * degrees
+        )
+    }
+
+    /// Upright pixels turned back into stored orientation.
+    static func toStored(
+        _ pixels: [UInt8],
+        channels: Int,
+        uprightWidth: Int,
+        uprightHeight: Int,
+        irot: Int
+    ) -> [UInt8] {
+        guard irot != 0 else { return pixels }
+        let turned = irot % 180 != 0
+        let width = turned ? uprightHeight : uprightWidth
+        let height = turned ? uprightWidth : uprightHeight
+        var out = [UInt8](repeating: 0, count: pixels.count)
+        for y in 0..<height {
+            for x in 0..<width {
+                let (dx, dy): (Int, Int)
+                switch irot {
+                case 90: (dx, dy) = (y, width - 1 - x)
+                case 180: (dx, dy) = (width - 1 - x, height - 1 - y)
+                default: (dx, dy) = (height - 1 - y, x)
+                }
+                let from = (dy * uprightWidth + dx) * channels
+                let to = (y * width + x) * channels
+                for channel in 0..<channels { out[to + channel] = pixels[from + channel] }
+            }
+        }
+        return out
+    }
+
+    // MARK: Skin
+
+    /// Skin inside the person matte: how close each pixel's chroma is to the faces' own skin
+    /// colour, sampled from the middle of each face.
+    static func skinMatte(colour: [UInt8], person: [UInt8], width: Int, height: Int, faces: [Texture.Face]) -> [UInt8] {
+        func chroma(_ index: Int) -> (luma: Double, cb: Double, cr: Double) {
+            let r = Double(colour[index * 4]), g = Double(colour[index * 4 + 1]), b = Double(colour[index * 4 + 2])
+            return (0.299 * r + 0.587 * g + 0.114 * b,
+                    128 - 0.168736 * r - 0.331264 * g + 0.5 * b,
+                    128 + 0.5 * r - 0.418688 * g - 0.081312 * b)
+        }
+        struct Model { let cb: Double; let cr: Double; let sb: Double; let sr: Double }
+        var models: [Model] = []
+        for face in faces {
+            // The middle of the box (nose and cheeks) in any orientation.
+            let x0 = max(0, Int((face.x - face.w * 0.18) * Double(width)))
+            let x1 = min(width, Int((face.x + face.w * 0.18) * Double(width)))
+            let y0 = max(0, Int((face.y - face.h * 0.18) * Double(height)))
+            let y1 = min(height, Int((face.y + face.h * 0.18) * Double(height)))
+            var n = 0.0, sb = 0.0, sr = 0.0, qb = 0.0, qr = 0.0
+            for y in y0..<max(y0, y1) {
+                for x in x0..<max(x0, x1) {
+                    let index = y * width + x
+                    let c = chroma(index)
+                    guard c.luma > 30, c.luma < 245 else { continue }
+                    n += 1; sb += c.cb; sr += c.cr; qb += c.cb * c.cb; qr += c.cr * c.cr
+                }
+            }
+            guard n >= 16 else { continue }
+            let mb = sb / n, mr = sr / n
+            models.append(Model(
+                cb: mb, cr: mr,
+                sb: max(4, (max(0, qb / n - mb * mb)).squareRoot() * 1.5),
+                sr: max(4, (max(0, qr / n - mr * mr)).squareRoot() * 1.5)
+            ))
+        }
+        var skin = [UInt8](repeating: 0, count: width * height)
+        guard !models.isEmpty else { return skin }
+        for index in 0..<(width * height) where person[index] > 0 {
+            let c = chroma(index)
+            guard c.luma > 20 else { continue }
+            var best = 0.0
+            for model in models {
+                let db = (c.cb - model.cb) / model.sb, dr = (c.cr - model.cr) / model.sr
+                best = max(best, exp(-0.5 * (db * db + dr * dr)))
+            }
+            let likelihood = min(1, max(0, (best - 0.1) / 0.5))
+            skin[index] = UInt8((likelihood * Double(person[index])).rounded())
+        }
+        return blurred(skin, width: width, height: height)
+    }
+
+    /// A 3x3 box blur, which softens the per-pixel colour decision.
+    static func blurred(_ pixels: [UInt8], width: Int, height: Int) -> [UInt8] {
+        var out = pixels
+        for y in 0..<height {
+            for x in 0..<width {
+                var sum = 0, count = 0
+                for dy in -1...1 {
+                    let yy = y + dy
+                    guard yy >= 0, yy < height else { continue }
+                    for dx in -1...1 {
+                        let xx = x + dx
+                        guard xx >= 0, xx < width else { continue }
+                        sum += Int(pixels[yy * width + xx])
+                        count += 1
+                    }
+                }
+                out[y * width + x] = UInt8(sum / count)
+            }
+        }
+        return out
+    }
+
+    // MARK: Pixels
+
+    /// The photo upright (irot applied), downscaled for Vision.
+    static func uprightImage(_ data: Bytes) -> CGImage? {
+        guard let source = CGImageSourceCreateWithData(Data(data) as CFData, nil) else { return nil }
+        return CGImageSourceCreateThumbnailAtIndex(source, CGImageSourceGetPrimaryImageIndex(source), [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: analysisEdge,
+            kCGImageSourceShouldCacheImmediately: true
+        ] as CFDictionary)
+    }
+
+    /// `image` drawn at the given size, 8 bits per channel: grey (1) or RGBX (4).
+    static func pixels(of image: CGImage, width: Int, height: Int, channels: Int) -> [UInt8]? {
+        var buffer = [UInt8](repeating: 0, count: width * height * channels)
+        let drawn = buffer.withUnsafeMutableBytes { raw -> Bool in
+            let space = channels == 1 ? CGColorSpaceCreateDeviceGray() : CGColorSpace(name: CGColorSpace.sRGB)
+            guard let space, let context = CGContext(
+                data: raw.baseAddress, width: width, height: height, bitsPerComponent: 8,
+                bytesPerRow: width * channels, space: space,
+                bitmapInfo: channels == 1 ? CGImageAlphaInfo.none.rawValue : CGImageAlphaInfo.noneSkipLast.rawValue
+            ) else { return false }
+            context.interpolationQuality = .medium
+            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+            return true
+        }
+        return drawn ? buffer : nil
+    }
+
+    /// Vision's one-channel mask scaled to the given size.
+    static func grayPixels(of mask: CVPixelBuffer, width: Int, height: Int) -> [UInt8]? {
+        guard CVPixelBufferLockBaseAddress(mask, .readOnly) == kCVReturnSuccess else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(mask, .readOnly) }
+        guard CVPixelBufferGetPixelFormatType(mask) == kCVPixelFormatType_OneComponent8,
+              let base = CVPixelBufferGetBaseAddress(mask),
+              let context = CGContext(
+                data: base, width: CVPixelBufferGetWidth(mask), height: CVPixelBufferGetHeight(mask),
+                bitsPerComponent: 8, bytesPerRow: CVPixelBufferGetBytesPerRow(mask),
+                space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue
+              ),
+              let image = context.makeImage() else { return nil }
+        return pixels(of: image, width: width, height: height, channels: 1)
+    }
+
+    // MARK: Encoding
+
+    /// One matte as a single monochrome HEVC image, the way Apple stores its mattes: ImageIO
+    /// writes it as a skin matte next to a tiny primary, and its item is taken from there.
+    /// nil when this system writes it any other way (a grid, or no hvcC).
+    static func encodeMatte(_ pixels: [UInt8], width: Int, height: Int) -> Texture.MatteSource? {
+        guard let primary = grayImage([UInt8](repeating: 0, count: 64 * 48), width: 64, height: 48),
+              let skinURI = HEIF.matteURIs["semanticskinmatte"] else { return nil }
+        let output = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(
+            output, UTType.heic.identifier as CFString, 1, nil) else { return nil }
+        CGImageDestinationAddImage(destination, primary, nil)
+        let description: [CFString: Any] = [
+            kCGImagePropertyWidth: width,
+            kCGImagePropertyHeight: height,
+            kCGImagePropertyBytesPerRow: width,
+            kCGImagePropertyPixelFormat: kCVPixelFormatType_OneComponent8
+        ]
+        CGImageDestinationAddAuxiliaryDataInfo(destination, kCGImageAuxiliaryDataTypeSemanticSegmentationSkinMatte, [
+            kCGImageAuxiliaryDataInfoData: Data(pixels),
+            kCGImageAuxiliaryDataInfoDataDescription: description
+        ] as CFDictionary)
+        guard CGImageDestinationFinalize(destination) else { return nil }
+        let bytes = (output as Data).stylePortBytes
+        guard let meta = try? topBox(bytes, type: "meta"),
+              let infos = try? HEIF.parseItemInfo(bytes, meta: meta),
+              let properties = try? HEIF.parseProperties(bytes, meta: meta),
+              let locations = try? HEIF.parseLocations(bytes, meta: meta),
+              let item = infos.keys.sorted().first(where: { HEIF.auxiliaryURI(properties, itemID: $0) == skinURI }),
+              infos[item]?.type == "hvc1",
+              let ispe = try? HEIF.propertyBytes(bytes, table: properties, itemID: item, type: "ispe"),
+              ispe.count >= 20, (try? readUInt(ispe, 12, 4)) == width, (try? readUInt(ispe, 16, 4)) == height,
+              let hvcC = try? HEIF.propertyBytes(bytes, table: properties, itemID: item, type: "hvcC"),
+              let payload = try? HEIF.extractItem(bytes, locations: locations, itemID: item) else { return nil }
+        let pixi = (try? HEIF.propertyBytes(bytes, table: properties, itemID: item, type: "pixi")) ?? AppleBytes.mattePixi
+        return Texture.MatteSource(payload: payload, ispe: ispe, pixi: pixi, hvcC: hvcC)
+    }
+
+    static func grayImage(_ pixels: [UInt8], width: Int, height: Int) -> CGImage? {
+        guard let provider = CGDataProvider(data: Data(pixels) as CFData) else { return nil }
+        return CGImage(
+            width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 8, bytesPerRow: width,
+            space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue),
+            provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent
+        )
+    }
+}
+#endif
+==================== END FILE ====================
