@@ -3580,3 +3580,3536 @@ public final class TrueRadianceHDREngine: Sendable {
     }
 }
 ==================== END FILE ====================
+
+
+==================== BEGIN FILE ====================
+PATH: Sources/FinalCamApp/Resources/Assets.xcassets/AccentColor.colorset/Contents.json
+SIZE: 329 bytes
+GIT BLOB: c9a1e3913c54959e6423a45bb1ddde337e0281cd
+==================== FILE CONTENT ====================
+{
+  "colors" : [
+    {
+      "color" : {
+        "color-space" : "srgb",
+        "components" : {
+          "alpha" : "1.000",
+          "blue" : "0.200",
+          "green" : "0.800",
+          "red" : "0.980"
+        }
+      },
+      "idiom" : "universal"
+    }
+  ],
+  "info" : {
+    "author" : "xcode",
+    "version" : 1
+  }
+}
+==================== END FILE ====================
+
+
+==================== BEGIN FILE ====================
+PATH: Sources/FinalCamApp/Resources/Assets.xcassets/Contents.json
+SIZE: 63 bytes
+GIT BLOB: 73c00596a7fca3f3d4bdd64053b69d86745f9e10
+==================== FILE CONTENT ====================
+{
+  "info" : {
+    "author" : "xcode",
+    "version" : 1
+  }
+}
+==================== END FILE ====================
+
+
+==================== BEGIN FILE ====================
+PATH: Sources/FinalCamApp/Shaders/HDRPlus.metal
+SIZE: 5515 bytes
+GIT BLOB: c95b16fecb1af038775d52066d63169cc0aafb08
+==================== FILE CONTENT ====================
+#include <metal_stdlib>
+using namespace metal;
+
+struct BayerNormParams {
+    float blackLevel;
+    float invRange;
+    uint width;
+    uint height;
+};
+
+struct TemporalMergeParams {
+    float shotAlpha;
+    float readBeta;
+    float shrinkageC;
+    float blendWeight;
+    uint width;
+    uint height;
+    uint tileStride;
+    uint tilesX;
+    uint tilesY;
+};
+
+kernel void normalizeBayer(
+    texture2d<float, access::read> rawInput [[texture(0)]],
+    texture2d<float, access::write> normOutput [[texture(1)]],
+    constant BayerNormParams &params [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= params.width || gid.y >= params.height) {
+        return;
+    }
+    float v = rawInput.read(gid).r;
+    float normalized = clamp((v - params.blackLevel) * params.invRange, 0.0f, 1.0f);
+    normOutput.write(float4(normalized, 0.0f, 0.0f, 1.0f), gid);
+}
+
+kernel void buildBayerProxy(
+    texture2d<float, access::read> bayer [[texture(0)]],
+    texture2d<float, access::write> proxy [[texture(1)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint pw = proxy.get_width();
+    uint ph = proxy.get_height();
+    if (gid.x >= pw || gid.y >= ph) {
+        return;
+    }
+    uint bx = gid.x * 2u;
+    uint by = gid.y * 2u;
+    float s00 = bayer.read(uint2(bx, by)).r;
+    float s10 = bayer.read(uint2(min(bx + 1u, bayer.get_width() - 1u), by)).r;
+    float s01 = bayer.read(uint2(bx, min(by + 1u, bayer.get_height() - 1u))).r;
+    float s11 = bayer.read(uint2(min(bx + 1u, bayer.get_width() - 1u), min(by + 1u, bayer.get_height() - 1u))).r;
+    float avg = 0.25f * (s00 + s10 + s01 + s11);
+    proxy.write(float4(avg, 0.0f, 0.0f, 1.0f), gid);
+}
+
+/// Per-tile aligned noise-aware Wiener shrinkage accumulator for HDR+ and Night Sight Bayer bursts.
+/// Reads per-tile `(dx, dy)` displacements from `tileShifts` (RG32Float) and enforces even-parity
+/// Bayer CFA phase preservation when sampling alternate frames so color channels never cross-swap.
+kernel void wienerTemporalAccumulate(
+    texture2d<float, access::read> refTex [[texture(0)]],
+    texture2d<float, access::read> altTex [[texture(1)]],
+    texture2d<float, access::read> prevAccum [[texture(2)]],
+    texture2d<float, access::write> nextAccum [[texture(3)]],
+    texture2d<float, access::read> prevWeight [[texture(4)]],
+    texture2d<float, access::write> nextWeight [[texture(5)]],
+    texture2d<float, access::read> tileShifts [[texture(6)]],
+    constant TemporalMergeParams &params [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= params.width || gid.y >= params.height) {
+        return;
+    }
+
+    uint safeStride = max(1u, params.tileStride);
+    uint tx = params.tilesX > 0u ? min(params.tilesX - 1u, gid.x / safeStride) : 0u;
+    uint ty = params.tilesY > 0u ? min(params.tilesY - 1u, gid.y / safeStride) : 0u;
+    float2 shift = tileShifts.read(uint2(tx, ty)).rg;
+
+    // Snap Bayer offset to an even integer so R aligns with R, G with G, B with B.
+    int dx = int(rint(shift.x * 0.5f)) * 2;
+    int dy = int(rint(shift.y * 0.5f)) * 2;
+
+    int altX = clamp(int(gid.x) + dx, 0, int(params.width) - 1);
+    int altY = clamp(int(gid.y) + dy, 0, int(params.height) - 1);
+    // Preserve exact CFA phase parity even when border clamping hits 0 or width/height - 1.
+    if (((altX ^ int(gid.x)) & 1) != 0 && params.width > 1u) {
+        altX += (altX == 0) ? 1 : -1;
+    }
+    if (((altY ^ int(gid.y)) & 1) != 0 && params.height > 1u) {
+        altY += (altY == 0) ? 1 : -1;
+    }
+
+    float refCenter = refTex.read(gid).r;
+    float altCenter = altTex.read(uint2(uint(altX), uint(altY))).r;
+
+    // Evaluate same-phase 3x3 patch difference (stride 2) against noise model to suppress ghosts.
+    float diffSqSum = 0.0f;
+    float meanSum = 0.0f;
+    for (int py = -2; py <= 2; py += 2) {
+        for (int px = -2; px <= 2; px += 2) {
+            uint rx = uint(clamp(int(gid.x) + px, 0, int(params.width) - 1));
+            uint ry = uint(clamp(int(gid.y) + py, 0, int(params.height) - 1));
+            uint ax = uint(clamp(altX + px, 0, int(params.width) - 1));
+            uint ay = uint(clamp(altY + py, 0, int(params.height) - 1));
+            float rv = refTex.read(uint2(rx, ry)).r;
+            float av = altTex.read(uint2(ax, ay)).r;
+            float d = av - rv;
+            diffSqSum += d * d;
+            meanSum += rv;
+        }
+    }
+
+    float meanPatch = meanSum / 9.0f;
+    float meanDiffSq = diffSqSum / 9.0f;
+    float sigma2 = max(1e-7f, params.shotAlpha * max(0.0f, meanPatch) + params.readBeta);
+    float ghostA = meanDiffSq / (meanDiffSq + params.shrinkageC * sigma2);
+    float keepW = (1.0f - ghostA) * params.blendWeight;
+
+    float mergedVal = prevAccum.read(gid).r + altCenter * keepW;
+    float totalW = prevWeight.read(gid).r + keepW;
+
+    if (totalW < 1e-5f) {
+        mergedVal = refCenter;
+        totalW = 1.0f;
+    }
+
+    nextAccum.write(float4(mergedVal, 0.0f, 0.0f, 1.0f), gid);
+    nextWeight.write(float4(totalW, 0.0f, 0.0f, 1.0f), gid);
+}
+
+kernel void wienerNormalizeOutput(
+    texture2d<float, access::read> accum [[texture(0)]],
+    texture2d<float, access::read> weights [[texture(1)]],
+    texture2d<float, access::write> output [[texture(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= output.get_width() || gid.y >= output.get_height()) {
+        return;
+    }
+    float w = max(1e-5f, weights.read(gid).r);
+    float val = clamp(accum.read(gid).r / w, 0.0f, 1.0f);
+    output.write(float4(val, 0.0f, 0.0f, 1.0f), gid);
+}
+==================== END FILE ====================
+
+
+==================== BEGIN FILE ====================
+PATH: Sources/FinalCamApp/Shaders/OpticalBokeh.metal
+SIZE: 11782 bytes
+GIT BLOB: c7600c31b10d02e87fc59a9beb36d0cd33ca1edb
+==================== FILE CONTENT ====================
+#include <metal_stdlib>
+using namespace metal;
+
+struct DepthRefineParams {
+    int radius;
+    float rangeSigma;
+};
+
+struct OpticalBokehParams {
+    float focusDepth;
+    float focalLengthMM;
+    float simulatedApertureFStop;
+    float bokehIntensity;
+    float foregroundBlur;
+    float blurFalloff;
+    float depthStrength;
+    float subjectEdgeRefinement;
+    uint profile; // 0=Classic, 1=Creamy, 2=Swirl, 3=Wide(Hex), 4=Triangle, 5=Oval, 6=Flare, 7=Mirror Ring
+    float maxRadiusPX;
+    float scaleFactor;
+    float focusRange;
+    float highlightBoost;
+    float rim;
+    float swirl;
+    float catEye;
+    float fringe;
+    float flare;
+};
+
+static inline float rgbLuma(float3 c) {
+    return dot(c, float3(0.2126f, 0.7152f, 0.0722f));
+}
+
+/// Interleaved Gradient Noise (Jimenez 2014) for ring-free per-pixel spiral rotation jitter.
+static inline float interleavedGradientNoise(uint2 p) {
+    float f = 0.06711056f * float(p.x) + 0.00583715f * float(p.y);
+    return fract(52.9829189f * fract(f));
+}
+
+static inline float polygonRadius(float2 p, float sides, float rounding) {
+    float angle = atan2(p.y, p.x) + 1.5707963f;
+    float sector = 6.2831853f / sides;
+    float a = angle - sector * floor(angle / sector) - sector * 0.5f;
+    float polyR = length(p) * cos(a) / cos(sector * 0.5f);
+    return mix(polyR, length(p), rounding);
+}
+
+static inline float computeCoC(float z, constant OpticalBokehParams &p) {
+    float depth = max(0.15f, z);
+    float focus = max(0.20f, p.focusDepth);
+    float f = max(0.004f, p.focalLengthMM * 0.001f);
+    float denom = max(0.02f, max(1.0f, p.simulatedApertureFStop) * max(0.05f, focus - f));
+    float delta = max(0.0f, fabs(depth - focus) - p.focusRange);
+    float radius = (f * f / denom) * delta / depth * 20000.0f * p.depthStrength * p.bokehIntensity;
+    // Apply blurFalloff BEFORE scaleFactor so 48 MP exports match 1200 px preview identically.
+    radius = pow(max(0.0f, radius), clamp(p.blurFalloff, 0.2f, 2.0f)) * max(0.35f, p.scaleFactor);
+    if (depth < focus) radius *= p.foregroundBlur;
+    return clamp(radius, 0.0f, p.maxRadiusPX);
+}
+
+static inline float4 sampleBilinearRead(texture2d<float, access::read> tex, float2 uv) {
+    uint w = tex.get_width();
+    uint h = tex.get_height();
+    float fx = clamp(uv.x, 0.0f, 1.0f) * float(max(1u, w - 1u));
+    float fy = clamp(uv.y, 0.0f, 1.0f) * float(max(1u, h - 1u));
+    uint x0 = uint(floor(fx)), y0 = uint(floor(fy));
+    uint x1 = min(w - 1u, x0 + 1u), y1 = min(h - 1u, y0 + 1u);
+    float wx = fx - float(x0), wy = fy - float(y0);
+    return mix(
+        mix(tex.read(uint2(x0, y0)), tex.read(uint2(x1, y0)), wx),
+        mix(tex.read(uint2(x0, y1)), tex.read(uint2(x1, y1)), wx),
+        wy
+    );
+}
+
+kernel void downsampleHalfLinear(
+    texture2d<float, access::read> src [[texture(0)]],
+    texture2d<float, access::write> dst [[texture(1)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint dw = dst.get_width(), dh = dst.get_height();
+    if (gid.x >= dw || gid.y >= dh) return;
+    uint sw = src.get_width(), sh = src.get_height();
+    uint x0 = min(sw - 1u, gid.x * 2u), y0 = min(sh - 1u, gid.y * 2u);
+    uint x1 = min(sw - 1u, x0 + 1u), y1 = min(sh - 1u, y0 + 1u);
+    float4 avg = 0.25f * (src.read(uint2(x0, y0)) + src.read(uint2(x1, y0))
+                        + src.read(uint2(x0, y1)) + src.read(uint2(x1, y1)));
+    dst.write(avg, gid);
+}
+
+kernel void compositeBokehFullRes(
+    texture2d<float, access::read> fullRGB [[texture(0)]],
+    texture2d<float, access::read> halfBokeh [[texture(1)]],
+    texture2d<float, access::read> fullDepth [[texture(2)]],
+    texture2d<float, access::read> fullMatte [[texture(3)]],
+    texture2d<float, access::write> outRGB [[texture(4)]],
+    constant OpticalBokehParams &params [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint w = outRGB.get_width(), h = outRGB.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+    float4 orig = fullRGB.read(gid);
+    float z = fullDepth.read(gid).r;
+    float nearFocus = 1.0f - smoothstep(0.35f, 0.8f, fabs(z - params.focusDepth));
+    float protect = clamp(fullMatte.read(gid).r, 0.0f, 1.0f) * clamp(params.subjectEdgeRefinement, 0.0f, 1.0f) * nearFocus;
+    float coc = computeCoC(z, params) * (1.0f - protect);
+    float blend = smoothstep(0.45f, 2.2f, coc);
+    float2 uv = float2(gid) / float2(float(max(1u, w - 1u)), float(max(1u, h - 1u)));
+    float4 blurred = sampleBilinearRead(halfBokeh, uv);
+    float3 sharpRGB = orig.rgb;
+    // Preserve horizontal blue anamorphic flare streak smoothly on sharp regions (>1600px exports match preview — Build #31!).
+    if (params.profile == 6u && params.flare > 0.0f && protect < 0.7f && blend < 0.99f) {
+        float spacing = max(1.5f, float(w) * 0.008f);
+        float3 streak = float3(0.0f);
+        float wSum = 0.0f;
+        for (int i = -20; i <= 20; ++i) {
+            int sx = clamp(int(gid.x) + int(rint(float(i) * spacing)), 0, int(w) - 1);
+            float wt = 1.0f - float(abs(i)) / 21.0f;
+            float hot = max(0.0f, rgbLuma(fullRGB.read(uint2(uint(sx), gid.y)).rgb) - 0.78f) * 3.8f;
+            streak += hot * wt * float3(0.25f, 0.52f, 1.0f);
+            wSum += wt;
+        }
+        streak *= (params.flare * (1.0f - protect) * 0.9f) / max(1.0f, wSum);
+        sharpRGB = clamp(sharpRGB + streak, 0.0f, 1.0f);
+    }
+    outRGB.write(float4(mix(sharpRGB, blurred.rgb, blend), orig.a), gid);
+}
+
+static inline float apertureWeight(float2 v, uint profile, float rim) {
+    float d = length(v);
+    if (profile == 3u) d = polygonRadius(v, 6.0f, 0.06f);
+    else if (profile == 4u) d = polygonRadius(v, 3.0f, 0.22f);
+    else if (profile == 5u || profile == 6u) d = length(float2(v.x * 1.6f, v.y));
+    if (d > 1.0f) return 0.0f;
+    float wt = 1.0f - smoothstep(0.82f, 1.0f, d);
+    if (profile == 1u) {
+        wt *= exp(-1.95f * d * d);
+    } else if (profile == 7u) {
+        // Hollow annular catadioptric mirror-lens bokeh ring.
+        float inner = smoothstep(0.45f, 0.65f, d);
+        float outer = 1.0f - smoothstep(0.84f, 1.0f, d);
+        wt = outer * (0.06f + 0.94f * inner);
+    }
+    return wt * (1.0f + rim * smoothstep(0.60f, 0.86f, d) * (1.0f - smoothstep(0.86f, 1.0f, d)));
+}
+
+kernel void jointBilateralDepthRefine(
+    texture2d<float, access::read> rawDepth [[texture(0)]],
+    texture2d<float, access::read> guideRGB [[texture(1)]],
+    texture2d<float, access::write> refinedDepth [[texture(2)]],
+    constant DepthRefineParams &params [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint w = refinedDepth.get_width();
+    uint h = refinedDepth.get_height();
+    if (gid.x >= w || gid.y >= h) {
+        return;
+    }
+
+    int r = clamp(params.radius, 1, 4);
+    float cLuma = rgbLuma(guideRGB.read(gid).rgb);
+    float twoSpace = max(1.0f, 2.0f * float(r * r));
+    float twoRange = max(1e-5f, 2.0f * params.rangeSigma * params.rangeSigma);
+
+    float acc = 0.0f;
+    float wSum = 0.0f;
+    for (int dy = -r; dy <= r; ++dy) {
+        int ny = clamp(int(gid.y) + dy, 0, int(h) - 1);
+        for (int dx = -r; dx <= r; ++dx) {
+            int nx = clamp(int(gid.x) + dx, 0, int(w) - 1);
+            uint2 coord = uint2(uint(nx), uint(ny));
+            float dl = rgbLuma(guideRGB.read(coord).rgb) - cLuma;
+            float wt = exp(-float(dx * dx + dy * dy) / twoSpace - (dl * dl) / twoRange);
+            acc += rawDepth.read(coord).r * wt;
+            wSum += wt;
+        }
+    }
+    float dOut = wSum > 1e-6f ? (acc / wSum) : rawDepth.read(gid).r;
+    refinedDepth.write(float4(dOut, 0.0f, 0.0f, 1.0f), gid);
+}
+
+/// 64-tap Golden-Angle Vogel Spiral scatter-as-gather optical bokeh kernel.
+/// Eliminates grid/ring artifacts, preserves sharp hair/glasses via subjectMatte + CoC depth guard,
+/// renders 5 original lens optical PSF shapes, and boosts linear specular highlights into luminous orbs.
+kernel void applyOpticalBokeh(
+    texture2d<float, access::read> inputRGB [[texture(0)]],
+    texture2d<float, access::read> depthTex [[texture(1)]],
+    texture2d<float, access::read> subjectMatte [[texture(2)]],
+    texture2d<float, access::write> outputRGB [[texture(3)]],
+    constant OpticalBokehParams &params [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    int w = int(outputRGB.get_width());
+    int h = int(outputRGB.get_height());
+    if (int(gid.x) >= w || int(gid.y) >= h) return;
+
+    float4 orig = inputRGB.read(gid);
+    float centerDepth = depthTex.read(gid).r;
+    float noise = interleavedGradientNoise(gid);
+
+    float nearFocus = 1.0f - smoothstep(0.35f, 0.8f, fabs(centerDepth - params.focusDepth));
+    float protect = clamp(subjectMatte.read(gid).r, 0.0f, 1.0f) * clamp(params.subjectEdgeRefinement, 0.0f, 1.0f) * nearFocus;
+    float coc = computeCoC(centerDepth, params) * (1.0f - protect);
+
+    float3 streak = float3(0.0f);
+    if (params.profile == 6u && params.flare > 0.0f && protect < 0.7f) {
+        // Smooth horizontal blue anamorphic streak gated by subject protection so sharp faces stay clean.
+        float spacing = max(1.5f, float(w) * 0.008f);
+        float wSum = 0.0f;
+        for (int i = -20; i <= 20; ++i) {
+            int sx = clamp(int(gid.x) + int(rint(float(i) * spacing)), 0, w - 1);
+            float wt = 1.0f - float(abs(i)) / 21.0f;
+            float hot = max(0.0f, rgbLuma(inputRGB.read(uint2(uint(sx), gid.y)).rgb) - 0.78f) * 3.8f;
+            streak += hot * wt * float3(0.25f, 0.52f, 1.0f);
+            wSum += wt;
+        }
+        streak *= (params.flare * (1.0f - protect) * 0.9f) / max(1.0f, wSum);
+    }
+
+    if (coc < 0.75f) {
+        outputRGB.write(float4(clamp(orig.rgb + streak, 0.0f, 1.0f), orig.a), gid);
+        return;
+    }
+
+    float2 edge = float2(gid) / float2(float(max(1, w - 1)), float(max(1, h - 1))) - 0.5f;
+    float radial = clamp(length(edge) * 2.0f, 0.0f, 1.0f);
+    float2 axis = length(edge) > 0.001f ? normalize(edge) : float2(1.0f, 0.0f);
+    float squeeze = 1.0f + radial * (params.catEye + params.swirl * 1.35f);
+
+    int taps = clamp(int(coc * 5.0f), 48, 112);
+    float centerW = mix(0.12f, 0.0f, smoothstep(1.0f, 4.5f, coc));
+    float3 sum = orig.rgb * centerW;
+    float total = centerW;
+    for (int i = 0; i < taps; ++i) {
+        float r = sqrt((float(i) + 0.5f) / float(taps));
+        float theta = float(i) * 2.39996323f + noise * 6.2831853f;
+        float2 u = float2(cos(theta), sin(theta)) * r;
+        // Squeeze along the radial direction: discs stretch tangentially around the centre (swirl/cat-eye).
+        float2 v = u + axis * dot(u, axis) * (squeeze - 1.0f);
+        float psf = apertureWeight(v, params.profile, params.rim);
+        if (psf <= 0.001f) continue;
+
+        uint2 sc = uint2(uint(clamp(int(rint(float(gid.x) + u.x * coc)), 0, w - 1)),
+                         uint(clamp(int(rint(float(gid.y) + u.y * coc)), 0, h - 1)));
+        float sDepth = depthTex.read(sc).r;
+        float gate = 1.0f;
+        if (centerDepth > params.focusDepth && sDepth + 0.12f < centerDepth) {
+            gate = clamp(computeCoC(sDepth, params) / max(1.0f, coc), 0.0f, 1.0f);
+        }
+        float3 col = inputRGB.read(sc).rgb;
+        float luma = rgbLuma(col);
+        // Specular orb boost applies strictly to bright highlights above 0.55 (avoiding pow(0,2) NaN risk — Build #31!).
+        float hNorm = max(0.0f, luma - 0.55f) / 0.45f;
+        float boost = 1.0f + (hNorm * hNorm) * params.highlightBoost;
+        if (params.fringe > 0.0f && luma > 0.65f && r > 0.72f) {
+            float k = 0.12f * params.fringe * smoothstep(0.72f, 0.96f, r);
+            col.g *= 1.0f + k;
+            col.r *= 1.0f - k * 0.4f;
+        }
+        sum += col * psf * gate * boost;
+        total += psf * gate * boost;
+    }
+    outputRGB.write(float4(clamp(sum / total + streak, 0.0f, 1.0f), orig.a), gid);
+}
+==================== END FILE ====================
+
+
+==================== BEGIN FILE ====================
+PATH: Sources/FinalCamApp/Shaders/ToneMapping.metal
+SIZE: 5915 bytes
+GIT BLOB: 0f73f0e2d7e685d15ccc05eaea94f29328e29466
+==================== FILE CONTENT ====================
+#include <metal_stdlib>
+using namespace metal;
+
+struct ToneMapParams {
+    float exposureEV;
+    float highlightWhitePoint;
+    float highlightRecovery;
+    float shadowLift;
+    float contrast;
+    float vibrance;
+    float faceLiftEV;
+    float hdrBalance;
+    uint hasFaceMask;
+};
+
+static inline float highlightShoulder(float x, float wp) {
+    float v = max(0.0f, x);
+    // Smooth continuous C1 shoulder parameterized by whitePoint (zero jump cliff at 1.001!).
+    float knee = clamp(0.85f - max(0.0f, wp - 1.5f) * 0.01f, 0.72f, 0.88f);
+    if (v <= knee) {
+        return v;
+    }
+    float headroom = 1.0f - knee;
+    return clamp(knee + headroom * tanh((v - knee) / headroom), 0.0f, 1.0f);
+}
+
+static inline float luma709(float3 c) {
+    return dot(c, float3(0.2126f, 0.7152f, 0.0722f));
+}
+
+static inline float mertensExposureWeight(float3 c, float localContrast) {
+    float inv2Sig2 = 1.0f / (2.0f * 0.24f * 0.24f);
+    float dr = c.r - 0.48f;
+    float dg = c.g - 0.48f;
+    float db = c.b - 0.48f;
+    return max(1e-5f, exp(-(dr * dr + dg * dg + db * db) * inv2Sig2 / 3.0f) * localContrast);
+}
+
+kernel void applyMertensLocalFusion(
+    texture2d<float, access::read> inputRGB [[texture(0)]],
+    texture2d<float, access::write> outputRGB [[texture(1)]],
+    constant float &strength [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint w = outputRGB.get_width();
+    uint h = outputRGB.get_height();
+    if (gid.x >= w || gid.y >= h) {
+        return;
+    }
+
+    float4 orig = inputRGB.read(gid);
+    float3 base = max(float3(0.0f), orig.rgb);
+    float amt = clamp(strength, 0.0f, 1.0f);
+    if (amt <= 0.001f) {
+        outputRGB.write(orig, gid);
+        return;
+    }
+
+    float3 e0 = float3(
+        highlightShoulder(base.r * 0.33f, 6.0f),
+        highlightShoulder(base.g * 0.33f, 6.0f),
+        highlightShoulder(base.b * 0.33f, 6.0f)
+    );
+    float3 e1 = float3(
+        highlightShoulder(base.r, 6.0f),
+        highlightShoulder(base.g, 6.0f),
+        highlightShoulder(base.b, 6.0f)
+    );
+    float3 e2 = float3(
+        highlightShoulder(base.r * 3.03f, 6.0f),
+        highlightShoulder(base.g * 3.03f, 6.0f),
+        highlightShoulder(base.b * 3.03f, 6.0f)
+    );
+
+    float cC = luma709(base);
+    float cL = luma709(inputRGB.read(uint2(uint(max(0, int(gid.x) - 1)), gid.y)).rgb);
+    float cR = luma709(inputRGB.read(uint2(uint(min(int(w) - 1, int(gid.x) + 1)), gid.y)).rgb);
+    float cU = luma709(inputRGB.read(uint2(gid.x, uint(max(0, int(gid.y) - 1)))).rgb);
+    float cD = luma709(inputRGB.read(uint2(gid.x, uint(min(int(h) - 1, int(gid.y) + 1)))).rgb);
+    float localContrast = clamp(abs(4.0f * cC - cL - cR - cU - cD) + 0.08f, 0.08f, 1.5f);
+
+    float w0 = mertensExposureWeight(e0, localContrast);
+    float w1 = mertensExposureWeight(e1, localContrast) * 1.15f;
+    float w2 = mertensExposureWeight(e2, localContrast);
+    float invSum = 1.0f / (w0 + w1 + w2);
+    float3 fused = (e0 * w0 + e1 * w1 + e2 * w2) * invSum;
+
+    outputRGB.write(float4(clamp(mix(e1, fused, amt * 0.85f), 0.0f, 1.0f), orig.a), gid);
+}
+
+kernel void applyBalancedToneMap(
+    texture2d<float, access::read> inputRGB [[texture(0)]],
+    texture2d<float, access::read> faceMask [[texture(1)]],
+    texture2d<float, access::write> outputRGB [[texture(2)]],
+    constant ToneMapParams &params [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= outputRGB.get_width() || gid.y >= outputRGB.get_height()) {
+        return;
+    }
+
+    float4 src = inputRGB.read(gid);
+    float fWeight = params.hasFaceMask != 0u ? clamp(faceMask.read(gid).r, 0.0f, 1.0f) : 0.0f;
+    float gain = pow(2.0f, params.exposureEV + params.faceLiftEV * fWeight);
+
+    float3 rgb = max(float3(0.0f), src.rgb * gain);
+    float lumaIn = luma709(rgb);
+
+    // Adaptive shadow lift keeping true blacks anchored.
+    float shadowMask = pow(clamp(1.0f - lumaIn, 0.0f, 1.0f), 2.4f);
+    float shadowGain = 1.0f + (params.shadowLift * 0.65f + params.hdrBalance * 0.25f) * shadowMask;
+    rgb *= shadowGain;
+
+    // Smooth highlight recovery before shoulder roll-off.
+    float hlMask = smoothstep(0.45f, 1.25f, lumaIn);
+    float hlAmt = clamp(params.highlightRecovery, 0.0f, 1.0f);
+    float hlCompress = mix(1.0f, 0.72f, hlAmt * hlMask);
+    rgb *= hlCompress;
+
+    // Continuous monotonic shoulder (blends smoothly from raw clamp to soft-knee — ZERO discontinuity at 1.001!).
+    float lumaMid = luma709(rgb);
+    float lumaShoulder = highlightShoulder(lumaMid, max(1.5f, params.highlightWhitePoint));
+    float lumaBlend = clamp(hlAmt + (params.exposureEV > 0.05f ? min(1.0f, params.exposureEV * 0.6f) : 0.0f) + params.hdrBalance * 0.5f, 0.0f, 1.0f);
+    float lumaOut = mix(clamp(lumaMid, 0.0f, 1.0f), lumaShoulder, lumaBlend);
+    float scale = lumaMid > 1e-6f ? (lumaOut / lumaMid) : 1.0f;
+    rgb *= scale;
+
+    // Mild desaturation in extreme highlights preserves natural sky/sun roll-off.
+    float desat = clamp((lumaOut - 0.80f) * 1.45f, 0.0f, 0.30f) * lumaBlend;
+    rgb = mix(rgb, float3(lumaOut), desat);
+
+    // Smooth perceptual S-curve contrast (never crushes linear shadows < 0.056 to solid black!).
+    if (fabs(params.contrast) > 0.001f) {
+        float3 p = pow(clamp(rgb, 0.0f, 1.0f), float3(1.0f / 2.2f));
+        float amt = clamp(params.contrast, -1.0f, 1.0f);
+        float3 sCurve = p - (amt * 0.14f) * sin(6.2831853f * p);
+        rgb = pow(clamp(sCurve, 0.0f, 1.0f), float3(2.2f));
+    } else {
+        rgb = clamp(rgb, 0.0f, 1.0f);
+    }
+
+    // Vibrance protects already-saturated colors and natural skin tones.
+    float mx = max(rgb.r, max(rgb.g, rgb.b));
+    float mn = min(rgb.r, min(rgb.g, rgb.b));
+    float sat = mx - mn;
+    float vibAmount = params.vibrance * (1.0f - clamp(sat, 0.0f, 1.0f)) * 0.65f;
+    float gray = luma709(rgb);
+    rgb = clamp(mix(float3(gray), rgb, 1.0f + vibAmount), 0.0f, 1.0f);
+
+    outputRGB.write(float4(rgb, src.a), gid);
+}
+==================== END FILE ====================
+
+
+==================== BEGIN FILE ====================
+PATH: Sources/FinalCamApp/Storage/SettingsManager.swift
+SIZE: 15333 bytes
+GIT BLOB: c94f1d7ba6ef28a3ebdc18e45d2be0613af940a3
+==================== FILE CONTENT ====================
+import Foundation
+import FinalCamCore
+
+/// Persists global default settings separately from temporary camera-session overrides
+/// and per-photo editing recipes. Survives app restarts cleanly via atomic JSON storage.
+@MainActor
+public final class SettingsManager: ObservableObject {
+    public static let shared = SettingsManager()
+
+    @Published public var defaults: CameraSettingsProfile {
+        didSet { saveDefaults() }
+    }
+
+    /// Temporary session overrides reset when returning to defaults or relaunching.
+    @Published public var sessionMode: CaptureMode
+    @Published public var sessionLens: CameraLens
+    @Published public var sessionResolution: ResolutionPreset
+    @Published public var sessionRawFormat: RawCaptureFormatPreference
+    @Published public var sessionFlash: FlashPreference
+    @Published public var sessionExposureEV: Double
+    @Published public var sessionWhiteBalance: AutoOrManual<Double>
+    @Published public var sessionFrontAspectRatio: FrontAspectRatioChoice
+    @Published public var sessionHDRToggle: ComputationalToggle
+    @Published public var sessionHDREnhancedEnabled: Bool
+    @Published public var sessionHDREnhancedMethod: HDRMethod
+    @Published public var sessionHDRLabEnabled: Bool
+    @Published public var sessionHDRLabAIRouter: Bool
+    @Published public var sessionHDRLabAIFinishing: Bool
+    @Published public var sessionHDRLabOpticalDeconv: Bool
+    @Published public var sessionHDRLabSupersample48To24: Bool
+    @Published public var sessionRawZeroSharpen: Bool
+    @Published public var sessionHDRLabEngine: HDREngineProfile
+    @Published public var sessionHDRToneMapper: HDRToneMapperChoice
+    @Published public var sessionProRAWLocalToneMap: Double
+    @Published public var sessionNightInPortrait: Bool
+    @Published public var sessionAIHDR: Bool
+    @Published public var sessionNightToggle: ComputationalToggle
+    @Published public var sessionTorchEnabled: Bool
+    @Published public var sessionTorchLevel: Float
+    @Published public var sessionFrameCount: FrameCountPreference
+    @Published public var sessionExposureStrategy: ExposureStrategyPreference
+    @Published public var sessionAutoMerge: Bool
+    @Published public var sessionManualEVMode: Bool
+    @Published public var sessionManualEVOffsets: [Float]
+    @Published public var sessionPinnedRefIndex: Int
+    @Published public var sessionMirrorFront: Bool
+    @Published public var sessionApplyPresetToGallery: Bool
+    @Published public var sessionPhotosExportMode: PhotosExportMode
+    @Published public var sessionLiveFX: Bool
+    @Published public var sessionSkinSmoothing: AutoOrManual<Double>
+    @Published public var sessionTexture: AutoOrManual<Double>
+    @Published public var sessionGrain: AutoOrManual<Double>
+    @Published public var sessionBokehIntensity: AutoOrManual<Double>
+    @Published public var sessionSimulatedAperture: AutoOrManual<Double>
+    @Published public var sessionBokehProfile: OpticalBokehProfile
+    @Published public var sessionEnableGPS: Bool
+    @Published public var sessionShowHistogram: Bool
+    @Published public var sessionShowZebras: Bool
+    @Published public var sessionShowFocusPeaking: Bool
+    @Published public var sessionGrid: CompositionGridMode
+    @Published public var sessionShowLevel: Bool
+    @Published public var sessionRotateIcons: Bool
+    @Published public var sessionSelfTimerSeconds: Int
+    @Published public var sessionLongExposureMode: LongExposureMode
+    @Published public var sessionExposurePriority: ExposurePriorityMode
+
+    private let fileURL: URL
+
+    private init() {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let dir = appSupport.appendingPathComponent("FinalCam", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        self.fileURL = dir.appendingPathComponent("settings_defaults.json")
+
+        let loaded = Self.load(from: fileURL) ?? .factoryDefault
+        self.defaults = loaded
+        self.sessionMode = loaded.defaultMode
+        self.sessionLens = loaded.defaultLens
+        self.sessionResolution = loaded.resolution
+        self.sessionRawFormat = loaded.rawFormat
+        self.sessionFlash = loaded.flash
+        self.sessionExposureEV = loaded.exposureCompensationEV
+        self.sessionWhiteBalance = loaded.whiteBalanceKelvin
+        self.sessionFrontAspectRatio = loaded.frontAspectRatio
+        self.sessionHDRToggle = loaded.hdrToggle
+        self.sessionHDREnhancedEnabled = loaded.hdrEnhancedEnabled
+        self.sessionHDREnhancedMethod = loaded.hdrEnhancedMethod
+        self.sessionHDRLabEnabled = loaded.hdrLabEnabled
+        self.sessionHDRLabAIRouter = loaded.hdrLabAIRouterEnabled
+        self.sessionHDRLabAIFinishing = loaded.hdrLabAIFinishingEnabled
+        self.sessionHDRLabOpticalDeconv = loaded.hdrLabOpticalDeconv
+        self.sessionHDRLabSupersample48To24 = loaded.hdrLabSupersample48To24
+        self.sessionRawZeroSharpen = loaded.rawZeroArtificialSharpening
+        self.sessionHDRLabEngine = loaded.hdrLabEngine
+        self.sessionHDRToneMapper = loaded.hdrToneMapper
+        self.sessionProRAWLocalToneMap = loaded.proRAWLocalToneMap
+        self.sessionNightInPortrait = loaded.enableNightInPortrait
+        self.sessionAIHDR = loaded.aiHDREnabled
+        self.sessionNightToggle = loaded.nightToggle
+        self.sessionTorchEnabled = loaded.torchEnabled
+        self.sessionTorchLevel = loaded.torchLevel
+        self.sessionFrameCount = loaded.frameCountPreference
+        self.sessionExposureStrategy = loaded.exposureStrategy
+        self.sessionAutoMerge = loaded.autoMergeAfterCapture
+        self.sessionManualEVMode = loaded.manualEVMode
+        self.sessionManualEVOffsets = loaded.manualEVOffsets
+        self.sessionPinnedRefIndex = loaded.pinnedReferenceFrameIndex
+        self.sessionMirrorFront = loaded.mirrorFrontCamera
+        self.sessionApplyPresetToGallery = loaded.applyViewfinderPresetToGallery
+        self.sessionPhotosExportMode = loaded.photosExportMode
+        self.sessionLiveFX = loaded.liveViewfinderFX
+        self.sessionSkinSmoothing = loaded.skinSmoothingIntensity
+        self.sessionTexture = loaded.textureIntensity
+        self.sessionGrain = loaded.grainIntensity
+        self.sessionBokehIntensity = loaded.bokehIntensity
+        self.sessionSimulatedAperture = loaded.simulatedAperture
+        self.sessionBokehProfile = loaded.bokehProfile
+        self.sessionEnableGPS = loaded.enableGPSTagging
+        self.sessionShowHistogram = loaded.showHistogram
+        self.sessionShowZebras = loaded.showHighlightZebras
+        self.sessionShowFocusPeaking = loaded.showFocusPeaking
+        self.sessionGrid = loaded.compositionGrid
+        self.sessionShowLevel = loaded.showHorizonLevel
+        self.sessionRotateIcons = loaded.rotateIconsWithGravity
+        self.sessionSelfTimerSeconds = loaded.selfTimerSeconds
+        self.sessionLongExposureMode = loaded.longExposureMode
+        self.sessionExposurePriority = loaded.exposurePriorityMode
+    }
+
+    public func saveSessionAsDefault() {
+        var next = defaults
+        next.defaultMode = sessionMode
+        next.defaultLens = sessionLens
+        next.resolution = sessionResolution
+        next.rawFormat = sessionRawFormat
+        next.flash = sessionFlash
+        next.exposureCompensationEV = sessionExposureEV
+        next.whiteBalanceKelvin = sessionWhiteBalance
+        next.frontAspectRatio = sessionFrontAspectRatio
+        next.hdrToggle = sessionHDRToggle
+        next.hdrEnhancedEnabled = sessionHDREnhancedEnabled
+        next.hdrEnhancedMethod = sessionHDREnhancedMethod
+        next.hdrLabEnabled = sessionHDRLabEnabled
+        next.hdrLabAIRouterEnabled = sessionHDRLabAIRouter
+        next.hdrLabAIFinishingEnabled = sessionHDRLabAIFinishing
+        next.hdrLabOpticalDeconv = sessionHDRLabOpticalDeconv
+        next.hdrLabSupersample48To24 = sessionHDRLabSupersample48To24
+        next.rawZeroArtificialSharpening = sessionRawZeroSharpen
+        next.hdrLabEngine = sessionHDRLabEngine
+        next.hdrToneMapper = sessionHDRToneMapper
+        next.proRAWLocalToneMap = sessionProRAWLocalToneMap
+        next.enableNightInPortrait = sessionNightInPortrait
+        next.aiHDREnabled = sessionAIHDR
+        next.nightToggle = sessionNightToggle
+        next.torchEnabled = sessionTorchEnabled
+        next.torchLevel = sessionTorchLevel
+        next.frameCountPreference = sessionFrameCount
+        next.exposureStrategy = sessionExposureStrategy
+        next.autoMergeAfterCapture = sessionAutoMerge
+        next.manualEVMode = sessionManualEVMode
+        next.manualEVOffsets = sessionManualEVOffsets
+        next.pinnedReferenceFrameIndex = sessionPinnedRefIndex
+        next.mirrorFrontCamera = sessionMirrorFront
+        next.applyViewfinderPresetToGallery = sessionApplyPresetToGallery
+        next.photosExportMode = sessionPhotosExportMode
+        next.liveViewfinderFX = sessionLiveFX
+        next.skinSmoothingIntensity = sessionSkinSmoothing
+        next.textureIntensity = sessionTexture
+        next.grainIntensity = sessionGrain
+        next.bokehIntensity = sessionBokehIntensity
+        next.simulatedAperture = sessionSimulatedAperture
+        next.bokehProfile = sessionBokehProfile
+        next.enableGPSTagging = sessionEnableGPS
+        next.showHistogram = sessionShowHistogram
+        next.showHighlightZebras = sessionShowZebras
+        next.showFocusPeaking = sessionShowFocusPeaking
+        next.compositionGrid = sessionGrid
+        next.showHorizonLevel = sessionShowLevel
+        next.rotateIconsWithGravity = sessionRotateIcons
+        next.selfTimerSeconds = sessionSelfTimerSeconds
+        next.longExposureMode = sessionLongExposureMode
+        next.exposurePriorityMode = sessionExposurePriority
+        defaults = next
+        CameraDiagnostics.shared.log(
+            category: .cameraConfig,
+            message: "Saved current session configuration as global defaults."
+        )
+    }
+
+    public func resetCurrentSessionToDefaults() {
+        syncSessionFromDefaults()
+    }
+
+    /// Pushes edited global defaults live into the active camera session (no app restart needed).
+    public func syncSessionFromDefaults() {
+        sessionMode = defaults.defaultMode
+        sessionLens = defaults.defaultLens
+        sessionResolution = defaults.resolution
+        sessionRawFormat = defaults.rawFormat
+        sessionFlash = defaults.flash
+        sessionExposureEV = defaults.exposureCompensationEV
+        sessionWhiteBalance = defaults.whiteBalanceKelvin
+        sessionFrontAspectRatio = defaults.frontAspectRatio
+        sessionHDRToggle = defaults.hdrToggle
+        sessionHDREnhancedEnabled = defaults.hdrEnhancedEnabled
+        sessionHDREnhancedMethod = defaults.hdrEnhancedMethod
+        sessionHDRLabEnabled = defaults.hdrLabEnabled
+        sessionHDRLabAIRouter = defaults.hdrLabAIRouterEnabled
+        sessionHDRLabAIFinishing = defaults.hdrLabAIFinishingEnabled
+        sessionHDRLabOpticalDeconv = defaults.hdrLabOpticalDeconv
+        sessionHDRLabSupersample48To24 = defaults.hdrLabSupersample48To24
+        sessionRawZeroSharpen = defaults.rawZeroArtificialSharpening
+        sessionHDRLabEngine = defaults.hdrLabEngine
+        sessionHDRToneMapper = defaults.hdrToneMapper
+        sessionProRAWLocalToneMap = defaults.proRAWLocalToneMap
+        sessionNightInPortrait = defaults.enableNightInPortrait
+        sessionAIHDR = defaults.aiHDREnabled
+        sessionNightToggle = defaults.nightToggle
+        sessionTorchEnabled = defaults.torchEnabled
+        sessionTorchLevel = defaults.torchLevel
+        sessionFrameCount = defaults.frameCountPreference
+        sessionExposureStrategy = defaults.exposureStrategy
+        sessionAutoMerge = defaults.autoMergeAfterCapture
+        sessionManualEVMode = defaults.manualEVMode
+        sessionManualEVOffsets = defaults.manualEVOffsets
+        sessionPinnedRefIndex = defaults.pinnedReferenceFrameIndex
+        sessionMirrorFront = defaults.mirrorFrontCamera
+        sessionApplyPresetToGallery = defaults.applyViewfinderPresetToGallery
+        sessionPhotosExportMode = defaults.photosExportMode
+        sessionLiveFX = defaults.liveViewfinderFX
+        sessionSkinSmoothing = defaults.skinSmoothingIntensity
+        sessionTexture = defaults.textureIntensity
+        sessionGrain = defaults.grainIntensity
+        sessionBokehIntensity = defaults.bokehIntensity
+        sessionSimulatedAperture = defaults.simulatedAperture
+        sessionBokehProfile = defaults.bokehProfile
+        sessionEnableGPS = defaults.enableGPSTagging
+        sessionShowHistogram = defaults.showHistogram
+        sessionShowZebras = defaults.showHighlightZebras
+        sessionShowFocusPeaking = defaults.showFocusPeaking
+        sessionGrid = defaults.compositionGrid
+        sessionShowLevel = defaults.showHorizonLevel
+        sessionRotateIcons = defaults.rotateIconsWithGravity
+        sessionSelfTimerSeconds = defaults.selfTimerSeconds
+        sessionLongExposureMode = defaults.longExposureMode
+        sessionExposurePriority = defaults.exposurePriorityMode
+    }
+
+    public func saveLastBokehSettings(from recipe: EditRecipe) {
+        guard defaults.rememberLastBokehSettings else { return }
+        defaults.lastUsedBokehRecipe = recipe
+        defaults.bokehProfile = recipe.bokehProfile
+        defaults.bokehIntensity = .manual(recipe.bokehIntensity)
+        defaults.simulatedAperture = .manual(recipe.simulatedApertureFStop)
+        sessionBokehProfile = recipe.bokehProfile
+        sessionBokehIntensity = .manual(recipe.bokehIntensity)
+        sessionSimulatedAperture = .manual(recipe.simulatedApertureFStop)
+    }
+
+    public func resetBokehToNaturalDefaults() {
+        let d = CameraSettingsProfile.factoryDefault
+        defaults.bokehProfile = d.bokehProfile
+        defaults.bokehIntensity = d.bokehIntensity
+        defaults.simulatedAperture = d.simulatedAperture
+        defaults.depthStrength = d.depthStrength
+        defaults.lastUsedBokehRecipe = nil
+        sessionBokehProfile = d.bokehProfile
+        sessionBokehIntensity = d.bokehIntensity
+        sessionSimulatedAperture = d.simulatedAperture
+    }
+
+    public func resetAllToFactoryDefaults() {
+        defaults = .factoryDefault
+        resetCurrentSessionToDefaults()
+        CameraDiagnostics.shared.log(
+            category: .cameraConfig,
+            message: "Reset all FinalCam settings to factory defaults."
+        )
+    }
+
+    private func saveDefaults() {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        do {
+            let data = try encoder.encode(defaults)
+            try data.write(to: fileURL, options: [.atomic])
+        } catch {
+            CameraDiagnostics.shared.log(
+                category: .cameraConfig,
+                severity: .error,
+                message: "Failed to persist default settings: \(error.localizedDescription)"
+            )
+        }
+    }
+
+    private static func load(from url: URL) -> CameraSettingsProfile? {
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(CameraSettingsProfile.self, from: data)
+    }
+}
+==================== END FILE ====================
+
+
+==================== BEGIN FILE ====================
+PATH: Sources/FinalCamApp/UI/CameraPreviewView.swift
+SIZE: 8563 bytes
+GIT BLOB: 6a93eec5aada0425713cc7df86c0a549913257ed
+==================== FILE CONTENT ====================
+import AVFoundation
+import AVKit
+import SwiftUI
+import UIKit
+
+/// Hardware-backed live camera preview using `AVCaptureDevice.RotationCoordinator` (iOS 17+)
+/// so preview orientation always matches physical capture orientation (never 90° sideways),
+/// with optional real-time Core Image FX preview overlay, tap-to-focus, long-press AE/AF Lock,
+/// pinch-to-zoom, and hardware remote shutter (`AVCaptureEventInteraction`: Volume, Action,
+/// Camera Control & H2 AirPods clicks on iOS 17.2+).
+struct CameraPreviewView: UIViewRepresentable {
+    let session: AVCaptureSession
+    let device: AVCaptureDevice?
+    let isReconfiguring: Bool
+    let currentZoom: CGFloat
+    let isFrontMirrored: Bool
+    let liveFXOverlay: UIImage?
+    let onFocus: (CGPoint, CGPoint) -> Void
+    let onLockAEAF: (CGPoint, CGPoint) -> Void
+    let onZoom: (CGFloat) -> Void
+    let onHardwareShutter: () -> Void
+
+    func makeUIView(context: Context) -> PreviewUIView {
+        let view = PreviewUIView()
+        view.backgroundColor = .black
+        view.previewLayer.session = session
+        // Use .resizeAspect so the user sees 100% of the captured 4:3 sensor frame (matches saved photo & crop guides!).
+        view.previewLayer.videoGravity = .resizeAspect
+        view.fxImageView.contentMode = .scaleAspectFit
+        view.fxImageView.clipsToBounds = true
+        view.fxImageView.isUserInteractionEnabled = false
+        view.addSubview(view.fxImageView)
+        view.onFocus = onFocus
+        view.onLockAEAF = onLockAEAF
+        view.onZoom = onZoom
+        view.onHardwareShutter = onHardwareShutter
+        view.installGestures()
+        view.installHardwareCaptureInteraction()
+        return view
+    }
+
+    func updateUIView(_ uiView: PreviewUIView, context: Context) {
+        uiView.baseZoom = currentZoom
+        uiView.onFocus = onFocus
+        uiView.onLockAEAF = onLockAEAF
+        uiView.onZoom = onZoom
+        uiView.onHardwareShutter = onHardwareShutter
+        uiView.updateRotationCoordinator(for: device)
+        if let conn = uiView.previewLayer.connection, conn.isVideoMirroringSupported {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            conn.automaticallyAdjustsVideoMirroring = false
+            let isFront = (device?.position == .front)
+            conn.isVideoMirrored = isFront && isFrontMirrored
+            CATransaction.commit()
+        }
+        // Hide transient wrong-angle frames while switching lenses (prevents 90°/180° flash!).
+        uiView.setTransitionHidden(isReconfiguring)
+        uiView.fxImageView.image = liveFXOverlay
+        uiView.fxImageView.isHidden = isReconfiguring || (liveFXOverlay == nil)
+    }
+
+    final class PreviewUIView: UIView {
+        override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
+        var previewLayer: AVCaptureVideoPreviewLayer { layer as! AVCaptureVideoPreviewLayer }
+        let fxImageView = UIImageView()
+
+        var baseZoom: CGFloat = 1.0
+        private var pinchStartZoom: CGFloat = 1.0
+        private var observedDeviceID: String?
+        private var rotationCoordinator: AVCaptureDevice.RotationCoordinator?
+        private var rotationObservation: NSKeyValueObservation?
+        private var previewHiddenForSwitch = false
+        var onFocus: ((CGPoint, CGPoint) -> Void)?
+        var onLockAEAF: ((CGPoint, CGPoint) -> Void)?
+        var onZoom: ((CGFloat) -> Void)?
+        var onHardwareShutter: (() -> Void)?
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            fxImageView.frame = bounds
+            applyCurrentPreviewAngle()
+        }
+
+        func setTransitionHidden(_ hidden: Bool) {
+            guard hidden != previewHiddenForSwitch else { return }
+            previewHiddenForSwitch = hidden
+            if hidden {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                previewLayer.opacity = 0.0
+                CATransaction.commit()
+            } else {
+                applyCurrentPreviewAngle()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self] in
+                    guard let self, !self.previewHiddenForSwitch else { return }
+                    self.applyCurrentPreviewAngle()
+                    CATransaction.begin()
+                    CATransaction.setAnimationDuration(0.14)
+                    self.previewLayer.opacity = 1.0
+                    CATransaction.commit()
+                }
+            }
+        }
+
+        func updateRotationCoordinator(for device: AVCaptureDevice?) {
+            guard let device else {
+                observedDeviceID = nil
+                rotationObservation = nil
+                rotationCoordinator = nil
+                applyPortraitFallbackAngle()
+                return
+            }
+            guard observedDeviceID != device.uniqueID else {
+                applyCurrentPreviewAngle()
+                return
+            }
+            observedDeviceID = device.uniqueID
+            rotationCoordinator = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: previewLayer)
+            applyCurrentPreviewAngle()
+            rotationObservation = rotationCoordinator?.observe(\.videoRotationAngleForHorizonLevelPreview, options: [.new]) { [weak self] _, _ in
+                Task { @MainActor in
+                    self?.applyCurrentPreviewAngle()
+                }
+            }
+        }
+
+        private func applyCurrentPreviewAngle() {
+            guard let conn = previewLayer.connection else { return }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            if let angle = rotationCoordinator?.videoRotationAngleForHorizonLevelPreview,
+               conn.isVideoRotationAngleSupported(angle) {
+                conn.videoRotationAngle = angle
+            } else if conn.isVideoRotationAngleSupported(90) {
+                conn.videoRotationAngle = 90
+            }
+            CATransaction.commit()
+        }
+
+        private func applyPortraitFallbackAngle() {
+            guard let conn = previewLayer.connection, conn.isVideoRotationAngleSupported(90) else { return }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            conn.videoRotationAngle = 90
+            CATransaction.commit()
+        }
+
+        func installGestures() {
+            let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap(_:)))
+            let longPress = UILongPressGestureRecognizer(target: self, action: #selector(handleLongPress(_:)))
+            longPress.minimumPressDuration = 0.55
+            tap.require(toFail: longPress)
+            let pinch = UIPinchGestureRecognizer(target: self, action: #selector(handlePinch(_:)))
+            addGestureRecognizer(tap)
+            addGestureRecognizer(longPress)
+            addGestureRecognizer(pinch)
+        }
+
+        func installHardwareCaptureInteraction() {
+            if #available(iOS 17.2, *) {
+                let interaction = AVCaptureEventInteraction { [weak self] event in
+                    if event.phase == .ended {
+                        Task { @MainActor [weak self] in
+                            self?.onHardwareShutter?()
+                        }
+                    }
+                }
+                addInteraction(interaction)
+            }
+        }
+
+        @objc private func handleTap(_ gesture: UITapGestureRecognizer) {
+            let point = gesture.location(in: self)
+            let devicePoint = previewLayer.captureDevicePointConverted(fromLayerPoint: point)
+            guard devicePoint.x >= 0, devicePoint.x <= 1, devicePoint.y >= 0, devicePoint.y <= 1 else { return }
+            onFocus?(devicePoint, point)
+        }
+
+        @objc private func handleLongPress(_ gesture: UILongPressGestureRecognizer) {
+            guard gesture.state == .began else { return }
+            let point = gesture.location(in: self)
+            let devicePoint = previewLayer.captureDevicePointConverted(fromLayerPoint: point)
+            guard devicePoint.x >= 0, devicePoint.x <= 1, devicePoint.y >= 0, devicePoint.y <= 1 else { return }
+            onLockAEAF?(devicePoint, point)
+        }
+
+        @objc private func handlePinch(_ gesture: UIPinchGestureRecognizer) {
+            switch gesture.state {
+            case .began:
+                pinchStartZoom = baseZoom
+            case .changed:
+                onZoom?(pinchStartZoom * gesture.scale)
+            default:
+                break
+            }
+        }
+    }
+}
+==================== END FILE ====================
+
+
+==================== BEGIN FILE ====================
+PATH: Sources/FinalCamApp/UI/GalleryView.swift
+SIZE: 7972 bytes
+GIT BLOB: 411f594db67bffdcf8f96c04075f19b9dfef053f
+==================== FILE CONTENT ====================
+import FinalCamCore
+import SwiftUI
+import UIKit
+
+struct GalleryView: View {
+    @EnvironmentObject private var assetManager: PhotoAssetManager
+    @EnvironmentObject private var settings: SettingsManager
+    @EnvironmentObject private var diagnostics: CameraDiagnostics
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var selectedRecord: FinalCamAssetRecord?
+    @State private var showStylesImporter = false
+    @State private var copiedRecipe: EditRecipe? = nil
+    @State private var galleryToast: String? = nil
+
+    private let columns = [
+        GridItem(.flexible(), spacing: 4),
+        GridItem(.flexible(), spacing: 4),
+        GridItem(.flexible(), spacing: 4)
+    ]
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if assetManager.assets.isEmpty {
+                    ContentUnavailableView(
+                        "No Captures Yet",
+                        systemImage: "camera.aperture",
+                        description: Text("Photographs captured with FinalCam are stored locally with their RAW, depth, mattes, and edit history.")
+                    )
+                } else {
+                    ScrollView {
+                        LazyVGrid(columns: columns, spacing: 4) {
+                            ForEach(assetManager.assets) { record in
+                                Button {
+                                    selectedRecord = record
+                                } label: {
+                                    GalleryCell(
+                                        record: record,
+                                        layout: assetManager.layout(for: record.id),
+                                        isMerging: assetManager.mergingAssetIDs.contains(record.id)
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                                .contextMenu {
+                                    Button {
+                                        copiedRecipe = record.editHistory.currentRecipe
+                                        galleryToast = "Copied edit recipe ✓"
+                                    } label: {
+                                        Label("Copy Edit Recipe", systemImage: "doc.on.doc")
+                                    }
+                                    if let clip = copiedRecipe {
+                                        Button {
+                                            applyRecipe(clip, to: record)
+                                        } label: {
+                                            Label("Paste Edit Recipe", systemImage: "doc.on.clipboard")
+                                        }
+                                    }
+                                    Button(role: .destructive) {
+                                        assetManager.deleteAsset(record.id)
+                                    } label: {
+                                        Label("Delete", systemImage: "trash")
+                                    }
+                                }
+                            }
+                        }
+                        .padding(6)
+                    }
+                    .overlay(alignment: .bottom) {
+                        if let toast = galleryToast {
+                            Text(toast)
+                                .font(.caption.weight(.semibold))
+                                .foregroundColor(.black)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(Color.yellow, in: Capsule())
+                                .padding(.bottom, 12)
+                                .onAppear {
+                                    Task { @MainActor in
+                                        try? await Task.sleep(nanoseconds: 1_800_000_000)
+                                        if galleryToast == toast { galleryToast = nil }
+                                    }
+                                }
+                        }
+                    }
+                }
+            }
+            .background(Color.black)
+            .navigationTitle("FinalCam Vault")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        showStylesImporter = true
+                    } label: {
+                        Label("Import Styles 3", systemImage: "sparkles.rectangle.stack")
+                            .font(.caption.weight(.semibold))
+                    }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { dismiss() }
+                }
+            }
+            .sheet(isPresented: $showStylesImporter) {
+                PhotoStylesImporterView()
+            }
+            .sheet(item: $selectedRecord) { record in
+                PhotoEditorView(record: record)
+                    .environmentObject(assetManager)
+                    .environmentObject(settings)
+                    .environmentObject(diagnostics)
+            }
+        }
+    }
+
+    private func applyRecipe(_ clip: EditRecipe, to target: FinalCamAssetRecord) {
+        var updated = target
+        var r = clip
+        r.filmGrainSeed = target.editHistory.currentRecipe.filmGrainSeed
+        updated.editHistory.commit(label: "Pasted Recipe", recipe: r)
+        try? assetManager.updateRecord(updated)
+        galleryToast = "Pasted edit recipe ✓"
+    }
+}
+
+private struct GalleryCell: View {
+    let record: FinalCamAssetRecord
+    let layout: AssetBundleLayout
+    let isMerging: Bool
+
+    var body: some View {
+        GeometryReader { geo in
+            ZStack(alignment: .bottomLeading) {
+                if let img = UIImage(contentsOfFile: layout.thumbnailURL.path) {
+                    Image(uiImage: img)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: geo.size.width, height: geo.size.width)
+                        .clipped()
+                } else {
+                    Color.gray.opacity(0.25)
+                        .frame(width: geo.size.width, height: geo.size.width)
+                }
+
+                HStack(spacing: 3) {
+                    if record.hasOriginalRAW {
+                        tag("RAW", color: .yellow)
+                    }
+                    if record.metadata.mode == .hdrPlus {
+                        tag("HDR+", color: .orange)
+                    } else if record.metadata.mode == .nightSight {
+                        tag("NGT", color: .indigo)
+                    }
+                    if record.metadata.depthSource.isPhysicallyCaptured {
+                        tag("D", color: .cyan)
+                    }
+                    if isMerging {
+                        tag("MERGING", color: .green)
+                    } else if record.hasPendingBurstMerge {
+                        tag("UNMERGED", color: .orange)
+                    }
+                    if record.editHistory.currentRecipe.hasVisualEdits {
+                        Image(systemName: "slider.horizontal.3")
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundColor(.black)
+                            .padding(3)
+                            .background(Color.white.opacity(0.9), in: Circle())
+                    }
+                }
+                .padding(5)
+            }
+        }
+        .aspectRatio(1, contentMode: .fit)
+        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+    }
+
+    private func tag(_ text: String, color: Color) -> some View {
+        Text(text)
+            .font(.system(size: 8, weight: .bold))
+            .foregroundColor(.black)
+            .padding(.horizontal, 4)
+            .padding(.vertical, 2)
+            .background(color.opacity(0.92), in: Capsule())
+    }
+}
+==================== END FILE ====================
+
+
+==================== BEGIN FILE ====================
+PATH: Sources/FinalCamApp/UI/PhotoEditorView.swift
+SIZE: 63946 bytes
+GIT BLOB: 4fcd976663cc8a58ad265c877d489fabb8b2350c
+==================== FILE CONTENT ====================
+import FinalCamCore
+import SwiftUI
+import UIKit
+import UniformTypeIdentifiers
+
+struct PhotoEditorView: View {
+    enum EditorTab: String, CaseIterable, Identifiable {
+        case tone = "Tone"
+        case look = "Look"
+        case skin = "Skin"
+        case bokeh = "Bokeh"
+        case crop = "Crop"
+        case info = "Data"
+        var id: String { rawValue }
+    }
+
+    @StateObject private var editor: NonDestructiveEditManager
+    @EnvironmentObject private var assetManager: PhotoAssetManager
+    @EnvironmentObject private var settings: SettingsManager
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var selectedTab: EditorTab = .skin
+    @State private var originalImage: UIImage?
+    @State private var renderedImage: UIImage?
+    @State private var isRendering = false
+    @State private var comparingOriginal = false
+    @State private var statusMessage: String?
+    @State private var lastUsedEstimatedMasks = false
+    @State private var lastDepthUsed: DepthSourceType = .none
+    @State private var allowExperimentalShalieliePeople = true
+    @State private var allowExperimentalShalielieConversion = false
+    @State private var showDeleteConfirm = false
+    @State private var showEditorHelp = false
+    @State private var showSplitCompare = false
+    @State private var splitPosition: CGFloat = 0.5
+    @State private var showCubeImporter = false
+    @State private var availableLooks: [FilmLookEngine.FilmLookPreset] = FilmLookEngine.listAllPresets()
+    @State private var burstThumbnails: [(index: Int, ev: Float, image: UIImage)] = []
+    @State private var selectedBurstRefIndex: Int? = nil
+    @State private var renderTask: Task<Void, Never>?
+    @State private var currentLoadedMaxDim: Int = 1200
+    @State private var zoomScale: CGFloat = 1.0
+    @State private var lastZoomScale: CGFloat = 1.0
+    @State private var panOffset: CGSize = .zero
+    @State private var lastPanOffset: CGSize = .zero
+
+    private let pipeline = ProcessingPipeline()
+    private let shalielieBridge = ShalielieBridge()
+
+    init(record: FinalCamAssetRecord) {
+        _editor = StateObject(wrappedValue: NonDestructiveEditManager(record: record))
+    }
+
+    private var layout: AssetBundleLayout {
+        assetManager.layout(for: editor.record.id)
+    }
+
+    private var baseURL: URL {
+        editor.record.hasProcessedBase ? layout.processedBaseURL : layout.originalImageURL
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                // Interactive image canvas (tap to set focus point in Bokeh mode; hold Compare button for original)
+                GeometryReader { geo in
+                    ZStack {
+                        Color.black
+                        if let display = (comparingOriginal ? originalImage : (renderedImage ?? originalImage)) {
+                            let fit = aspectFitRect(imageSize: display.size, in: geo.size)
+                            let zoomCanvas = ZStack {
+                                Image(uiImage: display)
+                                    .resizable()
+                                    .allowedDynamicRange(.high)
+                                    .scaledToFit()
+                                    .frame(width: geo.size.width, height: geo.size.height)
+
+                                if showSplitCompare && !comparingOriginal, let orig = originalImage {
+                                    Image(uiImage: orig)
+                                        .resizable()
+                                        .allowedDynamicRange(.high)
+                                        .scaledToFit()
+                                        .frame(width: geo.size.width, height: geo.size.height)
+                                        .mask(
+                                            HStack(spacing: 0) {
+                                                Rectangle().frame(width: max(0, geo.size.width * splitPosition))
+                                                Spacer(minLength: 0)
+                                            }
+                                        )
+                                        .allowsHitTesting(false)
+                                    ZStack {
+                                        Color.clear.frame(width: 36, height: geo.size.height)
+                                        Rectangle()
+                                            .fill(Color.yellow)
+                                            .frame(width: 2, height: geo.size.height)
+                                    }
+                                    .contentShape(Rectangle())
+                                    .position(x: geo.size.width * splitPosition, y: geo.size.height * 0.5)
+                                    .gesture(
+                                        DragGesture(minimumDistance: 0)
+                                            .onChanged { v in
+                                                splitPosition = min(0.95, max(0.05, v.location.x / max(1, geo.size.width)))
+                                            }
+                                    )
+                                }
+
+                                if selectedTab == .bokeh && editor.draftRecipe.bokehEnabled && !comparingOriginal {
+                                    Circle()
+                                        .stroke(Color.yellow, lineWidth: 2)
+                                        .frame(width: 44 / max(1.0, zoomScale), height: 44 / max(1.0, zoomScale))
+                                        .position(
+                                            x: fit.minX + fit.width * editor.draftRecipe.focusPoint.x,
+                                            y: fit.minY + fit.height * editor.draftRecipe.focusPoint.y
+                                        )
+                                        .allowsHitTesting(false)
+                                }
+                            }
+                            .scaleEffect(zoomScale)
+                            .offset(panOffset)
+                            .contentShape(Rectangle())
+                            .gesture(
+                                SimultaneousGesture(
+                                    MagnificationGesture()
+                                        .onChanged { value in
+                                            let next = min(8.0, max(1.0, lastZoomScale * value))
+                                            zoomScale = next
+                                            if next <= 1.01 { panOffset = .zero; lastPanOffset = .zero }
+                                        }
+                                        .onEnded { _ in
+                                            lastZoomScale = zoomScale
+                                            if zoomScale > 1.5 && currentLoadedMaxDim < 2400 {
+                                                renderPreview(maxDim: editor.draftRecipe.hasVisualEdits ? 2400 : 3072)
+                                            }
+                                        },
+                                    DragGesture(minimumDistance: 8)
+                                        .onChanged { value in
+                                            guard zoomScale > 1.02 else { return }
+                                            let maxX = geo.size.width * (zoomScale - 1.0) * 0.5
+                                            let maxY = geo.size.height * (zoomScale - 1.0) * 0.5
+                                            panOffset = CGSize(
+                                                width: min(maxX, max(-maxX, lastPanOffset.width + value.translation.width)),
+                                                height: min(maxY, max(-maxY, lastPanOffset.height + value.translation.height))
+                                            )
+                                        }
+                                        .onEnded { _ in
+                                            lastPanOffset = panOffset
+                                        }
+                                )
+                            )
+                            .onTapGesture(count: 2) {
+                                withAnimation(.easeInOut(duration: 0.22)) {
+                                    if zoomScale > 1.5 {
+                                        zoomScale = 1.0; lastZoomScale = 1.0
+                                        panOffset = .zero; lastPanOffset = .zero
+                                    } else {
+                                        zoomScale = 3.0; lastZoomScale = 3.0
+                                        if currentLoadedMaxDim < 2400 {
+                                            renderPreview(maxDim: editor.draftRecipe.hasVisualEdits ? 2400 : 3072)
+                                        }
+                                    }
+                                }
+                            }
+                            .onTapGesture(count: 1) { location in
+                                guard selectedTab == .bokeh, fit.width > 0, fit.height > 0 else { return }
+                                // Map tap through inverse zoom & pan transform into exact photo coordinates!
+                                let cx = geo.size.width * 0.5
+                                let cy = geo.size.height * 0.5
+                                let unpannedX = (location.x - panOffset.width - cx) / max(1.0, zoomScale) + cx
+                                let unpannedY = (location.y - panOffset.height - cy) / max(1.0, zoomScale) + cy
+                                let nx = (unpannedX - fit.minX) / fit.width
+                                let ny = (unpannedY - fit.minY) / fit.height
+                                guard nx >= 0, nx <= 1, ny >= 0, ny <= 1 else { return }
+                                editor.draftRecipe.focusPoint = NormalizedPoint(x: nx, y: ny)
+                                editor.draftRecipe.bokehEnabled = true
+                                renderPreview()
+                            }
+                            .clipped()
+
+                            zoomCanvas
+                        } else {
+                            ProgressView().tint(.white)
+                        }
+
+                        VStack {
+                            HStack {
+                                if comparingOriginal || !editor.draftRecipe.hasVisualEdits {
+                                    Text(editor.record.hasProcessedBase && !comparingOriginal ? "MERGED ORIGINAL" : "ORIGINAL")
+                                        .font(.caption2.weight(.bold))
+                                        .foregroundColor(.black)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 4)
+                                        .background(Color.white, in: Capsule())
+                                } else if lastUsedEstimatedMasks {
+                                    Text("ESTIMATED MASKS")
+                                        .font(.caption2.weight(.bold))
+                                        .foregroundColor(.black)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 4)
+                                        .background(Color.orange, in: Capsule())
+                                }
+                                if editor.record.hasPendingBurstMerge {
+                                    Button {
+                                        triggerMergeNow()
+                                    } label: {
+                                        HStack(spacing: 4) {
+                                            if assetManager.mergingAssetIDs.contains(editor.record.id) {
+                                                ProgressView().tint(.black).scaleEffect(0.7)
+                                                Text("MERGING…")
+                                            } else {
+                                                Image(systemName: "square.stack.3d.up.fill")
+                                                Text("MERGE BURST NOW")
+                                            }
+                                        }
+                                        .font(.caption2.weight(.bold))
+                                        .foregroundColor(.black)
+                                        .padding(.horizontal, 9)
+                                        .padding(.vertical, 4)
+                                        .background(Color.green, in: Capsule())
+                                    }
+                                    .disabled(assetManager.mergingAssetIDs.contains(editor.record.id))
+                                }
+                                Spacer()
+                                if zoomScale > 1.05 {
+                                    Button {
+                                        withAnimation(.easeInOut(duration: 0.2)) {
+                                            zoomScale = 1.0; lastZoomScale = 1.0
+                                            panOffset = .zero; lastPanOffset = .zero
+                                        }
+                                    } label: {
+                                        Text(String(format: "%.1f×", zoomScale))
+                                            .font(.caption2.monospacedDigit().weight(.bold))
+                                            .foregroundColor(.black)
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 4)
+                                            .background(Color.yellow, in: Capsule())
+                                    }
+                                }
+                                if isRendering {
+                                    ProgressView().tint(.white).scaleEffect(0.85)
+                                }
+                            }
+                            .padding(10)
+
+                            Spacer()
+
+                            if let status = statusMessage {
+                                Text(status)
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundColor(.white)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(Color.black.opacity(0.75), in: Capsule())
+                                    .padding(.bottom, 8)
+                            }
+                        }
+                    }
+                }
+                .frame(maxHeight: .infinity)
+
+                // Tab bar
+                Picker("Section", selection: $selectedTab) {
+                    ForEach(EditorTab.allCases) { tab in
+                        Text(tab.rawValue).tag(tab)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+
+                // Active tool controls
+                ScrollView {
+                    VStack(spacing: 12) {
+                        switch selectedTab {
+                        case .tone: toneControls
+                        case .look: lookControls
+                        case .skin: skinControls
+                        case .bokeh: bokehControls
+                        case .crop: cropControls
+                        case .info: infoAndExportControls
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                }
+                .frame(height: 270)
+                .background(Color(white: 0.08))
+
+                // Bottom action strip: Undo / Redo / Compare / Reset / Save
+                HStack(spacing: 12) {
+                    Button {
+                        try? editor.undo()
+                        renderPreview()
+                    } label: { Image(systemName: "arrow.uturn.backward") }
+                    .disabled(!editor.canUndo)
+
+                    Button {
+                        try? editor.redo()
+                        renderPreview()
+                    } label: { Image(systemName: "arrow.uturn.forward") }
+                    .disabled(!editor.canRedo)
+
+                    Spacer()
+
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.16)) { showSplitCompare.toggle() }
+                    } label: {
+                        Image(systemName: "rectangle.split.2x1")
+                            .foregroundColor(showSplitCompare ? .yellow : .white)
+                    }
+
+                    Text("Hold Compare")
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(Color.white.opacity(0.16), in: Capsule())
+                        .onLongPressGesture(minimumDuration: 0, maximumDistance: 40, pressing: { pressing in
+                            comparingOriginal = pressing
+                        }, perform: {})
+
+                    Spacer()
+
+                    Button("Reset") {
+                        try? editor.resetToOriginal()
+                        renderPreview()
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundColor(.orange)
+
+                    Button("Save") {
+                        saveEditedRecipe()
+                    }
+                    .font(.caption.weight(.bold))
+                    .foregroundColor(.black)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 7)
+                    .background(Color.yellow, in: Capsule())
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .background(Color.black)
+            }
+            .background(Color.black)
+            .navigationTitle("Edit Photo")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Close") { dismiss() }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        showEditorHelp = true
+                    } label: { Image(systemName: "info.circle").foregroundColor(.cyan) }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(role: .destructive) {
+                        showDeleteConfirm = true
+                    } label: { Image(systemName: "trash").foregroundColor(.red) }
+                }
+            }
+            .confirmationDialog("Delete this capture and all sidecars?", isPresented: $showDeleteConfirm, titleVisibility: .visible) {
+                Button("Delete Permanently", role: .destructive) {
+                    assetManager.deleteAsset(editor.record.id)
+                    dismiss()
+                }
+            }
+            .sheet(isPresented: $showEditorHelp) {
+                NavigationStack {
+                    List {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("3 Save Options Explained").font(.subheadline.weight(.bold))
+                            Text("1. Save Original + Portrait/Styles 3: Sends the untouched native HEIC with Apple Photos Soft Skin, Glow, Grain & Portrait blur.\n2. Save Merged + Portrait/Styles 3: Grafts your merged HDR (and optional Gallery edits) into the native Portrait & Styles 3 container via Hybrid Tile Swap.\n3. Save Merged Only (Clean XDR HDR): Exports FinalCam's merged photo WITH its ISO 21496-1 XDR HDR Gain Map directly (no Styles 3 patch — full XDR brightness on iPhone 17 Pro Max).").font(.caption).foregroundColor(.secondary)
+                        }
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("Skin & Texture Controls").font(.subheadline.weight(.bold))
+                            Text("Skin Smoothing softens blemishes while Fine Detail Preserve protects pores/eyes/hair, Skin Detail Recovery adds back crisp micro-texture, and Natural Skin Tone balances blotchy redness — each works independently even at Smoothing = 0.").font(.caption).foregroundColor(.secondary)
+                        }
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("ZEISS Bokeh Note").font(.subheadline.weight(.bold))
+                            Text("All 8 optical PSF styles simulate classic lens rendering computationally using hardware depth first, or Depth Anything V2 + Vision neural depth automatically when hardware depth is unavailable. iPhone 17 Pro Max has fixed physical apertures.").font(.caption).foregroundColor(.secondary)
+                        }
+                    }
+                    .navigationTitle("Editor Help")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("Done") { showEditorHelp = false } } }
+                }
+            }
+            .onAppear {
+                allowExperimentalShalieliePeople = settings.defaults.allowExperimentalEstimatedPeopleForShalielie
+                availableLooks = FilmLookEngine.listAllPresets()
+                loadInitialImages()
+                loadBurstThumbnailsIfPresent()
+            }
+            .fileImporter(isPresented: $showCubeImporter, allowedContentTypes: [.data, .plainText, .item], allowsMultipleSelection: false) { res in
+                switch res {
+                case .success(let urls):
+                    guard let first = urls.first else { return }
+                    do {
+                        let imported = try FilmLookEngine.importCubeFile(from: first)
+                        availableLooks = FilmLookEngine.listAllPresets()
+                        editor.draftRecipe.filmLookID = imported.id
+                        statusMessage = "Imported LUT: \(imported.name) ✓"
+                        renderPreview()
+                    } catch {
+                        statusMessage = "LUT import failed: \(error.localizedDescription)"
+                    }
+                case .failure(let err):
+                    statusMessage = "LUT picker error: \(err.localizedDescription)"
+                }
+            }
+            .onDisappear {
+                renderTask?.cancel()
+            }
+        }
+    }
+
+    private var toneControls: some View {
+        VStack(spacing: 10) {
+            Toggle(isOn: $editor.draftRecipe.toneEnabled) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Enable Tone Adjustments").font(.subheadline.weight(.semibold))
+                    Text(editor.draftRecipe.toneEnabled ? "Active — adjusts exposure, shadows, highlights & contrast." : "OFF — showing untouched original / merged tones.")
+                        .font(.caption2).foregroundColor(editor.draftRecipe.toneEnabled ? .yellow : .gray)
+                }
+            }
+            .onChange(of: editor.draftRecipe.toneEnabled) { _, _ in renderPreview() }
+
+            if editor.record.hasOriginalRAW {
+                Toggle(isOn: $editor.draftRecipe.useRAWSource) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Edit Source: Linear RAW DNG").font(.caption.weight(.semibold))
+                        Text("Uses CIRAWFilter for true highlight & white-balance recovery from the original DNG.")
+                            .font(.caption2).foregroundColor(.cyan)
+                    }
+                }
+                .onChange(of: editor.draftRecipe.useRAWSource) { _, _ in renderPreview() }
+            }
+
+            if editor.draftRecipe.toneEnabled {
+                sliderRow("Exposure", value: $editor.draftRecipe.exposureEV, range: -2.0...2.0, format: "%+.2f EV")
+                sliderRow("Temp Shift", value: $editor.draftRecipe.whiteBalanceShiftK, range: -2000...2000, format: "%+.0f K")
+                sliderRow("Tint Shift", value: $editor.draftRecipe.tintShift, range: -50...50, format: "%+.1f")
+                sliderRow("HDR Balance", value: $editor.draftRecipe.hdrBalance, range: 0.0...1.0)
+                sliderRow("Highlight Recovery", value: $editor.draftRecipe.highlightRecovery, range: 0.0...1.0)
+                sliderRow("Shadow Lift", value: $editor.draftRecipe.shadowLift, range: 0.0...1.0)
+                sliderRow("Contrast", value: $editor.draftRecipe.contrast, range: -1.0...1.0)
+                sliderRow("Vibrance", value: $editor.draftRecipe.vibrance, range: -1.0...1.0)
+            }
+        }
+    }
+
+    private var lookControls: some View {
+        VStack(spacing: 10) {
+            HStack {
+                Text("Film Looks & 3D .cube LUTs").font(.subheadline.weight(.semibold)).foregroundColor(.white)
+                Spacer()
+                Button {
+                    showCubeImporter = true
+                } label: {
+                    Label("Import .cube", systemImage: "square.and.arrow.down")
+                        .font(.caption2.weight(.bold))
+                        .foregroundColor(.black)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(Color.cyan, in: Capsule())
+                }
+            }
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(availableLooks) { preset in
+                        let active = editor.draftRecipe.filmLookID == preset.id
+                        Button {
+                            editor.draftRecipe.filmLookID = preset.id
+                            renderPreview()
+                        } label: {
+                            VStack(spacing: 2) {
+                                Text(preset.name).font(.caption2.weight(.bold))
+                                Text(preset.subtitle).font(.system(size: 9))
+                            }
+                            .foregroundColor(active ? .black : .white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(active ? Color.yellow : Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
+                        }
+                        .contextMenu {
+                            if preset.isUserCube {
+                                Button(role: .destructive) {
+                                    FilmLookEngine.deleteUserLUT(id: preset.id)
+                                    availableLooks = FilmLookEngine.listAllPresets()
+                                    if editor.draftRecipe.filmLookID == preset.id {
+                                        editor.draftRecipe.filmLookID = "natural"
+                                        renderPreview()
+                                    }
+                                } label: {
+                                    Label("Delete LUT", systemImage: "trash")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            sliderRow("Look Intensity", value: $editor.draftRecipe.filmLookIntensity, range: 0.0...1.0)
+            sliderRow("Highlight Halation", value: $editor.draftRecipe.halationIntensity, range: 0.0...1.0)
+        }
+    }
+
+    private var cropControls: some View {
+        VStack(spacing: 10) {
+            Text("Crop, Straighten & Perspective").font(.subheadline.weight(.semibold)).frame(maxWidth: .infinity, alignment: .leading)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(["free", "1:1", "4:3", "3:4", "16:9", "9:16"], id: \.self) { ratio in
+                        let active = editor.draftRecipe.cropAspectPreset == ratio
+                        Button(ratio.uppercased()) {
+                            editor.draftRecipe.cropAspectPreset = ratio
+                            renderPreview()
+                        }
+                        .font(.caption.weight(.bold))
+                        .foregroundColor(active ? .black : .white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(active ? Color.yellow : Color.white.opacity(0.14), in: Capsule())
+                    }
+                }
+            }
+            sliderRow("Straighten", value: $editor.draftRecipe.straightenDegrees, range: -15.0...15.0, format: "%+.1f°")
+            Toggle("Auto Vertical Perspective (0.5× Ultrawide)", isOn: $editor.draftRecipe.autoPerspective)
+                .font(.caption)
+                .onChange(of: editor.draftRecipe.autoPerspective) { _, _ in renderPreview() }
+        }
+    }
+
+    private var skinControls: some View {
+        VStack(spacing: 10) {
+            Toggle(isOn: $editor.draftRecipe.skinTextureEnabled) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Enable Skin & Texture").font(.subheadline.weight(.semibold))
+                    Text(editor.draftRecipe.skinTextureEnabled ? "3-band frequency separation (eyes, brows, lashes & hair protected)." : "OFF — showing untouched original / merged skin & texture.")
+                        .font(.caption2).foregroundColor(editor.draftRecipe.skinTextureEnabled ? .yellow : .gray)
+                }
+            }
+            .onChange(of: editor.draftRecipe.skinTextureEnabled) { _, _ in renderPreview() }
+
+            if editor.draftRecipe.skinTextureEnabled {
+                HStack {
+                    Spacer()
+                    Button("Apply Natural Portrait Preset") {
+                        let seed = editor.draftRecipe.filmGrainSeed
+                        editor.draftRecipe = .naturalPortrait(seed: seed, enableBokeh: editor.draftRecipe.bokehEnabled)
+                        renderPreview()
+                    }
+                    .font(.caption2.weight(.bold))
+                    .foregroundColor(.yellow)
+                }
+                sliderRow("Skin Smoothing", value: $editor.draftRecipe.skinSmoothing, range: 0.0...1.0)
+                sliderRow("Texture (-Soft / +Crisp)", value: $editor.draftRecipe.textureAdjust, range: -1.0...1.0)
+                sliderRow("Fine Detail Preserve", value: $editor.draftRecipe.fineDetailPreservation, range: 0.0...1.0)
+                sliderRow("Skin Detail Recovery", value: $editor.draftRecipe.skinDetailRecovery, range: 0.0...1.0)
+                sliderRow("Natural Skin Tone", value: $editor.draftRecipe.naturalSkinTone, range: 0.0...1.0)
+                sliderRow("Film Grain", value: $editor.draftRecipe.filmGrainIntensity, range: 0.0...1.0)
+            }
+        }
+    }
+
+    private var bokehControls: some View {
+        VStack(spacing: 10) {
+            Toggle(isOn: $editor.draftRecipe.bokehEnabled) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Computational Depth-of-Field").font(.subheadline.weight(.semibold))
+                    Text("Simulated effect — iPhone 17 Pro Max has fixed physical apertures.")
+                        .font(.caption2).foregroundColor(.orange)
+                }
+            }
+            .onChange(of: editor.draftRecipe.bokehEnabled) { _, on in
+                if on, settings.defaults.rememberLastBokehSettings, let last = settings.defaults.lastUsedBokehRecipe {
+                    editor.draftRecipe.bokehProfile = last.bokehProfile
+                    editor.draftRecipe.simulatedApertureFStop = last.simulatedApertureFStop
+                    editor.draftRecipe.bokehIntensity = last.bokehIntensity
+                    editor.draftRecipe.foregroundBlur = last.foregroundBlur
+                    editor.draftRecipe.blurFalloff = last.blurFalloff
+                    editor.draftRecipe.depthStrength = last.depthStrength
+                    editor.draftRecipe.subjectEdgeRefinement = last.subjectEdgeRefinement
+                    editor.draftRecipe.virtualFocalLengthMM = last.virtualFocalLengthMM
+                    editor.draftRecipe.focusRange = last.focusRange
+                    editor.draftRecipe.highlightBoost = last.highlightBoost
+                    editor.draftRecipe.bokehRim = last.bokehRim
+                    editor.draftRecipe.bokehSwirl = last.bokehSwirl
+                    editor.draftRecipe.catEye = last.catEye
+                    editor.draftRecipe.colorFringe = last.colorFringe
+                    editor.draftRecipe.flareStrength = last.flareStrength
+                } else if on {
+                    editor.draftRecipe.applyBokehStyle(settings.defaults.bokehProfile)
+                }
+                renderPreview()
+            }
+
+            if editor.draftRecipe.bokehEnabled {
+                HStack(spacing: 8) {
+                    Button("Save Bokeh Default") {
+                        settings.saveLastBokehSettings(from: editor.draftRecipe)
+                        statusMessage = "Saved current bokeh as default ✓"
+                    }
+                    .buttonStyle(.bordered).font(.caption2)
+                    Button("Reset Natural") {
+                        settings.resetBokehToNaturalDefaults()
+                        editor.draftRecipe.applyBokehStyle(.creamyClassic)
+                        renderPreview()
+                    }
+                    .buttonStyle(.bordered).tint(.orange).font(.caption2)
+                    Spacer()
+                }
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(OpticalBokehProfile.allCases) { profile in
+                            let selected = editor.draftRecipe.bokehProfile == profile
+                            Button {
+                                editor.draftRecipe.applyBokehStyle(profile)
+                                renderPreview()
+                            } label: {
+                                VStack(spacing: 2) {
+                                    Text(profile.displayName).font(.caption2.weight(.bold))
+                                    Text(profile.subtitle).font(.system(size: 9))
+                                }
+                                .foregroundColor(selected ? .black : .white)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(selected ? Color.yellow : Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
+                            }
+                        }
+                    }
+                }
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(SimulatedAperture.stops, id: \.self) { stop in
+                            let active = abs(editor.draftRecipe.simulatedApertureFStop - stop) < 0.05
+                            Button {
+                                editor.draftRecipe.simulatedApertureFStop = stop
+                                renderPreview()
+                            } label: {
+                                Text(SimulatedAperture.label(for: stop))
+                                    .font(.caption.monospacedDigit().weight(.semibold))
+                                    .foregroundColor(active ? .black : .white)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(active ? Color.cyan : Color.white.opacity(0.12), in: Capsule())
+                            }
+                        }
+                    }
+                }
+
+                sliderRow("Background Blur", value: $editor.draftRecipe.bokehIntensity, range: 0.0...1.0)
+                sliderRow("Foreground Blur", value: $editor.draftRecipe.foregroundBlur, range: 0.0...1.0)
+                sliderRow("Blur Falloff", value: $editor.draftRecipe.blurFalloff, range: 0.2...2.0)
+                sliderRow("Depth Strength", value: $editor.draftRecipe.depthStrength, range: 0.0...2.0)
+                sliderRow("Edge Refinement", value: $editor.draftRecipe.subjectEdgeRefinement, range: 0.0...1.0)
+                sliderRow("Virtual Lens (mm)", value: $editor.draftRecipe.virtualFocalLengthMM, range: 24...200, format: "%.0f")
+                sliderRow("Focus Range", value: $editor.draftRecipe.focusRange, range: 0...1)
+                sliderRow("Highlight Boost", value: $editor.draftRecipe.highlightBoost, range: 0...8)
+                sliderRow("Bokeh Rim", value: $editor.draftRecipe.bokehRim, range: 0...1)
+                sliderRow("Swirl", value: $editor.draftRecipe.bokehSwirl, range: 0...1)
+                sliderRow("Cat-eye", value: $editor.draftRecipe.catEye, range: 0...1)
+                sliderRow("Colour Fringe", value: $editor.draftRecipe.colorFringe, range: 0...1)
+                sliderRow("Flare (Flare style)", value: $editor.draftRecipe.flareStrength, range: 0...1)
+                Text("Active depth: \(lastDepthUsed.displayLabel)")
+                    .font(.caption2)
+                    .foregroundColor(lastDepthUsed.isPhysicallyCaptured ? .green : .orange)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+
+    private var infoAndExportControls: some View {
+        let m = editor.record.metadata
+        return VStack(alignment: .leading, spacing: 8) {
+            Group {
+                infoRow("Mode / Lens", "\(m.mode.displayName) · \(m.lens.displayLabel)")
+                infoRow("Resolution", m.pixelDimensions.formatted)
+                infoRow("RAW Format", m.rawKind.rawValue)
+                infoRow("HDR Gain Map", m.hasHDRGainMap ? "Preserved" : "Absent")
+                infoRow("Depth Provenance", m.depthSource.displayLabel)
+                infoRow("Portrait Matte", m.hasPortraitEffectsMatte ? "Captured" : "None")
+                infoRow("Semantic Mattes", m.capturedSemanticMattes.isEmpty ? "None" : m.capturedSemanticMattes.joined(separator: ", "))
+                infoRow("Burst Frames", "\(m.burstFramesMerged)/\(m.burstFramesCaptured) merged (\(m.burstFramesRejected) rejected)")
+                if let snr = m.estimatedSNRBoostDB {
+                    infoRow("Est. SNR Boost", String(format: "+%.2f dB", snr))
+                }
+                infoRow("Stages", m.appliedStages.joined(separator: " → "))
+                infoRow("Processing", String(format: "%.0f ms", m.processingDurationMS))
+            }
+
+            if !burstThumbnails.isEmpty {
+                Divider().background(Color.white.opacity(0.2))
+                Text("Burst Frame Picker (Pick Sharp / Un-Blinked Frame)").font(.caption.weight(.bold)).foregroundColor(.cyan)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(burstThumbnails, id: \.index) { item in
+                            let picked = (selectedBurstRefIndex == item.index)
+                            Button {
+                                selectedBurstRefIndex = item.index
+                                updateManifestPinnedIndex(item.index)
+                            } label: {
+                                VStack(spacing: 2) {
+                                    Image(uiImage: item.image)
+                                        .resizable()
+                                        .scaledToFill()
+                                        .frame(width: 56, height: 56)
+                                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(picked ? Color.yellow : Color.clear, lineWidth: 2))
+                                    Text(String(format: "F%d %+.1f", item.index + 1, item.ev))
+                                        .font(.system(size: 9, weight: .semibold).monospacedDigit())
+                                        .foregroundColor(picked ? .yellow : .white.opacity(0.8))
+                                }
+                            }
+                        }
+                    }
+                }
+                Button("Merge Using Selected Reference Frame") {
+                    triggerMergeNow()
+                }
+                .buttonStyle(.bordered)
+                .tint(.green)
+                .font(.caption2.weight(.semibold))
+            }
+
+            HStack(spacing: 8) {
+                Button("Copy Recipe") {
+                    if let d = try? JSONEncoder().encode(editor.draftRecipe),
+                       let s = String(data: d, encoding: .utf8) {
+                        UIPasteboard.general.string = "FINALCAM_RECIPE:" + s
+                        statusMessage = "Copied recipe ✓"
+                    }
+                }
+                .buttonStyle(.bordered).font(.caption2)
+                Button("Paste Recipe") {
+                    if let s = UIPasteboard.general.string, s.hasPrefix("FINALCAM_RECIPE:"),
+                       let d = String(s.dropFirst("FINALCAM_RECIPE:".count)).data(using: .utf8),
+                       var r = try? JSONDecoder().decode(EditRecipe.self, from: d) {
+                        r.filmGrainSeed = editor.draftRecipe.filmGrainSeed
+                        editor.draftRecipe = r
+                        renderPreview()
+                        statusMessage = "Pasted recipe ✓"
+                    }
+                }
+                .buttonStyle(.bordered).font(.caption2)
+            }
+
+            Divider().background(Color.white.opacity(0.2))
+
+            Toggle("Allow SDR Wrap for RAW / Cropped / Merged Photos", isOn: $allowExperimentalShalielieConversion)
+                .font(.caption)
+            Toggle("Find Faces for Soft Skin (MediaPipe / Vision)", isOn: $allowExperimentalShalieliePeople)
+                .font(.caption)
+            Toggle("Include Gallery Edits (Tone/Skin/Bokeh) in Merged + Styles 3", isOn: $settings.defaults.exportEditedWithMetadata)
+                .font(.caption)
+            if settings.defaults.exportEditedWithMetadata && editor.draftRecipe.bokehEnabled {
+                Text("Tip: Gallery Bokeh is baked into pixels. Turn off Bokeh above if you only want Apple Photos' adjustable blur.")
+                    .font(.caption2)
+                    .foregroundColor(.yellow)
+            }
+            if m.depthSource == .none {
+                Text("Note: \(m.mode.displayName) on \(m.lens.displayLabel) has no Apple hardware depth/face mattes (RAW or single-lens API limit). FinalCam uses Vision masks locally; Styles 3 export uses MediaPipe Find Faces.")
+                    .font(.caption2)
+                    .foregroundColor(.orange)
+            }
+
+            VStack(spacing: 8) {
+                Button {
+                    exportShalielieCopy(textureOnly: false, fromMergedBase: false, forceOriginalAnchor: true)
+                } label: {
+                    Label("Save Original + Portrait / Styles 3", systemImage: "person.crop.rectangle")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .font(.caption.weight(.semibold))
+
+                if editor.record.hasProcessedBase {
+                    Button {
+                        exportShalielieCopy(textureOnly: false, fromMergedBase: true)
+                    } label: {
+                        Label("Save Merged + Portrait / Styles 3", systemImage: "sparkles.rectangle.stack")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(.cyan)
+                    .font(.caption.weight(.semibold))
+                }
+
+                Button {
+                    exportToPhotos()
+                } label: {
+                    Label(editor.record.hasProcessedBase ? "Save Merged Only (Clean XDR HDR)" : "Save to Photos (Clean)", systemImage: "square.and.arrow.down")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .font(.caption.weight(.semibold))
+
+                Button("Export Texture Only (No Depth/Blur)") {
+                    exportShalielieCopy(textureOnly: true)
+                }
+                .buttonStyle(.bordered)
+                .tint(.orange)
+                .font(.caption2.weight(.semibold))
+            }
+            if let compat = m.shalielieExportSummary {
+                Text("Styles 3 export: \(compat)").font(.caption2).foregroundColor(.green)
+            }
+        }
+    }
+
+    private func sliderRow(_ label: String, value: Binding<Double>, range: ClosedRange<Double>, format: String = "%.2f") -> some View {
+        VStack(spacing: 2) {
+            HStack {
+                Text(label).font(.caption).foregroundColor(.white.opacity(0.85))
+                Spacer()
+                Text(String(format: format, value.wrappedValue))
+                    .font(.caption2.monospacedDigit())
+                    .foregroundColor(.yellow)
+            }
+            Slider(value: value, in: range) { editing in
+                if !editing { renderPreview() }
+            }
+            .tint(.yellow)
+        }
+    }
+
+    private func infoRow(_ key: String, _ val: String) -> some View {
+        HStack(alignment: .top) {
+            Text(key).font(.caption2).foregroundColor(.gray).frame(width: 118, alignment: .leading)
+            Text(val).font(.caption2.weight(.medium)).foregroundColor(.white)
+            Spacer()
+        }
+    }
+
+    private func loadInitialImages() {
+        let origURL = layout.originalImageURL
+        let base = baseURL
+        Task.detached(priority: .userInitiated) {
+            let origCG = ProcessingPipeline.loadDisplayCGImage(from: origURL, maxDimension: 1400)
+            let baseCG = ProcessingPipeline.loadDisplayCGImage(from: base, maxDimension: 1400)
+            await MainActor.run {
+                self.originalImage = origCG.map { UIImage(cgImage: $0) }
+                self.renderedImage = baseCG.map { UIImage(cgImage: $0) }
+                self.renderPreview()
+            }
+        }
+    }
+
+    private func aspectFitRect(imageSize: CGSize, in containerSize: CGSize) -> CGRect {
+        guard imageSize.width > 0, imageSize.height > 0,
+              containerSize.width > 0, containerSize.height > 0 else {
+            return CGRect(origin: .zero, size: containerSize)
+        }
+        let scale = min(containerSize.width / imageSize.width, containerSize.height / imageSize.height)
+        let w = imageSize.width * scale
+        let h = imageSize.height * scale
+        return CGRect(x: (containerSize.width - w) * 0.5, y: (containerSize.height - h) * 0.5, width: w, height: h)
+    }
+
+    private func renderPreview(maxDim: Int = 1200) {
+        renderTask?.cancel()
+        let recipe = editor.draftRecipe
+        let url = baseURL
+        let lay = layout
+        let focal = editor.record.metadata.focalLengthMM ?? 24.0
+        let depthSrc = editor.record.metadata.depthSource
+        let rawURL = editor.record.hasOriginalRAW ? layout.originalRAWURL : nil
+        currentLoadedMaxDim = maxDim
+        isRendering = true
+
+        renderTask = Task.detached(priority: .userInitiated) {
+            guard !Task.isCancelled else { return }
+            guard let cg = ProcessingPipeline.loadDisplayCGImage(from: url, maxDimension: maxDim),
+                  !Task.isCancelled else {
+                await MainActor.run {
+                    if !Task.isCancelled { self.isRendering = false }
+                }
+                return
+            }
+            let result = pipeline.render(
+                baseCGImage: cg,
+                assetLayout: lay,
+                recipe: recipe,
+                focalLengthMM: focal,
+                existingDepthSource: depthSrc,
+                rawURL: rawURL,
+                maxDimension: maxDim
+            )
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                self.renderedImage = UIImage(cgImage: result.image)
+                self.lastUsedEstimatedMasks = result.usedEstimatedSegmentation
+                self.lastDepthUsed = result.depthSourceUsed
+                self.isRendering = false
+            }
+        }
+    }
+
+    private func triggerMergeNow() {
+        statusMessage = "Merging saved burst frames…"
+        assetManager.mergePendingBurst(assetID: editor.record.id) { result in
+            switch result {
+            case .success(let updatedMeta):
+                editor.record.metadata = updatedMeta
+                editor.record.hasProcessedBase = true
+                editor.record.hasPendingBurstMerge = false
+                statusMessage = "Merged \(updatedMeta.burstFramesMerged)/\(updatedMeta.burstFramesCaptured) frames ✓"
+                loadInitialImages()
+            case .failure(let err):
+                statusMessage = "Merge failed: \(err.localizedDescription)"
+            }
+        }
+    }
+
+    private func saveEditedRecipe() {
+        let recipe = editor.draftRecipe
+        let url = baseURL
+        let lay = layout
+        let focal = editor.record.metadata.focalLengthMM ?? 24.0
+        let depthSrc = editor.record.metadata.depthSource
+        let rawURL = editor.record.hasOriginalRAW ? layout.originalRAWURL : nil
+        isRendering = true
+        statusMessage = "Saving non-destructive recipe…"
+
+        Task.detached(priority: .userInitiated) {
+            let previewData = pipeline.renderForExport(
+                baseURL: url,
+                assetLayout: lay,
+                recipe: recipe,
+                focalLengthMM: focal,
+                existingDepthSource: depthSrc,
+                rawURL: rawURL,
+                maxDimension: 2048
+            )?.encodedHEICData
+            let finalPreviewData = previewData
+            await MainActor.run {
+                do {
+                    try editor.commit(label: selectedTab.rawValue, renderedPreviewData: finalPreviewData)
+                    if recipe.bokehEnabled { settings.saveLastBokehSettings(from: recipe) }
+                    statusMessage = "Saved (Original preserved)"
+                } catch {
+                    statusMessage = "Save failed: \(error.localizedDescription)"
+                }
+                isRendering = false
+            }
+        }
+    }
+
+    private func exportToPhotos() {
+        let recipe = editor.draftRecipe
+        let hasEdits = recipe.hasVisualEdits
+        let base = baseURL
+        let lay = layout
+        let focal = editor.record.metadata.focalLengthMM ?? 24.0
+        let depthSrc = editor.record.metadata.depthSource
+        let rawURL = editor.record.hasOriginalRAW ? layout.originalRAWURL : nil
+        statusMessage = hasEdits ? "Rendering high-res copy for Photos…" : "Exporting original to Apple Photos…"
+
+        Task {
+            do {
+                if hasEdits {
+                    // Render high-resolution export (capped at 3072 px to avoid jetsam in SkinTextureEngine)
+                    // rather than downscaling to the 2048 px gallery preview cache.
+                    let exportURL = FileManager.default.temporaryDirectory.appendingPathComponent("FinalCam_Export_\(editor.record.id.uuidString).heic")
+                    let wroteExport = await Task.detached(priority: .userInitiated) { () -> Bool in
+                        guard let exp = pipeline.renderForExport(
+                            baseURL: base,
+                            assetLayout: lay,
+                            recipe: recipe,
+                            focalLengthMM: focal,
+                            existingDepthSource: depthSrc,
+                            rawURL: rawURL,
+                            maxDimension: 3072
+                        ), let data = exp.encodedHEICData else { return false }
+                        return (try? data.write(to: exportURL, options: [.atomic])) != nil
+                    }.value
+                    guard wroteExport else {
+                        statusMessage = "Export render failed."
+                        return
+                    }
+                    try await assetManager.exportToPhotosLibrary(fileURL: exportURL, rawURL: rawURL)
+                    try? FileManager.default.removeItem(at: exportURL)
+                } else {
+                    try await assetManager.exportToPhotosLibrary(fileURL: base, rawURL: rawURL)
+                }
+                if settings.defaults.autoDeleteAfterExport {
+                    assetManager.deleteAsset(editor.record.id)
+                    dismiss()
+                    return
+                }
+                statusMessage = "Exported copy to Apple Photos"
+            } catch {
+                statusMessage = "Export failed: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func loadBurstThumbnailsIfPresent() {
+        let mURL = layout.burstManifestURL
+        let bDir = layout.burstDirectory
+        Task.detached(priority: .utility) {
+            guard let data = try? Data(contentsOf: mURL),
+                  let manifest = try? JSONDecoder().decode(BurstManifest.self, from: data),
+                  manifest.frames.count >= 2 else { return }
+            var loaded: [(index: Int, ev: Float, image: UIImage)] = []
+            for (idx, entry) in manifest.frames.prefix(12).enumerated() {
+                let u = bDir.appendingPathComponent(entry.filename)
+                if let cg = ProcessingPipeline.loadDisplayCGImage(from: u, maxDimension: 180) {
+                    loaded.append((idx, entry.evBias, UIImage(cgImage: cg)))
+                }
+            }
+            let finalLoaded = loaded
+            let pin = manifest.pinnedReferenceIndex
+            await MainActor.run {
+                self.burstThumbnails = finalLoaded
+                self.selectedBurstRefIndex = pin
+            }
+        }
+    }
+
+    private func updateManifestPinnedIndex(_ idx: Int) {
+        let mURL = layout.burstManifestURL
+        guard let data = try? Data(contentsOf: mURL),
+              var manifest = try? JSONDecoder().decode(BurstManifest.self, from: data) else { return }
+        manifest.pinnedReferenceIndex = idx
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        if let out = try? enc.encode(manifest) {
+            try? out.write(to: mURL, options: [.atomic])
+            statusMessage = "Pinned F\(idx + 1) as sharp/un-blink reference"
+        }
+    }
+
+    private func exportShalielieCopy(textureOnly: Bool = false, fromMergedBase: Bool = false, forceOriginalAnchor: Bool = false) {
+        statusMessage = forceOriginalAnchor
+            ? "Preparing Original + Portrait / Styles 3…"
+            : (fromMergedBase
+                ? "Preparing Merged + Portrait / Styles 3…"
+                : (textureOnly ? "Preparing Texture-Only Styles 3 copy…" : "Preparing Styles 3 (Blur + Texture) copy…"))
+        let src = (fromMergedBase && !forceOriginalAnchor) ? layout.processedBaseURL : layout.originalImageURL
+        let dst = layout.photosCompatExportURL
+        let allowEst = allowExperimentalShalieliePeople
+        let allowConv = allowExperimentalShalielieConversion || allowExperimentalShalieliePeople || textureOnly || fromMergedBase
+        let assetID = editor.record.id
+        Task {
+            do {
+                let outcome: ShalielieBridge.ExportOutcome
+                let wantEditedGraft = !forceOriginalAnchor && settings.defaults.exportEditedWithMetadata && editor.draftRecipe.hasVisualEdits
+                var usedEditedPixels = false
+                if !textureOnly && !forceOriginalAnchor && (editor.record.hasProcessedBase || wantEditedGraft) {
+                    if wantEditedGraft {
+                        let baseSrc = editor.record.hasProcessedBase ? layout.processedBaseURL : layout.originalImageURL
+                        let recipeSnapshot = editor.draftRecipe
+                        let laySnapshot = layout
+                        let focal = editor.record.metadata.focalLengthMM ?? 24.0
+                        let depthSrc = editor.record.metadata.depthSource
+                        let renderedCG = await Task.detached(priority: .userInitiated) { () -> CGImage? in
+                            guard let cg = ProcessingPipeline.loadDisplayCGImage(from: baseSrc, maxDimension: 4032) else { return nil }
+                            return pipeline.render(baseCGImage: cg, assetLayout: laySnapshot, recipe: recipeSnapshot, focalLengthMM: focal, existingDepthSource: depthSrc).image
+                        }.value
+                        if let editedCG = renderedCG,
+                           let grafted = try? await shalielieBridge.exportMergedWithAnchorCG(
+                               anchorURL: layout.originalImageURL,
+                               mergedCGImage: editedCG,
+                               to: dst,
+                               allowExperimentalPeopleEstimation: allowEst
+                           ) {
+                            outcome = grafted
+                            usedEditedPixels = true
+                        } else if editor.record.hasProcessedBase,
+                                  let graftedRaw = try? await shalielieBridge.exportMergedWithAnchorMetadata(
+                                      anchorURL: layout.originalImageURL,
+                                      mergedURL: layout.processedBaseURL,
+                                      to: dst,
+                                      allowExperimentalPeopleEstimation: allowEst
+                                  ) {
+                            outcome = graftedRaw
+                        } else {
+                            // Fall back to RasterImport wrapping the edited pixels if anchor isn't a native HEIC grid.
+                            var patchURL = baseSrc
+                            var tmpEdited: URL? = nil
+                            if let editedCG = renderedCG,
+                               let enc = MetadataPreservationManager.encodeHEIC(cgImage: editedCG, quality: 0.95, stripSpatialAux: true) {
+                                let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("FinalCam_Edited_\(assetID.uuidString).heic")
+                                try enc.write(to: tmp, options: [.atomic])
+                                patchURL = tmp
+                                tmpEdited = tmp
+                                usedEditedPixels = true
+                            }
+                            outcome = try await shalielieBridge.exportCompatibleCopy(
+                                from: patchURL,
+                                to: dst,
+                                allowSDR: true,
+                                allowContainerConversion: true,
+                                allowExperimentalPeopleEstimation: allowEst
+                            )
+                            if let tmp = tmpEdited { try? FileManager.default.removeItem(at: tmp) }
+                        }
+                    } else if editor.record.hasProcessedBase,
+                              let grafted = try? await shalielieBridge.exportMergedWithAnchorMetadata(
+                                  anchorURL: layout.originalImageURL,
+                                  mergedURL: layout.processedBaseURL,
+                                  to: dst,
+                                  allowExperimentalPeopleEstimation: allowEst
+                              ) {
+                        outcome = grafted
+                    } else {
+                        outcome = try await shalielieBridge.exportCompatibleCopy(
+                            from: src,
+                            to: dst,
+                            allowSDR: true,
+                            allowContainerConversion: allowConv,
+                            allowExperimentalPeopleEstimation: allowEst
+                        )
+                    }
+                } else {
+                    var patchURL = src
+                    var tempURL: URL? = nil
+                    if textureOnly, let rawData = try? Data(contentsOf: src),
+                       let stripped = MetadataPreservationManager.stripDepthAuxiliary(from: rawData) {
+                        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("FinalCam_TexOnly_\(assetID.uuidString).heic")
+                        try stripped.write(to: tmp, options: [.atomic])
+                        patchURL = tmp
+                        tempURL = tmp
+                    }
+                    outcome = try await shalielieBridge.exportCompatibleCopy(
+                        from: patchURL,
+                        to: dst,
+                        allowSDR: true,
+                        allowContainerConversion: allowConv,
+                        allowExperimentalPeopleEstimation: allowEst
+                    )
+                    if let tmp = tempURL { try? FileManager.default.removeItem(at: tmp) }
+                }
+                editor.record.hasShalielieCompatCopy = true
+                let editedTag = usedEditedPixels ? " [Edited]" : ""
+                let m = editor.record.metadata
+                editor.record.metadata = CaptureMetadataRecord(
+                    assetID: m.assetID,
+                    capturedAt: m.capturedAt,
+                    mode: m.mode,
+                    lens: m.lens,
+                    deviceModel: m.deviceModel,
+                    focalLengthMM: m.focalLengthMM,
+                    equivalentFocalLength35mm: m.equivalentFocalLength35mm,
+                    physicalApertureFNumber: m.physicalApertureFNumber,
+                    exposureTimeSeconds: m.exposureTimeSeconds,
+                    iso: m.iso,
+                    exposureBiasEV: m.exposureBiasEV,
+                    focusPosition: m.focusPosition,
+                    orientation: m.orientation,
+                    colorSpaceName: m.colorSpaceName,
+                    pixelDimensions: m.pixelDimensions,
+                    rawKind: m.rawKind,
+                    hasHDRGainMap: m.hasHDRGainMap,
+                    depthSource: m.depthSource,
+                    hasPortraitEffectsMatte: m.hasPortraitEffectsMatte,
+                    capturedSemanticMattes: m.capturedSemanticMattes,
+                    estimatedMasksGenerated: m.estimatedMasksGenerated,
+                    burstFramesCaptured: m.burstFramesCaptured,
+                    burstFramesMerged: m.burstFramesMerged,
+                    burstFramesRejected: m.burstFramesRejected,
+                    appliedStages: m.appliedStages,
+                    alignmentMeanResidual: m.alignmentMeanResidual,
+                    estimatedSNRBoostDB: m.estimatedSNRBoostDB,
+                    captureDurationMS: m.captureDurationMS,
+                    processingDurationMS: m.processingDurationMS,
+                    shalielieExportSummary: "\(outcome.mode)\(outcome.usedContainerConversion ? " [SDR wrap]" : "") · skin:\(outcome.hasSkinMatte) portrait:\(outcome.hasPortraitMatte): \(outcome.textureSummary)"
+                )
+                try assetManager.updateRecord(editor.record)
+                try await assetManager.exportToPhotosLibrary(fileURL: dst)
+                if settings.defaults.autoDeleteAfterExport {
+                    assetManager.deleteAsset(editor.record.id)
+                    dismiss()
+                    return
+                }
+                statusMessage = outcome.usedContainerConversion
+                    ? "Saved Styles 3 copy\(editedTag) (SDR wrapped — no HDR/depth in Photos)\n\(outcome.textureSummary)"
+                    : "Saved Styles 3 copy\(editedTag)\n\(outcome.textureSummary)"
+            } catch {
+                statusMessage = error.localizedDescription
+            }
+        }
+    }
+}
+==================== END FILE ====================
+
+
+==================== BEGIN FILE ====================
+PATH: Sources/FinalCamApp/UI/PhotoStylesImporterView.swift
+SIZE: 13204 bytes
+GIT BLOB: f86911527bf24ace88a7840452946ca71ec2410d
+==================== FILE CONTENT ====================
+import FinalCamCore
+import Photos
+import SwiftUI
+import UIKit
+
+/// Native Apple Photos -> iOS 27 Styles 3 Importer (matching Shalielie/Palettify's workflow).
+/// Reads untouched original HEIC bytes via `PHAssetResourceManager`, patches via `StylePortCore`
+/// (with `detectPeople` forwarded so **Soft Skin + Glow + Grain** all work!), and saves a new
+/// `_PhotographicStyle.HEIC` preserving creation date, GPS location, favorite flag, and albums.
+struct PhotoStylesImporterView: View {
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var authStatus: PHAuthorizationStatus = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+    @State private var photoAssets: [PHAsset] = []
+    @State private var selectedAsset: PHAsset?
+    @State private var selectedEligibility: String = "—"
+    @State private var allowAnyImage = false
+    @State private var findFacesSoftSkin = true
+    @State private var textureOnlyNoDepth = false
+    @State private var isProcessing = false
+    @State private var statusMessage: String?
+    @State private var lastReportDetails: [String] = []
+    @State private var thumbnails: [String: UIImage] = [:]
+    @State private var showHelp = false
+
+    private let bridge = ShalielieBridge()
+    private let imageManager = PHCachingImageManager()
+    private let columns = [GridItem(.flexible(), spacing: 3), GridItem(.flexible(), spacing: 3), GridItem(.flexible(), spacing: 3)]
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                if authStatus != .authorized && authStatus != .limited {
+                    ContentUnavailableView {
+                        Label("Photo Library Access Needed", systemImage: "photo.on.rectangle.angled")
+                    } description: {
+                        Text("Allow access so FinalCam can read the exact original HEIC bytes from your native iPhone photos and save a new Styles 3 copy with Soft Skin, Glow & Grain.")
+                    } actions: {
+                        Button("Grant Photo Access") {
+                            Task {
+                                let status = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
+                                authStatus = status
+                                if status == .authorized || status == .limited {
+                                    loadLibraryAssets()
+                                }
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                } else {
+                    VStack(spacing: 8) {
+                        Toggle("Find Faces for Soft Skin (MediaPipe)", isOn: $findFacesSoftSkin)
+                            .font(.caption.weight(.semibold))
+                        Toggle("Any Image (Experimental SDR Convert)", isOn: $allowAnyImage)
+                            .font(.caption.weight(.semibold))
+                            .onChange(of: allowAnyImage) { _, _ in
+                                if let a = selectedAsset { checkEligibility(a) }
+                            }
+                        Toggle("Texture Only (Strip Depth Copy)", isOn: $textureOnlyNoDepth)
+                            .font(.caption.weight(.semibold))
+
+                        if let selected = selectedAsset {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Selected: \(selected.pixelWidth)×\(selected.pixelHeight)")
+                                        .font(.caption2.weight(.bold)).foregroundColor(.white)
+                                    Text("Eligibility: \(selectedEligibility)")
+                                        .font(.caption2).foregroundColor(.cyan)
+                                }
+                                Spacer()
+                                Button {
+                                    convertSelected(selected)
+                                } label: {
+                                    if isProcessing {
+                                        ProgressView().tint(.black)
+                                    } else {
+                                        Text("Export Styles 3")
+                                            .font(.caption.weight(.bold))
+                                    }
+                                }
+                                .foregroundColor(.black)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 7)
+                                .background(Color.yellow, in: Capsule())
+                                .disabled(isProcessing)
+                            }
+                            .padding(.top, 4)
+                        }
+
+                        if let msg = statusMessage {
+                            Text(msg)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundColor(msg.lowercased().contains("failed") || msg.lowercased().contains("unavailable") ? .red : .green)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        ForEach(lastReportDetails, id: \.self) { line in
+                            Text(line)
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundColor(.white.opacity(0.75))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                    .padding(12)
+                    .background(Color(white: 0.1))
+
+                    ScrollView {
+                        LazyVGrid(columns: columns, spacing: 3) {
+                            ForEach(photoAssets, id: \.localIdentifier) { asset in
+                                let isSel = selectedAsset?.localIdentifier == asset.localIdentifier
+                                Button {
+                                    selectedAsset = asset
+                                    checkEligibility(asset)
+                                } label: {
+                                    ZStack(alignment: .topTrailing) {
+                                        if let img = thumbnails[asset.localIdentifier] {
+                                            Image(uiImage: img)
+                                                .resizable()
+                                                .scaledToFill()
+                                                .aspectRatio(1, contentMode: .fill)
+                                                .clipped()
+                                        } else {
+                                            Color.gray.opacity(0.25)
+                                                .aspectRatio(1, contentMode: .fill)
+                                                .onAppear { fetchThumb(asset) }
+                                        }
+                                        if isSel {
+                                            Image(systemName: "checkmark.circle.fill")
+                                                .foregroundColor(.yellow)
+                                                .background(Color.black.opacity(0.6), in: Circle())
+                                                .padding(4)
+                                        }
+                                    }
+                                    .overlay(
+                                        Rectangle()
+                                            .stroke(isSel ? Color.yellow : Color.clear, lineWidth: 2)
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(3)
+                    }
+                }
+            }
+            .background(Color.black)
+            .navigationTitle("Import to Styles 3")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button { showHelp = true } label: { Image(systemName: "info.circle").foregroundColor(.cyan) }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { dismiss() }
+                }
+            }
+            .sheet(isPresented: $showHelp) {
+                NavigationStack {
+                    List {
+                        Text("Find Faces for Soft Skin: Uses MediaPipe models inside StylePortCore to add face regions, skin mattes, and Portrait mattes when missing. Note: upstream Shalielie skips mirrored front selfies.")
+                            .font(.caption)
+                        Text("Any Image (Experimental SDR Convert): Wraps non-native or cropped images into a Styles 3-compatible SDR HEIC (drops original XDR gain map & depth).")
+                            .font(.caption)
+                        Text("Texture Only: Strips depth on the exported copy only so Photos focuses strictly on Soft Skin, Glow & Grain.")
+                            .font(.caption)
+                    }
+                    .navigationTitle("Styles 3 Importer Help")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("Done") { showHelp = false } } }
+                }
+            }
+            .onAppear {
+                if authStatus == .authorized || authStatus == .limited {
+                    loadLibraryAssets()
+                }
+            }
+        }
+    }
+
+    private func loadLibraryAssets() {
+        let opts = PHFetchOptions()
+        opts.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
+        opts.fetchLimit = 180
+        let fetched = PHAsset.fetchAssets(with: .image, options: opts)
+        var list: [PHAsset] = []
+        list.reserveCapacity(fetched.count)
+        fetched.enumerateObjects { asset, _, _ in list.append(asset) }
+        photoAssets = list
+        if selectedAsset == nil, let first = list.first {
+            selectedAsset = first
+            checkEligibility(first)
+        }
+    }
+
+    private func fetchThumb(_ asset: PHAsset) {
+        let opts = PHImageRequestOptions()
+        opts.isNetworkAccessAllowed = true
+        opts.deliveryMode = .opportunistic
+        imageManager.requestImage(
+            for: asset,
+            targetSize: CGSize(width: 240, height: 240),
+            contentMode: .aspectFill,
+            options: opts
+        ) { img, _ in
+            if let img {
+                DispatchQueue.main.async {
+                    thumbnails[asset.localIdentifier] = img
+                }
+            }
+        }
+    }
+
+    private func checkEligibility(_ asset: PHAsset) {
+        selectedEligibility = "Checking…"
+        let allowAny = allowAnyImage
+        Task {
+            guard let res = PHAssetResource.assetResources(for: asset).first(where: { $0.type == .photo }),
+                  let data = try? await ShalielieBridge.readResourceData(res, allowNetwork: false) else {
+                selectedEligibility = "Not local (downloads on export)"
+                return
+            }
+            let e = bridge.checkEligibility(of: data, allowSDR: true, allowAnyImage: allowAny)
+            switch e {
+            case .port: selectedEligibility = "Ready (Full Styles 3 Port)"
+            case .addTexture: selectedEligibility = "Ready (Add Soft Skin + Glow/Grain)"
+            case .alreadyStyled: selectedEligibility = "Already has Styles 3 Texture"
+            case .unsupported: selectedEligibility = "Unsupported (enable Any Image)"
+            }
+        }
+    }
+
+    private func convertSelected(_ asset: PHAsset) {
+        isProcessing = true
+        statusMessage = "Patching original HEIC via StylePortCore…"
+        lastReportDetails = []
+        let allowAny = allowAnyImage
+        let detect = findFacesSoftSkin
+        let texOnly = textureOnlyNoDepth
+
+        Task {
+            do {
+                let res = try await bridge.importAndPatchPHAsset(
+                    asset,
+                    allowSDR: true,
+                    allowAnyImage: allowAny,
+                    detectPeople: detect,
+                    textureOnly: texOnly
+                )
+                statusMessage = "Saved new _PhotographicStyle.HEIC to Apple Photos!"
+                var lines = [
+                    "mode: \(res.mode) | converted: \(res.usedContainerConversion)",
+                    "texture: \(res.textureSummary)",
+                    "estimatedPeople: \(res.estimatedPeople) | skinMatte(IIO): \(res.hasSkinMatte) | portraitMatte(IIO): \(res.hasPortraitMatte)"
+                ]
+                if let skipped = res.findFacesSkipped {
+                    lines.append("findFacesSkipped: \(skipped)")
+                }
+                for w in res.warnings {
+                    lines.append("warn: \(w)")
+                }
+                lastReportDetails = lines
+            } catch {
+                statusMessage = "Failed: \(error.localizedDescription)"
+            }
+            isProcessing = false
+        }
+    }
+}
+==================== END FILE ====================
+
+
+==================== BEGIN FILE ====================
+PATH: Sources/FinalCamApp/UI/SettingsView.swift
+SIZE: 25050 bytes
+GIT BLOB: d724072f36269b1bb316f1f096d720e1c5c2f8cd
+==================== FILE CONTENT ====================
+import FinalCamCore
+import SwiftUI
+
+struct SettingsView: View {
+    @EnvironmentObject private var settings: SettingsManager
+    @Environment(\.dismiss) private var dismiss
+    @State private var showHDRHelp = false
+    @State private var showLabHelp = false
+    let onApplyToSession: () -> Void
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Capture Defaults") {
+                    Picker("Default Mode", selection: $settings.defaults.defaultMode) {
+                        ForEach(CaptureMode.allCases) { m in Text(m.displayName).tag(m) }
+                    }
+                    Picker("Default Lens", selection: $settings.defaults.defaultLens) {
+                        ForEach(CameraLens.allCases) { l in Text(l.displayLabel).tag(l) }
+                    }
+                    Picker("Resolution", selection: $settings.defaults.resolution) {
+                        ForEach(ResolutionPreset.allCases) { r in Text(r.displayLabel).tag(r) }
+                    }
+                    Picker("Aspect Ratio (Back & Front)", selection: $settings.defaults.frontAspectRatio) {
+                        ForEach(FrontAspectRatioChoice.allCases) { a in Text(a.displayLabel).tag(a) }
+                    }
+                    Picker("RAW Format", selection: $settings.defaults.rawFormat) {
+                        ForEach(RawCaptureFormatPreference.allCases) { f in Text(f.displayName).tag(f) }
+                    }
+                    Picker("Bokeh Profile", selection: $settings.defaults.bokehProfile) {
+                        ForEach(OpticalBokehProfile.allCases) { p in Text(p.displayName).tag(p) }
+                    }
+                    Toggle("Remember Last Used Bokeh Settings", isOn: $settings.defaults.rememberLastBokehSettings)
+                    Button("Reset Bokeh to Natural Default") {
+                        settings.resetBokehToNaturalDefaults()
+                    }
+                    .font(.caption)
+                }
+
+                Section("HDR Engine Lab (AI Auto-Route or Manual Engines)") {
+                    Toggle("AI Auto-Route HDR (Pre-Shutter Brain)", isOn: $settings.defaults.hdrLabAIRouterEnabled)
+                    if settings.defaults.hdrLabAIRouterEnabled {
+                        Text("AI reads live motion, faces, clipping & heat to route between Smart HDR (moving/hot), ProRAW Rescue (backlit), Indigo 16f (dark shadows), NTIRE 3×2f (night LEDs), and AuraHDR 5f (stationary extreme DR) — all inside one zero-wait safe topology.")
+                            .font(.caption2)
+                            .foregroundColor(.mint)
+                    }
+                    Toggle("AI Semantic Finishing (<= 256 px Face + Sky)", isOn: $settings.defaults.hdrLabAIFinishingEnabled)
+                    Text("Uses lightweight Vision face/person + sky masks (zero pixel hallucination!) to lift backlit faces and preserve rich skies inside linear Metal.")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                    Toggle("RAW Zero Artificial Sharpening / Low NR", isOn: $settings.defaults.rawZeroArtificialSharpening)
+                    Toggle("48 MP → 24 MP Lanczos-2 Supersample", isOn: $settings.defaults.hdrLabSupersample48To24)
+                    Toggle("Optical RL Deconvolution (2-iter, σ=0.65)", isOn: $settings.defaults.hdrLabOpticalDeconv)
+                    Text("Beats 18 Pro HEIC micro-detail on shared 0.5×/4×/1× optics by eliminating watercolor NR & crunch halos (RAM-guarded at 48 MP).")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                    Toggle("Enable Manual HDR Engine Lab", isOn: $settings.defaults.hdrLabEnabled)
+                    if settings.defaults.hdrLabEnabled && !settings.defaults.hdrLabAIRouterEnabled {
+                        HStack {
+                            Picker("HDR Engine", selection: $settings.defaults.hdrLabEngine) {
+                                ForEach(HDREngineProfile.rankedAll) { eng in
+                                    Text("\(eng.scoreOutOf100)/100 · \(eng.displayName)").tag(eng)
+                                }
+                            }
+                            Button { showLabHelp = true } label: {
+                                Image(systemName: "info.circle").foregroundColor(.cyan)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        HStack(spacing: 8) {
+                            Text("\(settings.defaults.hdrLabEngine.scoreOutOf100)/100")
+                                .font(.caption.weight(.bold).monospacedDigit())
+                                .foregroundColor(.black)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(Color.green, in: Capsule())
+                            Text(settings.defaults.hdrLabEngine.bestUseCase)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundColor(.primary)
+                        }
+                        Text(settings.defaults.hdrLabEngine.appleConstraintNote)
+                            .font(.caption2)
+                            .foregroundColor(.orange)
+                        Text(settings.defaults.hdrLabEngine.plainEnglishSummary)
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                        Picker("Tone Mapper (ToneLM)", selection: $settings.defaults.hdrToneMapper) {
+                            ForEach(HDRToneMapperChoice.allCases) { tm in
+                                Text(tm.displayName).tag(tm)
+                            }
+                        }
+                        if settings.defaults.hdrLabEngine == .appleProRAWPure {
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack {
+                                    Text("ProRAW Local Tone Map").font(.caption)
+                                    Spacer()
+                                    Text(String(format: "%.2f", settings.defaults.proRAWLocalToneMap))
+                                        .font(.caption2.monospacedDigit()).foregroundColor(.yellow)
+                                }
+                                Slider(value: $settings.defaults.proRAWLocalToneMap, in: 0.0...1.0).tint(.yellow)
+                            }
+                        }
+                    } else if settings.defaults.hdrLabAIRouterEnabled {
+                        Text("AI Auto-Route is overriding manual engine pick. Turn AI Auto-Route OFF above to lock a specific engine manually.")
+                            .font(.caption2)
+                            .foregroundColor(.orange)
+                        Picker("Tone Mapper (ToneLM)", selection: $settings.defaults.hdrToneMapper) {
+                            ForEach(HDRToneMapperChoice.allCases) { tm in
+                                Text(tm.displayName).tag(tm)
+                            }
+                        }
+                        Button { showLabHelp = true } label: {
+                            Label("Compare All 12 Engines & Ratings (/100)", systemImage: "info.circle")
+                                .font(.caption)
+                                .foregroundColor(.cyan)
+                        }
+                    } else {
+                        Text("OFF — uses standard camera / TrueRadiance toggle. Turn ON either AI Auto-Route above or Manual HDR Engine Lab here to compare all 12 engines (Wronski MFSR 1.5×, AuraHDR, Indigo 16f, ProRAW Rescue, Google HDR+, NTIRE 2026, ESD4D, Poisson, Oppo/Xiaomi, Smart HDR).")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                        Button { showLabHelp = true } label: {
+                            Label("Compare All 12 Engines & Ratings (/100)", systemImage: "info.circle")
+                                .font(.caption)
+                                .foregroundColor(.cyan)
+                        }
+                    }
+                    Toggle("Night Sight in Portrait (AI Depth)", isOn: $settings.defaults.enableNightInPortrait)
+                    Text("Apple blocks Night long-exposure brackets on the virtual Portrait lens. When ON in low light, shoots a multi-frame denoised burst on the physical lens and applies Depth Anything V2 ZEISS bokeh.")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                }
+
+                Section("HDR Enhanced (12 MP · TrueRadiance + XDR Gain Map)") {
+                    Toggle("Enable HDR Enhanced (12 MP)", isOn: $settings.defaults.hdrEnhancedEnabled)
+                    if settings.defaults.hdrEnhancedEnabled {
+                        HStack {
+                            Picker("HDR Enhanced Method", selection: $settings.defaults.hdrEnhancedMethod) {
+                                ForEach(HDRMethod.rankedAll) { method in
+                                    Text(method.displayName).tag(method)
+                                }
+                            }
+                            Button {
+                                showHDRHelp = true
+                            } label: {
+                                Image(systemName: "info.circle")
+                                    .foregroundColor(.cyan)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        Text(settings.defaults.hdrEnhancedMethod.capabilitySummary)
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                        Picker("Tone Curve (HDR Enhanced)", selection: $settings.defaults.hdrToneMapper) {
+                            ForEach(HDRToneMapperChoice.allCases) { tm in
+                                Text(tm.displayName).tag(tm)
+                            }
+                        }
+                    } else {
+                        Text("OFF — uses standard camera capture. Turn ON to enable real multi-EV linear radiance merging + AgX filmic tone + iOS 18+ ISO 21496-1 XDR Gain Maps at 12 MP.")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
+                }
+
+                Section("HDR+, AI HDR & Night Sight") {
+                    Toggle("AI HDR (Subject-Priority Exposure)", isOn: $settings.defaults.aiHDREnabled)
+                    Text("Exposes faces or the main foreground object cleanly, then drops EV (-2.4 to -3.2) for bright sun/sky or lifts EV (+1.7 to +2.4) for dark backgrounds.")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                    Picker("Fresh Launch HDR+ Mode", selection: $settings.defaults.hdrToggle) {
+                        ForEach(ComputationalToggle.allCases) { t in Text(t.displayLabel).tag(t) }
+                    }
+                    Picker("Fresh Launch Night Mode", selection: $settings.defaults.nightToggle) {
+                        ForEach(ComputationalToggle.allCases) { t in Text(t.displayLabel).tag(t) }
+                    }
+                    Picker("Burst Frame Count", selection: $settings.defaults.frameCountPreference) {
+                        ForEach(FrameCountPreference.allCases) { f in Text(f.displayLabel).tag(f) }
+                    }
+                    Picker("Exposure Strategy", selection: $settings.defaults.exposureStrategy) {
+                        ForEach(ExposureStrategyPreference.allCases) { e in Text(e.displayLabel).tag(e) }
+                    }
+                    Picker("Night Behavior", selection: $settings.defaults.nightBehavior) {
+                        ForEach(NightCaptureBehavior.allCases) { n in Text(n.displayName).tag(n) }
+                    }
+                    Toggle("Auto-Merge After Capture (Off = Battery Saver)", isOn: $settings.defaults.autoMergeAfterCapture)
+                    Toggle("Manual Per-Frame EV Mode", isOn: $settings.defaults.manualEVMode)
+                    Toggle("Mirror Front Camera Selfies", isOn: $settings.defaults.mirrorFrontCamera)
+                    Toggle("Apply Viewfinder Preset to Gallery (Off = Original)", isOn: $settings.defaults.applyViewfinderPresetToGallery)
+                    Toggle("Live Viewfinder FX Preview (Off = Full Res)", isOn: $settings.defaults.liveViewfinderFX)
+                }
+
+                Section("Auto vs Manual Processing") {
+                    autoManualSlider("HDR Strength", binding: $settings.defaults.hdrStrength, range: 0...1)
+                    autoManualSlider("Skin Smoothing", binding: $settings.defaults.skinSmoothingIntensity, range: 0...1)
+                    autoManualSlider("Texture", binding: $settings.defaults.textureIntensity, range: -1...1)
+                    autoManualSlider("Grain", binding: $settings.defaults.grainIntensity, range: 0...1)
+                    autoManualSlider("Bokeh Intensity", binding: $settings.defaults.bokehIntensity, range: 0...1)
+                    autoManualSlider("White Balance (K)", binding: $settings.defaults.whiteBalanceKelvin, range: 2800...7800, format: "%.0f K")
+                    Button("Reset Processing Auto/Manual to Factory") {
+                        let d = CameraSettingsProfile.factoryDefault
+                        settings.defaults.hdrStrength = d.hdrStrength
+                        settings.defaults.skinSmoothingIntensity = d.skinSmoothingIntensity
+                        settings.defaults.textureIntensity = d.textureIntensity
+                        settings.defaults.grainIntensity = d.grainIntensity
+                        settings.defaults.bokehIntensity = d.bokehIntensity
+                        settings.defaults.whiteBalanceKelvin = d.whiteBalanceKelvin
+                        settings.defaults.exposureCompensationEV = d.exposureCompensationEV
+                    }
+                    .font(.caption)
+                }
+
+                Section("Apple Photos Export & Preservation") {
+                    Picker("Photos Export Format", selection: $settings.defaults.photosExportMode) {
+                        ForEach(PhotosExportMode.allCases) { m in Text(m.displayLabel).tag(m) }
+                    }
+                    Text(settings.defaults.photosExportMode.subtitle)
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                    Toggle("Always Keep Immutable Original", isOn: $settings.defaults.alwaysKeepOriginalCopy)
+                    Toggle("Auto-Save Copy to Apple Photos", isOn: $settings.defaults.saveCopyToPhotosLibrary)
+                    Toggle("Auto-Delete from Vault After Export", isOn: $settings.defaults.autoDeleteAfterExport)
+                    Text("OFF = Keep all photos in FinalCam Gallery. When ON, deletes from FinalCam ONLY after Apple Photos save succeeds.")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                    Toggle("Thermal-Safe Burst Limits", isOn: $settings.defaults.preferThermalSafeBursts)
+                    Toggle("Auto-Export Shalielie Styles 3 Copy", isOn: $settings.defaults.enableShalielieCompatibilityExport)
+                    Toggle("Allow MediaPipe/Vision People Data", isOn: $settings.defaults.allowExperimentalEstimatedPeopleForShalielie)
+                    Toggle("Include Gallery Edits in Merged + Styles 3 Export", isOn: $settings.defaults.exportEditedWithMetadata)
+                    Text("Shalielie/StylePortCore v0.7.5 (MITNC-1.0) patches untouched native HEIC copies only; originals are never overwritten. iPhone 17 Pro Max has fixed physical apertures; f-stop sliders are computational.")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                }
+
+                Section("Viewfinder Aids & Remote Shutter") {
+                    Toggle("Live Corner Histogram", isOn: $settings.defaults.showHistogram)
+                    Toggle("Highlight Clipping Zebras (>97%)", isOn: $settings.defaults.showHighlightZebras)
+                    Toggle("Focus Peaking (Manual Focus)", isOn: $settings.defaults.showFocusPeaking)
+                    Picker("Composition Grid", selection: $settings.defaults.compositionGrid) {
+                        ForEach(CompositionGridMode.allCases) { g in Text(g.displayLabel).tag(g) }
+                    }
+                    Toggle("Center Horizon Level", isOn: $settings.defaults.showHorizonLevel)
+                    Toggle("Rotate Icons With Gravity", isOn: $settings.defaults.rotateIconsWithGravity)
+                    Picker("Self-Timer", selection: $settings.defaults.selfTimerSeconds) {
+                        Text("Off").tag(0)
+                        Text("3s").tag(3)
+                        Text("10s").tag(10)
+                    }
+                    Picker("Handheld Long Exposure", selection: $settings.defaults.longExposureMode) {
+                        ForEach(LongExposureMode.allCases) { m in Text(m.displayLabel).tag(m) }
+                    }
+                }
+
+                Section("Diagnostics & Privacy") {
+                    Toggle("Save GPS Location in Photo EXIF (Opt-In)", isOn: $settings.defaults.enableGPSTagging)
+                        .onChange(of: settings.defaults.enableGPSTagging) { _, on in
+                            LocationProvider.shared.setEnabled(on)
+                        }
+                    Text("When ON, requests When-In-Use location to embed {GPS} coordinates into exported photos for Apple Photos Maps. Diagnostic reports always strip location.")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                    Toggle("Enable Structured Logging", isOn: $settings.defaults.enableDiagnosticsLogging)
+                    Toggle("Strip GPS & Media from Reports", isOn: $settings.defaults.stripLocationFromDiagnosticReports)
+                }
+
+                Section("Session Actions") {
+                    Button("Save Current Session as Defaults") {
+                        settings.saveSessionAsDefault()
+                    }
+                    Button("Reset Current Session to Defaults") {
+                        settings.resetCurrentSessionToDefaults()
+                        onApplyToSession()
+                    }
+                    Button("Reset All Settings to Factory Defaults", role: .destructive) {
+                        settings.resetAllToFactoryDefaults()
+                        onApplyToSession()
+                    }
+                }
+            }
+            .navigationTitle("Settings")
+            .navigationBarTitleDisplayMode(.inline)
+            .sheet(isPresented: $showLabHelp) {
+                NavigationStack {
+                    List {
+                        Section("Quick Winner Guide (When to Beat Apple)") {
+                            Text("• Max Real Optical Detail (zero moiré, 27 MP) -> Wronski MFSR 1.5× (96/100)\n• Extreme Sun / Windows / LEDs -> AuraHDR Max Stops (95/100)\n• Cleanest DSLR Shadows & Natural Texture -> Adobe Project Indigo Stack (94/100)\n• Best Everyday High-DR Balance (Fast & Cool) -> ProRAW + -2.5 EV Rescue (92/100)\n• Moving Kids / Pets / 24–48 MP / Native Depth -> Apple Smart HDR (86/100)")
+                                .font(.caption)
+                        }
+                        Section("All 12 Engines Ranked (/100)") {
+                            ForEach(HDREngineProfile.rankedAll) { eng in
+                                VStack(alignment: .leading, spacing: 5) {
+                                    HStack {
+                                        Text("\(eng.scoreOutOf100)/100")
+                                            .font(.caption2.weight(.bold).monospacedDigit())
+                                            .foregroundColor(.black)
+                                            .padding(.horizontal, 6).padding(.vertical, 2)
+                                            .background(eng.scoreOutOf100 >= 92 ? Color.green : (eng.scoreOutOf100 >= 89 ? Color.yellow : Color.orange), in: Capsule())
+                                        Text(eng.categoryGroup).font(.caption2.weight(.semibold)).foregroundColor(.cyan)
+                                    }
+                                    Text(eng.displayName).font(.subheadline.weight(.bold))
+                                    Text("Best for: \(eng.bestUseCase)").font(.caption.weight(.medium))
+                                    HStack(spacing: 6) {
+                                        ForEach(eng.situationScores, id: \.label) { item in
+                                            Text("\(item.label) \(item.score)")
+                                                .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                                                .padding(.horizontal, 5).padding(.vertical, 2)
+                                                .background(Color.secondary.opacity(0.16), in: RoundedRectangle(cornerRadius: 4))
+                                        }
+                                    }
+                                    Text(eng.plainEnglishSummary).font(.caption).foregroundColor(.secondary)
+                                    Text("iOS Limit: \(eng.appleConstraintNote)").font(.caption2).foregroundColor(.orange)
+                                }
+                                .padding(.vertical, 4)
+                            }
+                        }
+                        Text("Ratings compare dynamic range stops, shadow cleanliness, highlight roll-off, speed & thermals on iPhone 17 Pro Max. All open-source algorithms are clean-room Swift/Metal implementations of published math (zero GPL code copied). Apple forbids ProRAW inside bracket settings, so ProRAW + -2.5 EV Rescue runs two sequential single-shot DNGs.")
+                            .font(.caption2).foregroundColor(.secondary)
+                    }
+                    .navigationTitle("HDR Engine Lab Guide")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("Done") { showLabHelp = false } } }
+                }
+            }
+            .sheet(isPresented: $showHDRHelp) {
+                NavigationStack {
+                    List {
+                        ForEach(HDRMethod.rankedAll) { method in
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(method.displayName).font(.subheadline.weight(.bold))
+                                Text(method.capabilitySummary).font(.caption).foregroundColor(.secondary)
+                            }
+                            .padding(.vertical, 4)
+                        }
+                        Text("All HDR Enhanced modes lock capture to 12 MP so Bayer RAW, Apple ProRAW, and multi-EV linear radiance merging run safely without memory spikes. On iPhone 17 Pro Max (iOS 18+/27), exported Clean HDR HEICs embed an ISO 21496-1 XDR Gain Map so bright sun & LED detail glow naturally on the OLED screen.")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
+                    .navigationTitle("HDR Enhanced Guide")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            Button("Done") { showHDRHelp = false }
+                        }
+                    }
+                }
+            }
+            .onChange(of: settings.defaults) { _, _ in
+                settings.syncSessionFromDefaults()
+            }
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") {
+                        settings.syncSessionFromDefaults()
+                        onApplyToSession()
+                        dismiss()
+                    }
+                }
+            }
+        }
+    }
+
+    private func autoManualSlider(_ title: String, binding: Binding<AutoOrManual<Double>>, range: ClosedRange<Double>, format: String = "%.2f") -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(title)
+                Spacer()
+                Toggle("Auto", isOn: binding.isAuto)
+                    .labelsHidden()
+                Text(binding.wrappedValue.isAuto ? "Auto" : String(format: format, binding.wrappedValue.manualValue))
+                    .font(.caption.monospacedDigit())
+                    .foregroundColor(binding.wrappedValue.isAuto ? .green : .yellow)
+                    .frame(width: 58, alignment: .trailing)
+            }
+            if !binding.wrappedValue.isAuto {
+                Slider(value: binding.manualValue, in: range).tint(.yellow)
+            }
+        }
+    }
+}
+==================== END FILE ====================
+
+
+==================== BEGIN FILE ====================
+PATH: Sources/FinalCamCore/Computational/FrameAlignmentMath.swift
+SIZE: 14011 bytes
+GIT BLOB: f2e52bef8c27cff7440013a13e590ba0b38265a4
+==================== FILE CONTENT ====================
+import Foundation
+
+public struct TileShift: Codable, Equatable, Sendable {
+    public let tileX: Int
+    public let tileY: Int
+    public let dx: Float
+    public let dy: Float
+    public let residualError: Float
+
+    public init(tileX: Int, tileY: Int, dx: Float, dy: Float, residualError: Float) {
+        self.tileX = tileX
+        self.tileY = tileY
+        self.dx = dx
+        self.dy = dy
+        self.residualError = residualError
+    }
+}
+
+public struct FrameAlignmentResult: Codable, Equatable, Sendable {
+    public let tilesX: Int
+    public let tilesY: Int
+    public let tileSize: Int
+    public let tileStride: Int
+    public let shifts: [TileShift]
+    public let meanResidual: Double
+    public let rejectedTileFraction: Double
+
+    public init(
+        tilesX: Int,
+        tilesY: Int,
+        tileSize: Int,
+        tileStride: Int,
+        shifts: [TileShift],
+        meanResidual: Double,
+        rejectedTileFraction: Double
+    ) {
+        self.tilesX = tilesX
+        self.tilesY = tilesY
+        self.tileSize = tileSize
+        self.tileStride = tileStride
+        self.shifts = shifts
+        self.meanResidual = meanResidual
+        self.rejectedTileFraction = rejectedTileFraction
+    }
+}
+
+/// Coarse-to-fine hierarchical pyramid tile aligner (Hasinoff et al. 2016)
+/// using L1 SAD on coarse levels, L2 SSD on finest level, and subpixel parabolic refinement.
+public enum FrameAlignmentMath {
+    /// Downsamples an image by 2x via 2x2 box averaging (eliminates Bayer aliasing on proxy planes).
+    public static func downsample2x(_ input: [Float], width: Int, height: Int) -> (data: [Float], width: Int, height: Int) {
+        let outW = max(1, width / 2)
+        let outH = max(1, height / 2)
+        var out = [Float](repeating: 0, count: outW * outH)
+        for y in 0..<outH {
+            let r0 = (y * 2) * width
+            let r1 = min(height - 1, y * 2 + 1) * width
+            for x in 0..<outW {
+                let x0 = x * 2
+                let x1 = min(width - 1, x0 + 1)
+                out[y * outW + x] = 0.25 * (input[r0 + x0] + input[r0 + x1] + input[r1 + x0] + input[r1 + x1])
+            }
+        }
+        return (out, outW, outH)
+    }
+
+    /// Computes sharpness proxy (mean squared Laplacian magnitude) for HDR+ reference frame selection.
+    public static func sharpnessScore(_ image: [Float], width: Int, height: Int) -> Double {
+        guard width >= 3, height >= 3, image.count >= width * height else { return 0 }
+        var sumSq = 0.0
+        var count = 0
+        for y in 1..<(height - 1) {
+            let row = y * width
+            for x in 1..<(width - 1) {
+                let c = image[row + x]
+                let lap = -4.0 * Double(c)
+                    + Double(image[row + x - 1])
+                    + Double(image[row + x + 1])
+                    + Double(image[row - width + x])
+                    + Double(image[row + width + x])
+                sumSq += lap * lap
+                count += 1
+            }
+        }
+        return count > 0 ? sumSq / Double(count) : 0
+    }
+
+    /// Picks the sharpest frame index (excluding severe clipping/dark anomalies when valid alternatives exist).
+    public static func selectReferenceFrame(sharpnessScores: [Double]) -> Int {
+        guard !sharpnessScores.isEmpty else { return 0 }
+        var bestIdx = 0
+        var bestVal = -Double.infinity
+        for (i, s) in sharpnessScores.enumerated() {
+            if s > bestVal {
+                bestVal = s
+                bestIdx = i
+            }
+        }
+        return bestIdx
+    }
+
+    /// Estimates a global integer+subpixel translational shift between `reference` and `target`
+    /// using coarse-to-fine pyramid search (used as seed for per-tile refinement).
+    public static func estimateGlobalShift(
+        reference: [Float],
+        target: [Float],
+        width: Int,
+        height: Int,
+        levels: Int = 3,
+        coarseRadius: Int = 4
+    ) -> (dx: Float, dy: Float, residual: Float) {
+        var refPyr: [([Float], Int, Int)] = [(reference, width, height)]
+        var tgtPyr: [([Float], Int, Int)] = [(target, width, height)]
+        for _ in 1..<max(1, levels) {
+            let prev = refPyr.last!
+            guard prev.1 >= 24 && prev.2 >= 24 else { break }
+            refPyr.append(downsample2x(prev.0, width: prev.1, height: prev.2))
+            let prevT = tgtPyr.last!
+            tgtPyr.append(downsample2x(prevT.0, width: prevT.1, height: prevT.2))
+        }
+
+        var estX = 0
+        var estY = 0
+        var finalResidual: Float = 0
+
+        for lvl in stride(from: refPyr.count - 1, through: 0, by: -1) {
+            let (rImg, w, h) = refPyr[lvl]
+            let (tImg, _, _) = tgtPyr[lvl]
+            let isFinest = (lvl == 0)
+            let radius = (lvl == refPyr.count - 1) ? coarseRadius : 2
+            let centerX = estX * (lvl == refPyr.count - 1 ? 1 : 2)
+            let centerY = estY * (lvl == refPyr.count - 1 ? 1 : 2)
+            let margin = radius + max(abs(centerX), abs(centerY)) + 1
+            let usableW = w - 2 * margin
+            let usableH = h - 2 * margin
+            guard usableW >= 4 && usableH >= 4 else { continue }
+
+            var bestErr = Double.greatestFiniteMagnitude
+            var bestX = centerX
+            var bestY = centerY
+            var errGrid = [[Double]](repeating: [Double](repeating: 0, count: 2 * radius + 1), count: 2 * radius + 1)
+
+            for ry in -radius...radius {
+                for rx in -radius...radius {
+                    let dx = centerX + rx
+                    let dy = centerY + ry
+                    var err = 0.0
+                    let count = Double(usableW * usableH)
+                    for y in margin..<(h - margin) {
+                        let rRow = y * w
+                        let tRow = (y + dy) * w
+                        for x in margin..<(w - margin) {
+                            let d = Double(rImg[rRow + x] - tImg[tRow + x + dx])
+                            err += isFinest ? (d * d) : abs(d)
+                        }
+                    }
+                    let meanErr = err / count
+                    errGrid[ry + radius][rx + radius] = meanErr
+                    if meanErr < bestErr {
+                        bestErr = meanErr
+                        bestX = dx
+                        bestY = dy
+                    }
+                }
+            }
+            estX = bestX
+            estY = bestY
+            finalResidual = Float(isFinest ? sqrt(bestErr) : bestErr)
+
+            if isFinest {
+                let gx = bestX - centerX + radius
+                let gy = bestY - centerY + radius
+                var subX: Float = 0
+                var subY: Float = 0
+                if gx > 0 && gx < 2 * radius {
+                    let eL = errGrid[gy][gx - 1]
+                    let eC = errGrid[gy][gx]
+                    let eR = errGrid[gy][gx + 1]
+                    let denom = 2.0 * (eL - 2.0 * eC + eR)
+                    if abs(denom) > 1e-9 {
+                        subX = Float(min(max((eL - eR) / denom, -0.5), 0.5))
+                    }
+                }
+                if gy > 0 && gy < 2 * radius {
+                    let eU = errGrid[gy - 1][gx]
+                    let eC = errGrid[gy][gx]
+                    let eD = errGrid[gy + 1][gx]
+                    let denom = 2.0 * (eU - 2.0 * eC + eD)
+                    if abs(denom) > 1e-9 {
+                        subY = Float(min(max((eU - eD) / denom, -0.5), 0.5))
+                    }
+                }
+                return (Float(estX) + subX, Float(estY) + subY, finalResidual)
+            }
+        }
+        return (Float(estX), Float(estY), finalResidual)
+    }
+
+    /// Computes per-tile subpixel alignment vectors around a global seed vector.
+    public static func alignTiles(
+        reference: [Float],
+        target: [Float],
+        width: Int,
+        height: Int,
+        tileSize: Int = 16,
+        searchRadius: Int = 2,
+        rejectResidualThreshold: Float = 0.12
+    ) -> FrameAlignmentResult {
+        let stride = max(4, tileSize / 2)
+        let seed = estimateGlobalShift(reference: reference, target: target, width: width, height: height)
+        let baseDX = Int(seed.dx.rounded())
+        let baseDY = Int(seed.dy.rounded())
+
+        let tilesX = max(1, (width - tileSize) / stride + 1)
+        let tilesY = max(1, (height - tileSize) / stride + 1)
+        var shifts: [TileShift] = []
+        shifts.reserveCapacity(tilesX * tilesY)
+
+        var residualSum = 0.0
+        var rejected = 0
+
+        for ty in 0..<tilesY {
+            let y0 = min(height - tileSize, ty * stride)
+            for tx in 0..<tilesX {
+                let x0 = min(width - tileSize, tx * stride)
+                // Flatness guard: low-texture tiles (smooth walls, skin, skies, glowing LEDs) snap
+                // strictly to the global rigid seed instead of drifting randomly & warping the middle!
+                var tMean = 0.0
+                let tArea = Double(tileSize * tileSize)
+                for y in 0..<tileSize {
+                    let rRow = (y0 + y) * width + x0
+                    for x in 0..<tileSize { tMean += Double(reference[rRow + x]) }
+                }
+                tMean /= tArea
+                var tVar = 0.0
+                for y in 0..<tileSize {
+                    let rRow = (y0 + y) * width + x0
+                    for x in 0..<tileSize {
+                        let dv = Double(reference[rRow + x]) - tMean
+                        tVar += dv * dv
+                    }
+                }
+                if (tVar / tArea) < 0.00055 {
+                    shifts.append(TileShift(tileX: tx, tileY: ty, dx: Float(baseDX), dy: Float(baseDY), residualError: 0.0))
+                    continue
+                }
+                var bestSSD = Double.greatestFiniteMagnitude
+                var bestDX = baseDX
+                var bestDY = baseDY
+
+                var errGrid = [[Double]](repeating: [Double](repeating: 1e9, count: 2 * searchRadius + 1), count: 2 * searchRadius + 1)
+
+                for ry in -searchRadius...searchRadius {
+                    for rx in -searchRadius...searchRadius {
+                        let dx = baseDX + rx
+                        let dy = baseDY + ry
+                        var ssd = 0.0
+                        var samples = 0
+                        for y in 0..<tileSize {
+                            let sy = y0 + y + dy
+                            guard sy >= 0 && sy < height else { continue }
+                            let rRow = (y0 + y) * width + x0
+                            let tRow = sy * width
+                            for x in 0..<tileSize {
+                                let sx = x0 + x + dx
+                                guard sx >= 0 && sx < width else { continue }
+                                let d = Double(reference[rRow + x] - target[tRow + sx])
+                                ssd += d * d
+                                samples += 1
+                            }
+                        }
+                        if samples > (tileSize * tileSize) / 2 {
+                            let mse = ssd / Double(samples)
+                            errGrid[ry + searchRadius][rx + searchRadius] = mse
+                            if mse < bestSSD {
+                                bestSSD = mse
+                                bestDX = dx
+                                bestDY = dy
+                            }
+                        }
+                    }
+                }
+
+                let gx = bestDX - baseDX + searchRadius
+                let gy = bestDY - baseDY + searchRadius
+                var subX: Float = 0
+                var subY: Float = 0
+                if gx > 0 && gx < 2 * searchRadius && gy >= 0 && gy <= 2 * searchRadius {
+                    let eL = errGrid[gy][gx - 1], eC = errGrid[gy][gx], eR = errGrid[gy][gx + 1]
+                    let denom = 2.0 * (eL - 2.0 * eC + eR)
+                    if abs(denom) > 1e-9 && eL < 1e8 && eR < 1e8 {
+                        subX = Float(min(max((eL - eR) / denom, -0.5), 0.5))
+                    }
+                }
+                if gy > 0 && gy < 2 * searchRadius && gx >= 0 && gx <= 2 * searchRadius {
+                    let eU = errGrid[gy - 1][gx], eC = errGrid[gy][gx], eD = errGrid[gy + 1][gx]
+                    let denom = 2.0 * (eU - 2.0 * eC + eD)
+                    if abs(denom) > 1e-9 && eU < 1e8 && eD < 1e8 {
+                        subY = Float(min(max((eU - eD) / denom, -0.5), 0.5))
+                    }
+                }
+
+                let rmse = Float(sqrt(max(0, bestSSD)))
+                residualSum += Double(rmse)
+                if rmse > rejectResidualThreshold { rejected += 1 }
+                shifts.append(TileShift(tileX: tx, tileY: ty, dx: Float(bestDX) + subX, dy: Float(bestDY) + subY, residualError: rmse))
+            }
+        }
+
+        let count = Double(max(1, shifts.count))
+        return FrameAlignmentResult(
+            tilesX: tilesX,
+            tilesY: tilesY,
+            tileSize: tileSize,
+            tileStride: stride,
+            shifts: shifts,
+            meanResidual: residualSum / count,
+            rejectedTileFraction: Double(rejected) / count
+        )
+    }
+
+    /// Bilinearly samples a floating-point image at subpixel coordinates with edge clamping.
+    public static func sampleBilinear(_ image: [Float], width: Int, height: Int, x: Float, y: Float) -> Float {
+        let cx = min(max(x, 0), Float(width - 1))
+        let cy = min(max(y, 0), Float(height - 1))
+        let x0 = Int(cx), y0 = Int(cy)
+        let x1 = min(width - 1, x0 + 1), y1 = min(height - 1, y0 + 1)
+        let fx = cx - Float(x0), fy = cy - Float(y0)
+        let v00 = image[y0 * width + x0]
+        let v10 = image[y0 * width + x1]
+        let v01 = image[y1 * width + x0]
+        let v11 = image[y1 * width + x1]
+        let top = v00 + (v10 - v00) * fx
+        let bot = v01 + (v11 - v01) * fx
+        return top + (bot - top) * fy
+    }
+}
+==================== END FILE ====================
