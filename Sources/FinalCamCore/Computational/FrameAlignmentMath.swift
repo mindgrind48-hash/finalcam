@@ -122,14 +122,19 @@ public enum FrameAlignmentMath {
         var estX = 0
         var estY = 0
         var finalResidual: Float = 0
+        let topIdx = refPyr.count - 1
 
-        for lvl in stride(from: refPyr.count - 1, through: 0, by: -1) {
+        for lvl in stride(from: topIdx, through: 0, by: -1) {
             let (rImg, w, h) = refPyr[lvl]
             let (tImg, _, _) = tgtPyr[lvl]
             let isFinest = (lvl == 0)
-            let radius = (lvl == refPyr.count - 1) ? coarseRadius : 2
-            let centerX = estX * (lvl == refPyr.count - 1 ? 1 : 2)
-            let centerY = estY * (lvl == refPyr.count - 1 ? 1 : 2)
+            let downscale = 1 << lvl
+            let radius = (lvl == topIdx) ? max(1, Int(ceil(Double(max(1, coarseRadius)) / Double(downscale)))) : 2
+            let rawCenterX = estX * (lvl == topIdx ? 1 : 2)
+            let rawCenterY = estY * (lvl == topIdx ? 1 : 2)
+            let maxCenter = max(0, (min(w, h) - 6) / 2 - radius)
+            let centerX = min(max(rawCenterX, -maxCenter), maxCenter)
+            let centerY = min(max(rawCenterY, -maxCenter), maxCenter)
             let margin = radius + max(abs(centerX), abs(centerY)) + 1
             let usableW = w - 2 * margin
             let usableH = h - 2 * margin

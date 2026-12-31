@@ -34,6 +34,7 @@ struct QuadPoissonParams {
     float readFloor;    // Low-end noise taper
     uint isReference;
     uint useStrictMaxUnclipped; // 1 = HDRMerge-style least-noisy preference (stronger weight to longer unclipped E_k)
+    uint isRGBATex; // 1 = linear RGB+alpha=1.0 fallback (check max(r,g,b) & preserve alpha=1.0), 0 = packed Bayer quad
 };
 
 struct HDRLabRenderParams {
@@ -112,6 +113,33 @@ static inline float4 safeFinite4(float4 v) {
         isfinite(v.z) ? max(0.0f, v.z) : 0.0f,
         isfinite(v.w) ? max(0.0f, v.w) : 0.0f
     );
+}
+
+static inline float4 safeFinite4Signed(float4 v) {
+    return float4(
+        isfinite(v.x) ? v.x : 0.0f,
+        isfinite(v.y) ? v.y : 0.0f,
+        isfinite(v.z) ? v.z : 0.0f,
+        isfinite(v.w) ? v.w : 0.0f
+    );
+}
+
+static inline float4 readSignedTensorBilinear(texture2d<float, access::read> tex, float2 coord) {
+    uint w = tex.get_width();
+    uint h = tex.get_height();
+    float cx = clamp(coord.x, 0.0f, float(max(1u, w - 1u)));
+    float cy = clamp(coord.y, 0.0f, float(max(1u, h - 1u)));
+    uint x0 = uint(floor(cx));
+    uint y0 = uint(floor(cy));
+    uint x1 = min(w - 1u, x0 + 1u);
+    uint y1 = min(h - 1u, y0 + 1u);
+    float wx = cx - float(x0);
+    float wy = cy - float(y0);
+    float4 c00 = safeFinite4Signed(tex.read(uint2(x0, y0)));
+    float4 c10 = safeFinite4Signed(tex.read(uint2(x1, y0)));
+    float4 c01 = safeFinite4Signed(tex.read(uint2(x0, y1)));
+    float4 c11 = safeFinite4Signed(tex.read(uint2(x1, y1)));
+    return mix(mix(c00, c10, wx), mix(c01, c11, wx), wy);
 }
 
 static inline float4 readQuadRigid(texture2d<float, access::read> tex, float2 coord) {
@@ -287,9 +315,13 @@ kernel void quadPoissonRadianceMerge(
         : readQuadRigid(curQuad, float2(gid) + float2(params.shiftDX, params.shiftDY));
     float4 ref = safeFinite4(refQuad.read(gid));
 
-    float4 rad = cur / e;
-    float curMax = max(max(cur.x, cur.y), max(cur.z, cur.w));
-    float refMax = max(max(ref.x, ref.y), max(ref.z, ref.w));
+    float4 rad = (params.isRGBATex != 0u) ? float4(cur.rgb / e, 1.0f) : (cur / e);
+    float curMax = (params.isRGBATex != 0u)
+        ? max(max(cur.r, cur.g), cur.b)
+        : max(max(cur.x, cur.y), max(cur.z, cur.w));
+    float refMax = (params.isRGBATex != 0u)
+        ? max(max(ref.r, ref.g), ref.b)
+        : max(max(ref.x, ref.y), max(ref.z, ref.w));
 
     // Track shortest exposure as fallback ONLY if every exposure clips (single read/write of ew -> MSL compliant!).
     float4 ew = accumExpW.read(gid);
@@ -317,8 +349,12 @@ kernel void quadPoissonRadianceMerge(
 
     // Exposure-normalized de-ghosting strictly between valid unclipped non-noisy frames.
     if (params.isReference == 0u && refMax > 0.03f && refMax < 0.88f && curMax > 0.03f && curMax < 0.88f) {
-        float refL = max(1e-4f, (ref.x + ref.y + ref.z + ref.w) * 0.25f);
-        float radL = max(1e-4f, (rad.x + rad.y + rad.z + rad.w) * 0.25f);
+        float refL = (params.isRGBATex != 0u)
+            ? max(1e-4f, lumaP3(ref.rgb))
+            : max(1e-4f, (ref.x + ref.y + ref.z + ref.w) * 0.25f);
+        float radL = (params.isRGBATex != 0u)
+            ? max(1e-4f, lumaP3(rad.rgb))
+            : max(1e-4f, (rad.x + rad.y + rad.z + rad.w) * 0.25f);
         float logDiff = fabs(log2(radL / refL));
         if (logDiff > 0.85f) {
             float fade = 1.0f - clamp((logDiff - 0.85f) / 0.65f, 0.0f, 1.0f);
@@ -621,10 +657,10 @@ kernel void mfsrAnisotropicSplatAccum(
     float2 refPos = (float2(gid) + 0.5f) * invScale - 0.5f;
     float2 srcPos = refPos + float2(params.shiftDX, params.shiftDY);
 
-    // Bilinear sample local structure tensor at half-resolution quad coordinate.
-    float2 qCoord = refPos * 0.5f;
-    float4 J = readQuadRigid(tensorTex, qCoord);
-    float jxx = J.x, jxy = J.y, jyy = J.z;
+    // Bilinear sample local structure tensor at exact quad-center coordinate (preserves signed jxy!).
+    float2 qCoord = (refPos - 0.5f) * 0.5f;
+    float4 J = readSignedTensorBilinear(tensorTex, qCoord);
+    float jxx = max(0.0f, J.x), jxy = J.y, jyy = max(0.0f, J.z);
     float trace = jxx + jyy;
     float diff = jxx - jyy;
     float disc = sqrt(max(0.0f, diff * diff + 4.0f * jxy * jxy));
@@ -633,8 +669,13 @@ kernel void mfsrAnisotropicSplatAccum(
     float edgeStr = clamp((sqrt(lam1) - 0.012f) / 0.09f, 0.0f, 1.0f);
     float aniso = clamp((lam1 - lam2) / max(1e-6f, lam1 + lam2), 0.0f, 1.0f);
     float2 e1 = float2(1.0f, 0.0f);
-    if (fabs(jxy) > 1e-7f || fabs(lam1 - jxx) > 1e-7f) {
+    if (fabs(jxy) <= 1e-7f) {
+        e1 = (jxx >= jyy) ? float2(1.0f, 0.0f) : float2(0.0f, 1.0f);
+    } else if (jxx >= jyy) {
         float2 v = float2(lam1 - jyy, jxy);
+        e1 = v / sqrt(max(1e-12f, dot(v, v)));
+    } else {
+        float2 v = float2(jxy, lam1 - jxx);
         e1 = v / sqrt(max(1e-12f, dot(v, v)));
     }
     float kFlat = 0.36f;
@@ -690,17 +731,16 @@ kernel void mfsrAnisotropicSplatAccum(
     accumW.write(float4(min(newW, float3(64.0f)), 1.0f), gid);
 }
 
-/// Damped single Richardson-Lucy optical deconvolution iteration (Gaussian PSF sigma ~0.65 px).
-/// Ratio clamped to [0.65, 1.55] eliminates white ringing halos while recovering crisp lens micro-contrast.
-kernel void richardsonLucyStep(
+/// Pass 1 of damped Richardson-Lucy deconvolution: computes clamped ratio d / (u * P).
+kernel void richardsonLucyRatio(
     texture2d<float, access::read> observed [[texture(0)]],
     texture2d<float, access::read> estimate [[texture(1)]],
-    texture2d<float, access::write> outEst [[texture(2)]],
+    texture2d<float, access::write> ratioOut [[texture(2)]],
     constant RLDeconvParams &params [[buffer(0)]],
     uint2 gid [[thread_position_in_grid]]
 ) {
-    int w = int(outEst.get_width());
-    int h = int(outEst.get_height());
+    int w = int(ratioOut.get_width());
+    int h = int(ratioOut.get_height());
     if (int(gid.x) >= w || int(gid.y) >= h) return;
 
     float inv2s2 = 0.5f / max(0.08f, params.sigmaPX * params.sigmaPX);
@@ -717,9 +757,38 @@ kernel void richardsonLucyStep(
     }
     blurEst /= max(1e-5f, wSum);
     float3 obs = safeFinite4(observed.read(gid)).rgb;
-    float3 est = safeFinite4(estimate.read(gid)).rgb;
     float3 ratio = clamp(obs / max(float3(1e-4f), blurEst), float3(params.minRatio), float3(params.maxRatio));
-    float3 nextEst = mix(est, est * ratio, clamp(params.dampingBlend, 0.1f, 1.0f));
+    ratioOut.write(float4(ratio, 1.0f), gid);
+}
+
+/// Pass 2 of damped Richardson-Lucy deconvolution: backprojects ratio * P^T (symmetric Gaussian)
+/// and applies damped multiplicative update u_{k+1} = mix(u_k, u_k * (ratio * P^T), blend).
+kernel void richardsonLucyBackproject(
+    texture2d<float, access::read> estimate [[texture(0)]],
+    texture2d<float, access::read> ratioTex [[texture(1)]],
+    texture2d<float, access::write> outEst [[texture(2)]],
+    constant RLDeconvParams &params [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    int w = int(outEst.get_width());
+    int h = int(outEst.get_height());
+    if (int(gid.x) >= w || int(gid.y) >= h) return;
+
+    float inv2s2 = 0.5f / max(0.08f, params.sigmaPX * params.sigmaPX);
+    float3 corr = float3(0.0f);
+    float wSum = 0.0f;
+    for (int dy = -1; dy <= 1; ++dy) {
+        int ny = clamp(int(gid.y) + dy, 0, h - 1);
+        for (int dx = -1; dx <= 1; ++dx) {
+            int nx = clamp(int(gid.x) + dx, 0, w - 1);
+            float kw = exp(-float(dx * dx + dy * dy) * inv2s2);
+            corr += safeFinite4(ratioTex.read(uint2(uint(nx), uint(ny)))).rgb * kw;
+            wSum += kw;
+        }
+    }
+    corr = clamp(corr / max(1e-5f, wSum), float3(params.minRatio), float3(params.maxRatio));
+    float3 est = safeFinite4(estimate.read(gid)).rgb;
+    float3 nextEst = mix(est, est * corr, clamp(params.dampingBlend, 0.1f, 1.0f));
     outEst.write(float4(clamp(nextEst, 0.0f, 64.0f), 1.0f), gid);
 }
 
@@ -731,7 +800,7 @@ static inline float lanczos2Weight(float x) {
     return (sin(px) / px) * (sin(px * 0.5f) / (px * 0.5f));
 }
 
-/// High-acutance 2D Lanczos-2 downsampling (ideal for 48 MP ProRAW -> 24 MP clean supersampling!).
+/// High-acutance scaled-support 2D Lanczos-2 downsampling (ideal for 48 MP ProRAW -> 24 MP clean supersampling!).
 kernel void downsampleLanczos2(
     texture2d<float, access::read> src [[texture(0)]],
     texture2d<float, access::write> dst [[texture(1)]],
@@ -743,18 +812,26 @@ kernel void downsampleLanczos2(
     if (gid.x >= dw || gid.y >= dh) return;
     int sw = int(src.get_width());
     int sh = int(src.get_height());
+    float supX = max(1.0f, params.scaleX);
+    float supY = max(1.0f, params.scaleY);
+    float invSupX = 1.0f / supX;
+    float invSupY = 1.0f / supY;
     float fx = (float(gid.x) + 0.5f) * params.scaleX - 0.5f;
     float fy = (float(gid.y) + 0.5f) * params.scaleY - 0.5f;
     int ix = int(floor(fx));
     int iy = int(floor(fy));
+    int rx = min(6, int(ceil(2.0f * supX)));
+    int ry = min(6, int(ceil(2.0f * supY)));
     float3 acc = float3(0.0f);
     float wSum = 0.0f;
-    for (int dy = -1; dy <= 2; ++dy) {
+    for (int dy = -ry + 1; dy <= ry; ++dy) {
         int sy = clamp(iy + dy, 0, sh - 1);
-        float wy = lanczos2Weight(fy - float(iy + dy));
-        for (int dx = -1; dx <= 2; ++dx) {
+        float wy = lanczos2Weight((fy - float(iy + dy)) * invSupY);
+        if (wy == 0.0f) continue;
+        for (int dx = -rx + 1; dx <= rx; ++dx) {
             int sx = clamp(ix + dx, 0, sw - 1);
-            float w = wy * lanczos2Weight(fx - float(ix + dx));
+            float wx = lanczos2Weight((fx - float(ix + dx)) * invSupX);
+            float w = wy * wx;
             acc += safeFinite4(src.read(uint2(uint(sx), uint(sy)))).rgb * w;
             wSum += w;
         }

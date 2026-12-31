@@ -21,6 +21,7 @@ struct PhotoStylesImporterView: View {
     @State private var statusMessage: String?
     @State private var lastReportDetails: [String] = []
     @State private var thumbnails: [String: UIImage] = [:]
+    @State private var eligibilityTask: Task<Void, Never>?
     @State private var showHelp = false
 
     private let bridge = ShalielieBridge()
@@ -173,6 +174,9 @@ struct PhotoStylesImporterView: View {
                     loadLibraryAssets()
                 }
             }
+            .onDisappear {
+                eligibilityTask?.cancel()
+            }
         }
     }
 
@@ -210,20 +214,34 @@ struct PhotoStylesImporterView: View {
     }
 
     private func checkEligibility(_ asset: PHAsset) {
+        eligibilityTask?.cancel()
         selectedEligibility = "Checking…"
         let allowAny = allowAnyImage
-        Task {
+        let targetID = asset.localIdentifier
+        eligibilityTask = Task.detached(priority: .userInitiated) {
+            guard !Task.isCancelled else { return }
             guard let res = PHAssetResource.assetResources(for: asset).first(where: { $0.type == .photo }),
                   let data = try? await ShalielieBridge.readResourceData(res, allowNetwork: false) else {
-                selectedEligibility = "Not local (downloads on export)"
+                await MainActor.run {
+                    if !Task.isCancelled && selectedAsset?.localIdentifier == targetID {
+                        selectedEligibility = "Not local (downloads on export)"
+                    }
+                }
                 return
             }
+            guard !Task.isCancelled else { return }
             let e = bridge.checkEligibility(of: data, allowSDR: true, allowAnyImage: allowAny)
+            let label: String
             switch e {
-            case .port: selectedEligibility = "Ready (Full Styles 3 Port)"
-            case .addTexture: selectedEligibility = "Ready (Add Soft Skin + Glow/Grain)"
-            case .alreadyStyled: selectedEligibility = "Already has Styles 3 Texture"
-            case .unsupported: selectedEligibility = "Unsupported (enable Any Image)"
+            case .port: label = "Ready (Full Styles 3 Port)"
+            case .addTexture: label = "Ready (Add Soft Skin + Glow/Grain)"
+            case .alreadyStyled: label = "Already has Styles 3 Texture"
+            case .unsupported: label = "Unsupported (enable Any Image)"
+            }
+            await MainActor.run {
+                if !Task.isCancelled && selectedAsset?.localIdentifier == targetID {
+                    selectedEligibility = label
+                }
             }
         }
     }

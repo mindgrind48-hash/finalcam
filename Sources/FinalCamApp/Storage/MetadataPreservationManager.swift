@@ -127,7 +127,8 @@ public enum MetadataPreservationManager {
         baseProperties: [CFString: Any]? = nil,
         auxiliaryItems: [(CFString, [CFString: Any])] = [],
         preserveAuxIfAspectMatches: Bool = true,
-        stripSpatialAux: Bool = false
+        stripSpatialAux: Bool = false,
+        orientation: Int = 1
     ) -> Data? {
         let out = NSMutableData()
         guard let dest = CGImageDestinationCreateWithData(
@@ -141,12 +142,12 @@ public enum MetadataPreservationManager {
 
         var mergedProps: [CFString: Any] = baseProperties ?? [:]
         mergedProps[kCGImageDestinationLossyCompressionQuality] = quality
-        mergedProps[kCGImagePropertyOrientation] = 1
+        mergedProps[kCGImagePropertyOrientation] = orientation
         mergedProps[kCGImagePropertyPixelWidth] = cgImage.width
         mergedProps[kCGImagePropertyPixelHeight] = cgImage.height
-        // Strip stale TIFF Orientation so viewers don't apply a double 90° rotation!
+        // Keep TIFF Orientation synchronized with the encoded pixel orientation (no double 90° rotation).
         if var tiff = mergedProps[kCGImagePropertyTIFFDictionary] as? [CFString: Any] {
-            tiff[kCGImagePropertyTIFFOrientation] = 1
+            tiff[kCGImagePropertyTIFFOrientation] = orientation
             mergedProps[kCGImagePropertyTIFFDictionary] = tiff
         }
         // Keep EXIF pixel dimensions synchronized with the encoded upright CGImage.
@@ -181,11 +182,14 @@ public enum MetadataPreservationManager {
            let bw = base[kCGImagePropertyPixelWidth] as? Int,
            let bh = base[kCGImagePropertyPixelHeight] as? Int, bw > 0, bh > 0 {
             let baseOri = (base[kCGImagePropertyOrientation] as? Int) ?? 1
-            let swapped = (baseOri >= 5 && baseOri <= 8)
-            let effW = Double(swapped ? bh : bw)
-            let effH = Double(swapped ? bw : bh)
+            let baseSwapped = (baseOri >= 5 && baseOri <= 8)
+            let outSwapped = (orientation >= 5 && orientation <= 8)
+            let effW = Double(baseSwapped ? bh : bw)
+            let effH = Double(baseSwapped ? bw : bh)
+            let dstEffW = Double(outSwapped ? cgImage.height : cgImage.width)
+            let dstEffH = Double(outSwapped ? cgImage.width : cgImage.height)
             let srcRatio = effW / max(1.0, effH)
-            let dstRatio = Double(cgImage.width) / max(1.0, Double(cgImage.height))
+            let dstRatio = dstEffW / max(1.0, dstEffH)
             if abs(srcRatio - dstRatio) > 0.04 {
                 allowAux = false
             }
@@ -223,16 +227,10 @@ public enum MetadataPreservationManager {
 
     /// Returns a copy of a HEIC with depth/disparity auxiliary data removed (used ONLY on
     /// Apple Photos export copies when the user explicitly selects `Texture Only`).
+    /// Keeps the stored pixel layout and original EXIF orientation intact so Portrait/Skin mattes and HDR gain maps stay aligned!
     public static func stripDepthAuxiliary(from heicData: Data) -> Data? {
         guard let source = CGImageSourceCreateWithData(heicData as CFData, nil),
-              let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, [
-                  kCGImageSourceCreateThumbnailFromImageAlways: true,
-                  kCGImageSourceCreateThumbnailWithTransform: true,
-                  kCGImageSourceThumbnailMaxPixelSize: max(
-                      ((CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any])?[kCGImagePropertyPixelWidth] as? Int) ?? 1,
-                      ((CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any])?[kCGImagePropertyPixelHeight] as? Int) ?? 1
-                  )
-              ] as CFDictionary),
+              let cg = CGImageSourceCreateImageAtIndex(source, 0, nil),
               let snap = inspectAuxiliaryData(in: heicData) else {
             return nil
         }
@@ -240,14 +238,13 @@ public enum MetadataPreservationManager {
         let filtered = snap.auxiliaryItems.filter { type, _ in
             type != kCGImageAuxiliaryDataTypeDepth && type != kCGImageAuxiliaryDataTypeDisparity
         }
-        // When `cg` was rotated upright (Orientation = 1) from a landscape sensor capture (baseOri != 1),
-        // strip unrotated spatial aux so Apple Photos never receives 90°-sideways gain maps or mattes!
         return encodeHEIC(
             cgImage: cg,
             quality: 0.95,
             baseProperties: snap.properties,
             auxiliaryItems: filtered,
-            stripSpatialAux: (baseOri != 1)
+            stripSpatialAux: false,
+            orientation: baseOri
         )
     }
 
@@ -322,7 +319,6 @@ public enum MetadataPreservationManager {
         var converted = depthData.converting(toDepthDataType: kCVPixelFormatType_DepthFloat32)
         var isDisparity = false
         var pb = converted.depthDataMap
-        CVPixelBufferLockBaseAddress(pb, .readOnly)
 
         func scanBuffer(_ buf: CVPixelBuffer) -> (vals: [Float], minV: Float, maxV: Float, validCount: Int)? {
             let w = CVPixelBufferGetWidth(buf)
@@ -349,6 +345,9 @@ public enum MetadataPreservationManager {
             return (out, mn, mx, valid)
         }
 
+        guard CVPixelBufferLockBaseAddress(pb, .readOnly) == kCVReturnSuccess else {
+            throw NSError(domain: "FinalCam.Depth", code: -2, userInfo: [NSLocalizedDescriptionKey: "Could not lock depth pixel buffer"])
+        }
         var scanned = scanBuffer(pb)
         CVPixelBufferUnlockBaseAddress(pb, .readOnly)
 
@@ -357,7 +356,9 @@ public enum MetadataPreservationManager {
             converted = depthData.converting(toDepthDataType: kCVPixelFormatType_DisparityFloat32)
             pb = converted.depthDataMap
             isDisparity = true
-            CVPixelBufferLockBaseAddress(pb, .readOnly)
+            guard CVPixelBufferLockBaseAddress(pb, .readOnly) == kCVReturnSuccess else {
+                throw NSError(domain: "FinalCam.Depth", code: -3, userInfo: [NSLocalizedDescriptionKey: "Could not lock disparity pixel buffer"])
+            }
             scanned = scanBuffer(pb)
             CVPixelBufferUnlockBaseAddress(pb, .readOnly)
         }

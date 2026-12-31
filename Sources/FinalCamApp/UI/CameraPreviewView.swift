@@ -19,6 +19,7 @@ struct CameraPreviewView: UIViewRepresentable {
     let onLockAEAF: (CGPoint, CGPoint) -> Void
     let onZoom: (CGFloat) -> Void
     let onHardwareShutter: () -> Void
+    var isHardwareShutterEnabled: Bool = true
     var onPreviewRotationAngle: ((CGFloat) -> Void)? = nil
 
     func makeUIView(context: Context) -> PreviewUIView {
@@ -59,6 +60,7 @@ struct CameraPreviewView: UIViewRepresentable {
         }
         // Hide transient wrong-angle frames while switching lenses (prevents 90°/180° flash!).
         uiView.setTransitionHidden(isReconfiguring)
+        uiView.setHardwareShutterEnabled(isHardwareShutterEnabled)
         uiView.fxImageView.image = liveFXOverlay
         uiView.fxImageView.isHidden = isReconfiguring || (liveFXOverlay == nil)
     }
@@ -75,6 +77,7 @@ struct CameraPreviewView: UIViewRepresentable {
         private var rotationObservation: NSKeyValueObservation?
         private var previewHiddenForSwitch = false
         private var lastReportedPreviewAngle: CGFloat?
+        private var hardwareInteractionRef: AnyObject?
         var onFocus: ((CGPoint, CGPoint) -> Void)?
         var onLockAEAF: ((CGPoint, CGPoint) -> Void)?
         var onZoom: ((CGFloat) -> Void)?
@@ -180,7 +183,15 @@ struct CameraPreviewView: UIViewRepresentable {
                         }
                     }
                 }
+                hardwareInteractionRef = interaction
                 addInteraction(interaction)
+            }
+        }
+
+        func setHardwareShutterEnabled(_ enabled: Bool) {
+            if #available(iOS 17.2, *),
+               let interaction = hardwareInteractionRef as? AVCaptureEventInteraction {
+                interaction.isEnabled = enabled
             }
         }
 

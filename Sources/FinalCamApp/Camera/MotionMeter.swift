@@ -10,6 +10,13 @@ import Vision
 public final class MotionMeter: @unchecked Sendable {
     private let lock = NSLock()
     private let motionManager = CMMotionManager()
+    private let motionQueue: OperationQueue = {
+        let q = OperationQueue()
+        q.maxConcurrentOperationCount = 1
+        q.qualityOfService = .userInteractive
+        q.name = "com.mindgrind.freshcam.motion"
+        return q
+    }()
     private var previousLuma: [Float]?
     private var lastAnalyzeTime: CFTimeInterval = 0
     private var lastMotion: MotionEstimate = .steady
@@ -37,7 +44,7 @@ public final class MotionMeter: @unchecked Sendable {
     public func startGyro() {
         guard motionManager.isGyroAvailable, !motionManager.isGyroActive else { return }
         motionManager.gyroUpdateInterval = 1.0 / 30.0
-        motionManager.startGyroUpdates(to: OperationQueue()) { [weak self] data, _ in
+        motionManager.startGyroUpdates(to: motionQueue) { [weak self] data, _ in
             guard let self, let r = data?.rotationRate else { return }
             let mag = sqrt(r.x * r.x + r.y * r.y + r.z * r.z)
             self.lock.lock()
@@ -61,7 +68,7 @@ public final class MotionMeter: @unchecked Sendable {
     public func startLevelUpdates() {
         guard motionManager.isDeviceMotionAvailable, !motionManager.isDeviceMotionActive else { return }
         motionManager.deviceMotionUpdateInterval = 1.0 / 20.0
-        motionManager.startDeviceMotionUpdates(to: OperationQueue()) { [weak self] dm, _ in
+        motionManager.startDeviceMotionUpdates(to: motionQueue) { [weak self] dm, _ in
             guard let self, let g = dm?.gravity else { return }
             // Roll relative to portrait upright (`g.y = -1`, `g.x = 0`).
             let rawAngle = atan2(g.x, -g.y) * 180.0 / .pi
@@ -128,12 +135,11 @@ public final class MotionMeter: @unchecked Sendable {
         lock.lock()
         let buildZ = wantZebras
         let buildP = wantFocusPeaking
+        var faceBoxes = lastFaceBoxes
+        var fgMask = lastSubjectMask
         lock.unlock()
         let zebraCG: CGImage? = buildZ ? Self.makeZebraMask(luma: luma, width: outW, height: outH, threshold: 0.965) : nil
         let peakCG: CGImage? = buildP ? Self.makeFocusPeakingMask(luma: luma, width: outW, height: outH) : nil
-
-        var faceBoxes = lastFaceBoxes
-        var fgMask = lastSubjectMask
         if frameCounter % 3 == 0 {
             let req = VNDetectFaceRectanglesRequest()
             // videoDataOutput connection now applies videoRotationAngle, so buffers arrive upright (.up).
@@ -254,7 +260,7 @@ public final class MotionMeter: @unchecked Sendable {
     }
 
     private func extractFloatMask(from pb: CVPixelBuffer, outW: Int, outH: Int) -> [Float]? {
-        CVPixelBufferLockBaseAddress(pb, .readOnly)
+        guard CVPixelBufferLockBaseAddress(pb, .readOnly) == kCVReturnSuccess else { return nil }
         defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
         guard let base = CVPixelBufferGetBaseAddress(pb) else { return nil }
         let srcW = CVPixelBufferGetWidth(pb)
@@ -288,7 +294,7 @@ public final class MotionMeter: @unchecked Sendable {
     }
 
     private func extractDownsampledLuma(from pb: CVPixelBuffer, outW: Int, outH: Int) -> [Float]? {
-        CVPixelBufferLockBaseAddress(pb, .readOnly)
+        guard CVPixelBufferLockBaseAddress(pb, .readOnly) == kCVReturnSuccess else { return nil }
         defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
 
         let format = CVPixelBufferGetPixelFormatType(pb)

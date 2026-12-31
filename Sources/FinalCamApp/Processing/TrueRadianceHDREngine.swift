@@ -116,13 +116,10 @@ public final class TrueRadianceHDREngine: Sendable {
             filter.isGamutMappingEnabled = true
             filter.isLensCorrectionEnabled = true
 
-            if let p = props {
-                let w = (p[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 0
-                let h = (p[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 0
-                let longest = max(w, h)
-                if longest > maxLongEdge && maxLongEdge > 0 {
-                    filter.scaleFactor = Float(maxLongEdge) / Float(longest)
-                }
+            let native = filter.nativeSize
+            let longest = max(native.width, native.height)
+            if longest > CGFloat(maxLongEdge) && maxLongEdge > 0 {
+                filter.scaleFactor = Float(CGFloat(maxLongEdge) / longest)
             }
             guard let img = filter.outputImage else { return nil }
             ciOut = img
@@ -334,14 +331,13 @@ public final class TrueRadianceHDREngine: Sendable {
         let isAppleBoostedSingle = isSingleShot && frames[refIdx].isDNG
         let blackFloor: Float = isAppleBoostedSingle ? 0.0 : min(0.004, stats.p01 * 0.45)
 
-        // Exposure anchor: place scene P50/face cleanly without blowing highlights or leaving Night Sight dim!
-        let targetP50: Float = isNightMode ? 0.14 : 0.19
-        let exposureGain: Float = {
-            if isAppleBoostedSingle { return 1.0 }
-            guard stats.p50 > 0.008 && stats.p50 < targetP50 else { return 1.0 }
-            let cap: Float = isNightMode ? 3.2 : 1.7
-            return min(cap, max(1.0, targetP50 / stats.p50))
-        }()
+        // Exposure anchor: EV-aware gain placing scene P50/face cleanly without grey-lifting pitch-black night skies!
+        let exposureGain = HDRLabMath.computeLabExposureGain(
+            p50: stats.p50,
+            refFrameEVBias: isSingleShot ? 0.0 : frames[refIdx].requestedEV,
+            isAppleBoosted: isAppleBoostedSingle,
+            isNightMode: isNightMode
+        )
 
         // Optional face-only backlit lift mask (feathered ellipses — NEVER lifts walls/skies!).
         let fmW = 256
@@ -424,11 +420,15 @@ public final class TrueRadianceHDREngine: Sendable {
         let xdrHeadroom: Float = min(8.0, max(2.0, scaledPeak * 1.05))
 
         let tmMode: UInt32
-        switch toneMapper {
-        case .auto, .agxHDR60: tmMode = 0
-        case .logLogisticSigmoid: tmMode = 1
-        case .appleNative: tmMode = 2
-        case .crispFilmic: tmMode = 3
+        if isAppleBoostedSingle && toneMapper == .auto {
+            tmMode = 2
+        } else {
+            switch toneMapper {
+            case .auto, .agxHDR60: tmMode = 0
+            case .logLogisticSigmoid: tmMode = 1
+            case .appleNative: tmMode = 2
+            case .crispFilmic: tmMode = 3
+            }
         }
         if let e = cmd.makeComputeCommandEncoder() {
             var dp = DualRenderParams(
@@ -468,11 +468,13 @@ public final class TrueRadianceHDREngine: Sendable {
             .transformed(by: CGAffineTransform(scaleX: 1, y: -1).translatedBy(x: 0, y: -CGFloat(h)))
 
         if let ratio = targetPortraitAspectRatio {
+            let origH = sdrCG.height
             let croppedSDR = MetadataPreservationManager.cropToAspectRatio(sdrCG, portraitRatio: ratio)
             if croppedSDR.width != sdrCG.width || croppedSDR.height != sdrCG.height {
                 let cx = floor(Double(sdrCG.width - croppedSDR.width) * 0.5)
-                let cy = floor(Double(sdrCG.height - croppedSDR.height) * 0.5)
-                let cropRect = CGRect(x: cx, y: cy, width: Double(croppedSDR.width), height: Double(croppedSDR.height))
+                let cy = floor(Double(origH - croppedSDR.height) * 0.5)
+                let ciY = CGFloat(origH) - CGFloat(cy) - CGFloat(croppedSDR.height)
+                let cropRect = CGRect(x: cx, y: ciY, width: Double(croppedSDR.width), height: Double(croppedSDR.height))
                 sdrCG = croppedSDR
                 sdrCI = CIImage(cgImage: croppedSDR)
                 hdrCI = hdrCI?.cropped(to: cropRect).transformed(by: CGAffineTransform(translationX: -cropRect.minX, y: -cropRect.minY))
@@ -502,7 +504,8 @@ public final class TrueRadianceHDREngine: Sendable {
                 let data = try Data(contentsOf: tmpURL)
                 if !data.isEmpty {
                     heicData = data
-                    wroteISOGainMap = (MetadataPreservationManager.inspectAuxiliaryData(in: data)?.hasHDRGainMap ?? false)
+                    let aux = MetadataPreservationManager.inspectAuxiliaryData(in: data)
+                    wroteISOGainMap = (aux?.hasHDRGainMap ?? false) || (aux?.hasISOGainMap ?? false)
                 }
             } catch {
                 let errMsg = error.localizedDescription

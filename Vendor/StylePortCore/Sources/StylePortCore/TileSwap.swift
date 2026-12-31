@@ -80,11 +80,20 @@ enum TileSwap {
             }
         }
 
-        // Encode thumbnail matching Anchor's exact stored thumbnail dimensions.
+        // Encode thumbnail matching Anchor's exact stored thumbnail dimensions and its own irot/imir.
         let thumbDims = HEIF.dimensions(discovery.properties, itemID: thumbID)
         let tw = max(2, thumbDims.0 ?? 416)
         let th = max(2, thumbDims.1 ?? 312)
-        guard let thumbCG = drawScaled(storedCanvas, width: tw, height: th, colorSpace: colorSpace) else {
+        let thumbIrot = try HEIF.rotationAngle(data, table: discovery.properties, itemID: thumbID)
+        let thumbImir = try HEIF.mirrorAxis(data, table: discovery.properties, itemID: thumbID)
+        guard let thumbCG = orientToStored(
+            mergedUpright,
+            storedWidth: tw,
+            storedHeight: th,
+            irot: thumbIrot,
+            imir: thumbImir,
+            colorSpace: colorSpace
+        ) else {
             throw StylePortError.invalidData("Failed to render merged thumbnail.")
         }
         let encodedThumb = try RasterImport.encode(thumbCG)
@@ -119,8 +128,9 @@ enum TileSwap {
         }
 
         func repointIfNeeded(itemID: Int, type: String, newBox: Bytes?) throws {
-            guard let newIdx = try ensureProp(newBox),
-                  let oldProp = HEIF.property(props, itemID: itemID, type: type) else { return }
+            guard let newBox,
+                  let oldProp = HEIF.property(props, itemID: itemID, type: type),
+                  let newIdx = try ensureProp(newBox) else { return }
             if oldProp.index != newIdx {
                 meta = try HEIF.repointProperty(in: meta, itemID: itemID, oldIndex: oldProp.index, newIndex: newIdx)
                 props = try HEIF.parseProperties(meta, meta: topBox(meta, type: "meta"))

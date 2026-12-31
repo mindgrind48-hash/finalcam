@@ -10,12 +10,15 @@ public enum BurstCaptureController {
         output: AVCapturePhotoOutput,
         evBiases: [Float],
         useBayerRAW: Bool,
-        maxDimensions: CMVideoDimensions?
+        maxDimensions: CMVideoDimensions?,
+        device: AVCaptureDevice? = nil
     ) -> (settings: AVCapturePhotoBracketSettings, rawKind: RawKind)? {
         let maxCount = output.maxBracketedCapturePhotoCount
         guard maxCount >= 2, !evBiases.isEmpty else { return nil }
 
-        let safeBiases = Array(evBiases.prefix(maxCount))
+        let minBias = device?.minExposureTargetBias ?? -8.0
+        let maxBias = device?.maxExposureTargetBias ?? 8.0
+        let safeBiases = Array(evBiases.prefix(maxCount)).map { min(maxBias, max(minBias, $0)) }
         let bracketItems: [AVCaptureBracketedStillImageSettings] = safeBiases.map { bias in
             AVCaptureAutoExposureBracketedStillImageSettings.autoExposureSettings(exposureTargetBias: bias)
         }
@@ -75,16 +78,25 @@ public enum BurstCaptureController {
         let maxDur = CMTimeGetSeconds(format.maxExposureDuration)
         let clampedISO = min(max(targetISO, format.minISO), format.maxISO)
 
-        // Apply per-frame EV multipliers so Night Sight captures highlight-protecting (-1.2 EV)
-        // frames alongside dark-shadow frames instead of identical clipped streetlights!
+        // Apply per-frame EV offsets cleanly: negative EVs shorten shutter (crisp highlights);
+        // positive EVs raise ISO up to maxISO FIRST so handheld frames avoid lengthening past base shutter!
         let bracketItems: [AVCaptureBracketedStillImageSettings] = (0..<safeCount).map { idx in
-            let ev = idx < evOffsets.count ? Double(evOffsets[idx]) : 0.0
-            let scaledDur = exposureDurationSeconds * pow(2.0, ev)
-            let clampedDur = min(max(scaledDur, minDur), maxDur)
-            let cmDur = CMTimeMakeWithSeconds(clampedDur, preferredTimescale: 1_000_000)
+            let ev = min(4.0, max(-4.0, idx < evOffsets.count ? Double(evOffsets[idx]) : 0.0))
+            let dur: Double
+            let iso: Float
+            if ev > 0 {
+                let targetProduct = exposureDurationSeconds * Double(clampedISO) * pow(2.0, ev)
+                let boostedISO = min(Double(format.maxISO), max(Double(format.minISO), targetProduct / max(minDur, exposureDurationSeconds)))
+                iso = Float(boostedISO)
+                dur = min(max(targetProduct / max(1.0, boostedISO), minDur), maxDur)
+            } else {
+                iso = clampedISO
+                dur = min(max(exposureDurationSeconds * pow(2.0, ev), minDur), maxDur)
+            }
+            let cmDur = CMTimeMakeWithSeconds(dur, preferredTimescale: 1_000_000)
             return AVCaptureManualExposureBracketedStillImageSettings.manualExposureSettings(
                 exposureDuration: cmDur,
-                iso: clampedISO
+                iso: iso
             )
         }
 

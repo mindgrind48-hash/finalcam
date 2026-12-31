@@ -139,4 +139,44 @@ final class PersistenceAndModelsTests: XCTestCase {
         rec.contrast = 0.0; rec.bokehEnabled = true
         XCTAssertTrue(rec.invalidatesSourceHDRGainMap)
     }
+
+    func testV163AuditRepairs() throws {
+        XCTAssertEqual(CameraSettingsProfile.factoryDefault.frontAspectRatio, .auto)
+
+        let hCov = HDRLabMath.anisotropicInverseCovariance(jxx: 0.0, jxy: 0.0, jyy: 0.04)
+        XCTAssertTrue(hCov.inv11.isFinite && hCov.inv00.isFinite)
+        XCTAssertGreaterThan(hCov.inv11, hCov.inv00 * 2.5)
+
+        var neutral = EditRecipe.original()
+        XCTAssertEqual(neutral.skinDetailRecovery, 0.0, accuracy: 1e-6)
+        XCTAssertEqual(neutral.naturalSkinTone, 0.0, accuracy: 1e-6)
+        neutral.skinTextureEnabled = true
+        XCTAssertFalse(neutral.hasVisualEdits)
+
+        let legacyWB = try JSONDecoder().decode(EditRecipe.self, from: "{\"whiteBalanceShiftK\":400}".data(using: .utf8)!)
+        XCTAssertTrue(legacyWB.toneEnabled)
+
+        let origJSON = String(data: try JSONEncoder().encode(EditRecipe.original(seed: 5)), encoding: .utf8)!
+        let emptyStackJSON = "{\"originalRecipe\":\(origJSON),\"entries\":[],\"currentIndex\":9}".data(using: .utf8)!
+        let safeStack = try JSONDecoder().decode(EditHistoryStack.self, from: emptyStackJSON)
+        XCTAssertEqual(safeStack.entries.count, 1)
+        XCTAssertEqual(safeStack.currentIndex, 0)
+
+        let w = 32, h = 32
+        var mixed = [Float](repeating: 0.08, count: w * h)
+        for y in 0..<8 { for x in 0..<w { mixed[y * w + x] = 0.99 } }
+        let mStats = SceneAnalyzer.analyzeLuma(luma: mixed, width: w, height: h)
+        XCTAssertGreaterThan(mStats.dynamicRangeStops, 6.5)
+
+        let dark = SceneAnalyzer.analyzeLuma(luma: [Float](repeating: 0.04, count: w * h), width: w, height: h)
+        let staticM = MotionEstimate(globalHandshakePX: 0.1, localSubjectMotionPX: 0.0, classification: .staticTripod)
+        let night5 = MotionMeterMath.planNightBurst(
+            scene: dark, motion: staticM, behavior: .auto,
+            minExposureSeconds: 0.0001, maxExposureSeconds: 1.0, minISO: 32, maxISO: 6400,
+            maxSingleBracketCount: 4, thermal: .nominal, desiredFrameCount: 5,
+            measuredExposureSeconds: 0.1, measuredISO: 6400
+        )
+        XCTAssertLessThan(night5.targetISO, 4000)
+        XCTAssertEqual(night5.chunkSizes, [3, 2])
+    }
 }

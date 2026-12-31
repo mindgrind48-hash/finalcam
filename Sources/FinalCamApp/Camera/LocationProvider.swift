@@ -53,9 +53,13 @@ public final class LocationProvider: NSObject, CLLocationManagerDelegate, @unche
         let lon = location.coordinate.longitude
         let alt = location.altitude
         let dfDate = DateFormatter()
+        dfDate.locale = Locale(identifier: "en_US_POSIX")
+        dfDate.calendar = Calendar(identifier: .gregorian)
         dfDate.timeZone = TimeZone(secondsFromGMT: 0)
         dfDate.dateFormat = "yyyy:MM:dd"
         let dfTime = DateFormatter()
+        dfTime.locale = Locale(identifier: "en_US_POSIX")
+        dfTime.calendar = Calendar(identifier: .gregorian)
         dfTime.timeZone = TimeZone(secondsFromGMT: 0)
         dfTime.dateFormat = "HH:mm:ss.SS"
         return [

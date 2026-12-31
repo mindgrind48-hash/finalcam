@@ -18,6 +18,7 @@ struct CameraView: View {
     @EnvironmentObject private var settings: SettingsManager
     @EnvironmentObject private var assetManager: PhotoAssetManager
     @EnvironmentObject private var diagnostics: CameraDiagnostics
+    @Environment(\.scenePhase) private var scenePhase
 
     @State private var showGallery = false
     @State private var showSettings = false
@@ -69,13 +70,18 @@ struct CameraView: View {
                                 onHardwareShutter: {
                                     engine.capturePhoto()
                                 },
+                                isHardwareShutterEnabled: !showGallery && !showSettings && !showDiagnostics && !showCameraHelp && !showHDRLabGuide && scenePhase == .active,
                                 onPreviewRotationAngle: { angle in
                                     engine.updatePreviewRotationAngle(angle)
                                 }
                             )
 
                             if settings.sessionGrid != .off {
-                                CompositionGridOverlay(mode: settings.sessionGrid)
+                                CompositionGridOverlay(
+                                    mode: settings.sessionGrid,
+                                    sensorRatio: engine.activeSensorAspectRatio,
+                                    cropWidthOverHeight: settings.sessionFrontAspectRatio.portraitWidthOverHeight
+                                )
                             }
 
                             if settings.sessionShowZebras, let zebra = engine.liveZebraImage {
@@ -151,6 +157,7 @@ struct CameraView: View {
                             .stroke(Color.yellow, lineWidth: 1.5)
                             .frame(width: 64, height: 64)
                             .position(pt)
+                            .allowsHitTesting(false)
                             .transition(.scale.combined(with: .opacity))
                     }
 
@@ -198,6 +205,16 @@ struct CameraView: View {
         }
         .onAppear { engine.start() }
         .onDisappear { engine.stop() }
+        .onChange(of: scenePhase) { _, phase in
+            switch phase {
+            case .active:
+                engine.resumeSession()
+            case .background:
+                engine.pauseSession()
+            default:
+                break
+            }
+        }
         .sheet(isPresented: $showGallery) {
             GalleryView()
                 .environmentObject(assetManager)
@@ -1254,7 +1271,7 @@ struct CameraView: View {
     private var lensSelectorBar: some View {
         HStack(spacing: 8) {
             ForEach([CameraLens.ultraWide, .main, .telephoto], id: \.self) { lens in
-                let isSelected = settings.sessionLens == lens && engine.zoomFactor < 6.0
+                let isSelected = settings.sessionLens == lens && !engine.isPortrait8xActive
                 Button {
                     settings.sessionLens = lens
                     engine.reconfigure(mode: settings.sessionMode, lens: lens, resolution: settings.sessionResolution)
@@ -1268,7 +1285,7 @@ struct CameraView: View {
                 }
             }
             if settings.sessionMode == .portrait && !settings.sessionLens.isFront {
-                let is8x = engine.zoomFactor >= 6.0
+                let is8x = engine.isPortrait8xActive
                 Button {
                     settings.sessionLens = .telephoto
                     engine.setPortrait8xZoom()
@@ -1296,9 +1313,13 @@ struct CameraView: View {
                     let selected = settings.sessionMode == mode
                     Button {
                         if available {
+                            let prevMode = settings.sessionMode
                             settings.sessionMode = mode
                             if mode == .pro && activeDeckTab == nil {
                                 withAnimation(.easeInOut(duration: 0.18)) { activeDeckTab = .pro }
+                            } else if prevMode == .pro && mode != .pro && settings.sessionExposurePriority != .auto {
+                                settings.sessionExposurePriority = .auto
+                                settings.defaults.exposurePriorityMode = .auto
                             }
                             engine.reconfigure(mode: mode, lens: settings.sessionLens, resolution: settings.sessionResolution)
                         } else {
@@ -1364,6 +1385,12 @@ struct CameraView: View {
             Button {
                 let next: CameraLens = settings.sessionLens.isFront ? .main : .front
                 settings.sessionLens = next
+                if let check = engine.capabilityMatrix?.modeAvailability(mode: settings.sessionMode, lens: next),
+                   !check.available {
+                    settings.sessionMode = .photo
+                    settings.sessionExposurePriority = .auto
+                    unavailableReason = "\(check.reason ?? "Mode unavailable on \(next.displayLabel)") — switched to Photo."
+                }
                 engine.reconfigure(mode: settings.sessionMode, lens: next, resolution: settings.sessionResolution)
             } label: {
                 Image(systemName: "arrow.triangle.2.circlepath.camera.fill")
@@ -1488,7 +1515,11 @@ struct CameraView: View {
     }
 
     private var resolutionShortLabel: String {
-        if engine.isZoomLockedToOneX { return "12MP" }
+        let locked12 = engine.isZoomLockedToOneX
+            || settings.sessionHDRLabAIRouter
+            || (settings.sessionHDRLabEnabled && settings.sessionHDRLabEngine.requires12MP)
+            || settings.sessionHDREnhancedEnabled
+        if locked12 { return "12MP" }
         let clamped: ResolutionPreset = engine.activeSupportedMPs.contains(settings.sessionResolution)
             ? settings.sessionResolution
             : (engine.activeSupportedMPs.first ?? .mp12)

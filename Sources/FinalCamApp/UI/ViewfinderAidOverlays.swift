@@ -42,32 +42,48 @@ struct ViewfinderHistogramView: View {
 
 struct CompositionGridOverlay: View {
     let mode: CompositionGridMode
+    var sensorRatio: Double = 3.0 / 4.0
+    var cropWidthOverHeight: Double? = nil
 
     var body: some View {
         GeometryReader { geo in
-            let w = geo.size.width
-            let h = geo.size.height
+            let cw = geo.size.width
+            let ch = geo.size.height
+            let safeSensor = max(0.3, min(1.5, sensorRatio))
+            let containerRatio = Double(cw / max(1, ch))
+            let sensorW: CGFloat = containerRatio > safeSensor ? ch * CGFloat(safeSensor) : cw
+            let sensorH: CGFloat = containerRatio > safeSensor ? ch : cw / CGFloat(safeSensor)
+            let activeW: CGFloat = {
+                guard let crop = cropWidthOverHeight, crop > 0.1 else { return sensorW }
+                return safeSensor > crop ? sensorH * CGFloat(crop) : sensorW
+            }()
+            let activeH: CGFloat = {
+                guard let crop = cropWidthOverHeight, crop > 0.1 else { return sensorH }
+                return safeSensor > crop ? sensorH : sensorW / CGFloat(crop)
+            }()
+            let ox = (cw - activeW) * 0.5
+            let oy = (ch - activeH) * 0.5
             Path { path in
                 switch mode {
                 case .off:
                     break
                 case .ruleOfThirds:
                     for f in [1.0 / 3.0, 2.0 / 3.0] {
-                        path.move(to: CGPoint(x: w * f, y: 0))
-                        path.addLine(to: CGPoint(x: w * f, y: h))
-                        path.move(to: CGPoint(x: 0, y: h * f))
-                        path.addLine(to: CGPoint(x: w, y: h * f))
+                        path.move(to: CGPoint(x: ox + activeW * f, y: oy))
+                        path.addLine(to: CGPoint(x: ox + activeW * f, y: oy + activeH))
+                        path.move(to: CGPoint(x: ox, y: oy + activeH * f))
+                        path.addLine(to: CGPoint(x: ox + activeW, y: oy + activeH * f))
                     }
                 case .goldenRatio:
                     for f in [0.382, 0.618] {
-                        path.move(to: CGPoint(x: w * f, y: 0))
-                        path.addLine(to: CGPoint(x: w * f, y: h))
-                        path.move(to: CGPoint(x: 0, y: h * f))
-                        path.addLine(to: CGPoint(x: w, y: h * f))
+                        path.move(to: CGPoint(x: ox + activeW * f, y: oy))
+                        path.addLine(to: CGPoint(x: ox + activeW * f, y: oy + activeH))
+                        path.move(to: CGPoint(x: ox, y: oy + activeH * f))
+                        path.addLine(to: CGPoint(x: ox + activeW, y: oy + activeH * f))
                     }
                 case .square:
-                    let s = min(w, h)
-                    let rect = CGRect(x: (w - s) * 0.5, y: (h - s) * 0.5, width: s, height: s)
+                    let s = min(activeW, activeH)
+                    let rect = CGRect(x: ox + (activeW - s) * 0.5, y: oy + (activeH - s) * 0.5, width: s, height: s)
                     path.addRect(rect)
                 }
             }

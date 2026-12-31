@@ -218,7 +218,7 @@ public enum SceneAnalyzer {
         let anchorEV = Float(min(1.5, max(-1.5, (rawAnchorEV * 10.0).rounded() / 10.0)))
 
         let brightBG = bgP95 >= 0.78 || bgClipFrac >= 0.06
-        let darkBG = bgP50 <= 0.14 && bgP95 <= 0.45
+        let darkBG = bgP50 <= 0.18
 
         let rawOffsets: [Float]
         let tagKind: String
@@ -311,7 +311,12 @@ public enum SceneAnalyzer {
         let mean = sum / Double(count)
         let clipFrac = Double(clipped) / Double(count)
         let shadowFrac = Double(shadows) / Double(count)
-        let drStops = max(0.0, log2(max(p99, 0.002) / max(p05, 0.002)))
+        func srgbToLinear(_ v: Double) -> Double {
+            v <= 0.04045 ? (v / 12.92) : pow((v + 0.055) / 1.055, 2.4)
+        }
+        let linP05 = max(srgbToLinear(p05), 0.001)
+        let linP99 = max(srgbToLinear(p99), 0.001)
+        let drStops = max(0.0, log2(linP99 / linP05))
 
         var faceLuma: Double?
         if let primary = faceBoxes.max(by: { ($0.width * $0.height) < ($1.width * $1.height) }) {

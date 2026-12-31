@@ -73,9 +73,9 @@ public final class SkinTextureEngine: Sendable {
             return nil
         }
 
-        // Proxy-normalized radii: matches ~0.22% and ~1.10% of image width identically at ANY resolution!
-        let rPore = Int32(max(2, min(6, Int((Double(pw) * 0.0022).rounded()))))
-        let rBlemish = Int32(max(6, min(20, Int((Double(pw) * 0.0110).rounded()))))
+        // Proxy-normalized radii: matches ~0.22% and ~1.10% of image long edge identically in portrait & landscape!
+        let rPore = Int32(max(2, min(6, Int((Double(proxyLong) * 0.0022).rounded()))))
+        let rBlemish = Int32(max(6, min(20, Int((Double(proxyLong) * 0.0110).rounded()))))
         let meanBTarget = meanII
 
         if let enc = cmd.makeComputeCommandEncoder() {

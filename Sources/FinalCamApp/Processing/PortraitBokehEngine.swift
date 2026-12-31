@@ -95,8 +95,8 @@ public final class PortraitBokehEngine: Sendable {
         case .mirrorRing: profileIdx = 7
         }
 
-        let resScaleFull = max(0.35, Float(input.width) / 1200.0)
-        let resScaleBokeh = max(0.35, Float(bw) / 1200.0)
+        let resScaleFull = max(0.35, Float(max(input.width, input.height)) / 1200.0)
+        let resScaleBokeh = max(0.35, Float(max(bw, bh)) / 1200.0)
 
         guard let cmd = metal.commandQueue.makeCommandBuffer() else { return nil }
 
@@ -177,12 +177,15 @@ public final class PortraitBokehEngine: Sendable {
                 cEnc.endEncoding()
             }
         } else if let bEnc = cmd.makeComputeCommandEncoder() {
+            var fbParams = bParams
+            fbParams.scaleFactor = resScaleFull
+            fbParams.maxRadiusPX = min(140.0, 36.0 * resScaleFull)
             bEnc.setComputePipelineState(bokehPipe)
             bEnc.setTexture(input, index: 0)
             bEnc.setTexture(refinedDepthTex, index: 1)
             bEnc.setTexture(matteTex, index: 2)
             bEnc.setTexture(outTex, index: 3)
-            bEnc.setBytes(&bParams, length: MemoryLayout<BokehParams>.stride, index: 0)
+            bEnc.setBytes(&fbParams, length: MemoryLayout<BokehParams>.stride, index: 0)
             metal.dispatch(bEnc, pipeline: bokehPipe, width: input.width, height: input.height)
             bEnc.endEncoding()
         }

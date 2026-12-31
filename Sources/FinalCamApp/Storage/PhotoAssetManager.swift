@@ -109,7 +109,7 @@ public final class PhotoAssetManager: ObservableObject {
         }
         if let thumb = thumbnailCGImage {
             writeThumbnailJPEG(thumb, to: bundle.thumbnailURL)
-        } else if let src = CGImageSourceCreateWithData(originalHEICData as CFData, nil),
+        } else if let src = CGImageSourceCreateWithData((processedBaseData ?? originalHEICData) as CFData, nil),
                   let thumb = CGImageSourceCreateThumbnailAtIndex(src, 0, [
                     kCGImageSourceCreateThumbnailFromImageAlways: true,
                     kCGImageSourceCreateThumbnailWithTransform: true,
@@ -147,14 +147,60 @@ public final class PhotoAssetManager: ObservableObject {
     }
 
     public func updateRecord(_ updated: FinalCamAssetRecord, renderedPreviewData: Data? = nil) throws {
-        let bundle = layout(for: updated.id)
-        try encoder.encode(updated.metadata).write(to: bundle.metadataURL, options: [.atomic])
-        try encoder.encode(updated.editHistory).write(to: bundle.editHistoryURL, options: [.atomic])
+        var safeRecord = updated
+        if let live = assets.first(where: { $0.id == updated.id }) {
+            // Never let a stale editor snapshot regress background-merge completion flags or metadata.
+            safeRecord.hasProcessedBase = safeRecord.hasProcessedBase || live.hasProcessedBase
+            safeRecord.hasShalielieCompatCopy = safeRecord.hasShalielieCompatCopy || live.hasShalielieCompatCopy
+            if live.hasProcessedBase && !live.hasPendingBurstMerge {
+                safeRecord.hasPendingBurstMerge = false
+            }
+            if live.metadata.burstFramesMerged > safeRecord.metadata.burstFramesMerged {
+                let lm = live.metadata
+                let sm = safeRecord.metadata
+                safeRecord.metadata = CaptureMetadataRecord(
+                    assetID: sm.assetID, capturedAt: sm.capturedAt, mode: lm.mode, lens: sm.lens,
+                    deviceModel: sm.deviceModel, focalLengthMM: sm.focalLengthMM,
+                    equivalentFocalLength35mm: sm.equivalentFocalLength35mm,
+                    physicalApertureFNumber: sm.physicalApertureFNumber,
+                    exposureTimeSeconds: sm.exposureTimeSeconds, iso: sm.iso,
+                    exposureBiasEV: sm.exposureBiasEV,
+                    whiteBalanceTempK: sm.whiteBalanceTempK, whiteBalanceTint: sm.whiteBalanceTint,
+                    focusPosition: sm.focusPosition,
+                    orientation: lm.orientation, colorSpaceName: lm.colorSpaceName,
+                    pixelDimensions: lm.pixelDimensions, rawKind: sm.rawKind,
+                    hasHDRGainMap: lm.hasHDRGainMap, depthSource: sm.depthSource,
+                    hasPortraitEffectsMatte: sm.hasPortraitEffectsMatte,
+                    capturedSemanticMattes: sm.capturedSemanticMattes,
+                    estimatedMasksGenerated: sm.estimatedMasksGenerated,
+                    burstFramesCaptured: lm.burstFramesCaptured,
+                    burstFramesMerged: lm.burstFramesMerged,
+                    burstFramesRejected: lm.burstFramesRejected,
+                    appliedStages: lm.appliedStages,
+                    alignmentMeanResidual: lm.alignmentMeanResidual,
+                    estimatedSNRBoostDB: lm.estimatedSNRBoostDB,
+                    captureDurationMS: sm.captureDurationMS,
+                    processingDurationMS: lm.processingDurationMS,
+                    shalielieExportSummary: sm.shalielieExportSummary
+                )
+            }
+        }
+        let bundle = layout(for: safeRecord.id)
+        try encoder.encode(safeRecord.metadata).write(to: bundle.metadataURL, options: [.atomic])
+        try encoder.encode(safeRecord.editHistory).write(to: bundle.editHistoryURL, options: [.atomic])
         if let preview = renderedPreviewData {
             try preview.write(to: bundle.renderedPreviewURL, options: [.atomic])
+            if let src = CGImageSourceCreateWithData(preview as CFData, nil),
+               let thumb = CGImageSourceCreateThumbnailAtIndex(src, 0, [
+                   kCGImageSourceCreateThumbnailFromImageAlways: true,
+                   kCGImageSourceCreateThumbnailWithTransform: true,
+                   kCGImageSourceThumbnailMaxPixelSize: 480
+               ] as CFDictionary) {
+                writeThumbnailJPEG(thumb, to: bundle.thumbnailURL)
+            }
         }
-        if let idx = assets.firstIndex(where: { $0.id == updated.id }) {
-            assets[idx] = updated
+        if let idx = assets.firstIndex(where: { $0.id == safeRecord.id }) {
+            assets[idx] = safeRecord
         }
     }
 
@@ -442,11 +488,16 @@ public final class PhotoAssetManager: ObservableObject {
             }
 
             let procMS = (CFAbsoluteTimeGetCurrent() - procStart) * 1000.0
-            let updatedStages = baseMeta.appliedStages + outStages
+            let mergePrefixes = ["hdrlab:", "tone:", "ai_route(", "ai_mask(", "hdrlab_out(", "bayer_", "mfsr_", "proraw_", "rcd_demosaic", "tr_", "linear_nonbayer", "zero_sharpen", "rl_deconv", "supersample_"]
+            let keptStages = baseMeta.appliedStages.filter { st in !mergePrefixes.contains(where: { st.hasPrefix($0) }) }
+            let updatedStages = keptStages + outStages
+            let preservedMode: CaptureMode = (baseMeta.mode == .proRAW || baseMeta.mode == .portrait)
+                ? baseMeta.mode
+                : (manifest.isNightMode ? .nightSight : .hdrPlus)
             let updatedMeta = CaptureMetadataRecord(
                 assetID: baseMeta.assetID,
                 capturedAt: baseMeta.capturedAt,
-                mode: manifest.isNightMode ? .nightSight : .hdrPlus,
+                mode: preservedMode,
                 lens: baseMeta.lens,
                 deviceModel: baseMeta.deviceModel,
                 focalLengthMM: baseMeta.focalLengthMM,
@@ -455,6 +506,8 @@ public final class PhotoAssetManager: ObservableObject {
                 exposureTimeSeconds: baseMeta.exposureTimeSeconds,
                 iso: baseMeta.iso,
                 exposureBiasEV: baseMeta.exposureBiasEV,
+                whiteBalanceTempK: baseMeta.whiteBalanceTempK,
+                whiteBalanceTint: baseMeta.whiteBalanceTint,
                 focusPosition: baseMeta.focusPosition,
                 orientation: 1,
                 colorSpaceName: "Display P3",

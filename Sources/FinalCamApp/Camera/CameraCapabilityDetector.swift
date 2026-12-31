@@ -69,9 +69,11 @@ public enum CameraCapabilityDetector {
         let hasLiDAR = ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth)
             || ARWorldTrackingConfiguration.supportsFrameSemantics(.smoothedSceneDepth)
 
+        let os = ProcessInfo.processInfo.operatingSystemVersion
+        let osStr = "\(os.majorVersion).\(os.minorVersion).\(os.patchVersion)"
         return HardwareCapabilityMatrix(
             deviceModelIdentifier: CameraDiagnostics.hardwareIdentifier(),
-            osVersion: UIDevice.current.systemVersion,
+            osVersion: osStr,
             physicalCapabilities: physical,
             virtualBackDepthCapability: virtualBack,
             hasLiDARSupport: hasLiDAR
@@ -172,6 +174,24 @@ public enum CameraCapabilityDetector {
                 }
 
                 // 3) Inspect Depth, Portrait matte, and Semantic segmentation mattes.
+                // 48 MP maxPhotoDimensions disables depth delivery on Pro iPhones, so fall back to bayerDim (12 MP)
+                // and `bestDepthFormat(for:)` when probing depth capability honestly.
+                if !photoOut.isDepthDataDeliverySupported, let bd = bayerDim {
+                    photoOut.maxPhotoDimensions = bd
+                }
+                if !photoOut.isDepthDataDeliverySupported, let df = bestDepthFormat(for: device) {
+                    try? device.lockForConfiguration()
+                    device.activeFormat = df
+                    if let ddf = bestDepthDataFormat(for: df) {
+                        device.activeDepthDataFormat = ddf
+                    }
+                    device.unlockForConfiguration()
+                    if let dMax = df.supportedMaxPhotoDimensions
+                        .filter({ Int($0.width) * Int($0.height) <= 13_000_000 })
+                        .max(by: { (Int($0.width) * Int($0.height)) < (Int($1.width) * Int($1.height)) }) {
+                        photoOut.maxPhotoDimensions = dMax
+                    }
+                }
                 if photoOut.isDepthDataDeliverySupported {
                     supportsDepth = true
                     photoOut.isDepthDataDeliveryEnabled = true

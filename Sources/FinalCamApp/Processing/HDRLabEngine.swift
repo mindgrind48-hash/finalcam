@@ -89,7 +89,7 @@ public final class HDRLabEngine: Sendable {
 
     private struct QuadPackParams { var blackLevel: Float; var invRange: Float; var pattern: UInt32 }
     private struct QuadTierAccumParams { var shiftDX: Float; var shiftDY: Float; var shotAlpha: Float; var readBeta: Float; var shrinkageC: Float; var isReference: UInt32 }
-    private struct QuadPoissonParams { var exposureTime: Float; var shiftDX: Float; var shiftDY: Float; var satCeiling: Float; var readFloor: Float; var isReference: UInt32; var useStrictMaxUnclipped: UInt32 }
+    private struct QuadPoissonParams { var exposureTime: Float; var shiftDX: Float; var shiftDY: Float; var satCeiling: Float; var readFloor: Float; var isReference: UInt32; var useStrictMaxUnclipped: UInt32; var isRGBATex: UInt32 }
     private struct DemosaicParams { var width: UInt32; var height: UInt32; var pattern: UInt32; var wbR: Float; var wbG: Float; var wbB: Float }
     private struct ProRAWRescueParams { var rescueExposureRatio: Float; var shiftDX: Float; var shiftDY: Float; var rampStart: Float; var rampEnd: Float }
     private struct MFSRSplatParams {
@@ -146,6 +146,7 @@ public final class HDRLabEngine: Sendable {
                 dngData: rawData,
                 localToneMapAmount: Float(min(1.0, max(0.0, proRAWLocalToneMap))),
                 toneMapper: resolvedTone,
+                isNightMode: isNightMode,
                 faceBoxes: faceBoxes,
                 targetPortraitAspectRatio: targetPortraitAspectRatio,
                 useAISemanticFinishing: useAISemanticFinishing,
@@ -171,6 +172,7 @@ public final class HDRLabEngine: Sendable {
                     rescueData: rescue?.data,
                     rescueRequestedEV: rescue?.ev ?? -2.5,
                     toneMapper: resolvedTone,
+                    isNightMode: isNightMode,
                     faceBoxes: faceBoxes,
                     targetPortraitAspectRatio: targetPortraitAspectRatio,
                     useAISemanticFinishing: useAISemanticFinishing,
@@ -229,16 +231,13 @@ public final class HDRLabEngine: Sendable {
 
         // === Path C: Extended-Linear Multi-Frame Fallback (for zoomed/0.5x/4x/Front non-Bayer lenses!) ===
         stages.append("linear_nonbayer_fallback")
-        let maxFallbackFrames = (engine == .indigoUltraStack) ? 6 : frames.count
-        let dataFrames = frames.prefix(maxFallbackFrames).compactMap { f -> (data: Data, isDNG: Bool, ev: Float, exp: Double?)? in
-            guard let d = f.loadData() else { return nil }
-            return (d, f.isDNG, f.requestedEV, f.exifExposureProduct)
-        }
-        guard !dataFrames.isEmpty else { return nil }
+        let maxFallbackFrames = (engine == .indigoUltraStack || engine == .mfsrSuperRes15) ? 6 : frames.count
+        let selectedFrames = Array(frames.prefix(maxFallbackFrames))
+        guard !selectedFrames.isEmpty else { return nil }
         return processLinearRGBFallback(
             engine: engine,
             toneMapper: resolvedTone,
-            frames: dataFrames,
+            frames: selectedFrames,
             isNightMode: isNightMode,
             faceBoxes: faceBoxes,
             targetPortraitAspectRatio: targetPortraitAspectRatio,
@@ -255,6 +254,7 @@ public final class HDRLabEngine: Sendable {
         dngData: Data,
         localToneMapAmount: Float,
         toneMapper: HDRToneMapperChoice,
+        isNightMode: Bool,
         faceBoxes: [FinalCamCore.NormalizedRect],
         targetPortraitAspectRatio: Double?,
         useAISemanticFinishing: Bool,
@@ -267,7 +267,7 @@ public final class HDRLabEngine: Sendable {
         guard let metal = MetalContext.shared,
               let filter = CIRAWFilter(imageData: dngData, identifierHint: nil) else { return nil }
         filter.isDraftModeEnabled = false
-        let useCustomLinear = zeroArtificialSharpening && localToneMapAmount <= 0.15
+        let useCustomLinear = (toneMapper != .appleNative) || (zeroArtificialSharpening && localToneMapAmount <= 0.15)
         filter.boostAmount = useCustomLinear ? 0.0 : min(1.0, max(0.0, localToneMapAmount + 0.25))
         if filter.isLocalToneMapSupported {
             filter.localToneMapAmount = useCustomLinear ? 0.0 : localToneMapAmount
@@ -292,22 +292,32 @@ public final class HDRLabEngine: Sendable {
             .transformed(by: CGAffineTransform(scaleX: 1, y: -1).translatedBy(x: 0, y: -CGFloat(h)))
         metal.ciContext.render(upright, to: tex, commandBuffer: nil, bounds: CGRect(x: 0, y: 0, width: w, height: h), colorSpace: extP3)
 
-        // Optional damped 2-iteration Richardson-Lucy optical deconvolution (guarded by RAM >= 1.4 GB at 48 MP!).
+        // Optional damped 2-iteration Richardson-Lucy optical deconvolution (ratio + symmetric P^T backprojection).
         let availMB = Int64(os_proc_available_memory()) / (1024 * 1024)
         let is48MP = max(w, h) >= 7000
         if enableOpticalDeconv && (!is48MP || availMB == 0 || availMB >= 1400),
-           let pRL = try? metal.pipeline(named: "richardsonLucyStep"),
+           let pRatio = try? metal.pipeline(named: "richardsonLucyRatio"),
+           let pBack = try? metal.pipeline(named: "richardsonLucyBackproject"),
+           let ratioTex = metal.makeTexture(width: w, height: h, pixelFormat: .rgba16Float, usage: [.shaderRead, .shaderWrite]),
            let estA = metal.makeTexture(width: w, height: h, pixelFormat: .rgba16Float, usage: [.shaderRead, .shaderWrite]),
            let estB = metal.makeTexture(width: w, height: h, pixelFormat: .rgba16Float, usage: [.shaderRead, .shaderWrite]) {
             var rlParams = RLDeconvParams(sigmaPX: 0.65, minRatio: 0.65, maxRatio: 1.55, dampingBlend: 0.72)
             for iter in 0..<2 {
                 let srcEst = (iter == 0) ? tex : estA
                 let dstEst = (iter == 0) ? estA : estB
-                if let cmd = metal.commandQueue.makeCommandBuffer(), let e = cmd.makeComputeCommandEncoder() {
-                    e.setComputePipelineState(pRL)
-                    e.setTexture(tex, index: 0); e.setTexture(srcEst, index: 1); e.setTexture(dstEst, index: 2)
-                    e.setBytes(&rlParams, length: MemoryLayout<RLDeconvParams>.stride, index: 0)
-                    metal.dispatch(e, pipeline: pRL, width: w, height: h); e.endEncoding()
+                if let cmd = metal.commandQueue.makeCommandBuffer() {
+                    if let e = cmd.makeComputeCommandEncoder() {
+                        e.setComputePipelineState(pRatio)
+                        e.setTexture(tex, index: 0); e.setTexture(srcEst, index: 1); e.setTexture(ratioTex, index: 2)
+                        e.setBytes(&rlParams, length: MemoryLayout<RLDeconvParams>.stride, index: 0)
+                        metal.dispatch(e, pipeline: pRatio, width: w, height: h); e.endEncoding()
+                    }
+                    if let e = cmd.makeComputeCommandEncoder() {
+                        e.setComputePipelineState(pBack)
+                        e.setTexture(srcEst, index: 0); e.setTexture(ratioTex, index: 1); e.setTexture(dstEst, index: 2)
+                        e.setBytes(&rlParams, length: MemoryLayout<RLDeconvParams>.stride, index: 0)
+                        metal.dispatch(e, pipeline: pBack, width: w, height: h); e.endEncoding()
+                    }
                     cmd.commit(); cmd.waitUntilCompleted()
                 }
             }
@@ -340,7 +350,7 @@ public final class HDRLabEngine: Sendable {
             linearHDRTex: tex,
             toneMapper: toneMapper,
             isAppleBoosted: !useCustomLinear,
-            isNightMode: false,
+            isNightMode: isNightMode,
             faceBoxes: faceBoxes,
             targetPortraitAspectRatio: targetPortraitAspectRatio,
             xdrCapHint: 5.5,
@@ -375,7 +385,28 @@ public final class HDRLabEngine: Sendable {
 
         let refIdx: Int = {
             if let pin = pinnedReferenceIndex, pin >= 0, pin < bayerSources.count { return pin }
-            return bayerSources.indices.min { abs(bayerSources[$0].requestedEV) < abs(bayerSources[$1].requestedEV) } ?? (bayerSources.count / 2)
+            var bestIdx = bayerSources.count / 2
+            var bestScore = -1.0
+            let step = max(1, bayerSources.count / 6)
+            for i in stride(from: 0, to: bayerSources.count, by: step) {
+                autoreleasepool {
+                    guard let bf = bayerSources[i].loadBayer() else { return }
+                    let sw = 128, sh = max(24, Int((Double(sw) * Double(bf.height) / Double(max(1, bf.width))).rounded()))
+                    var g = [Float](repeating: 0, count: sw * sh)
+                    let invR = 1.0 / max(1.0, bf.whiteLevel - bf.blackLevel)
+                    for y in 0..<sh {
+                        let sy = min(bf.height - 1, (y * bf.height) / sh)
+                        for x in 0..<sw {
+                            let sx = min(bf.width - 1, (x * bf.width) / sw)
+                            let v = max(0, min(1, (bf.floatPixels[sy * bf.width + sx] - bf.blackLevel) * invR))
+                            g[y * sw + x] = pow(v, 1.0 / 2.2)
+                        }
+                    }
+                    let sc = FrameAlignmentMath.sharpnessScore(g, width: sw, height: sh)
+                    if sc > bestScore { bestScore = sc; bestIdx = i }
+                }
+            }
+            return bestIdx
         }()
         guard let refLoaded = bayerSources[refIdx].loadBayer() else { return nil }
         let bw = refLoaded.width, bh = refLoaded.height
@@ -420,7 +451,7 @@ public final class HDRLabEngine: Sendable {
                     let sx = min(qw - 1, Int((Float(x) + 0.5) * Float(qw) / Float(max(1, dstW))))
                     let b = sx * 4
                     let l = 0.25 * (Float(row[b]) + Float(row[b + 1]) + Float(row[b + 2]) + Float(row[b + 3]))
-                    out[y * dstW + x] = l.isFinite ? min(1.0, max(0.0, l)) : 0
+                    out[y * dstW + x] = l.isFinite ? min(1.0, pow(max(0.0, l), 1.0 / 2.2)) : 0
                 }
             }
             return out
@@ -454,6 +485,69 @@ public final class HDRLabEngine: Sendable {
         let scaleBY = Float(bh) / Float(max(1, ph))
         let rProxy = grayProxy(refQuad, dstW: pw, dstH: ph)
 
+        // Precompute central 256×256 quad-resolution patch for fine sub-pixel alignment (0.25 Bayer px precision!).
+        let patchW = min(256, qw - 16), patchH = min(256, qh - 16)
+        let pOx = max(8, (qw - patchW) / 2), pOy = max(8, (qh - patchH) / 2)
+        func extractQuadPatch(_ tex: MTLTexture) -> [Float] {
+            var row = [Float16](repeating: 0, count: patchW * 4)
+            var out = [Float](repeating: 0, count: patchW * patchH)
+            for y in 0..<patchH {
+                row.withUnsafeMutableBytes { if let b = $0.baseAddress { tex.getBytes(b, bytesPerRow: patchW * 8, from: MTLRegionMake2D(pOx, pOy + y, patchW, 1), mipmapLevel: 0) } }
+                let off = y * patchW
+                for x in 0..<patchW {
+                    let b = x * 4
+                    let l = 0.25 * (Float(row[b]) + Float(row[b + 1]) + Float(row[b + 2]) + Float(row[b + 3]))
+                    out[off + x] = l.isFinite ? min(1.0, pow(max(0.0, l), 1.0 / 2.2)) : 0
+                }
+            }
+            return out
+        }
+        let refPatch = (patchW >= 64 && patchH >= 64) ? extractQuadPatch(refQuad) : []
+        func refineSubpixelShift(altQuad: MTLTexture, seedQuadDX: Float, seedQuadDY: Float) -> (dx: Float, dy: Float) {
+            guard !refPatch.isEmpty else { return (seedQuadDX, seedQuadDY) }
+            let altPatch = extractQuadPatch(altQuad)
+            let bdx = Int(seedQuadDX.rounded()), bdy = Int(seedQuadDY.rounded())
+            let rad = 3
+            var grid = [[Double]](repeating: [Double](repeating: 1e9, count: 2 * rad + 1), count: 2 * rad + 1)
+            var best = Double.greatestFiniteMagnitude
+            var bestX = bdx, bestY = bdy
+            for ry in -rad...rad {
+                for rx in -rad...rad {
+                    let dx = bdx + rx, dy = bdy + ry
+                    var ssd = 0.0; var cnt = 0
+                    for y in 4..<(patchH - 4) {
+                        let sy = y + dy; guard sy >= 0 && sy < patchH else { continue }
+                        let rRow = y * patchW; let aRow = sy * patchW
+                        for x in 4..<(patchW - 4) {
+                            let sx = x + dx; guard sx >= 0 && sx < patchW else { continue }
+                            let d = Double(refPatch[rRow + x] - altPatch[aRow + sx])
+                            ssd += d * d; cnt += 1
+                        }
+                    }
+                    if cnt > 256 {
+                        let mse = ssd / Double(cnt)
+                        grid[ry + rad][rx + rad] = mse
+                        if mse < best { best = mse; bestX = dx; bestY = dy }
+                    }
+                }
+            }
+            let gx = bestX - bdx + rad, gy = bestY - bdy + rad
+            var subX: Float = 0, subY: Float = 0
+            if gx > 0 && gx < 2 * rad {
+                let d = 2.0 * (grid[gy][gx - 1] - 2.0 * grid[gy][gx] + grid[gy][gx + 1])
+                if abs(d) > 1e-9 && grid[gy][gx - 1] < 1e8 && grid[gy][gx + 1] < 1e8 {
+                    subX = Float(min(max((grid[gy][gx - 1] - grid[gy][gx + 1]) / d, -0.5), 0.5))
+                }
+            }
+            if gy > 0 && gy < 2 * rad {
+                let d = 2.0 * (grid[gy - 1][gx] - 2.0 * grid[gy][gx] + grid[gy + 1][gx])
+                if abs(d) > 1e-9 && grid[gy - 1][gx] < 1e8 && grid[gy + 1][gx] < 1e8 {
+                    subY = Float(min(max((grid[gy - 1][gx] - grid[gy + 1][gx]) / d, -0.5), 0.5))
+                }
+            }
+            return (Float(bestX) + subX, Float(bestY) + subY)
+        }
+
         func splatFrame(_ bf: BayerDNGReader.RawBayerFrame, dx: Float, dy: Float, isRef: Bool) {
             guard bf.width == bw, bf.height == bh,
                   let rawTex = metal.makeR32FloatTexture(values: bf.floatPixels, width: bw, height: bh),
@@ -484,7 +578,10 @@ public final class HDRLabEngine: Sendable {
                 let sh = TrueRadianceMath.estimateRigidShift(referenceGray: rProxy, targetGray: aProxy, width: pw, height: ph, maxShiftFraction: 0.03)
                 residuals.append(Double(sh.residual))
                 guard sh.accepted else { rejected += 1; return }
-                splatFrame(loaded, dx: sh.dx * scaleBX, dy: sh.dy * scaleBY, isRef: false)
+                let seedQDX = (sh.dx * scaleBX) * 0.5
+                let seedQDY = (sh.dy * scaleBY) * 0.5
+                let fineQ = refineSubpixelShift(altQuad: altQ, seedQuadDX: seedQDX, seedQuadDY: seedQDY)
+                splatFrame(loaded, dx: fineQ.dx * 2.0, dy: fineQ.dy * 2.0, isRef: false)
                 merged += 1
             }
         }
@@ -521,6 +618,7 @@ public final class HDRLabEngine: Sendable {
         rescueData: Data?,
         rescueRequestedEV: Float,
         toneMapper: HDRToneMapperChoice,
+        isNightMode: Bool,
         faceBoxes: [FinalCamCore.NormalizedRect],
         targetPortraitAspectRatio: Double?,
         useAISemanticFinishing: Bool,
@@ -537,7 +635,7 @@ public final class HDRLabEngine: Sendable {
         guard let rBytes = rescueData else {
             stages.append("proraw_rescue_single_fallback")
             return finalizeRenderAndEncode(
-                linearHDRTex: primDec.texture, toneMapper: toneMapper, isAppleBoosted: false, isNightMode: false,
+                linearHDRTex: primDec.texture, toneMapper: toneMapper, isAppleBoosted: false, isNightMode: isNightMode,
                 faceBoxes: faceBoxes, targetPortraitAspectRatio: targetPortraitAspectRatio, xdrCapHint: 5.5,
                 framesMerged: 1, framesRejected: 0, meanResidual: 0.0, usedTrueBayerDomain: false,
                 useAISemanticFinishing: useAISemanticFinishing, sourceProperties: sourceProperties, stages: &stages
@@ -550,9 +648,19 @@ public final class HDRLabEngine: Sendable {
               let outTex = metal.makeTexture(width: primDec.texture.width, height: primDec.texture.height, pixelFormat: .rgba16Float, usage: [.shaderRead, .shaderWrite]) else {
             stages.append("proraw_rescue_mismatch_single")
             return finalizeRenderAndEncode(
-                linearHDRTex: primDec.texture, toneMapper: toneMapper, isAppleBoosted: false, isNightMode: false,
+                linearHDRTex: primDec.texture, toneMapper: toneMapper, isAppleBoosted: false, isNightMode: isNightMode,
                 faceBoxes: faceBoxes, targetPortraitAspectRatio: targetPortraitAspectRatio, xdrCapHint: 5.5,
                 framesMerged: 1, framesRejected: 0, meanResidual: 0.0, usedTrueBayerDomain: false,
+                useAISemanticFinishing: useAISemanticFinishing, sourceProperties: sourceProperties, stages: &stages
+            )
+        }
+
+        if let pe = primDec.exposureProduct, let re = rescDec.exposureProduct, pe > 0, re >= pe * 0.85 {
+            stages.append("proraw_rescue_skipped_clamped_ev")
+            return finalizeRenderAndEncode(
+                linearHDRTex: primDec.texture, toneMapper: toneMapper, isAppleBoosted: false, isNightMode: isNightMode,
+                faceBoxes: faceBoxes, targetPortraitAspectRatio: targetPortraitAspectRatio, xdrCapHint: 5.5,
+                framesMerged: 1, framesRejected: 1, meanResidual: 0.0, usedTrueBayerDomain: false,
                 useAISemanticFinishing: useAISemanticFinishing, sourceProperties: sourceProperties, stages: &stages
             )
         }
@@ -589,7 +697,7 @@ public final class HDRLabEngine: Sendable {
         if !sh.accepted {
             stages.append("proraw_rescue_rejected_motion")
             return finalizeRenderAndEncode(
-                linearHDRTex: primDec.texture, toneMapper: toneMapper, isAppleBoosted: false, isNightMode: false,
+                linearHDRTex: primDec.texture, toneMapper: toneMapper, isAppleBoosted: false, isNightMode: isNightMode,
                 faceBoxes: faceBoxes, targetPortraitAspectRatio: targetPortraitAspectRatio, xdrCapHint: 5.5,
                 framesMerged: 1, framesRejected: 1, meanResidual: Double(sh.residual), usedTrueBayerDomain: false,
                 useAISemanticFinishing: useAISemanticFinishing, sourceProperties: sourceProperties, stages: &stages
@@ -606,7 +714,7 @@ public final class HDRLabEngine: Sendable {
 
         stages.append(String(format: "proraw_rescue_merge(e=%.2f)", relExp))
         return finalizeRenderAndEncode(
-            linearHDRTex: outTex, toneMapper: toneMapper, isAppleBoosted: false, isNightMode: false,
+            linearHDRTex: outTex, toneMapper: toneMapper, isAppleBoosted: false, isNightMode: isNightMode,
             faceBoxes: faceBoxes, targetPortraitAspectRatio: targetPortraitAspectRatio, xdrCapHint: 6.5,
             framesMerged: 2, framesRejected: 0, meanResidual: Double(sh.residual), usedTrueBayerDomain: false,
             useAISemanticFinishing: useAISemanticFinishing, sourceProperties: sourceProperties, stages: &stages
@@ -642,7 +750,28 @@ public final class HDRLabEngine: Sendable {
 
         let refIdx: Int = {
             if let pin = pinnedReferenceIndex, pin >= 0, pin < bayerSources.count { return pin }
-            return bayerSources.indices.min { abs(bayerSources[$0].requestedEV) < abs(bayerSources[$1].requestedEV) } ?? (bayerSources.count / 2)
+            var bestIdx = bayerSources.count / 2
+            var bestScore = -1.0
+            let step = max(1, bayerSources.count / 6)
+            for i in stride(from: 0, to: bayerSources.count, by: step) {
+                autoreleasepool {
+                    guard let bf = bayerSources[i].loadBayer() else { return }
+                    let sw = 128, sh = max(24, Int((Double(sw) * Double(bf.height) / Double(max(1, bf.width))).rounded()))
+                    var g = [Float](repeating: 0, count: sw * sh)
+                    let invR = 1.0 / max(1.0, bf.whiteLevel - bf.blackLevel)
+                    for y in 0..<sh {
+                        let sy = min(bf.height - 1, (y * bf.height) / sh)
+                        for x in 0..<sw {
+                            let sx = min(bf.width - 1, (x * bf.width) / sw)
+                            let v = max(0, min(1, (bf.floatPixels[sy * bf.width + sx] - bf.blackLevel) * invR))
+                            g[y * sw + x] = pow(v, 1.0 / 2.2)
+                        }
+                    }
+                    let sc = FrameAlignmentMath.sharpnessScore(g, width: sw, height: sh)
+                    if sc > bestScore { bestScore = sc; bestIdx = i }
+                }
+            }
+            return bestIdx
         }()
         // Load ONLY the reference metadata/frame first -> keeps peak RAM < 140 MB even for 16-frame Indigo stacks!
         guard let refFrame = bayerSources[refIdx].loadBayer() else { return nil }
@@ -708,7 +837,7 @@ public final class HDRLabEngine: Sendable {
                     let sx = min(qw - 1, Int((Float(x) + 0.5) * Float(qw) / Float(max(1, dstW))))
                     let b = sx * 4
                     let l = 0.25 * (Float(row[b]) + Float(row[b + 1]) + Float(row[b + 2]) + Float(row[b + 3]))
-                    out[y * dstW + x] = l.isFinite ? min(1.0, max(0.0, l)) : 0
+                    out[y * dstW + x] = l.isFinite ? min(1.0, pow(max(0.0, l), 1.0 / 2.2)) : 0
                 }
             }
             return out
@@ -950,6 +1079,7 @@ public final class HDRLabEngine: Sendable {
         items: [(tex: MTLTexture, relExp: Float)],
         refItemIdx: Int,
         strictMaxUnclipped: UInt32,
+        isRGBATex: UInt32 = 0,
         pPoisAcc: MTLComputePipelineState,
         pPoisRes: MTLComputePipelineState,
         qw: Int, qh: Int, pw: Int, ph: Int,
@@ -978,7 +1108,8 @@ public final class HDRLabEngine: Sendable {
             var qp = QuadPoissonParams(
                 exposureTime: max(1e-4, relExp / refItemRelE), shiftDX: dx, shiftDY: dy,
                 satCeiling: 0.94, readFloor: 0.015, isReference: isRef ? 1 : 0,
-                useStrictMaxUnclipped: strictMaxUnclipped
+                useStrictMaxUnclipped: strictMaxUnclipped,
+                isRGBATex: isRGBATex
             )
             e.setComputePipelineState(pPoisAcc)
             e.setTexture(refQ, index: 0); e.setTexture(cur, index: 1)
@@ -1010,7 +1141,7 @@ public final class HDRLabEngine: Sendable {
     private func processLinearRGBFallback(
         engine: HDREngineProfile,
         toneMapper: HDRToneMapperChoice,
-        frames: [(data: Data, isDNG: Bool, ev: Float, exp: Double?)],
+        frames: [LabFrame],
         isNightMode: Bool,
         faceBoxes: [FinalCamCore.NormalizedRect],
         targetPortraitAspectRatio: Double?,
@@ -1023,27 +1154,31 @@ public final class HDRLabEngine: Sendable {
               let pPoisAcc = try? metal.pipeline(named: "quadPoissonRadianceMerge"),
               let pPoisRes = try? metal.pipeline(named: "quadPoissonResolve") else { return nil }
         let tr = TrueRadianceHDREngine()
-        // 2-pass decode: lock ONE consistent reference exposure product FIRST so early -3 EV frames never corrupt refExp!
         var decoded: [(tex: MTLTexture, exp: Double?, ev: Float)] = []
         for f in frames {
-            let inp = TrueRadianceHDREngine.InputFrame(data: f.data, isDNG: f.isDNG, requestedEV: f.ev, exifExposureProduct: f.exp)
-            guard let dec = tr.decodeLinearFrame(inp, maxLongEdge: 4032, useAppleToneMapForSingleShot: false, allowExpandToHDR: false) else { continue }
-            decoded.append((dec.texture, dec.exposureProduct, f.ev))
+            autoreleasepool {
+                guard let d = f.loadData() else { return }
+                let inp = TrueRadianceHDREngine.InputFrame(data: d, isDNG: f.isDNG, requestedEV: f.requestedEV, exifExposureProduct: f.exifExposureProduct)
+                guard let dec = tr.decodeLinearFrame(inp, maxLongEdge: 4032, useAppleToneMapForSingleShot: false, allowExpandToHDR: false) else { return }
+                decoded.append((dec.texture, dec.exposureProduct, f.requestedEV))
+            }
         }
         guard !decoded.isEmpty else { return nil }
+        // Keep only frames matching the first frame's dimensions so mixed-size textures cannot break Poisson merge.
+        let qw = decoded[0].tex.width, qh = decoded[0].tex.height
+        let matched = decoded.filter { $0.tex.width == qw && $0.tex.height == qh }
+        guard !matched.isEmpty else { return nil }
         let refIdx: Int = {
-            if let pin = pinnedReferenceIndex, pin >= 0, pin < decoded.count { return pin }
-            return decoded.indices.min { abs(decoded[$0].ev) < abs(decoded[$1].ev) } ?? 0
+            if let pin = pinnedReferenceIndex, pin >= 0, pin < matched.count { return pin }
+            return matched.indices.min { abs(matched[$0].ev) < abs(matched[$1].ev) } ?? 0
         }()
-        let refEVBias = decoded[refIdx].ev
-        let refExp = max(1e-6, decoded[refIdx].exp ?? 1.0)
-        let items: [(tex: MTLTexture, relExp: Float)] = decoded.map { d in
+        let refEVBias = matched[refIdx].ev
+        let refExp = max(1e-6, matched[refIdx].exp ?? 1.0)
+        let items: [(tex: MTLTexture, relExp: Float)] = matched.map { d in
             let fallbackExp = Double(pow(2.0, Double(d.ev - refEVBias))) * refExp
             let e = Float(max(0.03, min(32.0, (d.exp ?? fallbackExp) / refExp)))
             return (d.tex, e)
         }
-        let firstTex = items[0].tex
-        let qw = firstTex.width, qh = firstTex.height
         let pw = 200, ph = max(24, Int((Float(pw) * Float(qh) / Float(max(1, qw))).rounded()))
         let zeroTex: (MTLTexture) -> Void = { tex in
             let zr = [Float](repeating: 0, count: qw * 4)
@@ -1059,7 +1194,7 @@ public final class HDRLabEngine: Sendable {
                     let sx = min(qw - 1, Int((Float(x) + 0.5) * Float(qw) / Float(max(1, dw))))
                     let idx = sx * 4
                     let l = 0.2126 * Float(row[idx]) + 0.7152 * Float(row[idx + 1]) + 0.0722 * Float(row[idx + 2])
-                    out[y * dw + x] = l.isFinite ? min(1.0, max(0.0, l)) : 0
+                    out[y * dw + x] = l.isFinite ? min(1.0, pow(max(0.0, l), 1.0 / 2.2)) : 0
                 }
             }
             return out
@@ -1069,6 +1204,7 @@ public final class HDRLabEngine: Sendable {
             items: items,
             refItemIdx: refIdx,
             strictMaxUnclipped: (engine == .hdrMergePoisson || engine == .auraHDRBracket) ? 1 : 0,
+            isRGBATex: 1,
             pPoisAcc: pPoisAcc, pPoisRes: pPoisRes, qw: qw, qh: qh, pw: pw, ph: ph,
             scaleX: Float(qw) / Float(max(1, pw)), scaleY: Float(qh) / Float(max(1, ph)),
             zeroTex: zeroTex, quadGrayProxy: gProxy, residuals: &resList, rejected: &rej
@@ -1211,11 +1347,13 @@ public final class HDRLabEngine: Sendable {
         }
 
         if let ratio = targetPortraitAspectRatio {
+            let origH = sdrCG.height
             let cropped = MetadataPreservationManager.cropToAspectRatio(sdrCG, portraitRatio: ratio)
             if cropped.width != sdrCG.width || cropped.height != sdrCG.height {
                 let cx = floor(Double(sdrCG.width - cropped.width) * 0.5)
-                let cy = floor(Double(sdrCG.height - cropped.height) * 0.5)
-                let rect = CGRect(x: cx, y: cy, width: Double(cropped.width), height: Double(cropped.height))
+                let cy = floor(Double(origH - cropped.height) * 0.5)
+                let ciY = CGFloat(origH) - CGFloat(cy) - CGFloat(cropped.height)
+                let rect = CGRect(x: cx, y: ciY, width: Double(cropped.width), height: Double(cropped.height))
                 sdrCG = cropped
                 hdrCI = hdrCI?.cropped(to: rect).transformed(by: CGAffineTransform(translationX: -rect.minX, y: -rect.minY))
             }
@@ -1245,7 +1383,8 @@ public final class HDRLabEngine: Sendable {
                 let d = try Data(contentsOf: tmpURL)
                 if !d.isEmpty {
                     finalHEIC = d
-                    isoOK = MetadataPreservationManager.inspectAuxiliaryData(in: d)?.hasHDRGainMap ?? false
+                    let aux = MetadataPreservationManager.inspectAuxiliaryData(in: d)
+                    isoOK = (aux?.hasHDRGainMap ?? false) || (aux?.hasISOGainMap ?? false)
                 }
             } catch {
                 gmErrText = error.localizedDescription

@@ -116,6 +116,7 @@ struct GalleryView: View {
     private func applyRecipe(_ clip: EditRecipe, to target: FinalCamAssetRecord) {
         var updated = target
         var r = clip
+        if !target.hasOriginalRAW { r.useRAWSource = false }
         r.filmGrainSeed = target.editHistory.currentRecipe.filmGrainSeed
         updated.editHistory.commit(label: "Pasted Recipe", recipe: r)
         try? assetManager.updateRecord(updated)
@@ -127,11 +128,16 @@ private struct GalleryCell: View {
     let record: FinalCamAssetRecord
     let layout: AssetBundleLayout
     let isMerging: Bool
+    @State private var thumb: UIImage?
+
+    private var thumbKey: String {
+        "\(record.id.uuidString)_\(record.hasProcessedBase)_\(record.metadata.burstFramesMerged)_\(record.editHistory.currentRecipe.updatedAt.timeIntervalSince1970)"
+    }
 
     var body: some View {
         GeometryReader { geo in
             ZStack(alignment: .bottomLeading) {
-                if let img = UIImage(contentsOfFile: layout.thumbnailURL.path) {
+                if let img = thumb {
                     Image(uiImage: img)
                         .resizable()
                         .scaledToFill()
@@ -172,6 +178,16 @@ private struct GalleryCell: View {
         }
         .aspectRatio(1, contentMode: .fit)
         .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        .task(id: thumbKey) {
+            let path = layout.thumbnailURL.path
+            let loaded = await Task.detached(priority: .utility) { () -> UIImage? in
+                guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else { return nil }
+                return UIImage(data: data)
+            }.value
+            if !Task.isCancelled {
+                thumb = loaded
+            }
+        }
     }
 
     private func tag(_ text: String, color: Color) -> some View {

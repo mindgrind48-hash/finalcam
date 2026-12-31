@@ -126,7 +126,7 @@ public struct EditRecipe: Codable, Equatable, Sendable {
     public var depthStrength: Double           // 0.0 ... 2.0
     public var subjectEdgeRefinement: Double   // 0.0 ... 1.0
     public var bokehProfile: OpticalBokehProfile
-    public var virtualFocalLengthMM: Double    // 24 ... 85
+    public var virtualFocalLengthMM: Double    // 24 ... 200
     public var focusRange: Double              // 0 ... 1
     public var highlightBoost: Double          // 0 ... 8
     public var bokehRim: Double                // 0 ... 1
@@ -151,8 +151,8 @@ public struct EditRecipe: Codable, Equatable, Sendable {
         skinSmoothing: Double = 0.0,
         textureAdjust: Double = 0.0,
         fineDetailPreservation: Double = 0.85,
-        skinDetailRecovery: Double = 0.65,
-        naturalSkinTone: Double = 0.4,
+        skinDetailRecovery: Double = 0.0,
+        naturalSkinTone: Double = 0.0,
         filmGrainIntensity: Double = 0.0,
         filmGrainSeed: UInt64 = 1,
         filmLookID: String = "natural",
@@ -261,7 +261,7 @@ public struct EditRecipe: Codable, Equatable, Sendable {
         depthStrength = (try? c.decodeIfPresent(Double.self, forKey: .depthStrength)) ?? d.depthStrength
         subjectEdgeRefinement = (try? c.decodeIfPresent(Double.self, forKey: .subjectEdgeRefinement)) ?? d.subjectEdgeRefinement
         bokehProfile = (try? c.decodeIfPresent(OpticalBokehProfile.self, forKey: .bokehProfile)) ?? d.bokehProfile
-        toneEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .toneEnabled)) ?? (abs(exposureEV) > 0.001 || hdrBalance > 0.001 || highlightRecovery > 0.001 || shadowLift > 0.001 || abs(contrast) > 0.001 || abs(vibrance) > 0.001)
+        toneEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .toneEnabled)) ?? (abs(exposureEV) > 0.001 || hdrBalance > 0.001 || highlightRecovery > 0.001 || shadowLift > 0.001 || abs(contrast) > 0.001 || abs(whiteBalanceShiftK) > 1.0 || abs(tintShift) > 0.1 || abs(vibrance) > 0.001)
         skinTextureEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .skinTextureEnabled)) ?? (skinSmoothing > 0.001 || abs(textureAdjust) > 0.001 || filmGrainIntensity > 0.001)
         virtualFocalLengthMM = (try? c.decodeIfPresent(Double.self, forKey: .virtualFocalLengthMM)) ?? 35
         focusRange = (try? c.decodeIfPresent(Double.self, forKey: .focusRange)) ?? 0
@@ -280,7 +280,7 @@ public struct EditRecipe: Codable, Equatable, Sendable {
 
     /// Natural default portrait preset keeping pores, eyes, brows, and hair crisp.
     public static func naturalPortrait(seed: UInt64 = 1, enableBokeh: Bool = true) -> EditRecipe {
-        EditRecipe(
+        var r = EditRecipe(
             toneEnabled: true,
             highlightRecovery: 0.25,
             shadowLift: 0.15,
@@ -292,15 +292,16 @@ public struct EditRecipe: Codable, Equatable, Sendable {
             naturalSkinTone: 0.45,
             filmGrainIntensity: 0.0,
             filmGrainSeed: seed,
-            bokehEnabled: enableBokeh,
-            simulatedApertureFStop: 2.8,
-            bokehIntensity: 0.60,
-            foregroundBlur: 0.35,
-            blurFalloff: 1.0,
-            depthStrength: 1.0,
-            subjectEdgeRefinement: 0.80,
-            bokehProfile: .creamyClassic
+            bokehEnabled: enableBokeh
         )
+        r.applyBokehStyle(.creamyClassic)
+        r.simulatedApertureFStop = 2.8
+        r.bokehIntensity = 0.60
+        r.foregroundBlur = 0.35
+        r.blurFalloff = 1.0
+        r.depthStrength = 1.0
+        r.subjectEdgeRefinement = 0.80
+        return r
     }
 
     /// Returns whether any enabled visual adjustment differs from the untouched original/merged baseline.
@@ -451,6 +452,21 @@ public struct EditHistoryStack: Codable, Equatable, Sendable {
         self.originalRecipe = originalRecipe
         self.entries = [EditHistoryEntry(label: "Original", recipe: originalRecipe)]
         self.currentIndex = 0
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let orig = (try? c.decode(EditRecipe.self, forKey: .originalRecipe)) ?? .original()
+        self.originalRecipe = orig
+        let decodedEntries = (try? c.decode([EditHistoryEntry].self, forKey: .entries)) ?? []
+        if decodedEntries.isEmpty {
+            self.entries = [EditHistoryEntry(label: "Original", recipe: orig)]
+            self.currentIndex = 0
+        } else {
+            self.entries = decodedEntries
+            let rawIdx = (try? c.decode(Int.self, forKey: .currentIndex)) ?? 0
+            self.currentIndex = min(max(rawIdx, 0), decodedEntries.count - 1)
+        }
     }
 
     public var currentRecipe: EditRecipe {

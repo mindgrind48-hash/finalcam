@@ -61,8 +61,8 @@ static inline float computeCoC(float z, constant OpticalBokehParams &p) {
 static inline float4 sampleBilinearRead(texture2d<float, access::read> tex, float2 uv) {
     uint w = tex.get_width();
     uint h = tex.get_height();
-    float fx = clamp(uv.x, 0.0f, 1.0f) * float(max(1u, w - 1u));
-    float fy = clamp(uv.y, 0.0f, 1.0f) * float(max(1u, h - 1u));
+    float fx = clamp(uv.x * float(max(1u, w)) - 0.5f, 0.0f, float(max(1u, w - 1u)));
+    float fy = clamp(uv.y * float(max(1u, h)) - 0.5f, 0.0f, float(max(1u, h - 1u)));
     uint x0 = uint(floor(fx)), y0 = uint(floor(fy));
     uint x1 = min(w - 1u, x0 + 1u), y1 = min(h - 1u, y0 + 1u);
     float wx = fx - float(x0), wy = fy - float(y0);
@@ -105,7 +105,7 @@ kernel void compositeBokehFullRes(
     float protect = clamp(fullMatte.read(gid).r, 0.0f, 1.0f) * clamp(params.subjectEdgeRefinement, 0.0f, 1.0f) * nearFocus;
     float coc = computeCoC(z, params) * (1.0f - protect);
     float blend = smoothstep(0.45f, 2.2f, coc);
-    float2 uv = float2(gid) / float2(float(max(1u, w - 1u)), float(max(1u, h - 1u)));
+    float2 uv = (float2(gid) + 0.5f) / float2(float(max(1u, w)), float(max(1u, h)));
     float4 blurred = sampleBilinearRead(halfBokeh, uv);
     float3 sharpRGB = orig.rgb;
     // Preserve horizontal blue anamorphic flare streak smoothly on sharp regions (>1600px exports match preview — Build #31!).
@@ -245,7 +245,10 @@ kernel void applyOpticalBokeh(
         float sDepth = depthTex.read(sc).r;
         float gate = 1.0f;
         if (centerDepth > params.focusDepth && sDepth + 0.12f < centerDepth) {
-            gate = clamp(computeCoC(sDepth, params) / max(1.0f, coc), 0.0f, 1.0f);
+            float sNearFocus = 1.0f - smoothstep(0.35f, 0.8f, fabs(sDepth - params.focusDepth));
+            float sProtect = clamp(subjectMatte.read(sc).r, 0.0f, 1.0f) * clamp(params.subjectEdgeRefinement, 0.0f, 1.0f) * sNearFocus;
+            float sCoC = computeCoC(sDepth, params) * (1.0f - sProtect);
+            gate = clamp(sCoC / max(1.0f, coc), 0.0f, 1.0f);
         }
         float3 col = inputRGB.read(sc).rgb;
         float luma = rgbLuma(col);

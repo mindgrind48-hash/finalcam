@@ -96,15 +96,11 @@ public final class HDRMergeEngine: Sendable {
         filter.isGamutMappingEnabled = true
         filter.isLensCorrectionEnabled = true
 
-        let imgProps = CGImageSourceCreateWithData(dngData as CFData, nil)
-            .flatMap { CGImageSourceCopyPropertiesAtIndex($0, 0, nil) as? [CFString: Any] }
-
-        if let maxEdge = maxLongEdge, let props = imgProps {
-            let w = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 0
-            let h = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 0
-            let longest = max(w, h)
-            if longest > maxEdge && maxEdge > 0 {
-                filter.scaleFactor = Float(maxEdge) / Float(longest)
+        if let maxEdge = maxLongEdge {
+            let native = filter.nativeSize
+            let longest = max(native.width, native.height)
+            if longest > CGFloat(maxEdge) && maxEdge > 0 {
+                filter.scaleFactor = Float(CGFloat(maxEdge) / longest)
             }
         }
 
@@ -696,10 +692,11 @@ public final class HDRMergeEngine: Sendable {
 
                 let refL = 0.2126 * rR + 0.7152 * rG + 0.0722 * rB
                 let tgtL = 0.2126 * tR + 0.7152 * tG + 0.0722 * tB
-                // Preserve unclipped alternate highlights cleanly when reference clips (> 0.85).
-                if refL > 0.85 && tgtL < 0.92 {
+                // Only bypass de-ghosting for true exposure-appropriate highlight/shadow recovery
+                // (prevents dark moving objects on bright skies or black ghosts from bypassing!).
+                if evDelta < -0.25 && refL > 0.85 && tgtL < 0.92 {
                     out[dIdx] = tR; out[dIdx + 1] = tG; out[dIdx + 2] = tB
-                } else if refL < 0.06 || tgtL < 0.05 || tgtL > 0.94 {
+                } else if evDelta > 0.25 && refL < 0.06 {
                     out[dIdx] = tR; out[dIdx + 1] = tG; out[dIdx + 2] = tB
                 } else {
                     let tLinComp = min(1.0, srgbToLinear(tgtL) * expComp)
@@ -721,15 +718,16 @@ public final class HDRMergeEngine: Sendable {
         return LinearRGBImage(width: w, height: h, pixels: out)
     }
 
-    /// Face lift guaranteed NEVER to darken midtones (`lOut >= lIn`) or leave a dark halo ring!
+    /// Face lift guaranteed NEVER to darken midtones (`lOut >= lIn`), overlap-lift twice, or leave a dark halo ring!
     private func applyChromaSafeFaceLift(
         image: LinearRGBImage,
         faceBoxes: [FinalCamCore.NormalizedRect],
         liftEV: Double
     ) -> LinearRGBImage {
         let w = image.width, h = image.height
-        var out = image.pixels
-        for box in faceBoxes {
+        guard !faceBoxes.isEmpty, w > 0, h > 0 else { return image }
+        struct FaceEllipse { let cx: Float; let cy: Float; let rx: Float; let ry: Float; let x0: Int; let x1: Int; let y0: Int; let y1: Int }
+        let ellipses: [FaceEllipse] = faceBoxes.compactMap { box in
             let cx = Float(box.x + box.width * 0.5)
             let cy = Float(box.y + box.height * 0.5)
             let rx = Float(max(0.04, box.width * 0.65))
@@ -738,31 +736,44 @@ public final class HDRMergeEngine: Sendable {
             let x1 = min(w, Int((cx + rx * 1.4) * Float(w)))
             let y0 = max(0, Int((cy - ry * 1.4) * Float(h)))
             let y1 = min(h, Int((cy + ry * 1.4) * Float(h)))
-            guard x1 > x0, y1 > y0 else { continue }
-            for y in y0..<y1 {
-                let dy = (Float(y) / Float(h) - cy) / ry
-                for x in x0..<x1 {
-                    let dx = (Float(x) / Float(w) - cx) / rx
+            guard x1 > x0, y1 > y0 else { return nil }
+            return FaceEllipse(cx: cx, cy: cy, rx: rx, ry: ry, x0: x0, x1: x1, y0: y0, y1: y1)
+        }
+        guard !ellipses.isEmpty else { return image }
+        let ux0 = ellipses.map(\.x0).min() ?? 0
+        let ux1 = ellipses.map(\.x1).max() ?? 0
+        let uy0 = ellipses.map(\.y0).min() ?? 0
+        let uy1 = ellipses.map(\.y1).max() ?? 0
+        var out = image.pixels
+        for y in uy0..<uy1 {
+            let fy = Float(y) / Float(h)
+            for x in ux0..<ux1 {
+                let fx = Float(x) / Float(w)
+                var maxWT: Double = 0
+                for el in ellipses where x >= el.x0 && x < el.x1 && y >= el.y0 && y < el.y1 {
+                    let dx = (fx - el.cx) / el.rx
+                    let dy = (fy - el.cy) / el.ry
                     let d = sqrt(dx * dx + dy * dy)
                     let m = max(0.0, min(1.0, (1.35 - d) / 0.85))
                     let wt = Double(m * m * (3.0 - 2.0 * m))
-                    guard wt > 0.001 else { continue }
-                    let gain = Float(pow(2.0, liftEV * wt))
-                    let b = (y * w + x) * 3
-                    let rOrig = srgbToLinear(out[b])
-                    let gOrig = srgbToLinear(out[b + 1])
-                    let bOrig = srgbToLinear(out[b + 2])
-                    let lOrig = 0.2126 * rOrig + 0.7152 * gOrig + 0.0722 * bOrig
-                    let rL = rOrig * gain
-                    let gL = gOrig * gain
-                    let bL = bOrig * gain
-                    let lIn = 0.2126 * rL + 0.7152 * gL + 0.0722 * bL
-                    let lOut = max(lOrig, Float(ToneMappingMath.highlightShoulder(Double(lIn), whitePoint: 6.0)))
-                    let sc = lIn > 1e-6 ? (lOut / lIn) : 1.0
-                    out[b] = linearToSRGB(min(1.0, rL * sc))
-                    out[b + 1] = linearToSRGB(min(1.0, gL * sc))
-                    out[b + 2] = linearToSRGB(min(1.0, bL * sc))
+                    if wt > maxWT { maxWT = wt }
                 }
+                guard maxWT > 0.001 else { continue }
+                let gain = Float(pow(2.0, liftEV * maxWT))
+                let b = (y * w + x) * 3
+                let rOrig = srgbToLinear(out[b])
+                let gOrig = srgbToLinear(out[b + 1])
+                let bOrig = srgbToLinear(out[b + 2])
+                let lOrig = 0.2126 * rOrig + 0.7152 * gOrig + 0.0722 * bOrig
+                let rL = rOrig * gain
+                let gL = gOrig * gain
+                let bL = bOrig * gain
+                let lIn = 0.2126 * rL + 0.7152 * gL + 0.0722 * bL
+                let lOut = max(lOrig, Float(ToneMappingMath.highlightShoulder(Double(lIn), whitePoint: 6.0)))
+                let sc = lIn > 1e-6 ? (lOut / lIn) : 1.0
+                out[b] = linearToSRGB(min(1.0, rL * sc))
+                out[b + 1] = linearToSRGB(min(1.0, gL * sc))
+                out[b + 2] = linearToSRGB(min(1.0, bL * sc))
             }
         }
         return LinearRGBImage(width: w, height: h, pixels: out)

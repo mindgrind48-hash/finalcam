@@ -24,9 +24,16 @@ static inline uint bayerChannel(uint x, uint y, uint pattern) {
     }
 }
 
+static inline int mirrorParity(int i, int n) {
+    if (n <= 1) return 0;
+    if (i < 0) i = -i;
+    if (i >= n) i = 2 * (n - 1) - i;
+    return clamp(i, 0, n - 1);
+}
+
 static inline float readClamped(texture2d<float, access::read> tex, int x, int y, uint w, uint h) {
-    uint cx = uint(clamp(x, 0, int(w) - 1));
-    uint cy = uint(clamp(y, 0, int(h) - 1));
+    uint cx = uint(mirrorParity(x, int(w)));
+    uint cy = uint(mirrorParity(y, int(h)));
     return tex.read(uint2(cx, cy)).r;
 }
 

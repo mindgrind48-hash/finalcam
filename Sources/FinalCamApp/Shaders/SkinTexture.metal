@@ -155,8 +155,8 @@ kernel void guidedFilterApply(
 static inline float sampleBilinearR32(texture2d<float, access::read> tex, float2 uv) {
     uint w = tex.get_width();
     uint h = tex.get_height();
-    float fx = clamp(uv.x, 0.0f, 1.0f) * float(max(1u, w - 1u));
-    float fy = clamp(uv.y, 0.0f, 1.0f) * float(max(1u, h - 1u));
+    float fx = clamp(uv.x * float(max(1u, w)) - 0.5f, 0.0f, float(max(1u, w - 1u)));
+    float fy = clamp(uv.y * float(max(1u, h)) - 0.5f, 0.0f, float(max(1u, h - 1u)));
     uint x0 = uint(floor(fx));
     uint y0 = uint(floor(fy));
     uint x1 = min(w - 1u, x0 + 1u);
@@ -188,7 +188,7 @@ kernel void applyThreeBandSkinAndGrain(
         return;
     }
 
-    float2 uv = float2(gid) / float2(float(max(1u, w - 1u)), float(max(1u, h - 1u)));
+    float2 uv = (float2(gid) + 0.5f) / float2(float(max(1u, w)), float(max(1u, h)));
 
     float4 orig = inputRGB.read(gid);
     float3 origRGB = orig.rgb;

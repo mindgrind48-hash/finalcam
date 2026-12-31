@@ -194,15 +194,16 @@ public final class MetalContext: @unchecked Sendable {
     }
 
     public func makeR32FloatTexture(values: [Float], width: Int, height: Int) -> MTLTexture? {
-        guard values.count >= width * height,
+        guard width > 0, height > 0, !values.isEmpty, values.count >= width * height,
               let tex = makeTexture(width: width, height: height, pixelFormat: .r32Float) else {
             return nil
         }
         values.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
             tex.replace(
                 region: MTLRegionMake2D(0, 0, width, height),
                 mipmapLevel: 0,
-                withBytes: raw.baseAddress!,
+                withBytes: base,
                 bytesPerRow: width * MemoryLayout<Float>.size
             )
         }

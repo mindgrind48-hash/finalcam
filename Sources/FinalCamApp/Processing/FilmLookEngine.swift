@@ -59,7 +59,8 @@ public final class FilmLookEngine: Sendable {
         guard parseCubeLUT(data: data) != nil else {
             throw NSError(domain: "FinalCam.FilmLook", code: -1, userInfo: [NSLocalizedDescriptionKey: "Unsupported or invalid .cube 3D LUT file."])
         }
-        let safeName = sourceURL.lastPathComponent.replacingOccurrences(of: " ", with: "_")
+        let baseName = sourceURL.deletingPathExtension().lastPathComponent.replacingOccurrences(of: " ", with: "_")
+        let safeName = baseName + ".cube"
         let dst = userLUTDirectory.appendingPathComponent(safeName)
         try data.write(to: dst, options: [.atomic])
         let stem = dst.deletingPathExtension().lastPathComponent
@@ -74,7 +75,8 @@ public final class FilmLookEngine: Sendable {
 
     /// Parses standard Adobe/Resolve 3D `.cube` LUT files into RGBA float cube data
     /// ordered for `CIColorCubeWithColorSpace` (R varies fastest, then G, then B).
-    public static func parseCubeLUT(data: Data) -> (dimension: Int, cubeData: Data)? {
+    /// Per Adobe `.cube` spec v1.0, `DOMAIN_MIN`/`DOMAIN_MAX` define the **input** domain, not output rescaling.
+    public static func parseCubeLUT(data: Data) -> (dimension: Int, cubeData: Data, domainMin: (Float, Float, Float), domainMax: (Float, Float, Float))? {
         guard let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .ascii) else {
             return nil
         }
@@ -119,19 +121,17 @@ public final class FilmLookEngine: Sendable {
                   let r = Float(parts[0]), let g = Float(parts[1]), let b = Float(parts[2]) else {
                 continue
             }
-            let sx = max(1e-5, dMax.0 - dMin.0)
-            let sy = max(1e-5, dMax.1 - dMin.1)
-            let sz = max(1e-5, dMax.2 - dMin.2)
-            entries.append(min(1, max(0, (r - dMin.0) / sx)))
-            entries.append(min(1, max(0, (g - dMin.1) / sy)))
-            entries.append(min(1, max(0, (b - dMin.2) / sz)))
+            entries.append(min(1, max(0, r)))
+            entries.append(min(1, max(0, g)))
+            entries.append(min(1, max(0, b)))
             entries.append(1.0)
         }
 
         let expected = dim * dim * dim * 4
-        guard dim >= 2, entries.count == expected else { return nil }
+        guard dim >= 2, entries.count == expected,
+              dMax.0 > dMin.0, dMax.1 > dMin.1, dMax.2 > dMin.2 else { return nil }
         let out = entries.withUnsafeBytes { Data($0) }
-        return (dim, out)
+        return (dim, out, dMin, dMax)
     }
 
     /// Generates compact 33³ analytic 3D LUTs for built-in original film looks (zero copyrighted LUT data).
@@ -210,34 +210,72 @@ public final class FilmLookEngine: Sendable {
         to input: CIImage,
         lookID: String,
         intensity: Double,
-        halation: Double
+        halation: Double,
+        preserveHDRHeadroom: Bool = false
     ) -> CIImage {
         var ci = input
         let p3 = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
         let amt = min(1.0, max(0.0, intensity))
 
         if lookID != "natural" && amt > 0.001 {
-            let cube: (dimension: Int, cubeData: Data)?
+            let cube: (dimension: Int, cubeData: Data, domainMin: (Float, Float, Float), domainMax: (Float, Float, Float))?
             if lookID.hasPrefix("cube:") {
                 let file = String(lookID.dropFirst(5))
                 let url = userLUTDirectory.appendingPathComponent(file)
                 cube = (try? Data(contentsOf: url)).flatMap { parseCubeLUT(data: $0) }
             } else {
-                cube = makeBuiltInCube(id: lookID)
+                cube = makeBuiltInCube(id: lookID).map { ($0.dimension, $0.cubeData, (0, 0, 0), (1, 1, 1)) }
             }
-            if let lut = cube,
-               let filter = CIFilter(name: "CIColorCubeWithColorSpace", parameters: [
-                kCIInputImageKey: ci,
-                "inputCubeDimension": lut.dimension,
-                "inputCubeData": lut.cubeData,
-                "inputColorSpace": p3
-            ]),
-               let looked = filter.outputImage {
-                if amt >= 0.995 {
-                    ci = looked
-                } else {
-                    // Use CIDissolveTransition (premultiplied-alpha safe across Display P3 — zero blowout!).
-                    if let mix = CIFilter(name: "CIDissolveTransition", parameters: [
+            if let lut = cube {
+                let isMono = lookID.hasPrefix("mono")
+                let hdrExcess: CIImage? = preserveHDRHeadroom ? {
+                    let clamped = ci.applyingFilter("CIColorClamp", parameters: [
+                        "inputMinComponents": CIVector(x: 1, y: 1, z: 1, w: 0),
+                        "inputMaxComponents": CIVector(x: 16, y: 16, z: 16, w: 1)
+                    ]).applyingFilter("CIColorMatrix", parameters: [
+                        "inputBiasVector": CIVector(x: -1, y: -1, z: -1, w: 0)
+                    ])
+                    if isMono {
+                        return clamped.applyingFilter("CIColorMatrix", parameters: [
+                            "inputRVector": CIVector(x: 0.299, y: 0.587, z: 0.114, w: 0),
+                            "inputGVector": CIVector(x: 0.299, y: 0.587, z: 0.114, w: 0),
+                            "inputBVector": CIVector(x: 0.299, y: 0.587, z: 0.114, w: 0)
+                        ])
+                    }
+                    return clamped
+                }() : nil
+                var lutInput = ci
+                let hasCustomDomain = abs(lut.domainMin.0) > 1e-4 || abs(lut.domainMin.1) > 1e-4 || abs(lut.domainMin.2) > 1e-4
+                    || abs(lut.domainMax.0 - 1) > 1e-4 || abs(lut.domainMax.1 - 1) > 1e-4 || abs(lut.domainMax.2 - 1) > 1e-4
+                if hasCustomDomain {
+                    let sx = CGFloat(1.0 / max(1e-5, lut.domainMax.0 - lut.domainMin.0))
+                    let sy = CGFloat(1.0 / max(1e-5, lut.domainMax.1 - lut.domainMin.1))
+                    let sz = CGFloat(1.0 / max(1e-5, lut.domainMax.2 - lut.domainMin.2))
+                    lutInput = ci.applyingFilter("CIColorMatrix", parameters: [
+                        "inputRVector": CIVector(x: sx, y: 0, z: 0, w: 0),
+                        "inputGVector": CIVector(x: 0, y: sy, z: 0, w: 0),
+                        "inputBVector": CIVector(x: 0, y: 0, z: sz, w: 0),
+                        "inputBiasVector": CIVector(
+                            x: -CGFloat(lut.domainMin.0) * sx,
+                            y: -CGFloat(lut.domainMin.1) * sy,
+                            z: -CGFloat(lut.domainMin.2) * sz,
+                            w: 0
+                        )
+                    ])
+                }
+                if let filter = CIFilter(name: "CIColorCubeWithColorSpace", parameters: [
+                    kCIInputImageKey: lutInput,
+                    "inputCubeDimension": lut.dimension,
+                    "inputCubeData": lut.cubeData,
+                    "inputColorSpace": p3
+                ]),
+                   var looked = filter.outputImage {
+                    if let ex = hdrExcess {
+                        looked = ex.applyingFilter("CIAdditionCompositing", parameters: [kCIInputBackgroundImageKey: looked])
+                    }
+                    if amt >= 0.995 {
+                        ci = looked
+                    } else if let mix = CIFilter(name: "CIDissolveTransition", parameters: [
                         kCIInputImageKey: ci,
                         kCIInputTargetImageKey: looked,
                         kCIInputTimeKey: amt
@@ -254,7 +292,7 @@ public final class FilmLookEngine: Sendable {
         if hal > 0.001 {
             let extent = ci.extent
             let radius = max(4.0, min(42.0, Double(max(extent.width, extent.height)) * 0.016))
-            // Extract bright specular highlights (> ~0.82), tint warm red-orange film halation, blur, and screen blend!
+            // Extract bright specular highlights (> ~0.82), tint warm red-orange film halation, blur, and additively blend (HDR-safe!).
             let highs = ci.applyingFilter("CIColorMatrix", parameters: [
                 "inputRVector": CIVector(x: 2.8, y: 0, z: 0, w: 0),
                 "inputGVector": CIVector(x: 0, y: 1.0, z: 0, w: 0),
@@ -268,7 +306,7 @@ public final class FilmLookEngine: Sendable {
             .clampedToExtent()
             .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: radius])
             .cropped(to: extent)
-            ci = highs.applyingFilter("CIScreenBlendMode", parameters: [kCIInputBackgroundImageKey: ci])
+            ci = highs.applyingFilter("CIAdditionCompositing", parameters: [kCIInputBackgroundImageKey: ci])
         }
 
         return ci

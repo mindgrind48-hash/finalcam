@@ -294,24 +294,37 @@ public final class ShalielieBridge: Sendable {
         )
 
         var result = try StylePorter().patch(workingData, options: options)
+        var extraWarnings: [String] = []
 
-        // Build #31 / Front mirrored selfie Soft Skin fix: if StylePortCore skipped Find Faces because the
-        // container carries an `imir` mirror box, re-wrap visually mirrored pixels without `imir` and re-patch!
+        // Front mirrored selfie Soft Skin fix: RasterImport.convertedForPort returns nil for eligible HEICs,
+        // so explicitly bake upright mirrored pixels via RasterImport.heic(from:) ONLY when container conversion is allowed.
         if allowExperimentalPeopleEstimation,
+           allowContainerConversion,
            !usedConversion,
            result.report.findFacesSkipped == "the picture is mirrored",
-           let unmirrored = try? RasterImport.convertedForPort(workingData, captureDate: captureDate, allowSDR: allowSDR) {
-            let retryOpts = StylePortOptions(
-                analyzePhoto: true,
-                texture: true,
-                livePhoto: false,
-                sdr: true,
-                converted: true,
-                detectPeople: true
-            )
-            if let retryRes = try? StylePorter().patch(unmirrored, options: retryOpts) {
-                result = retryRes
-                usedConversion = true
+           let src = CGImageSourceCreateWithData(workingData as CFData, nil) {
+            let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any]
+            let sw = (props?[kCGImagePropertyPixelWidth] as? Int) ?? 0
+            let sh = (props?[kCGImagePropertyPixelHeight] as? Int) ?? 0
+            if let uprightCG = CGImageSourceCreateThumbnailAtIndex(src, 0, [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: max(sw, sh, 1)
+            ] as CFDictionary),
+               let unmirrored = try? RasterImport.heic(from: uprightCG, captureDate: captureDate, source: workingData) {
+                let retryOpts = StylePortOptions(
+                    analyzePhoto: true,
+                    texture: true,
+                    livePhoto: false,
+                    sdr: true,
+                    converted: true,
+                    detectPeople: true
+                )
+                if let retryRes = try? StylePorter().patch(unmirrored, options: retryOpts) {
+                    result = retryRes
+                    usedConversion = true
+                    extraWarnings.append("Mirrored selfie was re-wrapped as SDR HEIC (native depth/HDR aux dropped) to enable Soft Skin.")
+                }
             }
         }
 
@@ -329,7 +342,9 @@ public final class ShalielieBridge: Sendable {
         let imageIOHasPortrait = (afterAux?.hasPortraitEffectsMatte ?? false) || softSkinPopulated
         var lost: [String] = []
         if !usedConversion, let b = beforeAux, let a = afterAux {
-            if !expectHDRGainMapDropped && b.hasHDRGainMap && !a.hasHDRGainMap { lost.append("HDR gain map") }
+            let bHasGM = b.hasHDRGainMap || b.hasISOGainMap
+            let aHasGM = a.hasHDRGainMap || a.hasISOGainMap
+            if !expectHDRGainMapDropped && bHasGM && !aHasGM { lost.append("HDR gain map") }
             if b.hasDepthData && !a.hasDepthData { lost.append("depth map") }
             if b.hasPortraitEffectsMatte && !a.hasPortraitEffectsMatte { lost.append("Portrait matte") }
         }
@@ -341,6 +356,7 @@ public final class ShalielieBridge: Sendable {
 
         let finalResult = result
         let didConvert = usedConversion
+        let allWarnings = result.report.warnings + extraWarnings
         await MainActor.run {
             CameraDiagnostics.shared.log(
                 category: .shalielie,
@@ -352,7 +368,7 @@ public final class ShalielieBridge: Sendable {
                     "imageIOSkinMatte": "\(imageIOHasSkin)",
                     "imageIOPortraitMatte": "\(imageIOHasPortrait)",
                     "containerConversion": "\(didConvert)",
-                    "warnings": "\(finalResult.report.warnings.count)"
+                    "warnings": "\(allWarnings.count)"
                 ]
             )
         }
@@ -366,7 +382,7 @@ public final class ShalielieBridge: Sendable {
             hasSkinMatte: imageIOHasSkin,
             hasPortraitMatte: imageIOHasPortrait,
             usedContainerConversion: usedConversion,
-            warnings: result.report.warnings,
+            warnings: allWarnings,
             auxiliaryPreserved: lost.isEmpty
         )
     }

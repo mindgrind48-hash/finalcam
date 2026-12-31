@@ -308,10 +308,11 @@ public enum MotionMeterMath {
             rationale += " [Thermal critical: minimal burst]"
         }
 
-        // Anchor Night Sight exposure directly to measured AE so bright scenes NEVER blow out!
+        // Anchor Night Sight exposure directly to measured AE so bright scenes NEVER blow out,
+        // while allowing static/handheld dark scenes to drop ISO down toward `targetISO` (longer clean shutter).
         let shutter: Double
         if let mDur = measuredExposureSeconds, let mISO = measuredISO, mDur > 0, mISO > 0 {
-            let safeTargetISO = min(maxISO, max(minISO, mISO))
+            let safeTargetISO = min(maxISO, max(minISO, min(mISO, targetISO)))
             // Keep total exposure energy (shutter * ISO) matched to AE in bright light,
             // allowing gentle extra photon integration only when truly dark.
             let brightnessBoostEV: Double = scene.p50Luma < 0.08 ? 0.65 : (scene.p50Luma < 0.18 ? 0.35 : 0.0)
@@ -325,14 +326,19 @@ public enum MotionMeterMath {
             shutter = min(max(maxShutter * darknessScale, minExposureSeconds), maxExposureSeconds)
         }
 
-        // Chunk total frame count into hardware-legal `AVCapturePhotoBracketSettings` batches.
-        var chunks: [Int] = []
-        var remaining = desiredFrames
-        while remaining > 0 {
-            let take = min(remaining, clampedBracket)
-            chunks.append(take)
-            remaining -= take
+        // Chunk total frame count evenly into hardware-legal `AVCapturePhotoBracketSettings` batches
+        // (avoids orphan 1-frame trailing chunks like [4,1] or [4,4,1] -> [3,2], [3,3,3]).
+        func balancedChunks(total: Int, maxChunk: Int) -> [Int] {
+            guard total > 0 else { return [] }
+            let cap = max(1, maxChunk)
+            if total <= cap { return [total] }
+            let numChunks = Int(ceil(Double(total) / Double(cap)))
+            let base = total / numChunks
+            let rem = total % numChunks
+            return (0..<numChunks).map { base + ($0 < rem ? 1 : 0) }
         }
+
+        var chunks = balancedChunks(total: desiredFrames, maxChunk: clampedBracket)
 
         // Build per-frame EV offsets so bright streetlights/neon don't clip while dark shadows gather photons.
         var evs: [Float] = []
@@ -340,13 +346,7 @@ public enum MotionMeterMath {
             let clamped = Array(manual.prefix(12)).map { max(-3.0, min(3.0, $0)) }
             evs = clamped
             desiredFrames = clamped.count
-            chunks = []
-            var rem = desiredFrames
-            while rem > 0 {
-                let take = min(rem, clampedBracket)
-                chunks.append(take)
-                rem -= take
-            }
+            chunks = balancedChunks(total: desiredFrames, maxChunk: clampedBracket)
         } else if strategyPref == .burstSameEV || desiredFrames <= 1 {
             evs = Array(repeating: 0.0, count: desiredFrames)
         } else {

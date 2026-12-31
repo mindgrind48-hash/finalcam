@@ -252,7 +252,7 @@ runTest("v3 Real multi-EV HDR brackets, Night EV offsets & v1->v2 settings migra
     check(burstOnly.strategy == .constantUnderexposedBurst, "explicit burstSameEV failed")
     let dark = SceneAnalyzer.analyzeLuma(luma: [Float](repeating: 0.04, count: w * h), width: w, height: h)
     let nightPlan = MotionMeterMath.planNightBurst(scene: dark, motion: .steady, behavior: .auto, minExposureSeconds: 0.0001, maxExposureSeconds: 1.0, minISO: 32, maxISO: 6400, maxSingleBracketCount: 4, thermal: .nominal, desiredFrameCount: 6, strategyPref: .auto)
-    check(nightPlan.frameCount == 6 && nightPlan.chunkSizes == [4, 2] && nightPlan.evOffsets.contains(-1.5), "night plan ev offsets invalid: \(nightPlan)")
+    check(nightPlan.frameCount == 6 && nightPlan.chunkSizes == [3, 3] && nightPlan.evOffsets.contains(-1.5), "night plan ev offsets invalid: \(nightPlan)")
     // Legacy v1 JSON (missing v2/v3 fields) must decode cleanly with safe defaults!
     let v1JSON = "{\"version\":1,\"defaultMode\":\"photo\",\"defaultLens\":\"main\"}".data(using: .utf8)!
     let migrated = try JSONDecoder().decode(CameraSettingsProfile.self, from: v1JSON)
@@ -634,6 +634,82 @@ runTest("v16.2 verified repairs (topology, Tv/Sv meter, rect rotation, gain map 
     check(rec.invalidatesSourceHDRGainMap, "skinSmoothing must invalidate gain map")
     rec.skinTextureEnabled = false; rec.bokehEnabled = true
     check(rec.invalidatesSourceHDRGainMap, "bokehEnabled must invalidate gain map")
+}
+
+runTest("v16.3 audit repairs (#32,#33,#46,#47,#66,#72,#97)") {
+    // #32 default frontAspectRatio is .auto (uncropped full sensor)
+    check(CameraSettingsProfile.factoryDefault.frontAspectRatio == .auto, "default frontAspectRatio must be .auto")
+
+    // #33 horizontal & diagonal eigenvectors in anisotropicInverseCovariance never collapse to (0,0)
+    let hCov = HDRLabMath.anisotropicInverseCovariance(jxx: 0.0, jxy: 0.0, jyy: 0.04)
+    check(hCov.inv11.isFinite && hCov.inv00.isFinite && hCov.inv11 > hCov.inv00 * 2.5 && hCov.anisotropy > 0.9, "horizontal edge covariance collapsed: \(hCov)")
+    let dCov = HDRLabMath.anisotropicInverseCovariance(jxx: 0.02, jxy: -0.02, jyy: 0.02)
+    check(dCov.inv00.isFinite && dCov.inv01.isFinite && dCov.inv11.isFinite && dCov.inv01 < 0 && dCov.anisotropy > 0.9, "negative diagonal eigenvector invalid: \(dCov)")
+
+    // #46 night ISO target uses min(mISO, targetISO) & balanced chunking avoids 1-frame trailing chunks
+    let w = 32, h = 32
+    let dark = SceneAnalyzer.analyzeLuma(luma: [Float](repeating: 0.04, count: w * h), width: w, height: h)
+    let staticM = MotionEstimate(globalHandshakePX: 0.1, localSubjectMotionPX: 0.0, classification: .staticTripod)
+    let nightDrop = MotionMeterMath.planNightBurst(
+        scene: dark, motion: staticM, behavior: .auto,
+        minExposureSeconds: 0.0001, maxExposureSeconds: 1.0, minISO: 32, maxISO: 6400,
+        maxSingleBracketCount: 4, thermal: .nominal, desiredFrameCount: 5,
+        measuredExposureSeconds: 0.1, measuredISO: 6400
+    )
+    check(nightDrop.targetISO < 4000 && nightDrop.exposureDurationSeconds > 0.2, "night plan should lower ISO & lengthen shutter on tripod: \(nightDrop)")
+    check(nightDrop.chunkSizes == [3, 2], "5f night burst must chunk evenly [3,2], got \(nightDrop.chunkSizes)")
+    let night9 = MotionMeterMath.planNightBurst(
+        scene: dark, motion: staticM, behavior: .auto,
+        minExposureSeconds: 0.0001, maxExposureSeconds: 1.0, minISO: 32, maxISO: 6400,
+        maxSingleBracketCount: 4, thermal: .nominal, desiredFrameCount: 9
+    )
+    check(night9.chunkSizes == [3, 3, 3], "9f night burst must chunk evenly [3,3,3], got \(night9.chunkSizes)")
+
+    // #47 pyramid coarseRadius scaled by downscale recovers exact shift on 128x128
+    let aw = 128, ah = 128
+    var ref = [Float](repeating: 0, count: aw * ah)
+    for y in 0..<ah {
+        for x in 0..<aw {
+            ref[y * aw + x] = Float(0.5 + 0.35 * sin(Double(x) / 7.0) * cos(Double(y) / 7.0))
+        }
+    }
+    var tgt = [Float](repeating: 0, count: aw * ah)
+    for y in 0..<ah {
+        for x in 0..<aw {
+            tgt[y * aw + x] = FrameAlignmentMath.sampleBilinear(ref, width: aw, height: ah, x: Float(x) - 4.0, y: Float(y) + 3.0)
+        }
+    }
+    let sh = FrameAlignmentMath.estimateGlobalShift(reference: ref, target: tgt, width: aw, height: ah, levels: 3, coarseRadius: 8)
+    check(abs(sh.dx - 4.0) < 0.6 && abs(sh.dy + 3.0) < 0.6, "128px pyramid shift mismatch: \(sh)")
+
+    // #66 EditHistoryStack defensive decoding clamps out-of-range index and empty entries
+    let origJSON = String(data: try JSONEncoder().encode(EditRecipe.original(seed: 5)), encoding: .utf8)!
+    let emptyStackJSON = "{\"originalRecipe\":\(origJSON),\"entries\":[],\"currentIndex\":9}".data(using: .utf8)!
+    let safeStack = try JSONDecoder().decode(EditHistoryStack.self, from: emptyStackJSON)
+    check(safeStack.entries.count == 1 && safeStack.currentIndex == 0 && safeStack.currentRecipe.filmGrainSeed == 5, "empty EditHistoryStack decode failed")
+    let oobJSON = "{\"originalRecipe\":\(origJSON),\"entries\":[{\"id\":\"00000000-0000-0000-0000-000000000001\",\"timestamp\":0,\"label\":\"Original\",\"recipe\":\(origJSON)}],\"currentIndex\":42}".data(using: .utf8)!
+    let oobStack = try JSONDecoder().decode(EditHistoryStack.self, from: oobJSON)
+    check(oobStack.currentIndex == 0 && !oobStack.canUndo && !oobStack.canRedo, "oob EditHistoryStack index clamp failed")
+
+    // #72 mixed dark+bright background reaches HDR branch and analyzeLuma computes linear DR stops
+    var mixed = [Float](repeating: 0.08, count: w * h)
+    for y in 0..<8 { for x in 0..<w { mixed[y * w + x] = 0.99 } } // 25% bright neon/sky, 75% dark street!
+    for y in 12..<20 { for x in 12..<20 { mixed[y * w + x] = 0.35 } }
+    let face = NormalizedRect(x: 12.0/32.0, y: 12.0/32.0, width: 8.0/32.0, height: 8.0/32.0)
+    let mixPlan = SceneAnalyzer.planAIHDR(luma: mixed, width: w, height: h, faceBoxes: [face])
+    check((mixPlan.evBiases.min() ?? 0) <= -1.5 && (mixPlan.evBiases.max() ?? 0) >= 1.0, "mixed dark+bright AI HDR failed: \(mixPlan)")
+    let mixMetrics = SceneAnalyzer.analyzeLuma(luma: mixed, width: w, height: h)
+    check(mixMetrics.dynamicRangeStops > 6.5, "linear DR stops expected > 6.5, got \(mixMetrics.dynamicRangeStops)")
+
+    // #97 neutral EditRecipe skin defaults, legacy WB/Tint toneEnabled migration & naturalPortrait Sonnar alignment
+    var neutral = EditRecipe.original()
+    check(neutral.skinDetailRecovery == 0.0 && neutral.naturalSkinTone == 0.0, "original() skin defaults must be 0")
+    neutral.skinTextureEnabled = true
+    check(!neutral.hasVisualEdits && !neutral.invalidatesSourceHDRGainMap, "toggling neutral skin must remain neutral")
+    let legacyWB = try JSONDecoder().decode(EditRecipe.self, from: "{\"whiteBalanceShiftK\":400}".data(using: .utf8)!)
+    check(legacyWB.toneEnabled, "legacy WB shift must set toneEnabled=true")
+    let natPort = EditRecipe.naturalPortrait()
+    check(natPort.skinDetailRecovery == 0.72 && natPort.naturalSkinTone == 0.45 && natPort.virtualFocalLengthMM == 85 && natPort.bokehProfile == .creamyClassic, "naturalPortrait mismatch: \(natPort)")
 }
 
 print("SUMMARY: \(passed) passed, \(failed) failed")

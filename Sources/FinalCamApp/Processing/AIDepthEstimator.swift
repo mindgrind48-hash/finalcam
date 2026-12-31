@@ -15,9 +15,16 @@ final class AIDepthEstimator: @unchecked Sendable {
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
 
     private func loadModel() -> VNCoreMLModel? {
-        if let model { return model }
+        lock.lock()
+        if let existing = model {
+            lock.unlock()
+            return existing
+        }
+        lock.unlock()
+
         let name = "DepthAnythingV2SmallF16"
         var url = Bundle.main.url(forResource: name, withExtension: "mlmodelc")
+        var cleanupURL: URL? = nil
         if url == nil {
             let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
             let cachedCompiled = caches?.appendingPathComponent("\(name).mlmodelc", isDirectory: true)
@@ -29,6 +36,7 @@ final class AIDepthEstimator: @unchecked Sendable {
                     try? FileManager.default.removeItem(at: cc)
                     if (try? FileManager.default.copyItem(at: compiledTmp, to: cc)) != nil {
                         url = cc
+                        cleanupURL = compiledTmp
                     } else {
                         url = compiledTmp
                     }
@@ -37,17 +45,29 @@ final class AIDepthEstimator: @unchecked Sendable {
                 }
             }
         }
-        guard let url, let ml = try? MLModel(contentsOf: url) else { return nil }
-        model = try? VNCoreMLModel(for: ml)
-        return model
+        defer {
+            if let tmp = cleanupURL { try? FileManager.default.removeItem(at: tmp) }
+        }
+        guard let url, let ml = try? MLModel(contentsOf: url),
+              let loaded = try? VNCoreMLModel(for: ml) else { return nil }
+        lock.lock()
+        if model == nil { model = loaded }
+        let result = model
+        lock.unlock()
+        return result
     }
 
     func depth(for image: CGImage, key: String) -> Depth? {
-        lock.lock(); defer { lock.unlock() }
         // Key by asset path + rounded aspect ratio so preview/zoom/export reuse 1 Core ML run while crops invalidate cleanly (Build #31).
         let aspectBucket = Int((Double(image.width) / Double(max(1, image.height)) * 100.0).rounded())
         let cacheKey = "\(key)_\(aspectBucket)"
-        if let hit = cache[cacheKey] { return hit }
+        lock.lock()
+        if let hit = cache[cacheKey] {
+            lock.unlock()
+            return hit
+        }
+        lock.unlock()
+
         guard let model = loadModel() else { return nil }
         let request = VNCoreMLRequest(model: model)
         request.imageCropAndScaleOption = .scaleFill
@@ -91,7 +111,8 @@ final class AIDepthEstimator: @unchecked Sendable {
             let ci = CIImage(cvPixelBuffer: buffer, options: [.colorSpace: NSNull()])
             var bottomUp = [Float](repeating: 0, count: w * h)
             bottomUp.withUnsafeMutableBytes { p in
-                ciContext.render(ci, toBitmap: p.baseAddress!, rowBytes: w * 4,
+                guard let addr = p.baseAddress else { return }
+                ciContext.render(ci, toBitmap: addr, rowBytes: w * 4,
                                  bounds: CGRect(x: 0, y: 0, width: w, height: h),
                                  format: .Rf, colorSpace: nil)
             }
@@ -114,7 +135,9 @@ final class AIDepthEstimator: @unchecked Sendable {
             return 1 / (0.125 + t * 0.875)
         }
         let result: Depth = (values, w, h)
+        lock.lock()
         cache = [cacheKey: result]
+        lock.unlock()
         return result
     }
 }

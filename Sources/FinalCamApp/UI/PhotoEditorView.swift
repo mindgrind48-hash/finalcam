@@ -83,25 +83,12 @@ struct PhotoEditorView: View {
                                         .frame(width: geo.size.width, height: geo.size.height)
                                         .mask(
                                             HStack(spacing: 0) {
-                                                Rectangle().frame(width: max(0, geo.size.width * splitPosition))
+                                                let unpannedSplit = ((geo.size.width * splitPosition) - panOffset.width - geo.size.width * 0.5) / max(1.0, zoomScale) + geo.size.width * 0.5
+                                                Rectangle().frame(width: max(0, min(geo.size.width, unpannedSplit)))
                                                 Spacer(minLength: 0)
                                             }
                                         )
                                         .allowsHitTesting(false)
-                                    ZStack {
-                                        Color.clear.frame(width: 36, height: geo.size.height)
-                                        Rectangle()
-                                            .fill(Color.yellow)
-                                            .frame(width: 2, height: geo.size.height)
-                                    }
-                                    .contentShape(Rectangle())
-                                    .position(x: geo.size.width * splitPosition, y: geo.size.height * 0.5)
-                                    .gesture(
-                                        DragGesture(minimumDistance: 0)
-                                            .onChanged { v in
-                                                splitPosition = min(0.95, max(0.05, v.location.x / max(1, geo.size.width)))
-                                            }
-                                    )
                                 }
 
                                 if selectedTab == .bokeh && editor.draftRecipe.bokehEnabled && !comparingOriginal {
@@ -177,6 +164,23 @@ struct PhotoEditorView: View {
                             .clipped()
 
                             zoomCanvas
+
+                            if showSplitCompare && !comparingOriginal && originalImage != nil {
+                                ZStack {
+                                    Color.clear.frame(width: 40, height: geo.size.height)
+                                    Rectangle()
+                                        .fill(Color.yellow)
+                                        .frame(width: 2, height: geo.size.height)
+                                }
+                                .contentShape(Rectangle())
+                                .position(x: geo.size.width * splitPosition, y: geo.size.height * 0.5)
+                                .gesture(
+                                    DragGesture(minimumDistance: 0)
+                                        .onChanged { v in
+                                            splitPosition = min(0.95, max(0.05, v.location.x / max(1, geo.size.width)))
+                                        }
+                                )
+                            }
                         } else {
                             ProgressView().tint(.white)
                         }
@@ -411,6 +415,16 @@ struct PhotoEditorView: View {
             .onDisappear {
                 renderTask?.cancel()
             }
+            .onChange(of: assetManager.assets) { _, list in
+                guard let live = list.first(where: { $0.id == editor.record.id }) else { return }
+                let becameMerged = !editor.record.hasProcessedBase && live.hasProcessedBase
+                if becameMerged || live.hasPendingBurstMerge != editor.record.hasPendingBurstMerge || live.metadata.burstFramesMerged != editor.record.metadata.burstFramesMerged {
+                    editor.record.metadata = live.metadata
+                    editor.record.hasProcessedBase = live.hasProcessedBase
+                    editor.record.hasPendingBurstMerge = live.hasPendingBurstMerge
+                    if becameMerged { loadInitialImages() }
+                }
+            }
         }
     }
 
@@ -564,34 +578,37 @@ struct PhotoEditorView: View {
 
     private var bokehControls: some View {
         VStack(spacing: 10) {
-            Toggle(isOn: $editor.draftRecipe.bokehEnabled) {
+            Toggle(isOn: Binding(
+                get: { editor.draftRecipe.bokehEnabled },
+                set: { on in
+                    editor.draftRecipe.bokehEnabled = on
+                    if on, settings.defaults.rememberLastBokehSettings, let last = settings.defaults.lastUsedBokehRecipe {
+                        editor.draftRecipe.bokehProfile = last.bokehProfile
+                        editor.draftRecipe.simulatedApertureFStop = last.simulatedApertureFStop
+                        editor.draftRecipe.bokehIntensity = last.bokehIntensity
+                        editor.draftRecipe.foregroundBlur = last.foregroundBlur
+                        editor.draftRecipe.blurFalloff = last.blurFalloff
+                        editor.draftRecipe.depthStrength = last.depthStrength
+                        editor.draftRecipe.subjectEdgeRefinement = last.subjectEdgeRefinement
+                        editor.draftRecipe.virtualFocalLengthMM = last.virtualFocalLengthMM
+                        editor.draftRecipe.focusRange = last.focusRange
+                        editor.draftRecipe.highlightBoost = last.highlightBoost
+                        editor.draftRecipe.bokehRim = last.bokehRim
+                        editor.draftRecipe.bokehSwirl = last.bokehSwirl
+                        editor.draftRecipe.catEye = last.catEye
+                        editor.draftRecipe.colorFringe = last.colorFringe
+                        editor.draftRecipe.flareStrength = last.flareStrength
+                    } else if on {
+                        editor.draftRecipe.applyBokehStyle(settings.defaults.bokehProfile)
+                    }
+                    renderPreview()
+                }
+            )) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Computational Depth-of-Field").font(.subheadline.weight(.semibold))
                     Text("Simulated effect — iPhone 17 Pro Max has fixed physical apertures.")
                         .font(.caption2).foregroundColor(.orange)
                 }
-            }
-            .onChange(of: editor.draftRecipe.bokehEnabled) { _, on in
-                if on, settings.defaults.rememberLastBokehSettings, let last = settings.defaults.lastUsedBokehRecipe {
-                    editor.draftRecipe.bokehProfile = last.bokehProfile
-                    editor.draftRecipe.simulatedApertureFStop = last.simulatedApertureFStop
-                    editor.draftRecipe.bokehIntensity = last.bokehIntensity
-                    editor.draftRecipe.foregroundBlur = last.foregroundBlur
-                    editor.draftRecipe.blurFalloff = last.blurFalloff
-                    editor.draftRecipe.depthStrength = last.depthStrength
-                    editor.draftRecipe.subjectEdgeRefinement = last.subjectEdgeRefinement
-                    editor.draftRecipe.virtualFocalLengthMM = last.virtualFocalLengthMM
-                    editor.draftRecipe.focusRange = last.focusRange
-                    editor.draftRecipe.highlightBoost = last.highlightBoost
-                    editor.draftRecipe.bokehRim = last.bokehRim
-                    editor.draftRecipe.bokehSwirl = last.bokehSwirl
-                    editor.draftRecipe.catEye = last.catEye
-                    editor.draftRecipe.colorFringe = last.colorFringe
-                    editor.draftRecipe.flareStrength = last.flareStrength
-                } else if on {
-                    editor.draftRecipe.applyBokehStyle(settings.defaults.bokehProfile)
-                }
-                renderPreview()
             }
 
             if editor.draftRecipe.bokehEnabled {
@@ -736,6 +753,7 @@ struct PhotoEditorView: View {
                     if let s = UIPasteboard.general.string, s.hasPrefix("FINALCAM_RECIPE:"),
                        let d = String(s.dropFirst("FINALCAM_RECIPE:".count)).data(using: .utf8),
                        var r = try? JSONDecoder().decode(EditRecipe.self, from: d) {
+                        if !editor.record.hasOriginalRAW { r.useRAWSource = false }
                         r.filmGrainSeed = editor.draftRecipe.filmGrainSeed
                         editor.draftRecipe = r
                         renderPreview()
@@ -962,6 +980,7 @@ struct PhotoEditorView: View {
                     // Render high-resolution export (capped at 3072 px to avoid jetsam in SkinTextureEngine)
                     // rather than downscaling to the 2048 px gallery preview cache.
                     let exportURL = FileManager.default.temporaryDirectory.appendingPathComponent("FinalCam_Export_\(editor.record.id.uuidString).heic")
+                    defer { try? FileManager.default.removeItem(at: exportURL) }
                     let wroteExport = await Task.detached(priority: .userInitiated) { () -> Bool in
                         guard let exp = pipeline.renderForExport(
                             baseURL: base,
@@ -978,10 +997,9 @@ struct PhotoEditorView: View {
                         statusMessage = "Export render failed."
                         return
                     }
-                    try await assetManager.exportToPhotosLibrary(fileURL: exportURL, rawURL: rawURL)
-                    try? FileManager.default.removeItem(at: exportURL)
+                    try await assetManager.exportToPhotosLibrary(fileURL: exportURL, rawURL: nil)
                 } else {
-                    try await assetManager.exportToPhotosLibrary(fileURL: base, rawURL: rawURL)
+                    try await assetManager.exportToPhotosLibrary(fileURL: base, rawURL: editor.record.hasProcessedBase ? nil : rawURL)
                 }
                 if settings.defaults.autoDeleteAfterExport {
                     assetManager.deleteAsset(editor.record.id)
@@ -1040,7 +1058,7 @@ struct PhotoEditorView: View {
         let src = (fromMergedBase && !forceOriginalAnchor) ? layout.processedBaseURL : layout.originalImageURL
         let dst = layout.photosCompatExportURL
         let allowEst = allowExperimentalShalieliePeople
-        let allowConv = allowExperimentalShalielieConversion || allowExperimentalShalieliePeople || textureOnly || fromMergedBase
+        let allowConv = allowExperimentalShalielieConversion || textureOnly || fromMergedBase
         let assetID = editor.record.id
         Task {
             do {
@@ -1075,6 +1093,25 @@ struct PhotoEditorView: View {
                            ) {
                             outcome = grafted
                             usedEditedPixels = true
+                        } else if let editedCG = renderedCG {
+                            // Never silently drop the user's Gallery edits on aspect mismatch or non-grid anchor;
+                            // wrap the edited image directly while preserving original EXIF properties.
+                            let baseProps = (try? Data(contentsOf: baseSrc))
+                                .flatMap { MetadataPreservationManager.inspectAuxiliaryData(in: $0)?.properties }
+                            guard let enc = MetadataPreservationManager.encodeHEIC(cgImage: editedCG, quality: 0.95, baseProperties: baseProps, stripSpatialAux: true) else {
+                                throw ShalielieBridge.BridgeError.decodeValidationFailed
+                            }
+                            let tmpEdited = FileManager.default.temporaryDirectory.appendingPathComponent("FinalCam_Edited_\(assetID.uuidString).heic")
+                            defer { try? FileManager.default.removeItem(at: tmpEdited) }
+                            try enc.write(to: tmpEdited, options: [.atomic])
+                            usedEditedPixels = true
+                            outcome = try await shalielieBridge.exportCompatibleCopy(
+                                from: tmpEdited,
+                                to: dst,
+                                allowSDR: true,
+                                allowContainerConversion: true,
+                                allowExperimentalPeopleEstimation: allowEst
+                            )
                         } else if editor.record.hasProcessedBase,
                                   let graftedRaw = try? await shalielieBridge.exportMergedWithAnchorMetadata(
                                       anchorURL: layout.originalImageURL,
@@ -1084,25 +1121,13 @@ struct PhotoEditorView: View {
                                   ) {
                             outcome = graftedRaw
                         } else {
-                            // Fall back to RasterImport wrapping the edited pixels if anchor isn't a native HEIC grid.
-                            var patchURL = baseSrc
-                            var tmpEdited: URL? = nil
-                            if let editedCG = renderedCG,
-                               let enc = MetadataPreservationManager.encodeHEIC(cgImage: editedCG, quality: 0.95, stripSpatialAux: true) {
-                                let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("FinalCam_Edited_\(assetID.uuidString).heic")
-                                try enc.write(to: tmp, options: [.atomic])
-                                patchURL = tmp
-                                tmpEdited = tmp
-                                usedEditedPixels = true
-                            }
                             outcome = try await shalielieBridge.exportCompatibleCopy(
-                                from: patchURL,
+                                from: baseSrc,
                                 to: dst,
                                 allowSDR: true,
                                 allowContainerConversion: true,
                                 allowExperimentalPeopleEstimation: allowEst
                             )
-                            if let tmp = tmpEdited { try? FileManager.default.removeItem(at: tmp) }
                         }
                     } else if editor.record.hasProcessedBase,
                               let grafted = try? await shalielieBridge.exportMergedWithAnchorMetadata(
@@ -1124,6 +1149,7 @@ struct PhotoEditorView: View {
                 } else {
                     var patchURL = src
                     var tempURL: URL? = nil
+                    defer { if let tmp = tempURL { try? FileManager.default.removeItem(at: tmp) } }
                     if textureOnly, let rawData = try? Data(contentsOf: src),
                        let stripped = MetadataPreservationManager.stripDepthAuxiliary(from: rawData) {
                         let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("FinalCam_TexOnly_\(assetID.uuidString).heic")
@@ -1138,7 +1164,6 @@ struct PhotoEditorView: View {
                         allowContainerConversion: allowConv,
                         allowExperimentalPeopleEstimation: allowEst
                     )
-                    if let tmp = tempURL { try? FileManager.default.removeItem(at: tmp) }
                 }
                 editor.record.hasShalielieCompatCopy = true
                 let editedTag = usedEditedPixels ? " [Edited]" : ""
@@ -1155,6 +1180,8 @@ struct PhotoEditorView: View {
                     exposureTimeSeconds: m.exposureTimeSeconds,
                     iso: m.iso,
                     exposureBiasEV: m.exposureBiasEV,
+                    whiteBalanceTempK: m.whiteBalanceTempK,
+                    whiteBalanceTint: m.whiteBalanceTint,
                     focusPosition: m.focusPosition,
                     orientation: m.orientation,
                     colorSpaceName: m.colorSpaceName,

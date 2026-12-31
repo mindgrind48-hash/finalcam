@@ -126,10 +126,10 @@ public final class CameraDiagnostics: ObservableObject {
     nonisolated public static func hardwareIdentifier() -> String {
         var systemInfo = utsname()
         uname(&systemInfo)
-        return withUnsafePointer(to: &systemInfo.machine) {
-            $0.withMemoryRebound(to: CChar.self, capacity: 1) {
-                String(cString: $0)
-            }
+        let mirror = Mirror(reflecting: systemInfo.machine)
+        return mirror.children.reduce(into: "") { acc, el in
+            guard let v = el.value as? Int8, v != 0 else { return }
+            acc.append(Character(UnicodeScalar(UInt8(bitPattern: v))))
         }
     }
 }

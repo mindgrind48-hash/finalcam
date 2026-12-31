@@ -61,13 +61,17 @@ public final class SubjectSegmentationEngine: Sendable {
         let nativeGlasses = assetLayout.flatMap { loadMattePNG(from: $0.glassesMatteURL, width: width, height: height) }
 
         let personMask: [Float]
+        let hasPersonMask: Bool
         if let np = nativePortrait {
             personMask = np
+            hasPersonMask = true
         } else if let est = estimatePersonMask(from: cgImage, width: width, height: height) {
             personMask = est
+            hasPersonMask = true
             isEstimated = true
         } else {
             personMask = [Float](repeating: 0, count: width * height)
+            hasPersonMask = false
             isEstimated = true
         }
 
@@ -93,7 +97,7 @@ public final class SubjectSegmentationEngine: Sendable {
             skinMask = SkinTextureMath.estimateSkinMask(
                 image: LinearRGBImage(width: width, height: height, pixels: rgb),
                 faceBoxes: faceAnalysis.faceBoxes,
-                personMask: personMask,
+                personMask: hasPersonMask ? personMask : nil,
                 exclusionMask: exclusion
             )
             isEstimated = true

@@ -30,10 +30,12 @@ public enum SemanticSceneMaskBuilder {
         // 1. Downsample upright RGBA8 buffer (tiny: 256×192 = 196 KB!)
         var rgba = [UInt8](repeating: 0, count: w * h * 4)
         let colorSpace = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
-        if let ctx = CGContext(
-            data: &rgba, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
-            space: colorSpace, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) {
+        rgba.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress,
+                  let ctx = CGContext(
+                      data: base, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                      space: colorSpace, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                  ) else { return }
             ctx.interpolationQuality = .low
             ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
         }

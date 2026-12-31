@@ -115,9 +115,22 @@ public final class ProcessingPipeline: Sendable {
         let maskW = min(512, max(64, workingBase.width / 3))
         let maskH = max(64, Int((Double(maskW) * Double(workingBase.height) / Double(max(1, workingBase.width))).rounded()))
 
+        func aspectMatches(_ w1: Int, _ h1: Int, _ w2: Int, _ h2: Int) -> Bool {
+            guard w1 > 0, h1 > 0, w2 > 0, h2 > 0 else { return false }
+            let a1 = Double(w1) / Double(h1)
+            let a2 = Double(w2) / Double(h2)
+            return abs(a1 - a2) <= 0.04
+        }
+
+        let loadedDepthForAspect: (header: DepthSidecarHeader, values: [Float])? = recipe.bokehEnabled ? assetLayout.flatMap {
+            MetadataPreservationManager.loadDepthSidecar(dataURL: $0.depthMapURL, headerURL: $0.depthHeaderURL)
+        } : nil
+        let geometryChanged = abs(recipe.straightenDegrees) > 0.05 || recipe.cropAspectPreset != "free" || recipe.autoPerspective
+        let segLayout = (didUseRAW || geometryChanged) ? nil : assetLayout
+
         if needsSkinOrTexture || recipe.bokehEnabled {
             let faces = faceEngine.analyzeFacesWithExclusionMask(in: workingBase, maskWidth: maskW, maskHeight: maskH)
-            cachedSeg = segEngine.buildMasks(for: workingBase, assetLayout: assetLayout, faceAnalysis: faces, width: maskW, height: maskH)
+            cachedSeg = segEngine.buildMasks(for: workingBase, assetLayout: segLayout, faceAnalysis: faces, width: maskW, height: maskH)
             usedEstimatedSeg = cachedSeg?.isEstimated ?? false
         }
 
@@ -126,12 +139,13 @@ public final class ProcessingPipeline: Sendable {
             currentTex = skinned
         }
 
-        // Stage 3: Depth-Aware Optical Bokeh (hardware depth first, then Build #31 calibrated AI Depth, then Vision fallback).
+        // Stage 3: Depth-Aware Optical Bokeh (hardware depth first when aspect matches, then AI Depth, then Vision fallback).
         var depthUsed: DepthSourceType = .none
         if recipe.bokehEnabled {
-            let loadedDepth: (header: DepthSidecarHeader, values: [Float])? = assetLayout.flatMap {
-                MetadataPreservationManager.loadDepthSidecar(dataURL: $0.depthMapURL, headerURL: $0.depthHeaderURL)
-            }
+            let loadedDepth: (header: DepthSidecarHeader, values: [Float])? = {
+                guard let ld = loadedDepthForAspect else { return nil }
+                return aspectMatches(ld.header.width, ld.header.height, workingBase.width, workingBase.height) ? ld : nil
+            }()
             if let ld = loadedDepth {
                 depthUsed = ld.header.source
                 let metricDepth: [Float] = ld.header.isDisparity
@@ -229,18 +243,8 @@ public final class ProcessingPipeline: Sendable {
 
         if #available(iOS 18.0, *), canPreserveSourceGainMap, let metal = MetalContext.shared {
             var hdrCI: CIImage? = nil
-            if res.usedRAWSource, let rURL = rawURL, let rawD = try? Data(contentsOf: rURL),
-               let f = CIRAWFilter(imageData: rawD, identifierHint: nil) {
-                f.isDraftModeEnabled = false
-                f.extendedDynamicRangeAmount = 1.6
-                f.boostAmount = 0.85
-                if recipe.toneEnabled {
-                    f.exposure = Float(recipe.exposureEV)
-                }
-                let srcLongest = max(f.nativeSize.width, f.nativeSize.height)
-                if srcLongest > CGFloat(maxDimension) {
-                    f.scaleFactor = Float(CGFloat(maxDimension) / max(1, srcLongest))
-                }
+            if res.usedRAWSource, let rURL = rawURL,
+               let f = Self.makeConfiguredRAWFilter(url: rURL, recipe: recipe, maxDimension: maxDimension, forExportHDR: true) {
                 hdrCI = f.outputImage
             } else if let data = baseData {
                 hdrCI = CIImage(data: data, options: [.applyOrientationProperty: true, .expandToHDR: true])
@@ -272,7 +276,8 @@ public final class ProcessingPipeline: Sendable {
                     let data = try Data(contentsOf: tmpURL)
                     if !data.isEmpty {
                         outHEIC = data
-                        wroteGM = (MetadataPreservationManager.inspectAuxiliaryData(in: data)?.hasHDRGainMap ?? false)
+                        let outAux = MetadataPreservationManager.inspectAuxiliaryData(in: data)
+                        wroteGM = (outAux?.hasHDRGainMap ?? false) || (outAux?.hasISOGainMap ?? false)
                     }
                 } catch {
                     let msg = error.localizedDescription
@@ -296,8 +301,13 @@ public final class ProcessingPipeline: Sendable {
         return ExportRenderResult(sdrImage: res.image, encodedHEICData: outHEIC, wroteISOGainMap: wroteGM, depthSourceUsed: res.depthSourceUsed)
     }
 
-    /// True linear DNG / Apple ProRAW loader via `CIRAWFilter` exposing raw exposure & WB/Tint recovery.
-    public static func loadRAWCGImage(from url: URL, recipe: EditRecipe, maxDimension: Int? = nil) -> CGImage? {
+    /// Shared configured `CIRAWFilter` builder ensuring SDR preview and HDR export use identical RAW settings.
+    public static func makeConfiguredRAWFilter(
+        url: URL,
+        recipe: EditRecipe,
+        maxDimension: Int?,
+        forExportHDR: Bool = false
+    ) -> CIRAWFilter? {
         guard let rawData = try? Data(contentsOf: url),
               let filter = CIRAWFilter(imageData: rawData, identifierHint: nil) else {
             return nil
@@ -307,7 +317,7 @@ public final class ProcessingPipeline: Sendable {
         if filter.isLocalToneMapSupported {
             filter.localToneMapAmount = 0.65
         }
-        filter.extendedDynamicRangeAmount = 1.0
+        filter.extendedDynamicRangeAmount = forExportHDR ? 1.6 : 1.0
         filter.isGamutMappingEnabled = true
         filter.isLensCorrectionEnabled = true
         if recipe.toneEnabled {
@@ -325,7 +335,15 @@ public final class ProcessingPipeline: Sendable {
                 filter.scaleFactor = Float(CGFloat(maxD) / longest)
             }
         }
-        guard let out = filter.outputImage else { return nil }
+        return filter
+    }
+
+    /// True linear DNG / Apple ProRAW loader via `CIRAWFilter` exposing raw exposure & WB/Tint recovery.
+    public static func loadRAWCGImage(from url: URL, recipe: EditRecipe, maxDimension: Int? = nil) -> CGImage? {
+        guard let filter = makeConfiguredRAWFilter(url: url, recipe: recipe, maxDimension: maxDimension, forExportHDR: false),
+              let out = filter.outputImage else {
+            return nil
+        }
         let p3 = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
         return MetalContext.shared?.ciContext.createCGImage(out, from: out.extent, format: .RGBA8, colorSpace: p3)
             ?? CIContext(options: [.useSoftwareRenderer: false]).createCGImage(out, from: out.extent, format: .RGBA8, colorSpace: p3)
@@ -348,9 +366,10 @@ public final class ProcessingPipeline: Sendable {
             ci = ci.applyingFilter("CIExposureAdjust", parameters: [kCIInputEVKey: recipe.exposureEV])
         }
         if needsWB {
+            // CITemperatureAndTint: raising inputNeutral relative to targetNeutral warms (+K -> warmer), matching CIRAWFilter.
             ci = ci.applyingFilter("CITemperatureAndTint", parameters: [
-                "inputNeutral": CIVector(x: 6500, y: 0),
-                "inputTargetNeutral": CIVector(x: max(2000, min(12000, 6500 + recipe.whiteBalanceShiftK)), y: recipe.tintShift * 2.0)
+                "inputNeutral": CIVector(x: max(2000, min(12000, 6500 + recipe.whiteBalanceShiftK)), y: recipe.tintShift * 2.0),
+                "inputTargetNeutral": CIVector(x: 6500, y: 0)
             ])
         }
         if needsLook {
@@ -378,12 +397,12 @@ public final class ProcessingPipeline: Sendable {
         }
         if !skipWB && recipe.toneEnabled && (abs(recipe.whiteBalanceShiftK) > 1.0 || abs(recipe.tintShift) > 0.1) {
             ci = ci.applyingFilter("CITemperatureAndTint", parameters: [
-                "inputNeutral": CIVector(x: 6500, y: 0),
-                "inputTargetNeutral": CIVector(x: max(2000, min(12000, 6500 + recipe.whiteBalanceShiftK)), y: recipe.tintShift * 2.0)
+                "inputNeutral": CIVector(x: max(2000, min(12000, 6500 + recipe.whiteBalanceShiftK)), y: recipe.tintShift * 2.0),
+                "inputTargetNeutral": CIVector(x: 6500, y: 0)
             ])
         }
         if (recipe.filmLookID != "natural" && recipe.filmLookIntensity > 0.001) || recipe.halationIntensity > 0.001 {
-            ci = FilmLookEngine.apply(to: ci, lookID: recipe.filmLookID, intensity: recipe.filmLookIntensity, halation: recipe.halationIntensity)
+            ci = FilmLookEngine.apply(to: ci, lookID: recipe.filmLookID, intensity: recipe.filmLookIntensity, halation: recipe.halationIntensity, preserveHDRHeadroom: true)
         }
         if abs(recipe.straightenDegrees) > 0.05 || recipe.cropAspectPreset != "free" || recipe.autoPerspective {
             ci = applyGeometry(to: ci, recipe: recipe)

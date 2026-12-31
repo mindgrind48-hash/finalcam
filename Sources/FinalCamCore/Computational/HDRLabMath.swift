@@ -648,11 +648,22 @@ public enum HDRLabMath {
         let lam2 = max(0.0, 0.5 * (trace - disc))
         let edgeStrength = min(1.0, max(0.0, (sqrt(lam1) - 0.012) / 0.09))
         let aniso = min(1.0, max(0.0, (lam1 - lam2) / max(1e-6, lam1 + lam2)))
-        // Gradient eigenvector e1 (points ACROSS the edge).
+        // Numerically stable principal eigenvector e1 of symmetric 2x2 J (points ACROSS edge).
         var ex: Float = 1.0, ey: Float = 0.0
-        if abs(jxy) > 1e-7 || abs(lam1 - jxx) > 1e-7 {
+        if abs(jxy) <= 1e-7 {
+            if jxx >= jyy {
+                ex = 1.0; ey = 0.0
+            } else {
+                ex = 0.0; ey = 1.0
+            }
+        } else if jxx >= jyy {
             let vx = lam1 - jyy
             let vy = jxy
+            let len = sqrt(max(1e-12, vx * vx + vy * vy))
+            ex = vx / len; ey = vy / len
+        } else {
+            let vx = jxy
+            let vy = lam1 - jxx
             let len = sqrt(max(1e-12, vx * vx + vy * vy))
             ex = vx / len; ey = vy / len
         }

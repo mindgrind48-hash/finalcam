@@ -6,6 +6,7 @@ struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var showHDRHelp = false
     @State private var showLabHelp = false
+    @State private var initialDefaults: CameraSettingsProfile?
     let onApplyToSession: () -> Void
 
     var body: some View {
@@ -216,7 +217,11 @@ struct SettingsView: View {
                     Text(settings.defaults.photosExportMode.subtitle)
                         .font(.caption2)
                         .foregroundColor(.secondary)
-                    Toggle("Always Keep Immutable Original", isOn: $settings.defaults.alwaysKeepOriginalCopy)
+                    LabeledContent("Immutable Original") {
+                        Text("Always On")
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(.green)
+                    }
                     Toggle("Auto-Save Copy to Apple Photos", isOn: $settings.defaults.saveCopyToPhotosLibrary)
                     Toggle("Auto-Delete from Vault After Export", isOn: $settings.defaults.autoDeleteAfterExport)
                     Text("OFF = Keep all photos in FinalCam Gallery. When ON, deletes from FinalCam ONLY after Apple Photos save succeeds.")
@@ -343,14 +348,18 @@ struct SettingsView: View {
                     }
                 }
             }
-            .onChange(of: settings.defaults) { _, _ in
-                settings.syncSessionFromDefaults()
+            .onAppear {
+                initialDefaults = settings.defaults
+            }
+            .onDisappear {
+                if let initial = initialDefaults, settings.defaults != initial {
+                    settings.syncSessionFromDefaults()
+                    onApplyToSession()
+                }
             }
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Done") {
-                        settings.syncSessionFromDefaults()
-                        onApplyToSession()
                         dismiss()
                     }
                 }

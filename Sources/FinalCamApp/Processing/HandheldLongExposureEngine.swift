@@ -101,11 +101,16 @@ public final class HandheldLongExposureEngine: Sendable {
         let w = cg.width, h = cg.height
         let p3 = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
         var u8 = [UInt8](repeating: 0, count: w * h * 4)
-        guard let ctx = CGContext(
-            data: &u8, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
-            space: p3, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else { return nil }
-        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+        let drew = u8.withUnsafeMutableBytes { raw -> Bool in
+            guard let base = raw.baseAddress,
+                  let ctx = CGContext(
+                      data: base, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                      space: p3, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                  ) else { return false }
+            ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+            return true
+        }
+        guard drew else { return nil }
         var out = [Float](repeating: 0, count: w * h * 3)
         for i in 0..<(w * h) {
             let s = i * 4, d = i * 3

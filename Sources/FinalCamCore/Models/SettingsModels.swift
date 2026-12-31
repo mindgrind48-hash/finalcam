@@ -289,7 +289,7 @@ public struct CameraSettingsProfile: Codable, Equatable, Sendable {
         resolution: ResolutionPreset = .mp24,
         rawFormat: RawCaptureFormatPreference = .off,
         flash: FlashPreference = .off,
-        frontAspectRatio: FrontAspectRatioChoice = .ratio4x3,
+        frontAspectRatio: FrontAspectRatioChoice = .auto,
         hdrToggle: ComputationalToggle = .off,
         hdrEnhancedEnabled: Bool = false,
         hdrEnhancedMethod: HDRMethod = .adaptiveTrueHDR,

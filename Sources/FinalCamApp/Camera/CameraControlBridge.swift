@@ -29,18 +29,20 @@ public final class CameraControlBridge: NSObject {
     }
 
     /// Must be called inside or around `session.beginConfiguration()` / `commitConfiguration()` on `sessionQueue`.
-    public func configure(session: AVCaptureSession, device: AVCaptureDevice, queue: DispatchQueue) {
+    public func configure(session: AVCaptureSession, device: AVCaptureDevice, queue: DispatchQueue, lockZoom1x: Bool = false) {
         if #available(iOS 18.0, *) {
             guard session.supportsControls else { return }
             for existing in session.controls {
                 session.removeControl(existing)
             }
 
-            let zoomSlider = AVCaptureSystemZoomSlider(device: device) { [weak self] factor in
-                self?.onZoomChange?(factor)
-            }
-            if session.canAddControl(zoomSlider) {
-                session.addControl(zoomSlider)
+            if !lockZoom1x {
+                let zoomSlider = AVCaptureSystemZoomSlider(device: device) { [weak self] factor in
+                    self?.onZoomChange?(factor)
+                }
+                if session.canAddControl(zoomSlider) {
+                    session.addControl(zoomSlider)
+                }
             }
 
             let evSlider = AVCaptureSystemExposureBiasSlider(device: device) { [weak self] bias in
@@ -52,6 +54,7 @@ public final class CameraControlBridge: NSObject {
 
             if device.isFocusModeSupported(.locked) {
                 let focusSlider = AVCaptureSlider("Focus", symbolName: "viewfinder", in: 0.0...1.0)
+                focusSlider.value = min(1.0, max(0.0, device.lensPosition))
                 focusSlider.setActionQueue(queue) { [weak self] value in
                     self?.onManualFocusChange?(value)
                 }
