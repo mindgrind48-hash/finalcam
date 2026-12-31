@@ -172,7 +172,8 @@ public final class TrueRadianceHDREngine: Sendable {
         targetPortraitAspectRatio: Double? = nil,
         pinnedReferenceIndex: Int? = nil,
         methodTag: String = "true_radiance",
-        toneMapper: HDRToneMapperChoice = .auto
+        toneMapper: HDRToneMapperChoice = .auto,
+        sourceProperties: [CFString: Any]? = nil
     ) -> RadianceResult? {
         guard !frames.isEmpty, let metal = MetalContext.shared else { return nil }
 
@@ -479,10 +480,16 @@ public final class TrueRadianceHDREngine: Sendable {
             }
         }
 
-        // === Encode TRUE native iOS 18+ ISO 21496-1 XDR HDR Gain-Map HEIC! ===
+        // === Encode TRUE native iOS 18+ ISO 21496-1 XDR HDR Gain-Map HEIC (with sanitized EXIF/GPS)! ===
+        let cleanProps = MetadataPreservationManager.sanitizedCIProperties(
+            from: sourceProperties,
+            pixelWidth: sdrCG.width,
+            pixelHeight: sdrCG.height
+        )
         var heicData: Data? = nil
         var wroteISOGainMap = false
         if #available(iOS 18.0, *), let hCI = hdrCI {
+            let cleanSDRCI = sdrCI.settingProperties(cleanProps)
             let tmpURL = FileManager.default.temporaryDirectory.appendingPathComponent("FinalCam_XDR_\(UUID().uuidString).heic")
             defer { try? FileManager.default.removeItem(at: tmpURL) }
             let opts: [CIImageRepresentationOption: Any] = [
@@ -491,7 +498,7 @@ public final class TrueRadianceHDREngine: Sendable {
                 CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): 0.94
             ]
             do {
-                try metal.ciContext.writeHEIFRepresentation(of: sdrCI, to: tmpURL, format: .RGBA8, colorSpace: p3, options: opts)
+                try metal.ciContext.writeHEIFRepresentation(of: cleanSDRCI, to: tmpURL, format: .RGBA8, colorSpace: p3, options: opts)
                 let data = try Data(contentsOf: tmpURL)
                 if !data.isEmpty {
                     heicData = data
@@ -505,7 +512,7 @@ public final class TrueRadianceHDREngine: Sendable {
             }
         }
         if heicData == nil {
-            heicData = MetadataPreservationManager.encodeHEIC(cgImage: sdrCG, quality: 0.95, stripSpatialAux: true)
+            heicData = MetadataPreservationManager.encodeHEIC(cgImage: sdrCG, quality: 0.95, baseProperties: cleanProps, stripSpatialAux: true)
         }
         guard let finalHEIC = heicData else { return nil }
 

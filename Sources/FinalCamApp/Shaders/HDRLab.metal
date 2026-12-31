@@ -291,16 +291,23 @@ kernel void quadPoissonRadianceMerge(
     float curMax = max(max(cur.x, cur.y), max(cur.z, cur.w));
     float refMax = max(max(ref.x, ref.y), max(ref.z, ref.w));
 
-    // Track shortest exposure as fallback ONLY if every exposure clips.
-    float prevMinE = accumExpW.read(gid).g;
-    if (prevMinE <= 0.0f || e < prevMinE) {
+    // Track shortest exposure as fallback ONLY if every exposure clips (single read/write of ew -> MSL compliant!).
+    float4 ew = accumExpW.read(gid);
+    bool updatedMinE = false;
+    if (ew.g <= 0.0f || e < ew.g) {
         minFallback.write(rad, gid);
-        float4 ew0 = accumExpW.read(gid);
-        accumExpW.write(float4(ew0.r, e, ew0.b, 1.0f), gid);
+        ew.g = e;
+        ew.a = 1.0f;
+        updatedMinE = true;
     }
 
     // Hard clip rejection: strictly zero weight at sensor saturation -> zero gray LED halos!
-    if (curMax >= params.satCeiling) return;
+    if (curMax >= params.satCeiling) {
+        if (updatedMinE) {
+            accumExpW.write(ew, gid);
+        }
+        return;
+    }
 
     // Poisson photon-SNR weight proportional to exposure time `e` (squared when preferring least-noisy single tier).
     float lowRamp = smoothstep(params.readFloor * 0.25f, params.readFloor * 2.5f, curMax);
@@ -318,10 +325,14 @@ kernel void quadPoissonRadianceMerge(
             wt *= fade * fade;
         }
     }
-    if (wt <= 1e-6f) return;
+    if (wt <= 1e-6f) {
+        if (updatedMinE) {
+            accumExpW.write(ew, gid);
+        }
+        return;
+    }
 
     float4 accR = accumRad.read(gid);
-    float4 ew = accumExpW.read(gid);
     accumRad.write(accR + rad * wt, gid);
     accumExpW.write(float4(ew.r + wt, ew.g, 0.0f, 1.0f), gid);
 }
@@ -638,14 +649,15 @@ kernel void mfsrAnisotropicSplatAccum(
     // Temporal robustness weight vs SAME Bayer channel in reference quad (never falsely rejects saturated reds/blues!).
     float4 rq = readQuadRigid(refQuad, qCoord);
     float refCh[3] = { rq.x, 0.5f * (rq.y + rq.z), rq.w };
+    float3 refFallback = float3(rq.x * params.wbR, 0.5f * (rq.y + rq.z) * params.wbG, rq.w * params.wbB);
 
     int cx = int(floor(srcPos.x + 0.5f));
     int cy = int(floor(srcPos.y + 0.5f));
     float3 num = float3(0.0f);
     float3 den = float3(0.0f);
-    for (int dy = -1; dy <= 1; ++dy) {
+    for (int dy = -2; dy <= 2; ++dy) {
         int sy = clamp(cy + dy, 0, bh - 1);
-        for (int dx = -1; dx <= 1; ++dx) {
+        for (int dx = -2; dx <= 2; ++dx) {
             int sx = clamp(cx + dx, 0, bw - 1);
             float2 d = float2(float(sx), float(sy)) - srcPos;
             float mahal = d.x * (i00 * d.x + i01 * d.y) + d.y * (i01 * d.x + i11 * d.y);
@@ -660,7 +672,7 @@ kernel void mfsrAnisotropicSplatAccum(
                 robW = clamp(1.0f - max(0.0f, delta - thr) / max(0.04f, thr), 0.0f, 1.0f);
             }
             float wTotal = wk * robW;
-            if (wTotal <= 1e-5f) continue;
+            if (wTotal <= 1e-6f) continue;
             if (ch == 0u) { num.r += rawV * params.wbR * wTotal; den.r += wTotal; }
             else if (ch == 1u) { num.g += rawV * params.wbG * wTotal; den.g += wTotal; }
             else { num.b += rawV * params.wbB * wTotal; den.b += wTotal; }
@@ -671,9 +683,9 @@ kernel void mfsrAnisotropicSplatAccum(
     float3 prevW = safeFinite4(accumW.read(gid)).rgb;
     float3 newW = prevW + den;
     float3 blended;
-    blended.r = (newW.r > 1e-5f) ? ((prevRGB.r * prevW.r + num.r) / newW.r) : prevRGB.r;
-    blended.g = (newW.g > 1e-5f) ? ((prevRGB.g * prevW.g + num.g) / newW.g) : prevRGB.g;
-    blended.b = (newW.b > 1e-5f) ? ((prevRGB.b * prevW.b + num.b) / newW.b) : prevRGB.b;
+    blended.r = (newW.r > 1e-5f) ? ((prevRGB.r * prevW.r + num.r) / newW.r) : ((prevW.r > 1e-5f) ? prevRGB.r : refFallback.r);
+    blended.g = (newW.g > 1e-5f) ? ((prevRGB.g * prevW.g + num.g) / newW.g) : ((prevW.g > 1e-5f) ? prevRGB.g : refFallback.g);
+    blended.b = (newW.b > 1e-5f) ? ((prevRGB.b * prevW.b + num.b) / newW.b) : ((prevW.b > 1e-5f) ? prevRGB.b : refFallback.b);
     accumRGB.write(float4(clamp(blended, 0.0f, 64.0f), 1.0f), gid);
     accumW.write(float4(min(newW, float3(64.0f)), 1.0f), gid);
 }

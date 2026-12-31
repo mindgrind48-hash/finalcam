@@ -75,23 +75,32 @@ public enum BayerDNGReader {
         let dngDict = props?[kCGImagePropertyDNGDictionary] as? [CFString: Any]
         let exif = (props?[kCGImagePropertyExifDictionary] as? [CFString: Any]) ?? (photo.metadata["{Exif}"] as? [CFString: Any])
 
-        let blackLevel: Float = {
+        var blackLevel: Float = {
             if let n = dngDict?[kCGImagePropertyDNGBlackLevel] as? NSNumber { return n.floatValue }
             if let arr = dngDict?[kCGImagePropertyDNGBlackLevel] as? [NSNumber], !arr.isEmpty {
                 return arr.reduce(Float(0)) { $0 + $1.floatValue } / Float(arr.count)
             }
             return 528.0
         }()
-        let rawMaxSample = samples.max() ?? 4095.0
+        var rawMaxSample: Float = 0.0
+        var rawMinSample: Float = .greatestFiniteMagnitude
+        for v in samples {
+            if v > rawMaxSample { rawMaxSample = v }
+            if v < rawMinSample { rawMinSample = v }
+        }
+        if rawMinSample == .greatestFiniteMagnitude { rawMinSample = 0.0 }
         var whiteLevel: Float = {
             if let n = dngDict?[kCGImagePropertyDNGWhiteLevel] as? NSNumber { return n.floatValue }
             if let arr = dngDict?[kCGImagePropertyDNGWhiteLevel] as? [NSNumber], let mn = arr.map(\.floatValue).min() { return mn }
             return rawMaxSample > 16384 ? 65535.0 : (rawMaxSample > 4095 ? 16383.0 : 4095.0)
         }()
-        // Safety guard: if a 14/16-bit buffer ever arrives scaled past DNG WhiteLevel, keep scale finite.
+        // Safety guard: if a 14/16-bit buffer ever arrives scaled past DNG WhiteLevel, scale both levels consistently.
         if whiteLevel <= 4200 && rawMaxSample > 4200 {
             let mult: Float = rawMaxSample > 16384 ? 16.0 : 4.0
             whiteLevel = max(rawMaxSample, whiteLevel * mult)
+            if rawMinSample >= blackLevel * mult * 0.75 {
+                blackLevel *= mult
+            }
         }
         var wbR: Float = 1.85, wbG: Float = 1.0, wbB: Float = 1.55
         var neutralArr: [Float]? = nil

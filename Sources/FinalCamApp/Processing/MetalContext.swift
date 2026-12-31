@@ -64,11 +64,13 @@ public final class MetalContext: @unchecked Sendable {
     }
 
     /// Uploads a CGImage into a Display P3 linear RGBA16Float texture (normalizing sRGB/P3 gamma).
+    /// Converts row-by-row with a 256-entry `Float16` LUT to halve VRAM and avoid full-frame float copies.
     public func makeRGBAFloatTexture(from cgImage: CGImage) -> MTLTexture? {
         let w = cgImage.width
         let h = cgImage.height
-        guard let tex = makeTexture(width: w, height: h, pixelFormat: .rgba32Float) else { return nil }
-        guard let space = CGColorSpace(name: CGColorSpace.displayP3) else { return nil }
+        guard w > 0, h > 0,
+              let tex = makeTexture(width: w, height: h, pixelFormat: .rgba16Float),
+              let space = CGColorSpace(name: CGColorSpace.displayP3) else { return nil }
         var bytes = [UInt8](repeating: 0, count: w * h * 4)
         let ok = bytes.withUnsafeMutableBytes { raw -> Bool in
             guard let ctx = CGContext(
@@ -85,46 +87,92 @@ public final class MetalContext: @unchecked Sendable {
         }
         guard ok else { return nil }
 
-        var floats = [Float](repeating: 0, count: w * h * 4)
-        for i in 0..<(w * h) {
-            let b = i * 4
-            floats[b] = srgbToLinear(Float(bytes[b]) / 255.0)
-            floats[b + 1] = srgbToLinear(Float(bytes[b + 1]) / 255.0)
-            floats[b + 2] = srgbToLinear(Float(bytes[b + 2]) / 255.0)
-            floats[b + 3] = Float(bytes[b + 3]) / 255.0
-        }
-        floats.withUnsafeBytes { raw in
-            tex.replace(
-                region: MTLRegionMake2D(0, 0, w, h),
-                mipmapLevel: 0,
-                withBytes: raw.baseAddress!,
-                bytesPerRow: w * 4 * MemoryLayout<Float>.size
-            )
+        let linLUT = Self.srgbToLinearHalfLUT
+        let alphaLUT = Self.alphaHalfLUT
+        var rowHalf = [Float16](repeating: 0, count: w * 4)
+        let rowBytes = w * 4 * MemoryLayout<Float16>.size
+        for y in 0..<h {
+            let srcOff = y * w * 4
+            for x in 0..<w {
+                let s = srcOff + x * 4
+                let d = x * 4
+                rowHalf[d] = linLUT[Int(bytes[s])]
+                rowHalf[d + 1] = linLUT[Int(bytes[s + 1])]
+                rowHalf[d + 2] = linLUT[Int(bytes[s + 2])]
+                rowHalf[d + 3] = alphaLUT[Int(bytes[s + 3])]
+            }
+            rowHalf.withUnsafeBytes { raw in
+                if let base = raw.baseAddress {
+                    tex.replace(
+                        region: MTLRegionMake2D(0, y, w, 1),
+                        mipmapLevel: 0,
+                        withBytes: base,
+                        bytesPerRow: rowBytes
+                    )
+                }
+            }
         }
         return tex
     }
 
-    /// Downloads an RGBA32Float linear texture back into a Display P3 CGImage.
+    /// Downloads an RGBA16Float or RGBA32Float linear texture back into a Display P3 CGImage row-by-row.
     public func makeCGImage(from texture: MTLTexture) -> CGImage? {
         let w = texture.width
         let h = texture.height
-        var floats = [Float](repeating: 0, count: w * h * 4)
-        floats.withUnsafeMutableBytes { raw in
-            texture.getBytes(
-                raw.baseAddress!,
-                bytesPerRow: w * 4 * MemoryLayout<Float>.size,
-                from: MTLRegionMake2D(0, 0, w, h),
-                mipmapLevel: 0
-            )
-        }
+        guard w > 0, h > 0 else { return nil }
         var bytes = [UInt8](repeating: 0, count: w * h * 4)
-        for i in 0..<(w * h) {
-            let b = i * 4
-            bytes[b] = UInt8(min(255, max(0, (linearToSRGB(floats[b]) * 255.0).rounded())))
-            bytes[b + 1] = UInt8(min(255, max(0, (linearToSRGB(floats[b + 1]) * 255.0).rounded())))
-            bytes[b + 2] = UInt8(min(255, max(0, (linearToSRGB(floats[b + 2]) * 255.0).rounded())))
-            bytes[b + 3] = UInt8(min(255, max(0, (floats[b + 3] * 255.0).rounded())))
+
+        switch texture.pixelFormat {
+        case .rgba16Float:
+            var rowHalf = [Float16](repeating: 0, count: w * 4)
+            let rowBytes = w * 4 * MemoryLayout<Float16>.size
+            for y in 0..<h {
+                rowHalf.withUnsafeMutableBytes { raw in
+                    if let base = raw.baseAddress {
+                        texture.getBytes(base, bytesPerRow: rowBytes, from: MTLRegionMake2D(0, y, w, 1), mipmapLevel: 0)
+                    }
+                }
+                let dstOff = y * w * 4
+                for x in 0..<w {
+                    let s = x * 4
+                    let d = dstOff + x * 4
+                    let r = Float(rowHalf[s])
+                    let g = Float(rowHalf[s + 1])
+                    let bl = Float(rowHalf[s + 2])
+                    let a = Float(rowHalf[s + 3])
+                    bytes[d] = UInt8(min(255, max(0, (linearToSRGB(r.isFinite ? r : 0) * 255.0).rounded())))
+                    bytes[d + 1] = UInt8(min(255, max(0, (linearToSRGB(g.isFinite ? g : 0) * 255.0).rounded())))
+                    bytes[d + 2] = UInt8(min(255, max(0, (linearToSRGB(bl.isFinite ? bl : 0) * 255.0).rounded())))
+                    bytes[d + 3] = UInt8(min(255, max(0, ((a.isFinite ? a : 1) * 255.0).rounded())))
+                }
+            }
+        case .rgba32Float:
+            var rowFloat = [Float](repeating: 0, count: w * 4)
+            let rowBytes = w * 4 * MemoryLayout<Float>.size
+            for y in 0..<h {
+                rowFloat.withUnsafeMutableBytes { raw in
+                    if let base = raw.baseAddress {
+                        texture.getBytes(base, bytesPerRow: rowBytes, from: MTLRegionMake2D(0, y, w, 1), mipmapLevel: 0)
+                    }
+                }
+                let dstOff = y * w * 4
+                for x in 0..<w {
+                    let s = x * 4
+                    let d = dstOff + x * 4
+                    let r = rowFloat[s]
+                    let g = rowFloat[s + 1]
+                    let bl = rowFloat[s + 2]
+                    let a = rowFloat[s + 3]
+                    bytes[d] = UInt8(min(255, max(0, (linearToSRGB(r.isFinite ? r : 0) * 255.0).rounded())))
+                    bytes[d + 1] = UInt8(min(255, max(0, (linearToSRGB(g.isFinite ? g : 0) * 255.0).rounded())))
+                    bytes[d + 2] = UInt8(min(255, max(0, (linearToSRGB(bl.isFinite ? bl : 0) * 255.0).rounded())))
+                    bytes[d + 3] = UInt8(min(255, max(0, ((a.isFinite ? a : 1) * 255.0).rounded())))
+                }
+            }
+        default:
+            return nil
         }
+
         let data = Data(bytes)
         guard let provider = CGDataProvider(data: data as CFData),
               let space = CGColorSpace(name: CGColorSpace.displayP3) else {
@@ -165,10 +213,13 @@ public final class MetalContext: @unchecked Sendable {
         makeR32FloatTexture(values: [Float](repeating: value, count: width * height), width: width, height: height)
     }
 
-    private func srgbToLinear(_ x: Float) -> Float {
-        let v = max(0, min(1, x))
-        return v <= 0.04045 ? (v / 12.92) : pow((v + 0.055) / 1.055, 2.4)
+    private static let srgbToLinearHalfLUT: [Float16] = (0..<256).map { i in
+        let v = Float(i) / 255.0
+        let lin = v <= 0.04045 ? (v / 12.92) : pow((v + 0.055) / 1.055, 2.4)
+        return Float16(lin)
     }
+
+    private static let alphaHalfLUT: [Float16] = (0..<256).map { Float16(Float($0) / 255.0) }
 
     private func linearToSRGB(_ x: Float) -> Float {
         let v = max(0, min(1, x))

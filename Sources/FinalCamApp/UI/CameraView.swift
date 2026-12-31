@@ -68,6 +68,9 @@ struct CameraView: View {
                                 },
                                 onHardwareShutter: {
                                     engine.capturePhoto()
+                                },
+                                onPreviewRotationAngle: { angle in
+                                    engine.updatePreviewRotationAngle(angle)
                                 }
                             )
 
@@ -739,7 +742,7 @@ struct CameraView: View {
                             settings.defaults.hdrToggle = next
                             let isNowOff = (next == .off)
                             if settings.sessionMode == .photo && wasOff != isNowOff {
-                                engine.reconfigure(mode: isNowOff ? .photo : .hdrPlus, lens: settings.sessionLens, resolution: settings.sessionResolution)
+                                engine.reconfigure(mode: settings.sessionMode, lens: settings.sessionLens, resolution: settings.sessionResolution)
                             }
                             engine.syncLiveFXParams()
                         }
@@ -760,7 +763,7 @@ struct CameraView: View {
                             settings.defaults.nightToggle = next
                             let isNowOff = (next == .off)
                             if settings.sessionMode == .photo && wasOff != isNowOff {
-                                engine.reconfigure(mode: isNowOff ? .photo : .nightSight, lens: settings.sessionLens, resolution: settings.sessionResolution)
+                                engine.reconfigure(mode: settings.sessionMode, lens: settings.sessionLens, resolution: settings.sessionResolution)
                             }
                             engine.syncLiveFXParams()
                         }

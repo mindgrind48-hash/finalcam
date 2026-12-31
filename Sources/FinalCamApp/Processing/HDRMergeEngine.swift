@@ -78,7 +78,9 @@ public final class HDRMergeEngine: Sendable {
         filter.isDraftModeEnabled = draftMode
         if linear {
             filter.boostAmount = 0.0
-            filter.localToneMapAmount = 0.0
+            if filter.isLocalToneMapSupported {
+                filter.localToneMapAmount = 0.0
+            }
             filter.extendedDynamicRangeAmount = 0.0
             // Eliminate Apple's default watercolor NR & outline sharpening halos on linear multi-frame merges!
             if filter.isLuminanceNoiseReductionSupported {

@@ -223,10 +223,11 @@ public final class ProcessingPipeline: Sendable {
         let p3 = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
         let extP3 = CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3) ?? p3
         let hadGainMap = (baseAux?.hasHDRGainMap ?? false) || (baseAux?.hasISOGainMap ?? false) || res.usedRAWSource
+        let canPreserveSourceGainMap = hadGainMap && !recipe.invalidatesSourceHDRGainMap
         var wroteGM = false
         var outHEIC: Data? = nil
 
-        if #available(iOS 18.0, *), hadGainMap, let metal = MetalContext.shared {
+        if #available(iOS 18.0, *), canPreserveSourceGainMap, let metal = MetalContext.shared {
             var hdrCI: CIImage? = nil
             if res.usedRAWSource, let rURL = rawURL, let rawD = try? Data(contentsOf: rURL),
                let f = CIRAWFilter(imageData: rawD, identifierHint: nil) {
@@ -245,9 +246,20 @@ public final class ProcessingPipeline: Sendable {
                 hdrCI = CIImage(data: data, options: [.applyOrientationProperty: true, .expandToHDR: true])
             }
             if var hCI = hdrCI {
-                // Match output geometry / aspect / straighten / look filters on the HDR image!
-                hCI = Self.matchGeometryAndColor(hCI, targetSize: CGSize(width: res.image.width, height: res.image.height), recipe: recipe, skipWB: res.usedRAWSource)
-                let sdrCI = CIImage(cgImage: res.image)
+                // Match exposure, WB/tint, look, and geometry on the HDR image so the gain map never cancels edits.
+                hCI = Self.matchGeometryAndColor(
+                    hCI,
+                    targetSize: CGSize(width: res.image.width, height: res.image.height),
+                    recipe: recipe,
+                    skipExposure: res.usedRAWSource,
+                    skipWB: res.usedRAWSource
+                )
+                let cleanProps = MetadataPreservationManager.sanitizedCIProperties(
+                    from: baseAux?.properties,
+                    pixelWidth: res.image.width,
+                    pixelHeight: res.image.height
+                )
+                let sdrCI = CIImage(cgImage: res.image).settingProperties(cleanProps)
                 let tmpURL = FileManager.default.temporaryDirectory.appendingPathComponent("FinalCam_EditXDR_\(UUID().uuidString).heic")
                 defer { try? FileManager.default.removeItem(at: tmpURL) }
                 let opts: [CIImageRepresentationOption: Any] = [
@@ -353,8 +365,17 @@ public final class ProcessingPipeline: Sendable {
             ?? image
     }
 
-    private static func matchGeometryAndColor(_ input: CIImage, targetSize: CGSize, recipe: EditRecipe, skipWB: Bool) -> CIImage {
+    private static func matchGeometryAndColor(
+        _ input: CIImage,
+        targetSize: CGSize,
+        recipe: EditRecipe,
+        skipExposure: Bool,
+        skipWB: Bool
+    ) -> CIImage {
         var ci = input
+        if !skipExposure && recipe.toneEnabled && abs(recipe.exposureEV) > 0.001 {
+            ci = ci.applyingFilter("CIExposureAdjust", parameters: [kCIInputEVKey: recipe.exposureEV])
+        }
         if !skipWB && recipe.toneEnabled && (abs(recipe.whiteBalanceShiftK) > 1.0 || abs(recipe.tintShift) > 0.1) {
             ci = ci.applyingFilter("CITemperatureAndTint", parameters: [
                 "inputNeutral": CIVector(x: 6500, y: 0),

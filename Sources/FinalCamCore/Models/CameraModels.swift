@@ -476,6 +476,46 @@ public struct HardwareCapabilityMatrix: Codable, Equatable, Sendable {
         }
     }
 
+    /// Determines whether the capture session must use a single physical lens topology (exposing
+    /// Bayer RAW & manual exposure brackets) instead of the virtual depth multi-cam.
+    /// Keeps virtual stereo depth intact for standard Photo and Portrait modes!
+    public static func shouldForcePhysicalTopology(
+        effectiveMode: CaptureMode,
+        lens: CameraLens,
+        hdrLabEnabled: Bool,
+        hdrLabAIRouterEnabled: Bool,
+        hdrLabEngine: HDREngineProfile,
+        hdrEnhancedEnabled: Bool,
+        hdrEnhancedMethod: HDRMethod,
+        hdrToggle: ComputationalToggle,
+        nightToggle: ComputationalToggle,
+        nightInPortraitEnabled: Bool,
+        isLowLight: Bool
+    ) -> Bool {
+        if effectiveMode == .portrait {
+            return nightInPortraitEnabled && isLowLight
+        }
+        if effectiveMode.requiresPhysicalDeviceTopology {
+            return true
+        }
+        if lens.isFront {
+            return false
+        }
+        if hdrLabAIRouterEnabled && effectiveMode != .proRAW {
+            return true
+        }
+        if hdrLabEnabled && hdrLabEngine != .appleSmartHDR && hdrLabEngine != .appleProRAWPure && hdrLabEngine != .proRAWRescue {
+            return true
+        }
+        if !hdrLabEnabled && hdrEnhancedEnabled && hdrEnhancedMethod != .proRAWTrueTone {
+            return true
+        }
+        if effectiveMode == .photo && (hdrToggle == .on || nightToggle == .on) {
+            return true
+        }
+        return false
+    }
+
     /// Selects the highest supported `PhotoDimension` matching a preset.
     public static func resolveDimension(
         preset: ResolutionPreset,

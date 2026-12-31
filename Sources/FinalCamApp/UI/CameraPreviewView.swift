@@ -19,6 +19,7 @@ struct CameraPreviewView: UIViewRepresentable {
     let onLockAEAF: (CGPoint, CGPoint) -> Void
     let onZoom: (CGFloat) -> Void
     let onHardwareShutter: () -> Void
+    var onPreviewRotationAngle: ((CGFloat) -> Void)? = nil
 
     func makeUIView(context: Context) -> PreviewUIView {
         let view = PreviewUIView()
@@ -34,6 +35,7 @@ struct CameraPreviewView: UIViewRepresentable {
         view.onLockAEAF = onLockAEAF
         view.onZoom = onZoom
         view.onHardwareShutter = onHardwareShutter
+        view.onPreviewRotationAngle = onPreviewRotationAngle
         view.installGestures()
         view.installHardwareCaptureInteraction()
         return view
@@ -45,6 +47,7 @@ struct CameraPreviewView: UIViewRepresentable {
         uiView.onLockAEAF = onLockAEAF
         uiView.onZoom = onZoom
         uiView.onHardwareShutter = onHardwareShutter
+        uiView.onPreviewRotationAngle = onPreviewRotationAngle
         uiView.updateRotationCoordinator(for: device)
         if let conn = uiView.previewLayer.connection, conn.isVideoMirroringSupported {
             CATransaction.begin()
@@ -71,10 +74,12 @@ struct CameraPreviewView: UIViewRepresentable {
         private var rotationCoordinator: AVCaptureDevice.RotationCoordinator?
         private var rotationObservation: NSKeyValueObservation?
         private var previewHiddenForSwitch = false
+        private var lastReportedPreviewAngle: CGFloat?
         var onFocus: ((CGPoint, CGPoint) -> Void)?
         var onLockAEAF: ((CGPoint, CGPoint) -> Void)?
         var onZoom: ((CGFloat) -> Void)?
         var onHardwareShutter: (() -> Void)?
+        var onPreviewRotationAngle: ((CGFloat) -> Void)?
 
         override func layoutSubviews() {
             super.layoutSubviews()
@@ -129,13 +134,22 @@ struct CameraPreviewView: UIViewRepresentable {
             guard let conn = previewLayer.connection else { return }
             CATransaction.begin()
             CATransaction.setDisableActions(true)
+            let targetAngle: CGFloat?
             if let angle = rotationCoordinator?.videoRotationAngleForHorizonLevelPreview,
                conn.isVideoRotationAngleSupported(angle) {
                 conn.videoRotationAngle = angle
+                targetAngle = angle
             } else if conn.isVideoRotationAngleSupported(90) {
                 conn.videoRotationAngle = 90
+                targetAngle = 90
+            } else {
+                targetAngle = nil
             }
             CATransaction.commit()
+            if let a = targetAngle, lastReportedPreviewAngle.map({ abs($0 - a) > 0.5 }) ?? true {
+                lastReportedPreviewAngle = a
+                onPreviewRotationAngle?(a)
+            }
         }
 
         private func applyPortraitFallbackAngle() {

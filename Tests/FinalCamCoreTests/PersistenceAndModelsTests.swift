@@ -87,4 +87,56 @@ final class PersistenceAndModelsTests: XCTestCase {
         let json = try report.encodedJSON()
         XCTAssertGreaterThan(json.count, 50)
     }
+
+    func testVerifiedRepairsTopologyPriorityRotationAndGainMapGuard() {
+        XCTAssertTrue(HardwareCapabilityMatrix.shouldForcePhysicalTopology(
+            effectiveMode: .photo, lens: .main, hdrLabEnabled: false, hdrLabAIRouterEnabled: false,
+            hdrLabEngine: .googleHDRPlus, hdrEnhancedEnabled: false, hdrEnhancedMethod: .adaptiveTrueHDR,
+            hdrToggle: .on, nightToggle: .off, nightInPortraitEnabled: false, isLowLight: false
+        ))
+        XCTAssertFalse(HardwareCapabilityMatrix.shouldForcePhysicalTopology(
+            effectiveMode: .portrait, lens: .main, hdrLabEnabled: true, hdrLabAIRouterEnabled: true,
+            hdrLabEngine: .indigoUltraStack, hdrEnhancedEnabled: true, hdrEnhancedMethod: .multiEVBayerStack,
+            hdrToggle: .on, nightToggle: .on, nightInPortraitEnabled: false, isLowLight: true
+        ))
+        XCTAssertTrue(HardwareCapabilityMatrix.shouldForcePhysicalTopology(
+            effectiveMode: .portrait, lens: .main, hdrLabEnabled: false, hdrLabAIRouterEnabled: false,
+            hdrLabEngine: .googleHDRPlus, hdrEnhancedEnabled: false, hdrEnhancedMethod: .adaptiveTrueHDR,
+            hdrToggle: .off, nightToggle: .off, nightInPortraitEnabled: true, isLowLight: true
+        ))
+
+        let tvStep = MotionMeterMath.stepPriorityExposure(
+            priority: .shutterPriority, exposureTargetOffsetEV: 1.0,
+            currentDurationSeconds: 1.0 / 60.0, currentISO: 400,
+            minDurationSeconds: 1.0 / 12000.0, maxDurationSeconds: 1.0, minISO: 32, maxISO: 6400
+        )
+        XCTAssertNotNil(tvStep)
+        XCTAssertLessThan(tvStep!.iso, 400)
+        XCTAssertEqual(tvStep!.durationSeconds, 1.0 / 60.0, accuracy: 1e-9)
+
+        let svStep = MotionMeterMath.stepPriorityExposure(
+            priority: .isoPriority, exposureTargetOffsetEV: -1.0,
+            currentDurationSeconds: 1.0 / 120.0, currentISO: 200,
+            minDurationSeconds: 1.0 / 12000.0, maxDurationSeconds: 1.0, minISO: 32, maxISO: 6400
+        )
+        XCTAssertNotNil(svStep)
+        XCTAssertGreaterThan(svStep!.durationSeconds, 1.0 / 120.0)
+        XCTAssertEqual(svStep!.iso, 200, accuracy: 1e-6)
+
+        let rot90 = MotionMeterMath.rotateNormalizedRect(
+            NormalizedRect(x: 0.05, y: 0.4, width: 0.2, height: 0.2),
+            fromAngleDegrees: 90, toAngleDegrees: 180
+        )
+        XCTAssertEqual(rot90.x, 0.4, accuracy: 1e-6)
+        XCTAssertEqual(rot90.y, 0.05, accuracy: 1e-6)
+
+        var rec = EditRecipe.original()
+        XCTAssertFalse(rec.invalidatesSourceHDRGainMap)
+        rec.toneEnabled = true; rec.exposureEV = 0.7
+        XCTAssertFalse(rec.invalidatesSourceHDRGainMap)
+        rec.contrast = 0.3
+        XCTAssertTrue(rec.invalidatesSourceHDRGainMap)
+        rec.contrast = 0.0; rec.bokehEnabled = true
+        XCTAssertTrue(rec.invalidatesSourceHDRGainMap)
+    }
 }

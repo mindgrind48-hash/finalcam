@@ -71,22 +71,19 @@ public final class LocationProvider: NSObject, CLLocationManagerDelegate, @unche
     }
 
     /// Injects `{GPS}` into encoded HEIC bytes ONLY when user opted in and a fix is available.
+    /// Uses `CGImageDestinationAddImageFromSource` alone so ImageIO inherits existing auxiliary data without duplicating streams.
     public static func embeddingGPS(into heicData: Data, location: CLLocation?) -> Data {
         guard let loc = location,
-              let aux = MetadataPreservationManager.inspectAuxiliaryData(in: heicData),
               let src = CGImageSourceCreateWithData(heicData as CFData, nil),
               let destData = CFDataCreateMutable(nil, 0),
               let uti = CGImageSourceGetType(src),
               let dest = CGImageDestinationCreateWithData(destData, uti, 1, nil) else {
             return heicData
         }
-        var props = aux.properties
-        props[kCGImagePropertyGPSDictionary] = gpsEXIFDictionary(for: loc)
-        // Use AddImageFromSource (accepts properties dict) + preserve all auxiliary items (depth/mattes/gain-map).
-        CGImageDestinationAddImageFromSource(dest, src, 0, props as CFDictionary)
-        for (auxType, auxDict) in aux.auxiliaryItems {
-            CGImageDestinationAddAuxiliaryDataInfo(dest, auxType, auxDict as CFDictionary)
-        }
+        let gpsOverride: [CFString: Any] = [
+            kCGImagePropertyGPSDictionary: gpsEXIFDictionary(for: loc)
+        ]
+        CGImageDestinationAddImageFromSource(dest, src, 0, gpsOverride as CFDictionary)
         guard CGImageDestinationFinalize(dest) else {
             return heicData
         }

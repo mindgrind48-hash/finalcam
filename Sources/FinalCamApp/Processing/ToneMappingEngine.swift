@@ -21,7 +21,7 @@ public final class ToneMappingEngine: Sendable {
         guard strength > 0.001,
               let metal = MetalContext.shared,
               let pipeline = try? metal.pipeline(named: "applyMertensLocalFusion"),
-              let outTex = metal.makeTexture(width: input.width, height: input.height, pixelFormat: .rgba32Float),
+              let outTex = metal.makeTexture(width: input.width, height: input.height, pixelFormat: .rgba16Float),
               let cmd = metal.commandQueue.makeCommandBuffer(),
               let enc = cmd.makeComputeCommandEncoder() else {
             return nil
@@ -54,7 +54,7 @@ public final class ToneMappingEngine: Sendable {
     ) -> MTLTexture? {
         guard let metal = MetalContext.shared,
               let pipeline = try? metal.pipeline(named: "applyBalancedToneMap"),
-              let outTex = metal.makeTexture(width: input.width, height: input.height, pixelFormat: .rgba32Float),
+              let outTex = metal.makeTexture(width: input.width, height: input.height, pixelFormat: .rgba16Float),
               let cmd = metal.commandQueue.makeCommandBuffer(),
               let enc = cmd.makeComputeCommandEncoder() else {
             return nil

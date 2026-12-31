@@ -60,7 +60,7 @@ public final class SkinTextureEngine: Sendable {
               let coeffB = metal.makeTexture(width: pw, height: ph, pixelFormat: .r32Float),
               let poreBase = metal.makeTexture(width: pw, height: ph, pixelFormat: .r32Float, usage: [.shaderRead, .shaderWrite]),
               let blemishBase = metal.makeTexture(width: pw, height: ph, pixelFormat: .r32Float, usage: [.shaderRead, .shaderWrite]),
-              let outTex = metal.makeTexture(width: w, height: h, pixelFormat: .rgba32Float),
+              let outTex = metal.makeTexture(width: w, height: h, pixelFormat: .rgba16Float),
               let cmd = metal.commandQueue.makeCommandBuffer() else {
             return nil
         }

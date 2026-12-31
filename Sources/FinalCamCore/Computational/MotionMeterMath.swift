@@ -63,6 +63,60 @@ public struct NightBurstPlan: Codable, Equatable, Sendable {
 /// Pure-Swift motion metering math (block-matching translational flow) &
 /// Night Sight-inspired adaptive burst planner (Liba et al., 2019).
 public enum MotionMeterMath {
+    /// Damped closed-loop exposure controller for Shutter-Priority (`Tv`) and ISO-Priority (`Sv`)
+    /// driven by `AVCaptureDevice.exposureTargetOffset` (EV: positive = overexposed, negative = underexposed),
+    /// which continues updating live even while `exposureMode == .custom`.
+    public static func stepPriorityExposure(
+        priority: ExposurePriorityMode,
+        exposureTargetOffsetEV: Float,
+        currentDurationSeconds: Double,
+        currentISO: Float,
+        minDurationSeconds: Double,
+        maxDurationSeconds: Double,
+        minISO: Float,
+        maxISO: Float,
+        damping: Double = 0.65
+    ) -> (durationSeconds: Double, iso: Float)? {
+        guard exposureTargetOffsetEV.isFinite, abs(exposureTargetOffsetEV) >= 0.15 else { return nil }
+        let safeDamp = min(1.0, max(0.15, damping))
+        let evCorrection = -Double(exposureTargetOffsetEV) * safeDamp
+        let mult = pow(2.0, min(2.5, max(-2.5, evCorrection)))
+        switch priority {
+        case .shutterPriority:
+            let nextISO = Float(min(Double(maxISO), max(Double(minISO), Double(currentISO) * mult)))
+            guard abs(nextISO - currentISO) / max(1.0, currentISO) > 0.03 else { return nil }
+            return (currentDurationSeconds, nextISO)
+        case .isoPriority:
+            let nextDur = min(maxDurationSeconds, max(minDurationSeconds, currentDurationSeconds * mult))
+            guard abs(nextDur - currentDurationSeconds) / max(1e-6, currentDurationSeconds) > 0.03 else { return nil }
+            return (nextDur, currentISO)
+        case .auto, .manual:
+            return nil
+        }
+    }
+
+    /// Rotates a normalized top-left-origin rect between two `videoRotationAngle` values
+    /// (e.g., from `videoDataOutput` preview angle into `photoOutput` capture angle).
+    public static func rotateNormalizedRect(
+        _ r: NormalizedRect,
+        fromAngleDegrees fromAngle: Double,
+        toAngleDegrees toAngle: Double
+    ) -> NormalizedRect {
+        let rawDelta = (toAngle - fromAngle).truncatingRemainder(dividingBy: 360.0)
+        let normDelta = rawDelta < 0 ? (rawDelta + 360.0) : rawDelta
+        let snapped = (Int((normDelta / 90.0).rounded()) % 4 + 4) % 4
+        switch snapped {
+        case 1: // +90° clockwise
+            return NormalizedRect(x: 1.0 - (r.y + r.height), y: r.x, width: r.height, height: r.width)
+        case 2: // 180°
+            return NormalizedRect(x: 1.0 - (r.x + r.width), y: 1.0 - (r.y + r.height), width: r.width, height: r.height)
+        case 3: // 270° clockwise (90° CCW)
+            return NormalizedRect(x: r.y, y: 1.0 - (r.x + r.width), width: r.height, height: r.width)
+        default:
+            return r
+        }
+    }
+
     /// Estimates global camera handshake and residual local subject motion between two grayscale frames.
     public static func estimateMotion(
         previous: [Float],

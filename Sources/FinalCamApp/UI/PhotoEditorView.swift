@@ -1056,7 +1056,15 @@ struct PhotoEditorView: View {
                         let depthSrc = editor.record.metadata.depthSource
                         let renderedCG = await Task.detached(priority: .userInitiated) { () -> CGImage? in
                             guard let cg = ProcessingPipeline.loadDisplayCGImage(from: baseSrc, maxDimension: 4032) else { return nil }
-                            return pipeline.render(baseCGImage: cg, assetLayout: laySnapshot, recipe: recipeSnapshot, focalLengthMM: focal, existingDepthSource: depthSrc).image
+                            return pipeline.render(
+                                baseCGImage: cg,
+                                assetLayout: laySnapshot,
+                                recipe: recipeSnapshot,
+                                focalLengthMM: focal,
+                                existingDepthSource: depthSrc,
+                                rawURL: laySnapshot.originalRAWURL,
+                                maxDimension: 4032
+                            ).image
                         }.value
                         if let editedCG = renderedCG,
                            let grafted = try? await shalielieBridge.exportMergedWithAnchorCG(

@@ -1,4 +1,5 @@
 import CoreGraphics
+import CoreLocation
 import FinalCamCore
 import Foundation
 import ImageIO
@@ -252,6 +253,8 @@ public final class PhotoAssetManager: ObservableObject {
         thumbnailCGImage: CGImage?,
         metadata: CaptureMetadataRecord
     ) throws {
+        // Avoid resurrecting deleted asset directories if the user deleted a photo while background merge ran.
+        guard assets.contains(where: { $0.id == assetID }) else { return }
         let bundle = layout(for: assetID)
         try processedData.write(to: bundle.processedBaseURL, options: [.atomic])
         try processedData.write(to: bundle.renderedPreviewURL, options: [.atomic])
@@ -281,6 +284,8 @@ public final class PhotoAssetManager: ObservableObject {
 
         mergeQueue.async { [weak self] in
             let procStart = CFAbsoluteTimeGetCurrent()
+            let origSourceProps: [CFString: Any]? = CGImageSourceCreateWithURL(originalHEICURL as CFURL, nil)
+                .flatMap { CGImageSourceCopyPropertiesAtIndex($0, 0, nil) as? [CFString: Any] }
             let hasDNGFrames = manifest.frames.contains(where: { $0.isDNG })
             let runTrueRadiance = manifest.useTrueRadianceHDR || hasDNGFrames
 
@@ -329,7 +334,8 @@ public final class PhotoAssetManager: ObservableObject {
                     aiRouteReason: manifest.aiRouteReason,
                     enableOpticalDeconv: manifest.enableOpticalDeconv ?? false,
                     supersample48To24: manifest.supersample48To24 ?? true,
-                    zeroArtificialSharpening: manifest.zeroArtificialSharpening ?? true
+                    zeroArtificialSharpening: manifest.zeroArtificialSharpening ?? true,
+                    sourceProperties: origSourceProps
                 ) {
                     encodedData = res.encodedHEIC
                     thumbCG = res.sdrImage
@@ -366,7 +372,8 @@ public final class PhotoAssetManager: ObservableObject {
                     targetPortraitAspectRatio: manifest.targetPortraitAspectRatio,
                     pinnedReferenceIndex: manifest.pinnedReferenceIndex,
                     methodTag: manifest.hdrMethodRaw ?? (manifest.isNightMode ? "tr_night" : "tr_hdr"),
-                    toneMapper: trTone
+                    toneMapper: trTone,
+                    sourceProperties: origSourceProps
                 ) {
                     encodedData = res.encodedHDRHEIC
                     thumbCG = res.sdrImage
@@ -494,7 +501,7 @@ public final class PhotoAssetManager: ObservableObject {
     }
 
     /// Saves a copy of an image (and optional paired RAW DNG) into Apple Photos without modifying FinalCam's vault.
-    public func exportToPhotosLibrary(fileURL: URL, rawURL: URL? = nil) async throws {
+    public func exportToPhotosLibrary(fileURL: URL, rawURL: URL? = nil, location: CLLocation? = nil) async throws {
         let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
         guard status == .authorized || status == .limited else {
             throw NSError(domain: "FinalCam.Photos", code: -1, userInfo: [NSLocalizedDescriptionKey: "Photo Library add permission denied."])
@@ -502,6 +509,9 @@ public final class PhotoAssetManager: ObservableObject {
         try await PHPhotoLibrary.shared().performChanges {
             let request = PHAssetCreationRequest.forAsset()
             request.addResource(with: .photo, fileURL: fileURL, options: nil)
+            if let loc = location {
+                request.location = loc
+            }
             if let raw = rawURL, FileManager.default.fileExists(atPath: raw.path) {
                 let opts = PHAssetResourceCreationOptions()
                 opts.shouldMoveFile = false

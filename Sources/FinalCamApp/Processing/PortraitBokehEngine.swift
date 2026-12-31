@@ -49,7 +49,7 @@ public final class PortraitBokehEngine: Sendable {
               let refinePipe = try? metal.pipeline(named: "jointBilateralDepthRefine"),
               let bokehPipe = try? metal.pipeline(named: "applyOpticalBokeh"),
               let refinedDepthTex = metal.makeTexture(width: input.width, height: input.height, pixelFormat: .r32Float),
-              let outTex = metal.makeTexture(width: input.width, height: input.height, pixelFormat: .rgba32Float) else {
+              let outTex = metal.makeTexture(width: input.width, height: input.height, pixelFormat: .rgba16Float) else {
             return nil
         }
 
@@ -136,10 +136,10 @@ public final class PortraitBokehEngine: Sendable {
         if useHalfRes,
            let downPipe = try? metal.pipeline(named: "downsampleHalfLinear"),
            let compPipe = try? metal.pipeline(named: "compositeBokehFullRes"),
-           let halfRGB = metal.makeTexture(width: bw, height: bh, pixelFormat: .rgba32Float),
+           let halfRGB = metal.makeTexture(width: bw, height: bh, pixelFormat: .rgba16Float),
            let halfDepth = metal.makeTexture(width: bw, height: bh, pixelFormat: .r32Float),
            let halfMatte = metal.makeTexture(width: bw, height: bh, pixelFormat: .r32Float),
-           let halfOut = metal.makeTexture(width: bw, height: bh, pixelFormat: .rgba32Float) {
+           let halfOut = metal.makeTexture(width: bw, height: bh, pixelFormat: .rgba16Float) {
             func down(_ src: MTLTexture, _ dst: MTLTexture) {
                 if let e = cmd.makeComputeCommandEncoder() {
                     e.setComputePipelineState(downPipe)

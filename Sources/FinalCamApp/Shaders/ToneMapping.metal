@@ -28,6 +28,24 @@ static inline float luma709(float3 c) {
     return dot(c, float3(0.2126f, 0.7152f, 0.0722f));
 }
 
+static inline float sampleMaskBilinearR32(texture2d<float, access::read> tex, float2 uv) {
+    uint w = tex.get_width();
+    uint h = tex.get_height();
+    float fx = clamp(uv.x, 0.0f, 1.0f) * float(max(1u, w - 1u));
+    float fy = clamp(uv.y, 0.0f, 1.0f) * float(max(1u, h - 1u));
+    uint x0 = uint(floor(fx));
+    uint y0 = uint(floor(fy));
+    uint x1 = min(w - 1u, x0 + 1u);
+    uint y1 = min(h - 1u, y0 + 1u);
+    float wx = fx - float(x0);
+    float wy = fy - float(y0);
+    return mix(
+        mix(tex.read(uint2(x0, y0)).r, tex.read(uint2(x1, y0)).r, wx),
+        mix(tex.read(uint2(x0, y1)).r, tex.read(uint2(x1, y1)).r, wx),
+        wy
+    );
+}
+
 static inline float mertensExposureWeight(float3 c, float localContrast) {
     float inv2Sig2 = 1.0f / (2.0f * 0.24f * 0.24f);
     float dr = c.r - 0.48f;
@@ -95,12 +113,15 @@ kernel void applyBalancedToneMap(
     constant ToneMapParams &params [[buffer(0)]],
     uint2 gid [[thread_position_in_grid]]
 ) {
-    if (gid.x >= outputRGB.get_width() || gid.y >= outputRGB.get_height()) {
+    uint outW = outputRGB.get_width();
+    uint outH = outputRGB.get_height();
+    if (gid.x >= outW || gid.y >= outH) {
         return;
     }
 
     float4 src = inputRGB.read(gid);
-    float fWeight = params.hasFaceMask != 0u ? clamp(faceMask.read(gid).r, 0.0f, 1.0f) : 0.0f;
+    float2 uv = (float2(gid) + 0.5f) / float2(float(max(1u, outW)), float(max(1u, outH)));
+    float fWeight = params.hasFaceMask != 0u ? clamp(sampleMaskBilinearR32(faceMask, uv), 0.0f, 1.0f) : 0.0f;
     float gain = pow(2.0f, params.exposureEV + params.faceLiftEV * fWeight);
 
     float3 rgb = max(float3(0.0f), src.rgb * gain);

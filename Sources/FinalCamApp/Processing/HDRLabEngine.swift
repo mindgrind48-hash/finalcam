@@ -130,7 +130,8 @@ public final class HDRLabEngine: Sendable {
         aiRouteReason: String? = nil,
         enableOpticalDeconv: Bool = false,
         supersample48To24: Bool = true,
-        zeroArtificialSharpening: Bool = true
+        zeroArtificialSharpening: Bool = true,
+        sourceProperties: [CFString: Any]? = nil
     ) -> LabResult? {
         guard !frames.isEmpty, MetalContext.shared != nil else { return nil }
         let resolvedTone = toneMapperChoice.resolved(for: engine)
@@ -151,6 +152,7 @@ public final class HDRLabEngine: Sendable {
                 enableOpticalDeconv: enableOpticalDeconv,
                 supersample48To24: supersample48To24,
                 zeroArtificialSharpening: zeroArtificialSharpening,
+                sourceProperties: sourceProperties,
                 stages: &stages
             )
         }
@@ -172,6 +174,7 @@ public final class HDRLabEngine: Sendable {
                     faceBoxes: faceBoxes,
                     targetPortraitAspectRatio: targetPortraitAspectRatio,
                     useAISemanticFinishing: useAISemanticFinishing,
+                    sourceProperties: sourceProperties,
                     stages: &stages
                 ) {
                     return res
@@ -193,6 +196,7 @@ public final class HDRLabEngine: Sendable {
                    targetPortraitAspectRatio: targetPortraitAspectRatio,
                    pinnedReferenceIndex: pinnedReferenceIndex,
                    useAISemanticFinishing: useAISemanticFinishing,
+                   sourceProperties: sourceProperties,
                    stages: &stages
                ) {
                 return res
@@ -217,6 +221,7 @@ public final class HDRLabEngine: Sendable {
                targetPortraitAspectRatio: targetPortraitAspectRatio,
                pinnedReferenceIndex: pinnedReferenceIndex,
                useAISemanticFinishing: useAISemanticFinishing,
+               sourceProperties: sourceProperties,
                stages: &stages
            ) {
             return res
@@ -239,6 +244,7 @@ public final class HDRLabEngine: Sendable {
             targetPortraitAspectRatio: targetPortraitAspectRatio,
             pinnedReferenceIndex: pinnedReferenceIndex,
             useAISemanticFinishing: useAISemanticFinishing,
+            sourceProperties: sourceProperties,
             stages: &stages
         )
     }
@@ -255,6 +261,7 @@ public final class HDRLabEngine: Sendable {
         enableOpticalDeconv: Bool,
         supersample48To24: Bool,
         zeroArtificialSharpening: Bool,
+        sourceProperties: [CFString: Any]?,
         stages: inout [String]
     ) -> LabResult? {
         guard let metal = MetalContext.shared,
@@ -342,6 +349,7 @@ public final class HDRLabEngine: Sendable {
             meanResidual: 0.0,
             usedTrueBayerDomain: false,
             useAISemanticFinishing: useAISemanticFinishing,
+            sourceProperties: sourceProperties,
             stages: &stages
         )
     }
@@ -357,6 +365,7 @@ public final class HDRLabEngine: Sendable {
         targetPortraitAspectRatio: Double?,
         pinnedReferenceIndex: Int?,
         useAISemanticFinishing: Bool,
+        sourceProperties: [CFString: Any]?,
         stages: inout [String]
     ) -> LabResult? {
         guard let metal = MetalContext.shared,
@@ -366,7 +375,7 @@ public final class HDRLabEngine: Sendable {
 
         let refIdx: Int = {
             if let pin = pinnedReferenceIndex, pin >= 0, pin < bayerSources.count { return pin }
-            return bayerSources.count / 2
+            return bayerSources.indices.min { abs(bayerSources[$0].requestedEV) < abs(bayerSources[$1].requestedEV) } ?? (bayerSources.count / 2)
         }()
         guard let refLoaded = bayerSources[refIdx].loadBayer() else { return nil }
         let bw = refLoaded.width, bh = refLoaded.height
@@ -500,6 +509,7 @@ public final class HDRLabEngine: Sendable {
             refFrameEVBias: refEVBias,
             dngBaselineEV: refBaselineEV,
             camToDisplayP3: refCamToP3,
+            sourceProperties: sourceProperties,
             stages: &stages
         )
     }
@@ -514,6 +524,7 @@ public final class HDRLabEngine: Sendable {
         faceBoxes: [FinalCamCore.NormalizedRect],
         targetPortraitAspectRatio: Double?,
         useAISemanticFinishing: Bool,
+        sourceProperties: [CFString: Any]?,
         stages: inout [String]
     ) -> LabResult? {
         guard let metal = MetalContext.shared,
@@ -529,7 +540,7 @@ public final class HDRLabEngine: Sendable {
                 linearHDRTex: primDec.texture, toneMapper: toneMapper, isAppleBoosted: false, isNightMode: false,
                 faceBoxes: faceBoxes, targetPortraitAspectRatio: targetPortraitAspectRatio, xdrCapHint: 5.5,
                 framesMerged: 1, framesRejected: 0, meanResidual: 0.0, usedTrueBayerDomain: false,
-                useAISemanticFinishing: useAISemanticFinishing, stages: &stages
+                useAISemanticFinishing: useAISemanticFinishing, sourceProperties: sourceProperties, stages: &stages
             )
         }
         let rIn = TrueRadianceHDREngine.InputFrame(data: rBytes, isDNG: true, requestedEV: rescueRequestedEV)
@@ -542,7 +553,7 @@ public final class HDRLabEngine: Sendable {
                 linearHDRTex: primDec.texture, toneMapper: toneMapper, isAppleBoosted: false, isNightMode: false,
                 faceBoxes: faceBoxes, targetPortraitAspectRatio: targetPortraitAspectRatio, xdrCapHint: 5.5,
                 framesMerged: 1, framesRejected: 0, meanResidual: 0.0, usedTrueBayerDomain: false,
-                useAISemanticFinishing: useAISemanticFinishing, stages: &stages
+                useAISemanticFinishing: useAISemanticFinishing, sourceProperties: sourceProperties, stages: &stages
             )
         }
 
@@ -581,7 +592,7 @@ public final class HDRLabEngine: Sendable {
                 linearHDRTex: primDec.texture, toneMapper: toneMapper, isAppleBoosted: false, isNightMode: false,
                 faceBoxes: faceBoxes, targetPortraitAspectRatio: targetPortraitAspectRatio, xdrCapHint: 5.5,
                 framesMerged: 1, framesRejected: 1, meanResidual: Double(sh.residual), usedTrueBayerDomain: false,
-                useAISemanticFinishing: useAISemanticFinishing, stages: &stages
+                useAISemanticFinishing: useAISemanticFinishing, sourceProperties: sourceProperties, stages: &stages
             )
         }
 
@@ -598,7 +609,7 @@ public final class HDRLabEngine: Sendable {
             linearHDRTex: outTex, toneMapper: toneMapper, isAppleBoosted: false, isNightMode: false,
             faceBoxes: faceBoxes, targetPortraitAspectRatio: targetPortraitAspectRatio, xdrCapHint: 6.5,
             framesMerged: 2, framesRejected: 0, meanResidual: Double(sh.residual), usedTrueBayerDomain: false,
-            useAISemanticFinishing: useAISemanticFinishing, stages: &stages
+            useAISemanticFinishing: useAISemanticFinishing, sourceProperties: sourceProperties, stages: &stages
         )
     }
 
@@ -615,6 +626,7 @@ public final class HDRLabEngine: Sendable {
         targetPortraitAspectRatio: Double?,
         pinnedReferenceIndex: Int?,
         useAISemanticFinishing: Bool,
+        sourceProperties: [CFString: Any]?,
         stages: inout [String]
     ) -> LabResult? {
         guard let metal = MetalContext.shared,
@@ -630,7 +642,7 @@ public final class HDRLabEngine: Sendable {
 
         let refIdx: Int = {
             if let pin = pinnedReferenceIndex, pin >= 0, pin < bayerSources.count { return pin }
-            return bayerSources.count / 2
+            return bayerSources.indices.min { abs(bayerSources[$0].requestedEV) < abs(bayerSources[$1].requestedEV) } ?? (bayerSources.count / 2)
         }()
         // Load ONLY the reference metadata/frame first -> keeps peak RAM < 140 MB even for 16-frame Indigo stacks!
         guard let refFrame = bayerSources[refIdx].loadBayer() else { return nil }
@@ -710,6 +722,7 @@ public final class HDRLabEngine: Sendable {
 
         let exposureProducts: [Float] = bayerSources.map { src in
             if let ep = src.exifExposureProduct, ep > 0 { return Float(ep) }
+            if let ep = src.bayer?.exposureProduct, ep > 0 { return Float(ep) }
             if let u = src.bayerURL,
                let mData = try? Data(contentsOf: u.appendingPathExtension("bayer.json")),
                let m = try? JSONDecoder().decode(BayerDNGReader.SavedRawMeta.self, from: mData),
@@ -719,9 +732,10 @@ public final class HDRLabEngine: Sendable {
         let refExp = max(1e-6, exposureProducts[refIdx])
 
         // Helper: merges a same-EV subset of quad frames streaming 1 frame from disk at a time!
-        func mergeSameEVTier(indices: [Int]) -> (tex: MTLTexture, merged: Int, rejected: Int, residuals: [Double])? {
-            guard let first = indices.first,
-                  let refLoaded = bayerSources[first].loadBayer(),
+        func mergeSameEVTier(indices: [Int], preferredRef: Int? = nil) -> (tex: MTLTexture, merged: Int, rejected: Int, residuals: [Double])? {
+            guard !indices.isEmpty else { return nil }
+            let tierRefIdx: Int = (preferredRef.flatMap { indices.contains($0) ? $0 : nil }) ?? indices[0]
+            guard let refLoaded = bayerSources[tierRefIdx].loadBayer(),
                   let refQ = makePackedCleanQuad(refLoaded) else { return nil }
             if indices.count == 1 { return (refQ, 1, 0, []) }
             guard let accS = metal.makeTexture(width: qw, height: qh, pixelFormat: .rgba32Float, usage: [.shaderRead, .shaderWrite]),
@@ -754,7 +768,7 @@ public final class HDRLabEngine: Sendable {
             runAcc(refQ, 0, 0, true)
             var merged = 1, rej = 0
             var resList: [Double] = []
-            for idx in indices.dropFirst() {
+            for idx in indices where idx != tierRefIdx {
                 autoreleasepool {
                     guard let loaded = bayerSources[idx].loadBayer(),
                           let altQ = makePackedCleanQuad(loaded) else { rej += 1; return }
@@ -788,7 +802,8 @@ public final class HDRLabEngine: Sendable {
             let tiers = HDRLabMath.groupExposureTiers(exposureProducts: exposureProducts, toleranceEV: 0.35)
             var tierOutputs: [(tex: MTLTexture, relExp: Float)] = []
             for tier in tiers {
-                guard let tRes = mergeSameEVTier(indices: tier) else { continue }
+                let tierPref = tier.contains(refIdx) ? refIdx : nil
+                guard let tRes = mergeSameEVTier(indices: tier, preferredRef: tierPref) else { continue }
                 let meanE = tier.reduce(Float(0)) { $0 + exposureProducts[$1] } / Float(max(1, tier.count))
                 tierOutputs.append((tRes.tex, max(1e-4, meanE / refExp)))
                 totalMerged += tRes.merged; totalRejected += tRes.rejected; allResiduals.append(contentsOf: tRes.residuals)
@@ -810,7 +825,7 @@ public final class HDRLabEngine: Sendable {
             // Pre-demosaic same-EV Wiener shrinkage quad merge (or mixed-EV Photon Poisson fallback)!
             let tiers = HDRLabMath.groupExposureTiers(exposureProducts: exposureProducts, toleranceEV: 0.35)
             if tiers.count <= 1 {
-                guard let tRes = mergeSameEVTier(indices: Array(bayerSources.indices)) else { return nil }
+                guard let tRes = mergeSameEVTier(indices: Array(bayerSources.indices), preferredRef: refIdx) else { return nil }
                 finalQuad = tRes.tex
                 totalMerged = tRes.merged; totalRejected = tRes.rejected; allResiduals = tRes.residuals
                 let tag: String
@@ -823,7 +838,8 @@ public final class HDRLabEngine: Sendable {
             } else {
                 var tierOutputs: [(tex: MTLTexture, relExp: Float)] = []
                 for tier in tiers {
-                    guard let tRes = mergeSameEVTier(indices: tier) else { continue }
+                    let tierPref = tier.contains(refIdx) ? refIdx : nil
+                    guard let tRes = mergeSameEVTier(indices: tier, preferredRef: tierPref) else { continue }
                     let meanE = tier.reduce(Float(0)) { $0 + exposureProducts[$1] } / Float(max(1, tier.count))
                     tierOutputs.append((tRes.tex, max(1e-4, meanE / refExp)))
                     totalMerged += tRes.merged; totalRejected += tRes.rejected; allResiduals.append(contentsOf: tRes.residuals)
@@ -845,14 +861,16 @@ public final class HDRLabEngine: Sendable {
             // AuraHDR Max Stops / Google HDR+ Enhanced / HDRMerge Poisson / Oppo-Xiaomi FusionLM:
             // Direct Poisson least-noisy unclipped radiance merge across all Bayer quads!
             var items: [(tex: MTLTexture, relExp: Float)] = []
+            var mappedRefIdx: Int? = nil
             for idx in bayerSources.indices {
                 autoreleasepool {
                     if let loaded = bayerSources[idx].loadBayer(), let q = makePackedCleanQuad(loaded) {
+                        if idx == refIdx { mappedRefIdx = items.count }
                         items.append((q, max(1e-4, exposureProducts[idx] / refExp)))
                     }
                 }
             }
-            let safeRefItemIdx = min(refIdx, max(0, items.count - 1))
+            let safeRefItemIdx = mappedRefIdx ?? (items.indices.min(by: { abs(log2(items[$0].relExp)) < abs(log2(items[$1].relExp)) }) ?? 0)
             if !items.isEmpty {
                 effectiveRefEVBias = refEVBias + log2(max(1e-4, items[safeRefItemIdx].relExp))
             }
@@ -923,6 +941,7 @@ public final class HDRLabEngine: Sendable {
             refFrameEVBias: effectiveRefEVBias,
             dngBaselineEV: refBaselineEV,
             camToDisplayP3: refCamToP3,
+            sourceProperties: sourceProperties,
             stages: &stages
         )
     }
@@ -997,6 +1016,7 @@ public final class HDRLabEngine: Sendable {
         targetPortraitAspectRatio: Double?,
         pinnedReferenceIndex: Int?,
         useAISemanticFinishing: Bool,
+        sourceProperties: [CFString: Any]?,
         stages: inout [String]
     ) -> LabResult? {
         guard let metal = MetalContext.shared,
@@ -1067,6 +1087,7 @@ public final class HDRLabEngine: Sendable {
             usedTrueBayerDomain: false,
             useAISemanticFinishing: useAISemanticFinishing,
             refFrameEVBias: refEVBias,
+            sourceProperties: sourceProperties,
             stages: &stages
         )
     }
@@ -1090,6 +1111,7 @@ public final class HDRLabEngine: Sendable {
         refFrameEVBias: Float = 0.0,
         dngBaselineEV: Float = 0.0,
         camToDisplayP3: [Float]? = nil,
+        sourceProperties: [CFString: Any]? = nil,
         stages: inout [String]
     ) -> LabResult? {
         guard let metal = MetalContext.shared,
@@ -1199,13 +1221,18 @@ public final class HDRLabEngine: Sendable {
             }
         }
 
-        // === Write Adaptive HDR HEIC (Clean CGImage-backed SDR + Extended-Linear HDR Gain Map!) ===
+        // === Write Adaptive HDR HEIC (Clean CGImage-backed SDR + sanitized EXIF/GPS + Extended-Linear HDR Gain Map!) ===
         // ZERO silent catch: exact error string recorded in Diagnostics & appliedStages!
+        let cleanProps = MetadataPreservationManager.sanitizedCIProperties(
+            from: sourceProperties,
+            pixelWidth: sdrCG.width,
+            pixelHeight: sdrCG.height
+        )
         var finalHEIC: Data? = nil
         var isoOK = false
         var gmErrText: String? = nil
         if #available(iOS 18.0, *), let hCI = hdrCI {
-            let cleanSDRCI = CIImage(cgImage: sdrCG)
+            let cleanSDRCI = CIImage(cgImage: sdrCG).settingProperties(cleanProps)
             let tmpURL = FileManager.default.temporaryDirectory.appendingPathComponent("FinalCam_LabHDR_\(UUID().uuidString).heic")
             defer { try? FileManager.default.removeItem(at: tmpURL) }
             let opts: [CIImageRepresentationOption: Any] = [
@@ -1225,7 +1252,7 @@ public final class HDRLabEngine: Sendable {
             }
         }
         if finalHEIC == nil {
-            finalHEIC = MetadataPreservationManager.encodeHEIC(cgImage: sdrCG, quality: 0.95, stripSpatialAux: true)
+            finalHEIC = MetadataPreservationManager.encodeHEIC(cgImage: sdrCG, quality: 0.95, baseProperties: cleanProps, stripSpatialAux: true)
         }
         guard let encoded = finalHEIC else { return nil }
 

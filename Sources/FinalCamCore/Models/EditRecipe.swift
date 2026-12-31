@@ -328,6 +328,33 @@ public struct EditRecipe: Codable, Equatable, Sendable {
         return hasTone || hasSkin || hasLook || hasGeom || bokehEnabled || useRAWSource
     }
 
+    /// True whenever edits alter spatial structure or local tone curves (Bokeh blur, Skin smoothing/grain,
+    /// non-linear tone sliders) such that computing an ISO 21496-1 gain map against the unedited HDR source
+    /// would undo the user's edits on XDR displays. Pure Exposure / WB / Tint / Film Look / Crop keep the gain map.
+    public var invalidatesSourceHDRGainMap: Bool {
+        if bokehEnabled { return true }
+        if skinTextureEnabled && (
+            skinSmoothing > 0.001
+                || abs(textureAdjust) > 0.001
+                || filmGrainIntensity > 0.001
+                || abs(fineDetailPreservation - 0.85) > 0.001
+                || skinDetailRecovery > 0.001
+                || naturalSkinTone > 0.001
+        ) {
+            return true
+        }
+        if toneEnabled && (
+            hdrBalance > 0.001
+                || highlightRecovery > 0.001
+                || shadowLift > 0.001
+                || abs(contrast) > 0.001
+                || abs(vibrance) > 0.001
+        ) {
+            return true
+        }
+        return false
+    }
+
     public mutating func clamp() {
         exposureEV = min(max(exposureEV, -2.0), 2.0)
         hdrBalance = min(max(hdrBalance, 0.0), 1.0)

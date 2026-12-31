@@ -79,6 +79,38 @@ public enum MetadataPreservationManager {
         }
     }
 
+    /// Whitelist-sanitizes source ImageIO properties for `CIImage.settingProperties(_:)` and HEIC writing.
+    /// Keeps EXIF/TIFF/ExifAux/GPS metadata while resetting orientation to upright `1`, updating pixel dimensions,
+    /// and stripping `{MakerApple}` / container tags that conflict with `writeHEIFRepresentation(.hdrImage)`.
+    public static func sanitizedCIProperties(
+        from sourceProperties: [CFString: Any]?,
+        pixelWidth: Int,
+        pixelHeight: Int
+    ) -> [CFString: Any] {
+        var clean: [CFString: Any] = [
+            kCGImagePropertyOrientation: 1,
+            kCGImagePropertyPixelWidth: pixelWidth,
+            kCGImagePropertyPixelHeight: pixelHeight
+        ]
+        guard let src = sourceProperties else { return clean }
+        if var tiff = src[kCGImagePropertyTIFFDictionary] as? [CFString: Any] {
+            tiff[kCGImagePropertyTIFFOrientation] = 1
+            clean[kCGImagePropertyTIFFDictionary] = tiff
+        }
+        if var exif = src[kCGImagePropertyExifDictionary] as? [CFString: Any] {
+            exif[kCGImagePropertyExifPixelXDimension] = pixelWidth
+            exif[kCGImagePropertyExifPixelYDimension] = pixelHeight
+            clean[kCGImagePropertyExifDictionary] = exif
+        }
+        if let exifAux = src[kCGImagePropertyExifAuxDictionary] as? [CFString: Any] {
+            clean[kCGImagePropertyExifAuxDictionary] = exifAux
+        }
+        if let gps = src[kCGImagePropertyGPSDictionary] as? [CFString: Any] {
+            clean[kCGImagePropertyGPSDictionary] = gps
+        }
+        return clean
+    }
+
     private static let linearMatteCIContext = CIContext(options: [
         .workingColorSpace: NSNull(),
         .outputColorSpace: NSNull(),
@@ -110,10 +142,18 @@ public enum MetadataPreservationManager {
         var mergedProps: [CFString: Any] = baseProperties ?? [:]
         mergedProps[kCGImageDestinationLossyCompressionQuality] = quality
         mergedProps[kCGImagePropertyOrientation] = 1
+        mergedProps[kCGImagePropertyPixelWidth] = cgImage.width
+        mergedProps[kCGImagePropertyPixelHeight] = cgImage.height
         // Strip stale TIFF Orientation so viewers don't apply a double 90° rotation!
         if var tiff = mergedProps[kCGImagePropertyTIFFDictionary] as? [CFString: Any] {
             tiff[kCGImagePropertyTIFFOrientation] = 1
             mergedProps[kCGImagePropertyTIFFDictionary] = tiff
+        }
+        // Keep EXIF pixel dimensions synchronized with the encoded upright CGImage.
+        if var exif = mergedProps[kCGImagePropertyExifDictionary] as? [CFString: Any] {
+            exif[kCGImagePropertyExifPixelXDimension] = cgImage.width
+            exif[kCGImagePropertyExifPixelYDimension] = cgImage.height
+            mergedProps[kCGImagePropertyExifDictionary] = exif
         }
 
         let filteredAux: [(CFString, [CFString: Any])] = stripSpatialAux

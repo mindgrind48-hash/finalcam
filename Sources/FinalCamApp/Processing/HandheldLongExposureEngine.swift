@@ -64,6 +64,7 @@ public final class HandheldLongExposureEngine: Sendable {
                         }
                     }
                 } else if var mL = maxLuma {
+                    maxLuma = nil // Drop extra CoW retain before mutating so 12 MP buffer isn't deep-copied per frame.
                     for y in 0..<h {
                         let sy = max(0, min(h - 1, y + idxY))
                         for x in 0..<w {

@@ -571,6 +571,71 @@ runTest("v14.3 AI Scene Router & sky likelihood masks") {
     check(nightModeRoute.engine == .indigoUltraStack, "Night Sight mode should pick Indigo 16f: \(nightModeRoute)")
 }
 
+runTest("v16.2 verified repairs (topology, Tv/Sv meter, rect rotation, gain map guard)") {
+    // 1. HardwareCapabilityMatrix.shouldForcePhysicalTopology keeps Portrait depth intact unless Night-in-Portrait low light.
+    check(HardwareCapabilityMatrix.shouldForcePhysicalTopology(
+        effectiveMode: .photo, lens: .main, hdrLabEnabled: false, hdrLabAIRouterEnabled: false,
+        hdrLabEngine: .googleHDRPlus, hdrEnhancedEnabled: false, hdrEnhancedMethod: .adaptiveTrueHDR,
+        hdrToggle: .on, nightToggle: .off, nightInPortraitEnabled: false, isLowLight: false
+    ), "Photo HDR+ On must force physical rear topology")
+    check(!HardwareCapabilityMatrix.shouldForcePhysicalTopology(
+        effectiveMode: .photo, lens: .front, hdrLabEnabled: false, hdrLabAIRouterEnabled: false,
+        hdrLabEngine: .googleHDRPlus, hdrEnhancedEnabled: false, hdrEnhancedMethod: .adaptiveTrueHDR,
+        hdrToggle: .on, nightToggle: .off, nightInPortraitEnabled: false, isLowLight: false
+    ), "Front camera must stay on TrueDepth when not forced by Pro/Night/RAW")
+    check(!HardwareCapabilityMatrix.shouldForcePhysicalTopology(
+        effectiveMode: .portrait, lens: .main, hdrLabEnabled: true, hdrLabAIRouterEnabled: true,
+        hdrLabEngine: .indigoUltraStack, hdrEnhancedEnabled: true, hdrEnhancedMethod: .multiEVBayerStack,
+        hdrToggle: .on, nightToggle: .on, nightInPortraitEnabled: false, isLowLight: true
+    ), "Portrait must keep virtual stereo depth unless Night-in-Portrait is enabled")
+    check(HardwareCapabilityMatrix.shouldForcePhysicalTopology(
+        effectiveMode: .portrait, lens: .main, hdrLabEnabled: false, hdrLabAIRouterEnabled: false,
+        hdrLabEngine: .googleHDRPlus, hdrEnhancedEnabled: false, hdrEnhancedMethod: .adaptiveTrueHDR,
+        hdrToggle: .off, nightToggle: .off, nightInPortraitEnabled: true, isLowLight: true
+    ), "Night-in-Portrait low light must switch to physical lens")
+
+    // 2. Tv/Sv closed-loop exposure stepping responds to live exposureTargetOffsetEV.
+    check(MotionMeterMath.stepPriorityExposure(
+        priority: .shutterPriority, exposureTargetOffsetEV: 0.05,
+        currentDurationSeconds: 1.0 / 60.0, currentISO: 400,
+        minDurationSeconds: 1.0 / 12000.0, maxDurationSeconds: 1.0, minISO: 32, maxISO: 6400
+    ) == nil, "deadband must ignore tiny offset")
+    let tvDown = MotionMeterMath.stepPriorityExposure(
+        priority: .shutterPriority, exposureTargetOffsetEV: 1.0,
+        currentDurationSeconds: 1.0 / 60.0, currentISO: 400,
+        minDurationSeconds: 1.0 / 12000.0, maxDurationSeconds: 1.0, minISO: 32, maxISO: 6400
+    )
+    check(tvDown != nil && tvDown!.iso < 400 && tvDown!.durationSeconds == 1.0 / 60.0, "Tv overexposed must drop ISO only: \(String(describing: tvDown))")
+    let svUp = MotionMeterMath.stepPriorityExposure(
+        priority: .isoPriority, exposureTargetOffsetEV: -1.0,
+        currentDurationSeconds: 1.0 / 120.0, currentISO: 200,
+        minDurationSeconds: 1.0 / 12000.0, maxDurationSeconds: 1.0, minISO: 32, maxISO: 6400
+    )
+    check(svUp != nil && svUp!.durationSeconds > 1.0 / 120.0 && svUp!.iso == 200, "Sv underexposed must lengthen shutter only: \(String(describing: svUp))")
+
+    // 3. Normalized face rect rotation from preview videoRotationAngle to capture videoRotationAngle.
+    let faceLeft = NormalizedRect(x: 0.05, y: 0.4, width: 0.2, height: 0.2)
+    let rCW = MotionMeterMath.rotateNormalizedRect(faceLeft, fromAngleDegrees: 90, toAngleDegrees: 180)
+    check(abs(rCW.x - 0.4) < 1e-6 && abs(rCW.y - 0.05) < 1e-6, "90->180 CW rotation mismatch: \(rCW)")
+    let faceRight = NormalizedRect(x: 0.75, y: 0.4, width: 0.2, height: 0.2)
+    let rCCW = MotionMeterMath.rotateNormalizedRect(faceRight, fromAngleDegrees: 90, toAngleDegrees: 0)
+    check(abs(rCCW.x - 0.4) < 1e-6 && abs(rCCW.y - 0.05) < 1e-6, "90->0 CCW rotation mismatch: \(rCCW)")
+    let r180 = MotionMeterMath.rotateNormalizedRect(faceLeft, fromAngleDegrees: 90, toAngleDegrees: 270)
+    check(abs(r180.x - 0.75) < 1e-6 && abs(r180.y - 0.4) < 1e-6, "90->270 180° rotation mismatch: \(r180)")
+
+    // 4. EditRecipe.invalidatesSourceHDRGainMap preserves gain map for pure Exposure/WB/Crop and invalidates on spatial/tone curve edits.
+    var rec = EditRecipe.original()
+    check(!rec.invalidatesSourceHDRGainMap, "original recipe must preserve gain map")
+    rec.toneEnabled = true; rec.exposureEV = 0.5; rec.whiteBalanceShiftK = 350; rec.cropAspectPreset = "16:9"
+    check(!rec.invalidatesSourceHDRGainMap, "exposure/WB/crop must preserve gain map")
+    rec.shadowLift = 0.4
+    check(rec.invalidatesSourceHDRGainMap, "shadowLift must invalidate gain map")
+    rec.shadowLift = 0.0; rec.skinTextureEnabled = true; rec.skinSmoothing = 0.5
+    check(rec.invalidatesSourceHDRGainMap, "skinSmoothing must invalidate gain map")
+    rec.skinTextureEnabled = false; rec.bokehEnabled = true
+    check(rec.invalidatesSourceHDRGainMap, "bokehEnabled must invalidate gain map")
+}
+
 print("SUMMARY: \(passed) passed, \(failed) failed")
 fflush(stdout)
 exit(failed == 0 ? 0 : 1)

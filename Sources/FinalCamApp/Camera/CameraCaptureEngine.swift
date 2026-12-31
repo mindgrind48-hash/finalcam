@@ -1,6 +1,7 @@
 import AVFoundation
 import CoreGraphics
 import CoreImage
+import CoreLocation
 import FinalCamCore
 import Foundation
 import ImageIO
@@ -86,13 +87,40 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
     nonisolated(unsafe) private let cameraControls = CameraControlBridge()
     nonisolated(unsafe) private var activeDevice: AVCaptureDevice?
     nonisolated(unsafe) private var rotationCoordinator: AVCaptureDevice.RotationCoordinator?
+    nonisolated(unsafe) private var previewRotationAngle: CGFloat = 90
     nonisolated(unsafe) private var activeMaxDimensions: CMVideoDimensions?
     nonisolated private let liveFXLock = NSLock()
     nonisolated(unsafe) private var currentLiveFXParams = LiveFXParams()
     nonisolated(unsafe) private var lastFXRenderTime: CFTimeInterval = 0
     nonisolated private let fxCIContext = CIContext(options: [.useSoftwareRenderer: false])
+    nonisolated private let inFlightLock = NSLock()
+    nonisolated(unsafe) private var inFlightDelegates: [Int64: PhotoCaptureCoordinator] = [:]
 
-    private var inFlightDelegates: [Int64: PhotoCaptureCoordinator] = [:]
+    nonisolated private func storeInFlightDelegate(_ coordinator: PhotoCaptureCoordinator, for uid: Int64) {
+        inFlightLock.lock()
+        inFlightDelegates[uid] = coordinator
+        inFlightLock.unlock()
+    }
+
+    nonisolated private func removeInFlightDelegate(for uid: Int64) {
+        inFlightLock.lock()
+        inFlightDelegates.removeValue(forKey: uid)
+        inFlightLock.unlock()
+    }
+
+    /// Receives live `videoRotationAngleForHorizonLevelPreview` from `CameraPreviewView`'s
+    /// preview-layer-bound `RotationCoordinator` (since `previewLayer: nil` cannot compute it).
+    public func updatePreviewRotationAngle(_ angle: CGFloat) {
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            self.previewRotationAngle = angle
+            if let vConn = self.videoDataOutput.connection(with: .video),
+               vConn.isVideoRotationAngleSupported(angle),
+               abs(vConn.videoRotationAngle - angle) > 0.5 {
+                vConn.videoRotationAngle = angle
+            }
+        }
+    }
     private var activeMultiPhase: MultiPhaseCaptureState?
     private var hudTimer: Timer?
     private var selfTimerTask: Task<Void, Never>?
@@ -222,21 +250,20 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                         self.liveISO = newISO
                         self.liveExposureSeconds = newDur
 
-                        // Shutter-Priority (`Tv`) / ISO-Priority (`Sv`) live auto-balance using current EV product.
+                        // Shutter-Priority (`Tv`) / ISO-Priority (`Sv`) closed-loop auto-balance via live exposureTargetOffset.
                         let prio = self.settings.sessionExposurePriority
-                        if self.supportsCustomExposure && !self.isCaptureBusy {
-                            let evProduct = max(1e-4, Double(newISO) * newDur)
-                            if prio == .shutterPriority {
-                                let autoISO = Float(min(Double(self.maxSupportedISO), max(Double(self.minSupportedISO), evProduct / max(1e-5, self.manualShutterSeconds))))
-                                if abs(autoISO - self.manualISOValue) / max(1.0, self.manualISOValue) > 0.08 {
-                                    self.setManualExposure(durationSeconds: self.manualShutterSeconds, iso: autoISO)
-                                }
-                            } else if prio == .isoPriority {
-                                let autoDur = min(self.maxSupportedExposureSeconds, max(self.minSupportedExposureSeconds, evProduct / max(1.0, Double(self.manualISOValue))))
-                                if abs(autoDur - self.manualShutterSeconds) / max(1e-5, self.manualShutterSeconds) > 0.08 {
-                                    self.setManualExposure(durationSeconds: autoDur, iso: self.manualISOValue)
-                                }
-                            }
+                        if self.supportsCustomExposure && !self.isCaptureBusy,
+                           let next = MotionMeterMath.stepPriorityExposure(
+                               priority: prio,
+                               exposureTargetOffsetEV: dev.exposureTargetOffset,
+                               currentDurationSeconds: self.manualShutterSeconds,
+                               currentISO: self.manualISOValue,
+                               minDurationSeconds: self.minSupportedExposureSeconds,
+                               maxDurationSeconds: self.maxSupportedExposureSeconds,
+                               minISO: self.minSupportedISO,
+                               maxISO: self.maxSupportedISO
+                           ) {
+                            self.setManualExposure(durationSeconds: next.durationSeconds, iso: next.iso)
                         }
                     }
 
@@ -332,12 +359,20 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
             if mode == .photo && rawPref == .bayerDNG { return .bayerRAW }
             return mode
         }()
-        // NEVER let generic HDR Lab / AI-HDR silently strip virtual stereo depth from Portrait mode!
-        // Only switch Portrait off the virtual camera when user explicitly enables Night-in-Portrait in low light.
-        let forcePhysicalForLab = (
-            (hdrLabPref && effectiveMode != .portrait && hdrLabEnginePref != .appleSmartHDR && hdrLabEnginePref != .appleProRAWPure && hdrLabEnginePref != .proRAWRescue)
-            || (hdrLabAIRouterPref && effectiveMode != .portrait && effectiveMode != .proRAW && effectiveMode != .photo && !lens.isFront)
-            || (nightInPortraitPref && effectiveMode == .portrait && lowLightNow)
+        // Keep virtual stereo depth intact for Portrait & default Photo; force physical lens when
+        // Bayer RAW, manual brackets, or explicit HDR+/Night toggles require it.
+        let forcePhysicalForLab = HardwareCapabilityMatrix.shouldForcePhysicalTopology(
+            effectiveMode: effectiveMode,
+            lens: lens,
+            hdrLabEnabled: hdrLabPref,
+            hdrLabAIRouterEnabled: hdrLabAIRouterPref,
+            hdrLabEngine: hdrLabEnginePref,
+            hdrEnhancedEnabled: hdrEnhancedPref,
+            hdrEnhancedMethod: hdrEnhancedMethodPref,
+            hdrToggle: settings.sessionHDRToggle,
+            nightToggle: settings.sessionNightToggle,
+            nightInPortraitEnabled: nightInPortraitPref,
+            isLowLight: lowLightNow
         )
         let lockZoom1x = (effectiveMode == .bayerRAW || effectiveMode == .processZero)
 
@@ -434,7 +469,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
             }
 
             if let vConn = self.videoDataOutput.connection(with: .video) {
-                let angle = self.rotationCoordinator?.videoRotationAngleForHorizonLevelCapture ?? 90
+                let angle = self.previewRotationAngle
                 if vConn.isVideoRotationAngleSupported(angle) {
                     vConn.videoRotationAngle = angle
                 }
@@ -602,6 +637,11 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                 }
                 return 3.0 / 4.0
             }()
+            let snapProRAWEnabled = self.photoOutput.isAppleProRAWEnabled
+            let snapProRAWSupported = self.photoOutput.isAppleProRAWSupported
+            let snapRawFmtCount = self.photoOutput.availableRawPhotoPixelFormatTypes.count
+            let snapDepthEnabled = self.photoOutput.isDepthDataDeliveryEnabled
+            let snapMaxBracket = self.photoOutput.maxBracketedCapturePhotoCount
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.activeDeviceIsVirtual = isVirtual
@@ -646,12 +686,12 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                         "isoRange": "\(Int(fmtMinISO))-\(Int(fmtMaxISO))",
                         "shutterMaxS": String(format: "%.3f", fmtMaxDur),
                         "customExposure": "\(customOK)",
-                        "proRAWEnabled": "\(self.photoOutput.isAppleProRAWEnabled)",
-                        "proRAWSupported": "\(self.photoOutput.isAppleProRAWSupported)",
-                        "rawFmtCount": "\(self.photoOutput.availableRawPhotoPixelFormatTypes.count)",
+                        "proRAWEnabled": "\(snapProRAWEnabled)",
+                        "proRAWSupported": "\(snapProRAWSupported)",
+                        "rawFmtCount": "\(snapRawFmtCount)",
                         "zoomLocked1x": "\(lockZoom1x)",
-                        "depthEnabled": "\(self.photoOutput.isDepthDataDeliveryEnabled)",
-                        "maxBracket": "\(self.photoOutput.maxBracketedCapturePhotoCount)"
+                        "depthEnabled": "\(snapDepthEnabled)",
+                        "maxBracket": "\(snapMaxBracket)"
                     ]
                 )
             }
@@ -1031,6 +1071,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
         let sessionProfile = settings.sessionBokehProfile
         let defaults = settings.defaults
         let motionSnap = motionMeter.currentSnapshot
+        let captureLocation = defaults.enableGPSTagging ? LocationProvider.shared.currentLocation : nil
         let thermal = CameraDiagnostics.currentThermalLevel()
         let lensCap = capabilityMatrix?.physicalCapabilities[lens]
 
@@ -1114,11 +1155,13 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                 }
 
             var captureOriRaw: UInt32 = 1
+            var captureAngleDeg: Double = Double(self.rotationCoordinator?.videoRotationAngleForHorizonLevelCapture ?? 90)
             if let pConn = self.photoOutput.connection(with: .video) {
                 let angle = self.rotationCoordinator?.videoRotationAngleForHorizonLevelCapture ?? 90
                 if pConn.isVideoRotationAngleSupported(angle) {
                     pConn.videoRotationAngle = angle
                 }
+                captureAngleDeg = Double(pConn.videoRotationAngle)
                 // Match live mirrored front selfie preview!
                 if pConn.isVideoMirroringSupported {
                     pConn.isVideoMirrored = lens.isFront && mirrorFront
@@ -1129,6 +1172,10 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                 case 180: captureOriRaw = 3
                 default: captureOriRaw = 1
                 }
+            }
+            let previewAngleDeg = Double(self.previewRotationAngle)
+            let rotatedFaceBoxes = motionSnap.faces.map {
+                MotionMeterMath.rotateNormalizedRect($0, fromAngleDegrees: previewAngleDeg, toAngleDegrees: captureAngleDeg)
             }
 
             let startTime = CFAbsoluteTimeGetCurrent()
@@ -1377,10 +1424,11 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                 || defaults.enableShalielieCompatibilityExport
                 || (hdrLabOn && (activeLabEngine == .appleProRAWPure || activeLabEngine == .proRAWRescue))
 
+            let resolvedWantsHDR = hdrLabOn ? (activeLabEngine != .appleSmartHDR) : wantsHDR
             let multiState = MultiPhaseCaptureState(
                 effectiveMode: effectiveMode,
                 lens: lens,
-                wantsHDR: wantsHDR,
+                wantsHDR: resolvedWantsHDR,
                 wantsNight: wantsNight,
                 useTrueRadianceHDR: hdrEnhancedOn,
                 hdrMethodRaw: resolvedHDREnhancedMethod?.rawValue,
@@ -1412,7 +1460,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                 isoHint: Double(measuredISO),
                 exposureHint: measuredDur,
                 focusPositionHint: device.lensPosition,
-                faceBoxes: motionSnap.faces,
+                faceBoxes: rotatedFaceBoxes,
                 aspectChoice: aspectPref,
                 exportMode: exportMode,
                 initialSkin: sessionSkin,
@@ -1422,6 +1470,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                 initialAperture: sessionAperture,
                 initialBokehProfile: sessionProfile,
                 longExposureMode: longExpMode,
+                captureLocation: captureLocation,
                 defaults: defaults
             )
 
@@ -1469,10 +1518,9 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                     evBiases: [0.0],
                     isAnchor: true
                 ) { [weak self] result in
+                    self?.removeInFlightDelegate(for: uid)
                     Task { @MainActor [weak self] in
-                        guard let self else { return }
-                        self.inFlightDelegates.removeValue(forKey: uid)
-                        guard var cur = self.activeMultiPhase else { return }
+                        guard let self, var cur = self.activeMultiPhase else { return }
                         if cur.anchorHEIC == nil { cur.anchorHEIC = result.heicFrames.first?.data }
                         if cur.anchorRAW == nil { cur.anchorRAW = result.dngFrames.first?.data }
                         if cur.anchorPhoto == nil { cur.anchorPhoto = result.referencePhoto }
@@ -1482,9 +1530,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                         self.dispatchNextPhase()
                     }
                 }
-                Task { @MainActor [weak self] in
-                    self?.inFlightDelegates[uid] = coord
-                }
+                self.storeInFlightDelegate(coord, for: uid)
                 self.photoOutput.capturePhoto(with: req.settings, delegate: coord)
             }
             return
@@ -1519,9 +1565,9 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                     )
                     let uid = req.settings.uniqueID
                     let coord = PhotoCaptureCoordinator(rawKind: req.rawKind, evBiases: [rescueEV], isAnchor: false) { [weak self] result in
+                        self?.removeInFlightDelegate(for: uid)
                         Task { @MainActor [weak self] in
                             guard let self else { return }
-                            self.inFlightDelegates.removeValue(forKey: uid)
                             // Restore user's live viewfinder exposure bias immediately!
                             self.sessionQueue.async { [weak self] in
                                 guard let dev = self?.activeDevice else { return }
@@ -1538,7 +1584,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                             self.dispatchNextPhase()
                         }
                     }
-                    Task { @MainActor [weak self] in self?.inFlightDelegates[uid] = coord }
+                    self.storeInFlightDelegate(coord, for: uid)
                     self.photoOutput.capturePhoto(with: req.settings, delegate: coord)
                 }
             }
@@ -1573,10 +1619,9 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                     isAnchor: false,
                     captureBayerSamples: st.captureBayerSamples
                 ) { [weak self] result in
+                    self?.removeInFlightDelegate(for: uid)
                     Task { @MainActor [weak self] in
-                        guard let self else { return }
-                        self.inFlightDelegates.removeValue(forKey: uid)
-                        guard var cur = self.activeMultiPhase else { return }
+                        guard let self, var cur = self.activeMultiPhase else { return }
                         if let burstDir = cur.streamingBurstDirectory {
                             // Flush heavy 12 MP Bayer frames to disk IMMEDIATELY per chunk (<140 MB peak RAM for 16f Indigo!).
                             for df in result.dngFrames {
@@ -1612,9 +1657,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                         self.dispatchNextPhase()
                     }
                 }
-                Task { @MainActor [weak self] in
-                    self?.inFlightDelegates[uid] = coord
-                }
+                self.storeInFlightDelegate(coord, for: uid)
                 self.photoOutput.capturePhoto(with: bracket.settings, delegate: coord)
             }
             return
@@ -1664,10 +1707,9 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                     evBiases: takeEVs.isEmpty ? Array(repeating: 0.0, count: chunkSize) : takeEVs,
                     isAnchor: false
                 ) { [weak self] result in
+                    self?.removeInFlightDelegate(for: uid)
                     Task { @MainActor [weak self] in
-                        guard let self else { return }
-                        self.inFlightDelegates.removeValue(forKey: uid)
-                        guard var cur = self.activeMultiPhase else { return }
+                        guard let self, var cur = self.activeMultiPhase else { return }
                         cur.dngFrames.append(contentsOf: result.dngFrames)
                         cur.heicFrames.append(contentsOf: result.heicFrames)
                         if cur.anchorRAW == nil { cur.anchorRAW = result.dngFrames.first?.data }
@@ -1678,9 +1720,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                         self.dispatchNextPhase()
                     }
                 }
-                Task { @MainActor [weak self] in
-                    self?.inFlightDelegates[uid] = coord
-                }
+                self.storeInFlightDelegate(coord, for: uid)
                 self.photoOutput.capturePhoto(with: bracket.settings, delegate: coord)
             }
             return
@@ -1722,8 +1762,9 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
             // Prefer nominal 0 EV frame (not .first which can be -2.0 EV) when anchorHEIC is absent.
             let nominalHEIC = st.heicFrames.min(by: { abs($0.evBias) < abs($1.evBias) })?.data
             var originalHEIC = st.anchorHEIC ?? nominalHEIC
-            if st.defaults.enableGPSTagging, let origD = originalHEIC {
-                originalHEIC = LocationProvider.embeddingGPS(into: origD, location: LocationProvider.shared.currentLocation)
+            // Keep untouched native HEIC bytes when Styles 3 export is enabled; PhotoKit sets `PHAssetCreationRequest.location` cleanly.
+            if st.defaults.enableGPSTagging, !st.defaults.enableShalielieCompatibilityExport, let origD = originalHEIC {
+                originalHEIC = LocationProvider.embeddingGPS(into: origD, location: st.captureLocation)
             }
             let rawData = st.anchorRAW ?? st.dngFrames.first?.data
             if originalHEIC == nil, let raw = rawData,
@@ -1787,7 +1828,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                 if let leRes = longEng.merge(frames: st.heicFrames.map(\.data), mode: st.longExposureMode, maxLongEdge: 3024),
                    let leHEIC = MetadataPreservationManager.encodeHEIC(cgImage: leRes.image, quality: 0.95, stripSpatialAux: true) {
                     croppedBase = st.defaults.enableGPSTagging
-                        ? LocationProvider.embeddingGPS(into: leHEIC, location: LocationProvider.shared.currentLocation)
+                        ? LocationProvider.embeddingGPS(into: leHEIC, location: st.captureLocation)
                         : leHEIC
                     longExpMergedCount = leRes.framesMerged
                     stages.append("long_exp_merged(\(leRes.framesMerged)f,\(leRes.framesRejected)rej)")
@@ -2120,7 +2161,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                     exportRAW = bundle.originalRAWURL
                 }
                 do {
-                    try await self.assetManager.exportToPhotosLibrary(fileURL: exportURL, rawURL: exportRAW)
+                    try await self.assetManager.exportToPhotosLibrary(fileURL: exportURL, rawURL: exportRAW, location: st.captureLocation)
                     var banner = (self.lastCaptureBanner ?? "Saved") + " · Photos ✓"
                     if st.defaults.autoDeleteAfterExport && !currentRecord.hasPendingBurstMerge && (!wantStyles3 || compatReady) {
                         self.assetManager.deleteAsset(saved.id)
@@ -2332,6 +2373,7 @@ private struct MultiPhaseCaptureState {
     let initialAperture: AutoOrManual<Double>
     let initialBokehProfile: OpticalBokehProfile
     let longExposureMode: LongExposureMode
+    let captureLocation: CLLocation?
     let defaults: CameraSettingsProfile
 
     var anchorHEIC: Data?

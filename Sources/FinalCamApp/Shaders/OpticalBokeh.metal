@@ -260,5 +260,6 @@ kernel void applyOpticalBokeh(
         sum += col * psf * gate * boost;
         total += psf * gate * boost;
     }
-    outputRGB.write(float4(clamp(sum / total + streak, 0.0f, 1.0f), orig.a), gid);
+    float3 blurredColor = (total > 1e-5f) ? (sum / total) : orig.rgb;
+    outputRGB.write(float4(clamp(blurredColor + streak, 0.0f, 1.0f), orig.a), gid);
 }
