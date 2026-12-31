@@ -1,0 +1,33 @@
+name: Export FinalCam Build 46 TXT Files
+
+on:
+  push:
+    branches:
+      - source-export/build-46-text
+
+permissions:
+  contents: read
+
+jobs:
+  package-source-text:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out exact export branch
+        uses: actions/checkout@v4
+        with:
+          ref: source-export/build-46-text
+      - name: Verify all three text exports exist
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s exports/FinalCam_Build46_Source_Part1.txt
+          test -s exports/FinalCam_Build46_Source_Part2.txt
+          test -s exports/FinalCam_Build46_Source_Part3.txt
+          wc -c exports/FinalCam_Build46_Source_Part*.txt
+      - name: Upload the three downloadable TXT files
+        uses: actions/upload-artifact@v4
+        with:
+          name: FinalCam-Build46-Source-TXT
+          path: exports/FinalCam_Build46_Source_Part*.txt
+          if-no-files-found: error
+          retention-days: 30
