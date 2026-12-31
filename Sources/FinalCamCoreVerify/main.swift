@@ -817,7 +817,7 @@ runTest("Build #50 verified repairs (ratio lift, EV clamp, routes, privacy, mp18
     let diagRep = DiagnosticReport(deviceModel: "iPhone18,2", osVersion: "27.0", thermalStateLabel: "nominal", capabilityMatrix: nil, events: [diagEv], stripLocationAndMedia: true)
     let dKeys = Set(diagRep.events[0].details.keys)
     check(!dKeys.contains("gps_lat") && !dKeys.contains("userFilePath") && !dKeys.contains("bundleURL") && dKeys.contains("relativeExposure") && dKeys.contains("platform"), "privacy filter mismatch: \(dKeys)")
-    if case .auto(let fb) = CameraSettingsProfile.factoryDefault.grainIntensity {
+    if case .auto(fallback: let fb) = CameraSettingsProfile.factoryDefault.grainIntensity {
         check(fb == 0.0, "grainIntensity auto fallback must be 0.0")
     } else {
         check(false, "grainIntensity factory default must be .auto(fallback: 0.0)")
