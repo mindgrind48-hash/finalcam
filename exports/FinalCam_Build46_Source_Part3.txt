@@ -10776,3 +10776,102 @@ extension HEIF {
     }
 }
 ==================== END FILE ====================
+
+
+==================== BEGIN FILE ====================
+PATH: Vendor/StylePortCore/Sources/StylePortCore/SharedSettings.swift
+SIZE: 2359 bytes
+GIT BLOB: 02ba8bd74945e0dd295460714b00bd4ac1df20df
+==================== FILE CONTENT ====================
+import Foundation
+
+/// The few settings the Share extension needs, mirrored by the app into an App Group so the
+/// extension follows them. The extension is a separate process with its own storage and cannot
+/// read the app's UserDefaults. Without the App Group (an install that was signed without it)
+/// the suite is private to each process and the extension simply uses the defaults.
+public enum SharedSettings {
+    public static let groupID = "group.com.nathanhanapps.styleport"
+    static let analyzePhotoKey = "analyzePhoto"
+    static let textureKey = "addTexture"
+    static let anyImageKey = "experimentalAnyImage"
+    static let detectPeopleKey = "experimentalDetectPeople"
+
+    /// Sideloading tools may rename the group to make it unique to the signing account; they
+    /// list the real names in the Info.plist (AltStore: ALTAppGroups).
+    static var suite: UserDefaults? {
+        let renamed = (Bundle.main.object(forInfoDictionaryKey: "ALTAppGroups") as? [String])?.first
+        return UserDefaults(suiteName: renamed ?? groupID)
+    }
+
+    /// Called by the app whenever its own settings change. A value is only written when it
+    /// differs, so an unchanged setting never touches the suite.
+    public static func mirror(analyzePhoto: Bool, texture: Bool, anyImage: Bool, detectPeople: Bool) {
+        guard let suite else { return }
+        for (key, value) in [(analyzePhotoKey, analyzePhoto), (textureKey, texture),
+                             (anyImageKey, anyImage), (detectPeopleKey, detectPeople)]
+        where suite.object(forKey: key) == nil || suite.bool(forKey: key) != value {
+            suite.set(value, forKey: key)
+        }
+    }
+
+    /// The options the extension starts from: the app's, or the app's defaults before it has
+    /// ever mirrored them.
+    public static func porterOptions() -> StylePortOptions {
+        let suite = suite
+        func flag(_ key: String, default value: Bool) -> Bool {
+            suite?.object(forKey: key) == nil ? value : (suite?.bool(forKey: key) ?? value)
+        }
+        let anyImage = flag(anyImageKey, default: false)
+        return StylePortOptions(
+            analyzePhoto: flag(analyzePhotoKey, default: true),
+            texture: flag(textureKey, default: true),
+            sdr: anyImage,
+            detectPeople: flag(detectPeopleKey, default: false))
+    }
+
+}
+==================== END FILE ====================
+
+
+==================== BEGIN FILE ====================
+PATH: Vendor/StylePortCore/Sources/StylePortCore/StylePortError.swift
+SIZE: 1646 bytes
+GIT BLOB: 99ab7c9f7fa40882a25cc629130879e9a66822e4
+==================== FILE CONTENT ====================
+import Foundation
+
+public enum StylePortError: LocalizedError, Equatable {
+    case invalidData(String)
+    case unsupportedPhoto
+    case missingResource(String)
+    case photoPermissionDenied
+    case photoSavePermissionDenied
+    case photoAssetUnavailable
+    case originalIsNotHEIC
+    case alreadyHasTexture
+    case saveFailed(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidData(let message):
+            return message
+        case .unsupportedPhoto:
+            return String(localized: "This HEIC is not supported yet.", bundle: .main)
+        case .missingResource(let name):
+            return String(localized: "A bundled StylePort resource is missing: \(name).", bundle: .main)
+        case .photoPermissionDenied:
+            return String(localized: "Photos access is required to retrieve the original HEIC and Live Photo video.", bundle: .main)
+        case .photoSavePermissionDenied:
+            return String(localized: "Photos add access is required to save the StylePort result.", bundle: .main)
+        case .photoAssetUnavailable:
+            return String(localized: "The selected Photos asset is no longer available.", bundle: .main)
+        case .originalIsNotHEIC:
+            return String(localized: "The selected asset's original photo is not HEIC.", bundle: .main)
+        case .alreadyHasTexture:
+            return String(localized: "This photo already has a Photographic Style and Texture/Grain.", bundle: .main)
+        case .saveFailed(let message):
+            return String(localized: "Could not save the result: \(message)", bundle: .main)
+        }
+    }
+}
+==================== END FILE ====================
