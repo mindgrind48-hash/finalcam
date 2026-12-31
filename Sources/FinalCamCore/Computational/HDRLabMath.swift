@@ -355,16 +355,16 @@ public enum HDRLabMath {
             let c4 = c * c * c * c
             return clamp01(c * (1.0 + 48.0 * c4) / (1.0 + 48.0 * c4 * c))
         }
-        let rr = clamp01(1.19687900 * ir - 0.09802088 * ig - 0.09902974 * ib)
-        let rg = clamp01(-0.05289685 * ir + 1.15190313 * ig - 0.09896118 * ib)
-        let rb = clamp01(-0.05297164 * ir - 0.09804345 * ig + 1.15107368 * ib)
+        let rawR = clamp01(1.19687900 * ir - 0.09802088 * ig - 0.09902974 * ib)
+        let rawG = clamp01(-0.05289685 * ir + 1.15190313 * ig - 0.09896118 * ib)
+        let rawB = clamp01(-0.05297164 * ir - 0.09804345 * ig + 1.15107368 * ib)
         // Luminance-proportional rational white lift: preserves skin/sunset RGB ratios strictly!
-        let rawL = 0.2126 * rr + 0.7152 * rg + 0.0722 * rb
+        let rawL = 0.2126 * rawR + 0.7152 * rawG + 0.0722 * rawB
         let liftL = whiteLift(rawL)
         let lScale = rawL > 1e-6 ? (liftL / rawL) : 1.0
-        var ar = rr * lScale
-        var ag = rg * lScale
-        var ab = rb * lScale
+        var ar = rawR * lScale
+        var ag = rawG * lScale
+        var ab = rawB * lScale
         let mx = max(ar, max(ag, ab))
         if mx > 1.0 {
             ar /= mx; ag /= mx; ab /= mx
