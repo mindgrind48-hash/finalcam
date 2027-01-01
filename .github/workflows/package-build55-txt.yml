@@ -1,0 +1,41 @@
+name: Package Build 55 TXT export
+
+on:
+  push:
+    branches:
+      - exports/build-55-source-3parts-2027-01-01
+    paths:
+      - .github/workflows/package-build55-txt.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout exact export branch
+        uses: actions/checkout@v6
+        with:
+          ref: exports/build-55-source-3parts-2027-01-01
+
+      - name: Verify and stage the three TXT files
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp exports/FinalCam_Build55_Complete_Source_Part1_of3.txt dist/
+          cp exports/FinalCam_Build55_Complete_Source_Part2_of3.txt dist/
+          cp exports/FinalCam_Build55_Complete_Source_Part3_of3.txt dist/
+          test "$(grep -hEc '^===== BEGIN FILE:' dist/*.txt | awk -F: '{s+=$NF} END {print s}')" -eq 110
+          ls -lh dist/
+
+      - name: Upload downloadable TXT files
+        uses: actions/upload-artifact@v7
+        with:
+          name: FinalCam-Build55-Three-TXT-Files
+          path: dist/*.txt
+          archive: true
+          if-no-files-found: error
+          retention-days: 30
