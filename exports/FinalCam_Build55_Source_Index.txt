@@ -1,0 +1,247 @@
+FINALCAM BUILD #55 — COMPLETE SOURCE EXPORT INDEX
+Repository: https://github.com/mindgrind48-hash/finalcam
+Successful GitHub Actions run: 53061425103
+Run number: 55 | Conclusion: success | Date: 2027-01-01
+Branch: antigravity/finalcam-build49-verified-fixes
+Exact source commit: ae7b0bc1a25b7639b642a6c70f0800533a3ae9d3
+Bundle identifier in project configuration: com.mindgrind.freshcam
+
+CONTENTS
+10 TXT parts contain all 110 text-based code, shader, test, configuration, workflow, and documentation files from the exact source commit above.
+Each file is included whole between BEGIN FILE and END FILE markers. File paths are preserved.
+
+TXT PARTS
+1. exports/FinalCam_Build55_Source_Part1.txt (Git blob 817567002a79fe98271ec65ce782a263b36591f6)
+2. exports/FinalCam_Build55_Source_Part2.txt (Git blob 25e11d705536b4a40a7f3ee10a8d4774ab3c076b)
+3. exports/FinalCam_Build55_Source_Part3.txt (Git blob 753a1d1c6b7445d43de561b2fc22c687c4b22fc7)
+4. exports/FinalCam_Build55_Source_Part4.txt (Git blob eb255627cba43be369b5cb7e41dd784eeec58dac)
+5. exports/FinalCam_Build55_Source_Part5.txt (Git blob 7f616a0bc47485b2b6ef8e31bddf61da1e705a86)
+6. exports/FinalCam_Build55_Source_Part6.txt (Git blob 53b8d0eed456c2caf9b96727d13dec8e766e99a4)
+7. exports/FinalCam_Build55_Source_Part7.txt (Git blob 620e38c395776f9cd00a9bb97df0c9bb43bd670a)
+8. exports/FinalCam_Build55_Source_Part8.txt (Git blob fa40b3bdd3b434b9da3d85563fdcf4b784ee8647)
+9. exports/FinalCam_Build55_Source_Part9.txt (Git blob 7daa243a1c18aaed8534a8455eb8c69f8dbd2a89)
+10. exports/FinalCam_Build55_Source_Part10.txt (Git blob f9804a19d08dce23bcae49176b4506073929de23)
+
+TEXT FILE INVENTORY (110 files)
+.github/workflows/ios-build.yml	15609 bytes
+.gitignore	375 bytes
+LICENSE	1359 bytes
+Package.swift	795 bytes
+README.md	6164 bytes
+Sources/FinalCamApp/App/FinalCam-Bridging-Header.h	21 bytes
+Sources/FinalCamApp/App/FinalCamApp.swift	528 bytes
+Sources/FinalCamApp/App/Info.plist	2247 bytes
+Sources/FinalCamApp/Camera/BurstCaptureController.swift	6883 bytes
+Sources/FinalCamApp/Camera/CameraCapabilityDetector.swift	17465 bytes
+Sources/FinalCamApp/Camera/CameraCaptureEngine.swift	170515 bytes
+Sources/FinalCamApp/Camera/CameraControlBridge.swift	3420 bytes
+Sources/FinalCamApp/Camera/DepthCaptureEngine.swift	4096 bytes
+Sources/FinalCamApp/Camera/LocationProvider.swift	5167 bytes
+Sources/FinalCamApp/Camera/MotionMeter.swift	15470 bytes
+Sources/FinalCamApp/Camera/RawCaptureEngine.swift	5425 bytes
+Sources/FinalCamApp/Diagnostics/CameraDiagnostics.swift	4967 bytes
+Sources/FinalCamApp/Interop/ShalielieBridge.swift	21143 bytes
+Sources/FinalCamApp/Processing/AIDepthEstimator.swift	7050 bytes
+Sources/FinalCamApp/Processing/BayerDNGReader.swift	12254 bytes
+Sources/FinalCamApp/Processing/FaceDetectionEngine.swift	6122 bytes
+Sources/FinalCamApp/Processing/FilmLookEngine.swift	16864 bytes
+Sources/FinalCamApp/Processing/FrameAlignmentEngine.swift	1208 bytes
+Sources/FinalCamApp/Processing/HDRLabEngine.swift	100942 bytes
+Sources/FinalCamApp/Processing/HDRMergeEngine.swift	53282 bytes
+Sources/FinalCamApp/Processing/HandheldLongExposureEngine.swift	9448 bytes
+Sources/FinalCamApp/Processing/MetalContext.swift	9836 bytes
+Sources/FinalCamApp/Processing/NightSightEngine.swift	2914 bytes
+Sources/FinalCamApp/Processing/PortraitBokehEngine.swift	15282 bytes
+Sources/FinalCamApp/Processing/ProcessingPipeline.swift	26441 bytes
+Sources/FinalCamApp/Processing/SemanticSceneMaskBuilder.swift	6994 bytes
+Sources/FinalCamApp/Processing/SkinTextureEngine.swift	8097 bytes
+Sources/FinalCamApp/Processing/SubjectSegmentationEngine.swift	8284 bytes
+Sources/FinalCamApp/Processing/ToneMappingEngine.swift	3457 bytes
+Sources/FinalCamApp/Processing/TrueRadianceHDREngine.swift	34376 bytes
+Sources/FinalCamApp/Resources/Assets.xcassets/AccentColor.colorset/Contents.json	329 bytes
+Sources/FinalCamApp/Resources/Assets.xcassets/AppIcon.appiconset/Contents.json	211 bytes
+Sources/FinalCamApp/Resources/Assets.xcassets/Contents.json	63 bytes
+Sources/FinalCamApp/Shaders/Demosaic.metal	6209 bytes
+Sources/FinalCamApp/Shaders/HDRLab.metal	39518 bytes
+Sources/FinalCamApp/Shaders/OpticalBokeh.metal	13762 bytes
+Sources/FinalCamApp/Shaders/SkinTexture.metal	10593 bytes
+Sources/FinalCamApp/Shaders/ToneMapping.metal	7024 bytes
+Sources/FinalCamApp/Shaders/TrueRadianceHDR.metal	20849 bytes
+Sources/FinalCamApp/Storage/MetadataPreservationManager.swift	20869 bytes
+Sources/FinalCamApp/Storage/NonDestructiveEditManager.swift	1891 bytes
+Sources/FinalCamApp/Storage/PhotoAssetManager.swift	35949 bytes
+Sources/FinalCamApp/Storage/SettingsManager.swift	16084 bytes
+Sources/FinalCamApp/UI/CameraPreviewView.swift	10178 bytes
+Sources/FinalCamApp/UI/CameraView.swift	91122 bytes
+Sources/FinalCamApp/UI/DiagnosticsView.swift	6281 bytes
+Sources/FinalCamApp/UI/GalleryView.swift	9751 bytes
+Sources/FinalCamApp/UI/PhotoEditorView.swift	71805 bytes
+Sources/FinalCamApp/UI/PhotoStylesImporterView.swift	15251 bytes
+Sources/FinalCamApp/UI/SettingsView.swift	26669 bytes
+Sources/FinalCamApp/UI/ViewfinderAidOverlays.swift	5591 bytes
+Sources/FinalCamCore/Computational/AISceneRouter.swift	9795 bytes
+Sources/FinalCamCore/Computational/DemosaicMath.swift	6849 bytes
+Sources/FinalCamCore/Computational/ExposureFusionMath.swift	10531 bytes
+Sources/FinalCamCore/Computational/FrameAlignmentMath.swift	14628 bytes
+Sources/FinalCamCore/Computational/HDRLabMath.swift	38004 bytes
+Sources/FinalCamCore/Computational/MotionMeterMath.swift	16282 bytes
+Sources/FinalCamCore/Computational/OpticalBokehMath.swift	7075 bytes
+Sources/FinalCamCore/Computational/SceneAnalyzer.swift	18617 bytes
+Sources/FinalCamCore/Computational/SkinTextureMath.swift	14584 bytes
+Sources/FinalCamCore/Computational/ToneMappingMath.swift	7281 bytes
+Sources/FinalCamCore/Computational/TrueRadianceMath.swift	15174 bytes
+Sources/FinalCamCore/Computational/WienerMergeMath.swift	11085 bytes
+Sources/FinalCamCore/Models/CameraModels.swift	30012 bytes
+Sources/FinalCamCore/Models/DiagnosticModels.swift	4291 bytes
+Sources/FinalCamCore/Models/EditRecipe.swift	25595 bytes
+Sources/FinalCamCore/Models/SettingsModels.swift	24970 bytes
+Sources/FinalCamCore/Storage/AssetBundleLayout.swift	11515 bytes
+Sources/FinalCamCoreVerify/main.swift	64573 bytes
+THIRD_PARTY_NOTICES.md	5633 bytes
+Tests/FinalCamAppTests/IntegrationContractTests.swift	853 bytes
+Tests/FinalCamCoreTests/ComputationalTests.swift	18833 bytes
+Tests/FinalCamCoreTests/PersistenceAndModelsTests.swift	8862 bytes
+Tests/FinalCamCoreTests/SkinAndBokehTests.swift	6199 bytes
+Vendor/StylePortCore/Resources/Models/README.md	217 bytes
+Vendor/StylePortCore/Resources/Profiles/45-15/manifest.json	2836 bytes
+Vendor/StylePortCore/Resources/Profiles/48-12/manifest.json	2511 bytes
+Vendor/StylePortCore/Sources/StylePortCore/AppleBytes.swift	5492 bytes
+Vendor/StylePortCore/Sources/StylePortCore/BinaryPlist.swift	17342 bytes
+Vendor/StylePortCore/Sources/StylePortCore/ByteBuffer.swift	3289 bytes
+Vendor/StylePortCore/Sources/StylePortCore/DonorProfile.swift	4153 bytes
+Vendor/StylePortCore/Sources/StylePortCore/Exif.swift	11659 bytes
+Vendor/StylePortCore/Sources/StylePortCore/Graft.swift	13274 bytes
+Vendor/StylePortCore/Sources/StylePortCore/HEIF.swift	37829 bytes
+Vendor/StylePortCore/Sources/StylePortCore/ISOBoxes.swift	2085 bytes
+Vendor/StylePortCore/Sources/StylePortCore/LinearThumbnailEncoder.swift	12815 bytes
+Vendor/StylePortCore/Sources/StylePortCore/LivePhotoAperture.swift	8145 bytes
+Vendor/StylePortCore/Sources/StylePortCore/LivePhotoVideo.swift	24040 bytes
+Vendor/StylePortCore/Sources/StylePortCore/MediaPipeFaces.swift	12300 bytes
+Vendor/StylePortCore/Sources/StylePortCore/PeopleDetection.swift	17473 bytes
+Vendor/StylePortCore/Sources/StylePortCore/RasterImport.swift	24269 bytes
+Vendor/StylePortCore/Sources/StylePortCore/SharedSettings.swift	2354 bytes
+Vendor/StylePortCore/Sources/StylePortCore/StyleMaps.swift	8981 bytes
+Vendor/StylePortCore/Sources/StylePortCore/StylePortError.swift	1870 bytes
+Vendor/StylePortCore/Sources/StylePortCore/StylePorter.swift	41759 bytes
+Vendor/StylePortCore/Sources/StylePortCore/Texture.swift	29650 bytes
+Vendor/StylePortCore/Sources/StylePortCore/TileSwap.swift	14068 bytes
+docs/COMPUTATIONAL_PHOTOGRAPHY_DESIGN.md	19356 bytes
+docs/HARDWARE_CAPABILITY_MATRIX.md	10363 bytes
+docs/IMPLEMENTATION_PLAN.md	11335 bytes
+docs/RELEASE_VALIDATION.md	10603 bytes
+docs/RESEARCH.md	11299 bytes
+docs/SHALIELIE_INTEGRATION.md	13133 bytes
+docs/TECHNICAL_RISKS.md	6084 bytes
+project.yml	3829 bytes
+
+BINARY / NON-TEXT FILE INVENTORY (103 files; not embedded in TXT)
+Sources/FinalCamApp/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon.png	229897 bytes	d1ffbe6de71aa994cf6996645cf8e69d6ae05ca8
+Vendor/StylePortCore/LICENSE	5171 bytes	4e49a8449b2b1ecfcf11a4af083c16b44eeb7c93
+Vendor/StylePortCore/Resources/Profiles/45-15/ftyp.bin	52 bytes	36afe6af43ed4495c3b47571ab885e13424d8372
+Vendor/StylePortCore/Resources/Profiles/45-15/makernote_0x54.bin	109 bytes	9e2b3b534c3b4d301ac3a3b38a6ce2aae6926635
+Vendor/StylePortCore/Resources/Profiles/45-15/meta.bin	35646 bytes	6ec01021acc3136d2619d3b7900d844df5f394cd
+Vendor/StylePortCore/Resources/Profiles/45-15/payloads/100.bin	103 bytes	02845f9943c863246034a39559fc131f1c924a77
+Vendor/StylePortCore/Resources/Profiles/45-15/payloads/101.bin	103 bytes	02845f9943c863246034a39559fc131f1c924a77
+Vendor/StylePortCore/Resources/Profiles/45-15/payloads/102.bin	103 bytes	02845f9943c863246034a39559fc131f1c924a77
+Vendor/StylePortCore/Resources/Profiles/45-15/payloads/103.bin	103 bytes	02845f9943c863246034a39559fc131f1c924a77
+Vendor/StylePortCore/Resources/Profiles/45-15/payloads/104.bin	103 bytes	02845f9943c863246034a39559fc131f1c924a77
+Vendor/StylePortCore/Resources/Profiles/45-15/payloads/105.bin	103 bytes	02845f9943c863246034a39559fc131f1c924a77
+Vendor/StylePortCore/Resources/Profiles/45-15/payloads/106.bin	103 bytes	02845f9943c863246034a39559fc131f1c924a77
+Vendor/StylePortCore/Resources/Profiles/45-15/payloads/107.bin	103 bytes	02845f9943c863246034a39559fc131f1c924a77
+Vendor/StylePortCore/Resources/Profiles/45-15/payloads/108.bin	103 bytes	02845f9943c863246034a39559fc131f1c924a77
+Vendor/StylePortCore/Resources/Profiles/45-15/payloads/109.bin	103 bytes	02845f9943c863246034a39559fc131f1c924a77
+Vendor/StylePortCore/Resources/Profiles/45-15/payloads/110.bin	103 bytes	02845f9943c863246034a39559fc131f1c924a77
+Vendor/StylePortCore/Resources/Profiles/45-15/payloads/111.bin	103 bytes	02845f9943c863246034a39559fc131f1c924a77
+Vendor/StylePortCore/Resources/Profiles/45-15/payloads/112.bin	103 bytes	02845f9943c863246034a39559fc131f1c924a77
+Vendor/StylePortCore/Resources/Profiles/45-15/payloads/113.bin	103 bytes	02845f9943c863246034a39559fc131f1c924a77
+Vendor/StylePortCore/Resources/Profiles/45-15/payloads/114.bin	103 bytes	02845f9943c863246034a39559fc131f1c924a77
+Vendor/StylePortCore/Resources/Profiles/45-15/payloads/115.bin	103 bytes	02845f9943c863246034a39559fc131f1c924a77
+Vendor/StylePortCore/Resources/Profiles/45-15/payloads/116.bin	103 bytes	02845f9943c863246034a39559fc131f1c924a77
+Vendor/StylePortCore/Resources/Profiles/45-15/payloads/117.bin	103 bytes	02845f9943c863246034a39559fc131f1c924a77
+Vendor/StylePortCore/Resources/Profiles/45-15/payloads/118.bin	103 bytes	02845f9943c863246034a39559fc131f1c924a77
+Vendor/StylePortCore/Resources/Profiles/45-15/payloads/120.bin	445 bytes	dfafe4c6de6812ca911f49657de471ef38636375
+Vendor/StylePortCore/Resources/Profiles/45-15/payloads/123.bin	57634 bytes	8e2fcaa40cbfb599e598fde0c07b5dedfde3264f
+Vendor/StylePortCore/Resources/Profiles/45-15/payloads/64.bin	1393 bytes	ae52a27de9f568d78fb8645baba043c07620870f
+Vendor/StylePortCore/Resources/Profiles/45-15/payloads/65.bin	453 bytes	1af5894f2715fb95f47d40908de13f18059bc445
+Vendor/StylePortCore/Resources/Profiles/45-15/payloads/66.bin	10116 bytes	2dae1b41f03ab5256eb0b038b4455b19bc510e8b
+Vendor/StylePortCore/Resources/Profiles/45-15/payloads/67.bin	453 bytes	1af5894f2715fb95f47d40908de13f18059bc445
+Vendor/StylePortCore/Resources/Profiles/45-15/payloads/68.bin	4565 bytes	868ad7e907277ac0c1ab4a40c1dcf46fbe296a3b
+Vendor/StylePortCore/Resources/Profiles/45-15/payloads/69.bin	758 bytes	7fc41bfae45a1519d9b38f68ef8090da25d0907b
+Vendor/StylePortCore/Resources/Profiles/45-15/payloads/71.bin	103 bytes	02845f9943c863246034a39559fc131f1c924a77
+Vendor/StylePortCore/Resources/Profiles/45-15/payloads/72.bin	103 bytes	02845f9943c863246034a39559fc131f1c924a77
+Vendor/StylePortCore/Resources/Profiles/45-15/payloads/73.bin	103 bytes	02845f9943c863246034a39559fc131f1c924a77
+Vendor/StylePortCore/Resources/Profiles/45-15/payloads/74.bin	103 bytes	02845f9943c863246034a39559fc131f1c924a77
+Vendor/StylePortCore/Resources/Profiles/45-15/payloads/75.bin	103 bytes	02845f9943c863246034a39559fc131f1c924a77
+Vendor/StylePortCore/Resources/Profiles/45-15/payloads/76.bin	103 bytes	02845f9943c863246034a39559fc131f1c924a77
+Vendor/StylePortCore/Resources/Profiles/45-15/payloads/77.bin	103 bytes	02845f9943c863246034a39559fc131f1c924a77
+Vendor/StylePortCore/Resources/Profiles/45-15/payloads/78.bin	103 bytes	02845f9943c863246034a39559fc131f1c924a77
+Vendor/StylePortCore/Resources/Profiles/45-15/payloads/79.bin	103 bytes	02845f9943c863246034a39559fc131f1c924a77
+Vendor/StylePortCore/Resources/Profiles/45-15/payloads/80.bin	103 bytes	02845f9943c863246034a39559fc131f1c924a77
+Vendor/StylePortCore/Resources/Profiles/45-15/payloads/81.bin	103 bytes	02845f9943c863246034a39559fc131f1c924a77
+Vendor/StylePortCore/Resources/Profiles/45-15/payloads/82.bin	103 bytes	02845f9943c863246034a39559fc131f1c924a77
+Vendor/StylePortCore/Resources/Profiles/45-15/payloads/83.bin	103 bytes	02845f9943c863246034a39559fc131f1c924a77
+Vendor/StylePortCore/Resources/Profiles/45-15/payloads/84.bin	103 bytes	02845f9943c863246034a39559fc131f1c924a77
+Vendor/StylePortCore/Resources/Profiles/45-15/payloads/85.bin	103 bytes	02845f9943c863246034a39559fc131f1c924a77
+Vendor/StylePortCore/Resources/Profiles/45-15/payloads/86.bin	103 bytes	02845f9943c863246034a39559fc131f1c924a77
+Vendor/StylePortCore/Resources/Profiles/45-15/payloads/87.bin	103 bytes	02845f9943c863246034a39559fc131f1c924a77
+Vendor/StylePortCore/Resources/Profiles/45-15/payloads/88.bin	103 bytes	02845f9943c863246034a39559fc131f1c924a77
+Vendor/StylePortCore/Resources/Profiles/45-15/payloads/89.bin	103 bytes	02845f9943c863246034a39559fc131f1c924a77
+Vendor/StylePortCore/Resources/Profiles/45-15/payloads/90.bin	103 bytes	02845f9943c863246034a39559fc131f1c924a77
+Vendor/StylePortCore/Resources/Profiles/45-15/payloads/91.bin	103 bytes	02845f9943c863246034a39559fc131f1c924a77
+Vendor/StylePortCore/Resources/Profiles/45-15/payloads/92.bin	103 bytes	02845f9943c863246034a39559fc131f1c924a77
+Vendor/StylePortCore/Resources/Profiles/45-15/payloads/93.bin	103 bytes	02845f9943c863246034a39559fc131f1c924a77
+Vendor/StylePortCore/Resources/Profiles/45-15/payloads/94.bin	103 bytes	02845f9943c863246034a39559fc131f1c924a77
+Vendor/StylePortCore/Resources/Profiles/45-15/payloads/95.bin	103 bytes	02845f9943c863246034a39559fc131f1c924a77
+Vendor/StylePortCore/Resources/Profiles/45-15/payloads/96.bin	103 bytes	02845f9943c863246034a39559fc131f1c924a77
+Vendor/StylePortCore/Resources/Profiles/45-15/payloads/97.bin	103 bytes	02845f9943c863246034a39559fc131f1c924a77
+Vendor/StylePortCore/Resources/Profiles/45-15/payloads/98.bin	103 bytes	02845f9943c863246034a39559fc131f1c924a77
+Vendor/StylePortCore/Resources/Profiles/45-15/payloads/99.bin	103 bytes	02845f9943c863246034a39559fc131f1c924a77
+Vendor/StylePortCore/Resources/Profiles/48-12/ftyp.bin	52 bytes	af2d61125571386a2c0c677c4ab5cc38fb9a2eed
+Vendor/StylePortCore/Resources/Profiles/48-12/makernote_0x54.bin	109 bytes	9e2b3b534c3b4d301ac3a3b38a6ce2aae6926635
+Vendor/StylePortCore/Resources/Profiles/48-12/meta.bin	34787 bytes	2705c4024abc3b74c4147ecbdd4bec8bfa9c1468
+Vendor/StylePortCore/Resources/Profiles/48-12/payloads/100.bin	3892 bytes	12f7eb3036fc23b805839739c8b5e80d310ccf98
+Vendor/StylePortCore/Resources/Profiles/48-12/payloads/101.bin	453 bytes	1af5894f2715fb95f47d40908de13f18059bc445
+Vendor/StylePortCore/Resources/Profiles/48-12/payloads/102.bin	445 bytes	37cb7648a4f4c91d59e5f5ce1a7a629601f42fda
+Vendor/StylePortCore/Resources/Profiles/48-12/payloads/105.bin	57601 bytes	ea96a54ebc5715788f9bb7bd2d35197c090d71cc
+Vendor/StylePortCore/Resources/Profiles/48-12/payloads/52.bin	103 bytes	02845f9943c863246034a39559fc131f1c924a77
+Vendor/StylePortCore/Resources/Profiles/48-12/payloads/53.bin	103 bytes	02845f9943c863246034a39559fc131f1c924a77
+Vendor/StylePortCore/Resources/Profiles/48-12/payloads/54.bin	103 bytes	02845f9943c863246034a39559fc131f1c924a77
+Vendor/StylePortCore/Resources/Profiles/48-12/payloads/55.bin	103 bytes	02845f9943c863246034a39559fc131f1c924a77
+Vendor/StylePortCore/Resources/Profiles/48-12/payloads/56.bin	103 bytes	02845f9943c863246034a39559fc131f1c924a77
+Vendor/StylePortCore/Resources/Profiles/48-12/payloads/57.bin	103 bytes	02845f9943c863246034a39559fc131f1c924a77
+Vendor/StylePortCore/Resources/Profiles/48-12/payloads/58.bin	103 bytes	02845f9943c863246034a39559fc131f1c924a77
+Vendor/StylePortCore/Resources/Profiles/48-12/payloads/59.bin	103 bytes	02845f9943c863246034a39559fc131f1c924a77
+Vendor/StylePortCore/Resources/Profiles/48-12/payloads/60.bin	103 bytes	02845f9943c863246034a39559fc131f1c924a77
+Vendor/StylePortCore/Resources/Profiles/48-12/payloads/61.bin	103 bytes	02845f9943c863246034a39559fc131f1c924a77
+Vendor/StylePortCore/Resources/Profiles/48-12/payloads/62.bin	103 bytes	02845f9943c863246034a39559fc131f1c924a77
+Vendor/StylePortCore/Resources/Profiles/48-12/payloads/63.bin	103 bytes	02845f9943c863246034a39559fc131f1c924a77
+Vendor/StylePortCore/Resources/Profiles/48-12/payloads/64.bin	103 bytes	02845f9943c863246034a39559fc131f1c924a77
+Vendor/StylePortCore/Resources/Profiles/48-12/payloads/65.bin	103 bytes	02845f9943c863246034a39559fc131f1c924a77
+Vendor/StylePortCore/Resources/Profiles/48-12/payloads/66.bin	103 bytes	02845f9943c863246034a39559fc131f1c924a77
+Vendor/StylePortCore/Resources/Profiles/48-12/payloads/67.bin	103 bytes	02845f9943c863246034a39559fc131f1c924a77
+Vendor/StylePortCore/Resources/Profiles/48-12/payloads/68.bin	103 bytes	02845f9943c863246034a39559fc131f1c924a77
+Vendor/StylePortCore/Resources/Profiles/48-12/payloads/69.bin	103 bytes	02845f9943c863246034a39559fc131f1c924a77
+Vendor/StylePortCore/Resources/Profiles/48-12/payloads/70.bin	103 bytes	02845f9943c863246034a39559fc131f1c924a77
+Vendor/StylePortCore/Resources/Profiles/48-12/payloads/71.bin	103 bytes	02845f9943c863246034a39559fc131f1c924a77
+Vendor/StylePortCore/Resources/Profiles/48-12/payloads/72.bin	103 bytes	02845f9943c863246034a39559fc131f1c924a77
+Vendor/StylePortCore/Resources/Profiles/48-12/payloads/73.bin	103 bytes	02845f9943c863246034a39559fc131f1c924a77
+Vendor/StylePortCore/Resources/Profiles/48-12/payloads/74.bin	103 bytes	02845f9943c863246034a39559fc131f1c924a77
+Vendor/StylePortCore/Resources/Profiles/48-12/payloads/75.bin	103 bytes	02845f9943c863246034a39559fc131f1c924a77
+Vendor/StylePortCore/Resources/Profiles/48-12/payloads/76.bin	103 bytes	02845f9943c863246034a39559fc131f1c924a77
+Vendor/StylePortCore/Resources/Profiles/48-12/payloads/77.bin	103 bytes	02845f9943c863246034a39559fc131f1c924a77
+Vendor/StylePortCore/Resources/Profiles/48-12/payloads/78.bin	103 bytes	02845f9943c863246034a39559fc131f1c924a77
+Vendor/StylePortCore/Resources/Profiles/48-12/payloads/79.bin	103 bytes	02845f9943c863246034a39559fc131f1c924a77
+Vendor/StylePortCore/Resources/Profiles/48-12/payloads/80.bin	103 bytes	02845f9943c863246034a39559fc131f1c924a77
+Vendor/StylePortCore/Resources/Profiles/48-12/payloads/81.bin	103 bytes	02845f9943c863246034a39559fc131f1c924a77
+Vendor/StylePortCore/Resources/Profiles/48-12/payloads/96.bin	873 bytes	e7599f50bf0ff925743bfd5fe8bb2badca2165a9
+Vendor/StylePortCore/Resources/Profiles/48-12/payloads/97.bin	758 bytes	7fc41bfae45a1519d9b38f68ef8090da25d0907b
+Vendor/StylePortCore/Resources/Profiles/48-12/payloads/98.bin	873 bytes	e7599f50bf0ff925743bfd5fe8bb2badca2165a9
+Vendor/StylePortCore/Resources/Profiles/48-12/payloads/99.bin	453 bytes	1af5894f2715fb95f47d40908de13f18059bc445
+Vendor/StylePortCore/Resources/Profiles/live-photo-video/template.mov	97162 bytes	1293a92356b197442b154b4df5c6f75e753854cb
+
+LIMITATION
+Binary resources such as AppIcon.png, .bin profile payloads, and template.mov are listed but not encoded as text. Use the exact original commit or repository checkout to obtain those binary assets.
+
+VERIFICATION
+Git tree inventory: 250 entries; text files: 110; binary/non-text files: 103.
+TXT parts were fetched from the exact commit SHA. This index identifies the source snapshot and every included/excluded repository blob.

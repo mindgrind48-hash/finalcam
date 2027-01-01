@@ -1,0 +1,152 @@
+FINALCAM BUILD #55 SOURCE EXPORT
+Repository: https://github.com/mindgrind48-hash/finalcam
+Successful Actions run: 53061425103
+Branch: antigravity/finalcam-build49-verified-fixes
+Source commit: ae7b0bc1a25b7639b642a6c70f0800533a3ae9d3
+Text file batch: 10 of 10
+
+
+===== BEGIN FILE: docs/TECHNICAL_RISKS.md =====
+# FinalCam — Technical Risks & Mitigations
+
+| ID | Risk Area | Severity | Root Cause / Constraint | Mitigation Strategy | Status |
+|---|---|---|---|---|---|
+| R1 | **48 MP Bayer RAW & Depth Mutual Exclusions** | High | On iPhone Pro devices, `AVCapturePhotoOutput` often forbids simultaneous 48 MP Bayer RAW + depth delivery, or restricts Bayer RAW to physical cameras only. | `CameraCapabilityDetector` probes actual `AVCapturePhotoOutput` properties per topology and format. Exposes **Physical Camera Topology** (RAW/HDR+/Night/Process Zero) and **Virtual Depth Topology** (Portrait/Depth/Mattes) cleanly with explicit UI availability explanations. | Mitigated in design; **Verify on hardware** |
+| R2 | **ProRAW Cannot Be Bracketed** | High | Apple docs prohibit `AVCapturePhotoBracketSettings` with ProRAW pixel formats; requesting it throws `NSInvalidArgumentException`. | Strictly guard `BurstCaptureController` to accept only `isBayerRAWPixelFormat` (or processed HEIF/JPEG fallback) for brackets. ProRAW is captured single-frame only. | Mitigated in code + tests |
+| R3 | **Burst Memory Exhaustion (OOM)** | High | A single 48 MP 14-bit Bayer RAW frame uses ~96 MB uncompressed; 8 frames in RAM = ~768 MB + Metal textures (>1.5 GB total), risking iOS jetsam termination. | Default HDR+/Night multi-frame bursts to **12 MP Bayer** (~24 MB/frame) unless free memory allows; process frames in **streaming accumulator** (reference + running Wiener accumulator, releasing each frame buffer immediately after merging!); cap queue depth and react to `UIApplication.didReceiveMemoryWarningNotification`. | Mitigated in architecture |
+| R4 | **Thermal Throttling** | Medium | Sustained 48 MP preview + Vision + Metal burst merging drives sustained GPU/ANE heat. | Monitor `ProcessInfo.processInfo.thermalState`; automatically step down burst frame count (e.g., 10 → 4), pause non-essential live Vision requests, and cool down gracefully with UI status badge. | Mitigated in architecture |
+| R5 | **Ghosting / Double Faces in HDR+ & Night** | High | Moving people in multi-frame bursts produce double silhouettes if naive frame averaging is used. | Pre-shutter `MotionMeter` caps shutter & selects constant highlight-protecting exposure for moving subjects; tile-based 2D DFT Wiener shrinkage (`A_k`) rejects misaligned/moved frequencies and falls back to the sharp reference frame. | Mitigated; real-world tuning needs device photos |
+| R6 | **Plastic Skin / Blurred Eyes & Hair** | High | Naive face blur destroys pores, eyelashes, eyebrows, and hair texture. | Feature exclusion masks from `VNDetectFaceLandmarksRequest` + semantic mattes (`.hair`, `.teeth`, `.glasses`) + 3-band guided-filter frequency separation preserving pores (`H` band) while attenuating blemish mid-band (`M` band). | Mitigated + unit tested |
+| R7 | **Shalielie Experimental / License Risk** | Medium | `Shalielie` (`v0.7.5`) uses **MITNC-1.0** (not standard MIT) and reverse-engineered private metadata structures (`texture_styles`, `HardwareModel = iPhone19,2`). Apple Photos behavior can change in future iOS releases. | Vendor `StylePortCore` cleanly in isolated `Vendor/StylePortCore/` with verbatim `LICENSE` + Section 2 flow-down. Keep `ShalielieBridge` strictly **optional** and non-destructive (always preserves original; verifies output decodes & preserves aux data before saving). FinalCam's own `SkinTextureEngine` never depends on Shalielie. | Mitigated |
+| R8 | **No Physical iPhone 17 Pro Max Attached** | High | This Windows build/research session has no USB-connected iPhone 17 Pro Max or macOS Simulator. | Build pure-Swift deterministic unit tests for all algorithms (`FinalCamCoreTests`), compile Metal shaders for both `iphoneos` and `iphonesimulator`, verify Release `arm64` build in Linux ARM64 CI, and mark all device-only runtime checks as `NOT VERIFIED`. Include built-in `CameraDiagnostics` exporter for rapid first-device validation. | Honestly documented |
+| R9 | **Linux ARM64 iDroid Toolchain Caveats** | Medium | `owngoal-dev/xcodebuild-linux-action-arm64` runs `xcodebuild` inside a headless Linux ARM64 macOS guest (`tiann/iDroid`). It cannot run UI tests, iOS Simulator boots, or Apple Developer code signing. Third-party toolchain releases can also update or break. | Pin exact action tag (`v1.3.0`) and toolchain tag (`toolchain-xcode-27.3`), verify runner architecture (`aarch64`), compile Metal shaders separately with `-Wall`, run `FinalCamCore` tests with `swift test`, preserve full logs on failure, and label generated IPA strictly **UNSIGNED**. | Mitigated |
+| R10 | **iPhone 17 Pro Max Front 18 MP Center Stage** | Medium | Square sensor dynamic aspect ratio APIs (`dynamicAspectRatio`, `AVCaptureSmartFramingMonitor`) are recent (iOS 26+ SDK) and untested on hardware here; `StylePortCore` delta-map table lacks native 18 MP square dimensions. | Guard new Center Stage APIs carefully behind `#if compiler` / `@available` / runtime checks (`responds(to:)` / `supportedDynamicAspectRatios`). Disclose unsupported native Shalielie routes cleanly instead of crashing. | Mitigated; **Verify on hardware** |
+| R11 | **Color Space & HDR Gain Map Corruption** | High | Converting HDR HEICs through naive `UIImage`/`UIGraphics` strips P3 gamut, 10-bit depth, HDR gain map, depth map, and Exif orientation. | Perform all rendering in **linear Display P3 `RGBA16Float`** (`CGColorSpace.displayP3`) and save via `ImageIO` (`CGImageDestination`) explicitly re-attaching original Exif, orientation, HDR gain map (`kCGImageAuxiliaryDataTypeHDRGainMap`), depth (`kCGImageAuxiliaryDataTypeDisparity`/`Depth`), Portrait matte, and semantic mattes — plus immutable sidecar storage. | Mitigated in architecture |
+| R12 | **Unsigned IPA Sideloading Expiry** | Low | Free Apple ID sideloading (AltStore / SideStore / Sideloadly) requires 7-day re-signing and limits app IDs per week. | Keep FinalCam as a single main app target + embedded `StylePortCore.framework` (no Share Extension eating extra App IDs!). Provide clear sideloading instructions in `README.md`. | Mitigated |
+
+===== END FILE: docs/TECHNICAL_RISKS.md =====
+
+===== BEGIN FILE: project.yml =====
+name: FinalCam
+options:
+  bundleIdPrefix: com.mindgrind
+  deploymentTarget:
+    iOS: "17.0"
+  xcodeVersion: "26.0"
+  createIntermediateGroups: true
+  developmentLanguage: en
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "1"
+    IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+    ENABLE_BITCODE: "NO"
+    CLANG_ENABLE_MODULES: "YES"
+targets:
+  StylePortCore:
+    type: framework
+    platform: iOS
+    sources:
+      - path: Vendor/StylePortCore/Sources/StylePortCore
+      - path: Vendor/StylePortCore/Resources/Profiles
+        type: folder
+        buildPhase: resources
+      - path: Vendor/StylePortCore/Resources/Models
+        type: folder
+        buildPhase: resources
+      - path: Vendor/StylePortCore/LICENSE
+        buildPhase: resources
+    dependencies:
+      - framework: Vendor/MediaPipe/MediaPipeTasksVision.xcframework
+        embed: false
+      - framework: Vendor/MediaPipe/MediaPipeTasksCommon.xcframework
+        embed: false
+      - framework: Vendor/MediaPipe/MediaPipeTaskGraphs_library.xcframework
+        embed: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.mindgrind.freshcam.styleportcore
+        PRODUCT_NAME: StylePortCore
+        DEFINES_MODULE: YES
+        SKIP_INSTALL: YES
+        GENERATE_INFOPLIST_FILE: YES
+        DYLIB_INSTALL_NAME_BASE: "@rpath"
+        TARGETED_DEVICE_FAMILY: "1"
+        SUPPORTS_MACCATALYST: NO
+        CODE_SIGNING_ALLOWED: NO
+        OTHER_LDFLAGS: "$(inherited) -all_load -lc++ -lsqlite3 -framework Accelerate -framework AVFoundation -framework CoreMedia -framework AudioToolbox -framework CoreGraphics -framework CoreImage -framework CoreVideo -framework QuartzCore"
+  FinalCamCore:
+    type: framework
+    platform: iOS
+    sources:
+      - path: Sources/FinalCamCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.mindgrind.freshcam.core
+        PRODUCT_NAME: FinalCamCore
+        DEFINES_MODULE: YES
+        SKIP_INSTALL: YES
+        GENERATE_INFOPLIST_FILE: YES
+        DYLIB_INSTALL_NAME_BASE: "@rpath"
+        TARGETED_DEVICE_FAMILY: "1"
+        SUPPORTS_MACCATALYST: NO
+        CODE_SIGNING_ALLOWED: NO
+  FinalCam:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources/FinalCamApp
+        excludes:
+          - App/Info.plist
+      - path: Vendor/DepthModels/DepthAnythingV2SmallF16.mlpackage
+        type: folder
+        buildPhase: resources
+    dependencies:
+      - target: FinalCamCore
+        embed: true
+      - target: StylePortCore
+        embed: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.mindgrind.freshcam
+        PRODUCT_NAME: FinalCam
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: Sources/FinalCamApp/App/Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        TARGETED_DEVICE_FAMILY: "1"
+        SUPPORTS_MACCATALYST: NO
+        METAL_COMPILER_FLAGS: "-Wall"
+        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks"
+        SWIFT_EMIT_LOC_STRINGS: NO
+        SWIFT_OBJC_BRIDGING_HEADER: Sources/FinalCamApp/App/FinalCam-Bridging-Header.h
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
+        CODE_SIGN_IDENTITY: ""
+  FinalCamAppTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: Tests/FinalCamAppTests
+    dependencies:
+      - target: FinalCam
+      - target: FinalCamCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.mindgrind.freshcam.apptests
+        GENERATE_INFOPLIST_FILE: YES
+        CODE_SIGNING_ALLOWED: NO
+schemes:
+  FinalCam:
+    build:
+      targets:
+        FinalCam: all
+        FinalCamCore: all
+        StylePortCore: all
+        FinalCamAppTests: [test]
+    test:
+      targets:
+        - FinalCamAppTests
+
+===== END FILE: project.yml =====

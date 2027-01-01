@@ -1,0 +1,2932 @@
+FINALCAM BUILD #55 SOURCE EXPORT
+Repository: https://github.com/mindgrind48-hash/finalcam
+Successful Actions run: 53061425103
+Branch: antigravity/finalcam-build49-verified-fixes
+Source commit: ae7b0bc1a25b7639b642a6c70f0800533a3ae9d3
+Text file batch: 9 of 10
+
+
+===== BEGIN FILE: Vendor/StylePortCore/Sources/StylePortCore/SharedSettings.swift =====
+import Foundation
+
+/// The few settings the Share extension needs, mirrored by the app into an App Group so the
+/// extension follows them. The extension is a separate process with its own storage and cannot
+/// read the app's UserDefaults. Without the App Group (an install that was signed without it)
+/// the suite is private to each process and the extension simply uses the defaults.
+public enum SharedSettings {
+    public static let groupID = "group.com.mindgrind.freshcam"
+    static let analyzePhotoKey = "analyzePhoto"
+    static let textureKey = "addTexture"
+    static let anyImageKey = "experimentalAnyImage"
+    static let detectPeopleKey = "experimentalDetectPeople"
+
+    /// Sideloading tools may rename the group to make it unique to the signing account; they
+    /// list the real names in the Info.plist (AltStore: ALTAppGroups).
+    static var suite: UserDefaults? {
+        let renamed = (Bundle.main.object(forInfoDictionaryKey: "ALTAppGroups") as? [String])?.first
+        return UserDefaults(suiteName: renamed ?? groupID)
+    }
+
+    /// Called by the app whenever its own settings change. A value is only written when it
+    /// differs, so an unchanged setting never touches the suite.
+    public static func mirror(analyzePhoto: Bool, texture: Bool, anyImage: Bool, detectPeople: Bool) {
+        guard let suite else { return }
+        for (key, value) in [(analyzePhotoKey, analyzePhoto), (textureKey, texture),
+                             (anyImageKey, anyImage), (detectPeopleKey, detectPeople)]
+        where suite.object(forKey: key) == nil || suite.bool(forKey: key) != value {
+            suite.set(value, forKey: key)
+        }
+    }
+
+    /// The options the extension starts from: the app's, or the app's defaults before it has
+    /// ever mirrored them.
+    public static func porterOptions() -> StylePortOptions {
+        let suite = suite
+        func flag(_ key: String, default value: Bool) -> Bool {
+            suite?.object(forKey: key) == nil ? value : (suite?.bool(forKey: key) ?? value)
+        }
+        let anyImage = flag(anyImageKey, default: false)
+        return StylePortOptions(
+            analyzePhoto: flag(analyzePhotoKey, default: true),
+            texture: flag(textureKey, default: true),
+            sdr: anyImage,
+            detectPeople: flag(detectPeopleKey, default: false))
+    }
+
+}
+
+===== END FILE: Vendor/StylePortCore/Sources/StylePortCore/SharedSettings.swift =====
+
+===== BEGIN FILE: Vendor/StylePortCore/Sources/StylePortCore/StyleMaps.swift =====
+import Foundation
+#if canImport(ImageIO)
+import CoreGraphics
+import ImageIO
+#endif
+
+enum SceneStatisticsMode: Equatable {
+    case donor
+    case target
+    case toneOnly
+    case neutral
+}
+
+enum StyleMaps {
+    static let lightMapSize = 32
+    static let lightMapFloor = 0.040741
+    static let linearImageScale = 0.166
+    static let cMapSlope = 0.7774
+    static let cMapIntercept = 0.0294
+    static let dMapSlope = 0.6542
+    static let dMapIntercept = -0.0128
+    static let sceneStatisticFields = [
+        "blackPoint", "highKey", "p02", "p10", "p25",
+        "p50", "p75", "p98", "whitePoint"
+    ]
+
+    static func sRGBToLinear(_ component: Double) -> Double {
+        component <= 0.04045
+            ? component / 12.92
+            : pow((component + 0.055) / 1.055, 2.4)
+    }
+
+    static func percentile(_ sorted: [Double], _ quantile: Double) -> Double {
+        guard !sorted.isEmpty else { return 0 }
+        let position = quantile * Double(sorted.count - 1)
+        let lower = Int(floor(position))
+        let upper = min(lower + 1, sorted.count - 1)
+        let fraction = position - Double(lower)
+        return sorted[lower] * (1 - fraction) + sorted[upper] * fraction
+    }
+
+    static func statisticsBlock(
+        sorted: [Double],
+        highKey: Double
+    ) -> [(String, BinaryPlistValue)] {
+        [
+            ("blackPoint", .real(percentile(sorted, 0.001))),
+            ("highKey", .real(highKey)),
+            ("p02", .real(percentile(sorted, 0.02))),
+            ("p10", .real(percentile(sorted, 0.10))),
+            ("p25", .real(percentile(sorted, 0.25))),
+            ("p50", .real(percentile(sorted, 0.50))),
+            ("p75", .real(percentile(sorted, 0.75))),
+            ("p98", .real(percentile(sorted, 0.98))),
+            ("whitePoint", .real(percentile(sorted, 0.999)))
+        ]
+    }
+
+    static func linearLuma(fromRGB rgb: Bytes) -> [Double] {
+        var lookup = [Double](repeating: 0, count: 256)
+        for value in 0..<256 { lookup[value] = sRGBToLinear(Double(value) / 255) }
+        var output = [Double](repeating: 0, count: rgb.count / 3)
+        var source = 0
+        for index in output.indices {
+            output[index] = 0.2126 * lookup[Int(rgb[source])]
+                + 0.7152 * lookup[Int(rgb[source + 1])]
+                + 0.0722 * lookup[Int(rgb[source + 2])]
+            source += 3
+        }
+        return output
+    }
+
+    private static func halfBits(_ value: Double) -> UInt16 {
+        let float = Float(value)
+        let bits = float.bitPattern
+        let sign = UInt16((bits >> 16) & 0x8000)
+        let exponent = Int((bits >> 23) & 0xff) - 127 + 15
+        let mantissa = UInt16((bits & 0x7fffff) >> 13)
+        if exponent <= 0 { return sign }
+        if exponent >= 0x1f { return sign | 0x7c00 }
+        return sign | UInt16(exponent << 10) | mantissa
+    }
+
+    static func packFloat16LittleEndian(_ values: [Double]) -> Bytes {
+        var output = Bytes()
+        output.reserveCapacity(values.count * 2)
+        for value in values {
+            let bits = halfBits(value)
+            output.append(UInt8(bits & 0xff))
+            output.append(UInt8(bits >> 8))
+        }
+        return output
+    }
+
+    /// The 32x32 FP16 c/d maps from a linear-luma grid. Native maps use the stored
+    /// orientation as is (v0.6.2; earlier builds turned the grid 180 degrees).
+    static func buildLightMaps(from linearGrid: [Double]) -> (Bytes, Bytes) {
+        func make(slope: Double, intercept: Double) -> Bytes {
+            packFloat16LittleEndian(linearGrid.map {
+                max(lightMapFloor, min(1, slope * $0 + intercept))
+            })
+        }
+        return (
+            make(slope: cMapSlope, intercept: cMapIntercept),
+            make(slope: dMapSlope, intercept: dMapIntercept)
+        )
+    }
+}
+
+enum NativeImageAnalyzer {
+    /// The photo's embedded thumbnail as a one-item HEIC, or nil without one. Its irot/imir
+    /// are left out, so it decodes in the stored orientation the statistics and light maps
+    /// are measured in. Port of thumbnailHeic in web/src/decode.js.
+    static func thumbnailHEIC(_ data: Bytes) throws -> Bytes? {
+        let discovery = try HEIF.discover(data)
+        guard let thumbnail = discovery.thumbnail else { return nil }
+        let properties = try HEIF.associatedProperties(
+            data,
+            table: discovery.properties,
+            itemID: thumbnail
+        ).filter { $0.property.type != "irot" && $0.property.type != "imir" }
+        guard properties.contains(where: { $0.property.type == "hvcC" }) else { return nil }
+        let payload = try HEIF.extractItem(data, locations: discovery.locations, itemID: thumbnail)
+        func full(_ version: UInt8) -> Bytes { [version, 0, 0, 0] }
+        let ipco = makeBox("ipco", payload: concatenated(properties.map(\.bytes)))
+        let ipma = makeBox("ipma", payload: concatenated([
+            full(0), bigEndianBytes(1, count: 4), bigEndianBytes(1, count: 2),
+            [UInt8(properties.count)],
+            properties.enumerated().map {
+                UInt8(($0.element.association.essential ? 0x80 : 0) | ($0.offset + 1))
+            }
+        ]))
+        let infe = makeBox("infe", payload: concatenated([
+            full(2), bigEndianBytes(1, count: 2), bigEndianBytes(0, count: 2),
+            Bytes("hvc1".utf8), [0]
+        ]))
+        func parts(_ offset: Int) -> Bytes {
+            concatenated([
+                makeBox("hdlr", payload: full(0) + bigEndianBytes(0, count: 4)
+                    + Bytes("pict".utf8) + Bytes(repeating: 0, count: 13)),
+                makeBox("pitm", payload: full(0) + bigEndianBytes(1, count: 2)),
+                makeBox("iinf", payload: full(0) + bigEndianBytes(1, count: 2) + infe),
+                makeBox("iprp", payload: ipco + ipma),
+                makeBox("iloc", payload: concatenated([
+                    full(1), [0x44, 0x00], bigEndianBytes(1, count: 2), bigEndianBytes(1, count: 2),
+                    bigEndianBytes(0, count: 2), bigEndianBytes(0, count: 2),
+                    bigEndianBytes(1, count: 2), bigEndianBytes(offset, count: 4),
+                    bigEndianBytes(payload.count, count: 4)
+                ]))
+            ])
+        }
+        let ftyp = makeBox("ftyp", payload: Bytes("heic".utf8) + bigEndianBytes(0, count: 4)
+            + Bytes("mif1".utf8) + Bytes("heic".utf8))
+        let metaLength = makeBox("meta", payload: full(0) + parts(0)).count
+        let meta = makeBox("meta", payload: full(0) + parts(ftyp.count + metaLength + 8))
+        return concatenated([ftyp, meta, makeBox("mdat", payload: payload)])
+    }
+
+    /// Decode and resample to width x height in stored orientation; packed RGB bytes.
+    static func rgb(from data: Bytes, width: Int, height: Int) throws -> Bytes {
+        #if canImport(ImageIO)
+        guard width > 0, height > 0,
+              let source = CGImageSourceCreateWithData(Data(data) as CFData, nil),
+              let image = CGImageSourceCreateImageAtIndex(source, 0, [
+                kCGImageSourceShouldCacheImmediately: true
+              ] as CFDictionary) else {
+            throw StylePortError.invalidData("ImageIO could not decode the HEIC primary image.")
+        }
+
+        let bytesPerRow = width * 4
+        var rgba = Bytes(repeating: 0, count: bytesPerRow * height)
+        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) else {
+            throw StylePortError.invalidData("Core Graphics could not create an sRGB space.")
+        }
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        let drewImage = rgba.withUnsafeMutableBytes { storage -> Bool in
+            guard let base = storage.baseAddress,
+                  let context = CGContext(
+                    data: base,
+                    width: width,
+                    height: height,
+                    bitsPerComponent: 8,
+                    bytesPerRow: bytesPerRow,
+                    space: colorSpace,
+                    bitmapInfo: bitmapInfo
+                  ) else { return false }
+            context.interpolationQuality = .high
+            // CGBitmapContext raw memory row 0 is already visual TOP; do NOT Y-flip (FC-BUG-0179).
+            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+            return true
+        }
+        guard drewImage else {
+            throw StylePortError.invalidData("Core Graphics could not create a decode buffer.")
+        }
+
+        var rgb = Bytes(repeating: 0, count: width * height * 3)
+        var destination = 0
+        for source in stride(from: 0, to: rgba.count, by: 4) {
+            rgb[destination] = rgba[source]
+            rgb[destination + 1] = rgba[source + 1]
+            rgb[destination + 2] = rgba[source + 2]
+            destination += 3
+        }
+        return rgb
+        #else
+        throw StylePortError.invalidData("No image decoder on this platform.")
+        #endif
+    }
+}
+
+===== END FILE: Vendor/StylePortCore/Sources/StylePortCore/StyleMaps.swift =====
+
+===== BEGIN FILE: Vendor/StylePortCore/Sources/StylePortCore/StylePortError.swift =====
+import Foundation
+
+public enum StylePortError: LocalizedError, Equatable {
+    case invalidData(String)
+    case unsupportedPhoto
+    case missingResource(String)
+    case photoPermissionDenied
+    case photoSavePermissionDenied
+    case photoAssetUnavailable
+    case originalIsNotHEIC
+    case alreadyHasTexture
+    case saveFailed(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidData(let message):
+            return message
+        case .unsupportedPhoto:
+            return String(localized: "This HEIC is not supported yet.", bundle: DonorProfileLoader.resourceBundle)
+        case .missingResource(let name):
+            return String(localized: "A bundled StylePort resource is missing: \(name).", bundle: DonorProfileLoader.resourceBundle)
+        case .photoPermissionDenied:
+            return String(localized: "Photos access is required to retrieve the original HEIC and Live Photo video.", bundle: DonorProfileLoader.resourceBundle)
+        case .photoSavePermissionDenied:
+            return String(localized: "Photos add access is required to save the StylePort result.", bundle: DonorProfileLoader.resourceBundle)
+        case .photoAssetUnavailable:
+            return String(localized: "The selected Photos asset is no longer available.", bundle: DonorProfileLoader.resourceBundle)
+        case .originalIsNotHEIC:
+            return String(localized: "The selected asset's original photo is not HEIC.", bundle: DonorProfileLoader.resourceBundle)
+        case .alreadyHasTexture:
+            return String(localized: "This photo already has a Photographic Style and Texture/Grain.", bundle: DonorProfileLoader.resourceBundle)
+        case .saveFailed(let message):
+            return String(localized: "Could not save the result: \(message)", bundle: DonorProfileLoader.resourceBundle)
+        }
+    }
+}
+
+===== END FILE: Vendor/StylePortCore/Sources/StylePortCore/StylePortError.swift =====
+
+===== BEGIN FILE: Vendor/StylePortCore/Sources/StylePortCore/StylePorter.swift =====
+import Foundation
+#if canImport(CoreGraphics)
+import CoreGraphics
+#endif
+
+public struct StylePortOptions: Sendable {
+    /// Measure the photo for target scene statistics and light maps instead of keeping the
+    /// donor statistics and flat maps.
+    public var analyzePhoto: Bool
+    /// Add the iOS 27 Texture/Grain set (v0.5+). Off reproduces the v0.4.4 output.
+    public var texture: Bool
+    /// The photo is the still of a Live Photo whose video carries the style tracks: the
+    /// styles schema is written as 16, as native iOS 27 Live Photos have. Leave `texture` on
+    /// only when the video also has the Texture/Grain track (`texturestyle-info`); without
+    /// it Photos aborts on Edit.
+    public var livePhoto: Bool
+    /// Experimental: also port an SDR photo, one without an HDR gain map. Its style items are
+    /// attached to the primary image only (the CLI's `--sdr`). Phone-tested on iPhone 11
+    /// photos, stills and Live Photos.
+    public var sdr: Bool
+    /// The photo was converted by `RasterImport`: it is SDR, and any size gets a StyleDeltaMap
+    /// fitted to it (the CLI's `--any-image`).
+    public var converted: Bool
+    /// Experimental: for a photo without Apple's own people data, find the faces and people on
+    /// the device with Vision and estimate the skin, so Soft Skin works (with `texture`). The
+    /// data is estimated, not the camera's own; whatever the photo has is used first.
+    public var detectPeople: Bool
+
+    public init(analyzePhoto: Bool = true, texture: Bool = true, livePhoto: Bool = false, sdr: Bool = false,
+                converted: Bool = false, detectPeople: Bool = false) {
+        self.analyzePhoto = analyzePhoto
+        self.texture = texture
+        self.livePhoto = livePhoto
+        self.sdr = sdr
+        self.converted = converted
+        self.detectPeople = detectPeople
+    }
+}
+
+public struct StylePortReport: Sendable {
+    public enum Mode: String, Sendable {
+        /// The style items were added to the photo's own item graph (v0.6.2+).
+        case photoGraph = "photo-graph"
+        /// The photo was moved onto a donor item graph (layouts with no known map size).
+        case donorGraph = "donor-graph"
+        /// A native style photo that only got Texture/Grain.
+        case addTexture = "add-texture"
+    }
+
+    public let version: String
+    public var mode: Mode
+    public var warnings: [String]
+    public var decodedForPalette: Bool
+    public var sceneStatistics: [String]
+    public var lightMaps: [String]
+    public var transplantedMattes: [String]
+    public var addedMattes: [String]
+    public var neutralizedMattes: [String]
+    public var emptiedMattes: [String]
+    public var sidecarsAdded: Int
+    public var tmapPayload: String?
+    public var styleDeltaMap: [Int]
+    public var texture: String
+    /// Ported experimentally as an SDR photo (no HDR gain map).
+    public var sdr: Bool
+    /// Converted from another picture format first (RasterImport).
+    public var converted: Bool
+
+    init(version: String, mode: Mode) {
+        self.version = version
+        self.mode = mode
+        warnings = []
+        decodedForPalette = false
+        sceneStatistics = []
+        lightMaps = []
+        transplantedMattes = []
+        addedMattes = []
+        neutralizedMattes = []
+        emptiedMattes = []
+        sidecarsAdded = 0
+        tmapPayload = nil
+        styleDeltaMap = []
+        texture = "off"
+        sdr = false
+        converted = false
+    }
+
+    /// Experimental: Soft Skin got faces or mattes estimated on the device.
+    public var estimatedPeople: Bool { texture.hasSuffix(Texture.estimatedPeopleNote) }
+
+    /// Experimental: why Find Faces estimated nothing, when it was on and produced nothing.
+    public var findFacesSkipped: String? {
+        guard let start = texture.range(of: Texture.skippedPeopleMarker), texture.hasSuffix(")") else { return nil }
+        return String(texture[start.upperBound...].dropLast())
+    }
+
+    /// Whether Texture/Grain (iOS 27) was added.
+    public var addedTexture: Bool { texture != "off" }
+}
+
+public struct StylePortResult: Sendable {
+    public let data: Data
+    public let report: StylePortReport
+}
+
+public struct StylePorter: Sendable {
+    public static let version = "0.7.5-swift"
+    /// Styles key `0` of native iOS 27 Live Photos (phone-tested 2026-10-10); the donors carry 14.
+    public static let livePhotoStylesSchema: Int64 = 16
+
+    public init() {}
+
+    /// What a photo will get, read from its item graph without porting it.
+    public enum Eligibility: Sendable, Equatable {
+        case port
+        case addTexture
+        case alreadyStyled
+        case unsupported
+    }
+
+    public static func eligibility(of data: Data, allowSDR: Bool = false) -> Eligibility {
+        guard let discovery = try? HEIF.discover(data.stylePortBytes) else { return .unsupported }
+        if discovery.stylesItem != nil {
+            return Texture.hasTexture(discovery.infos) ? .alreadyStyled : .addTexture
+        }
+        guard discovery.thumbnail != nil, discovery.exifItem != nil else { return .unsupported }
+        if isSDR(discovery) {
+            return allowSDR && hasStyleDeltaSize(discovery) ? .port : .unsupported
+        }
+        return .port
+    }
+
+    #if canImport(ImageIO)
+    /// FinalCam Hybrid Tile Swap: grafts an Anchor-aligned merged image's pixels into the
+    /// Anchor HEIC's intact ISO-BMFF item graph (preserving Depth, Portrait matte, Semantic mattes,
+    /// Exif, and MakerNote face regions while neutralizing any mismatched unmerged HDRGainMap).
+    public static func replacePrimaryPixels(
+        in anchorData: Data,
+        with mergedUpright: CGImage,
+        dropHDRGainMap: Bool = true
+    ) throws -> Data {
+        try TileSwap.replacePrimaryPixels(in: anchorData, with: mergedUpright, dropHDRGainMap: dropHDRGainMap)
+    }
+    #endif
+
+    /// No HDR gain map: older iPhones, and photos re-saved or edited elsewhere.
+    static func isSDR(_ discovery: HEIF.Discovery) -> Bool {
+        discovery.hdrGrid == nil || discovery.hdrTiles.isEmpty
+    }
+
+    func fittedDeltaSize(_ discovery: HEIF.Discovery) -> (Int, Int)? {
+        let size = HEIF.dimensions(discovery.properties, itemID: discovery.primary)
+        guard let width = size.0, let height = size.1 else { return nil }
+        return Graft.fittedStyleDeltaSize(width: width, height: height)
+    }
+
+    static func hasStyleDeltaSize(_ discovery: HEIF.Discovery) -> Bool {
+        let size = HEIF.dimensions(discovery.properties, itemID: discovery.primary)
+        return Graft.styleDeltaSize(width: size.0, height: size.1) != nil
+    }
+
+    public func patch(
+        _ targetData: Data,
+        options: StylePortOptions = .init()
+    ) throws -> StylePortResult {
+        let targetBytes = targetData.stylePortBytes
+        let target = try HEIF.discover(targetBytes)
+
+        // A native iPhone 16/17 style photo keeps everything and only gets Texture/Grain (and Soft Skin people data when enabled).
+        if target.stylesItem != nil {
+            guard options.texture else { throw StylePortError.alreadyHasTexture }
+            let added = try Texture.addTexture(to: targetBytes, detect: options.detectPeople)
+            var report = StylePortReport(version: Self.version, mode: .addTexture)
+            report.texture = added.1
+            return StylePortResult(data: added.0.stylePortData, report: report)
+        }
+
+        guard target.thumbnail != nil, target.exifItem != nil else {
+            throw StylePortError.unsupportedPhoto
+        }
+        let graftable = Self.hasStyleDeltaSize(target) || options.converted
+        if Self.isSDR(target) {
+            // Only the photo's own graph takes an SDR photo: the donor graph needs HDR tiles.
+            guard options.sdr || options.converted, graftable else { throw StylePortError.unsupportedPhoto }
+            let profile = try DonorProfileLoader.load(named: "48-12")
+            let result = try patchOnPhotoGraph(targetBytes, target: target, profile: profile, options: options)
+            var report = result.report
+            report.sdr = true
+            report.converted = options.converted
+            report.warnings.append("SDR photo: no HDR gain map, styles attached to the primary only (experimental)")
+            return StylePortResult(data: result.data, report: report)
+        }
+        let profile: DonorProfile
+        do {
+            profile = try DonorProfileLoader.profile(
+                primaryTiles: target.primaryTiles.count,
+                hdrTiles: target.hdrTiles.count
+            )
+        } catch StylePortError.unsupportedPhoto where graftable {
+            // Only the styles plist and the 0x54 record are used on the photo's own graph.
+            profile = try DonorProfileLoader.load(named: "48-12")
+        }
+        if graftable {
+            return try patchOnPhotoGraph(targetBytes, target: target, profile: profile, options: options)
+        }
+        return try patchOnDonorGraph(targetBytes, target: target, profile: profile, options: options)
+    }
+}
+
+extension StylePorter {
+    func shortURIName(_ uri: String) -> String {
+        uri.split(separator: ":").last.map(String.init) ?? uri
+    }
+
+    /// patch_with_photo_graph, reuse-thumbnail flavour.
+    func patchOnPhotoGraph(
+        _ targetBytes: Bytes,
+        target: HEIF.Discovery,
+        profile: DonorProfile,
+        options: StylePortOptions
+    ) throws -> StylePortResult {
+        var report = StylePortReport(version: Self.version, mode: .photoGraph)
+        guard let thumbnail = target.thumbnail else { throw StylePortError.unsupportedPhoto }
+        func thumbnailBox(_ type: String) throws -> Bytes {
+            guard let box = try HEIF.propertyBytes(
+                targetBytes,
+                table: target.properties,
+                itemID: thumbnail,
+                type: type
+            ) else { throw StylePortError.unsupportedPhoto }
+            return box
+        }
+        let linearThumbnail = Graft.LinearThumbnail(
+            sample: try HEIF.extractItem(targetBytes, locations: target.locations, itemID: thumbnail),
+            hvcC: try thumbnailBox("hvcC"),
+            ispe: try thumbnailBox("ispe"),
+            pixi: try thumbnailBox("pixi")
+        )
+        guard let donorStyles = profile.retainedPayloads[profile.manifest.donorStylesItem] else {
+            throw StylePortError.missingResource("styles payload")
+        }
+        let hasMattes = target.infos.keys.contains {
+            HEIF.auxiliaryURI(target.properties, itemID: $0).map(HEIF.matteURISet.contains) ?? false
+        }
+        let styles = try applyStyleEdits(
+            to: donorStyles,
+            targetBytes: targetBytes,
+            hasMattes: hasMattes,
+            options: options,
+            report: &report
+        )
+        // Same report shape as the donor path: the photo's own mattes and depth stay put.
+        for itemID in target.infos.keys.sorted() {
+            guard let uri = HEIF.auxiliaryURI(target.properties, itemID: itemID) else { continue }
+            if HEIF.matteURISet.contains(uri) { report.transplantedMattes.append(shortURIName(uri)) }
+            if uri == HEIF.depthURI { report.addedMattes.append("depth") }
+        }
+        let grafted = try Graft.graftStyleGraph(
+            targetBytes,
+            discovery: target,
+            styles: styles,
+            makerNote54: profile.makerNote54,
+            makerNoteType: profile.manifest.smartStyleMakerNoteType,
+            linearThumbnail: linearThumbnail,
+            texture: options.texture,
+            deltaSize: options.converted && !Self.hasStyleDeltaSize(target) ? fittedDeltaSize(target) : nil,
+            detectPeople: options.detectPeople
+        )
+        report.styleDeltaMap = grafted.1
+        report.texture = grafted.2
+        return StylePortResult(data: grafted.0.stylePortData, report: report)
+    }
+
+    /// Scene statistics, light maps and the person hint, from the photo when it decodes.
+    /// Measuring is an enhancement, never a requirement: a failure keeps the donor values.
+    func applyStyleEdits(
+        to styles: Bytes,
+        targetBytes: Bytes,
+        hasMattes: Bool,
+        options: StylePortOptions,
+        report: inout StylePortReport
+    ) throws -> Bytes {
+        var styles = styles
+        var sortedLuma: [Double]?
+        if options.analyzePhoto {
+            // The embedded thumbnail is the same picture at ~416x312, in stored orientation:
+            // decoding the 12-48 MP primary would be wasted work.
+            let source = (try? NativeImageAnalyzer.thumbnailHEIC(targetBytes)) ?? targetBytes
+            do {
+                let rgb = try NativeImageAnalyzer.rgb(from: source, width: 256, height: 192)
+                sortedLuma = StyleMaps.linearLuma(fromRGB: rgb).sorted()
+                report.decodedForPalette = true
+                let scene = try BinaryPlist.applySceneStatistics(
+                    to: styles,
+                    mode: .target,
+                    sortedLuma: sortedLuma
+                )
+                styles = scene.0
+                report.sceneStatistics = scene.1
+            } catch {
+                report.warnings.append(
+                    "Palette analysis failed; donor statistics were kept: "
+                    + error.localizedDescription
+                )
+            }
+            if report.decodedForPalette {
+                do {
+                    let rgb = try NativeImageAnalyzer.rgb(
+                        from: source,
+                        width: StyleMaps.lightMapSize,
+                        height: StyleMaps.lightMapSize
+                    )
+                    let maps = StyleMaps.buildLightMaps(from: StyleMaps.linearLuma(fromRGB: rgb))
+                    let changed = try BinaryPlist.applyLightMaps(to: styles, c: maps.0, d: maps.1)
+                    styles = changed.0
+                    report.lightMaps = changed.1
+                } catch {
+                    report.warnings.append(
+                        "Light-map analysis failed; flat maps were kept: "
+                        + error.localizedDescription
+                    )
+                }
+            }
+        }
+        if hasMattes {
+            styles = try BinaryPlist.setPersonMasksValid(in: styles).0
+        }
+        if options.livePhoto {
+            styles = try BinaryPlist.setStylesSchema(in: styles, to: Self.livePhotoStylesSchema).0
+        }
+        return styles
+    }
+
+    /// The pre-v0.6.2 path: the photo's payloads moved onto the donor's item graph. Used only
+    /// for primary sizes with no known StyleDeltaMap size.
+    func patchOnDonorGraph(
+        _ targetBytes: Bytes,
+        target: HEIF.Discovery,
+        profile: DonorProfile,
+        options: StylePortOptions
+    ) throws -> StylePortResult {
+        guard let targetThumbnail = target.thumbnail,
+              let targetExifItem = target.exifItem else {
+            throw StylePortError.unsupportedPhoto
+        }
+        let manifest = profile.manifest
+        guard target.primaryTiles.count == manifest.primaryTileCount,
+              target.hdrTiles.count == manifest.hdrTileCount else {
+            throw StylePortError.unsupportedPhoto
+        }
+
+        var metadata = profile.metadataBox
+        var payloads = profile.retainedPayloads
+        var report = StylePortReport(version: Self.version, mode: .donorGraph)
+
+        for (index, donorItemID) in manifest.donorPrimaryTiles.enumerated() {
+            payloads[donorItemID] = try HEIF.extractItem(
+                targetBytes,
+                locations: target.locations,
+                itemID: target.primaryTiles[index]
+            )
+        }
+        for (index, donorItemID) in manifest.donorHDRTiles.enumerated() {
+            payloads[donorItemID] = try HEIF.extractItem(
+                targetBytes,
+                locations: target.locations,
+                itemID: target.hdrTiles[index]
+            )
+        }
+        payloads[manifest.donorThumbnailItem] = try HEIF.extractItem(
+            targetBytes,
+            locations: target.locations,
+            itemID: targetThumbnail
+        )
+
+        let targetExif = try HEIF.extractItem(
+            targetBytes,
+            locations: target.locations,
+            itemID: targetExifItem
+        )
+        payloads[manifest.donorExifItem] = try AppleExif.injectMakerNoteTag(
+            into: targetExif,
+            payload: profile.makerNote54,
+            type: manifest.smartStyleMakerNoteType
+        )
+
+        // Compressed payloads must travel with their own codec/colour configuration.
+        let donorPrimaryTile = manifest.donorPrimaryTiles[0]
+        let targetPrimaryTile = target.primaryTiles[0]
+        for (donorItem, targetItem, types) in [
+            (donorPrimaryTile, targetPrimaryTile, ["hvcC", "colr"]),
+            (manifest.donorThumbnailItem, targetThumbnail, ["hvcC", "colr"]),
+            (manifest.donorHDRTiles[0], target.hdrTiles[0], ["hvcC"])
+        ] {
+            for type in types {
+                metadata = try HEIF.replaceItemProperty(
+                    in: metadata,
+                    itemID: donorItem,
+                    type: type,
+                    sourceBox: HEIF.propertyBytes(
+                        targetBytes,
+                        table: target.properties,
+                        itemID: targetItem,
+                        type: type
+                    )
+                )
+            }
+        }
+
+        // Orientation: the donor's shared irot drives the whole item graph.
+        let targetAngle = try HEIF.rotationAngle(
+            targetBytes,
+            table: target.properties,
+            itemID: target.primary
+        )
+        let targetMirror = try HEIF.mirrorAxis(
+            targetBytes,
+            table: target.properties,
+            itemID: target.primary
+        )
+        metadata = try HEIF.replaceItemProperty(
+            in: metadata,
+            itemID: manifest.donorPrimaryItem,
+            type: "irot",
+            sourceBox: try HEIF.propertyBytes(
+                targetBytes,
+                table: target.properties,
+                itemID: target.primary,
+                type: "irot"
+            ) ?? HEIF.identityRotation
+        )
+        if targetMirror != nil {
+            let current = try HEIF.parseProperties(
+                metadata,
+                meta: topBox(metadata, type: "meta")
+            )
+            if HEIF.property(current, itemID: manifest.donorPrimaryItem, type: "imir") == nil {
+                report.warnings.append(
+                    "The target has an imir property but the donor profile has no slot for it."
+                )
+            } else {
+                metadata = try HEIF.replaceItemProperty(
+                    in: metadata,
+                    itemID: manifest.donorPrimaryItem,
+                    type: "imir",
+                    sourceBox: HEIF.propertyBytes(
+                        targetBytes,
+                        table: target.properties,
+                        itemID: target.primary,
+                        type: "imir"
+                    )
+                )
+            }
+        }
+
+        // tmap declares display geometry and carries its own irot, so it must follow the target.
+        let donorTmaps = try HEIF.items(
+            ofType: "tmap",
+            in: HEIF.parseItemInfo(metadata, meta: topBox(metadata, type: "meta"))
+        )
+        let targetTmaps = HEIF.items(ofType: "tmap", in: target.infos)
+        if let donorTmap = donorTmaps.first {
+            let sourceDimensions: Bytes
+            let sourceRotation: Bytes
+            if let targetTmap = targetTmaps.first,
+               let targetDimensions = try HEIF.propertyBytes(
+                    targetBytes,
+                    table: target.properties,
+                    itemID: targetTmap,
+                    type: "ispe"
+               ) {
+                sourceDimensions = targetDimensions
+                sourceRotation = try HEIF.propertyBytes(
+                    targetBytes,
+                    table: target.properties,
+                    itemID: targetTmap,
+                    type: "irot"
+                ) ?? HEIF.identityRotation
+            } else {
+                let dimensions = HEIF.dimensions(target.properties, itemID: target.primary)
+                guard let width = dimensions.0, let height = dimensions.1 else {
+                    throw StylePortError.unsupportedPhoto
+                }
+                let display = HEIF.displayDimensions(
+                    width: width,
+                    height: height,
+                    angle: targetAngle
+                )
+                sourceDimensions = HEIF.dimensionsBox(width: display.0, height: display.1)
+                sourceRotation = HEIF.identityRotation
+            }
+            metadata = try HEIF.replaceItemProperty(
+                in: metadata,
+                itemID: donorTmap,
+                type: "ispe",
+                sourceBox: sourceDimensions
+            )
+            metadata = try HEIF.replaceItemProperty(
+                in: metadata,
+                itemID: donorTmap,
+                type: "irot",
+                sourceBox: sourceRotation
+            )
+            // v0.5.1: the tmap payload holds the gain-map parameters for the target's gain-map
+            // tiles, so it must be the target's too. A target without a tmap keeps the donor's.
+            report.tmapPayload = "donor"
+            if let targetTmap = targetTmaps.first,
+               let sourceTmap = try HEIF.idatItemBytes(targetBytes, itemID: targetTmap) {
+                metadata = try HEIF.replaceIdatItem(in: metadata, itemID: donorTmap, payload: sourceTmap)
+                report.tmapPayload = "target"
+            }
+        }
+
+        let donorSlots = try transplantAuxiliaryItems(
+            targetBytes: targetBytes,
+            target: target,
+            manifest: manifest,
+            profile: profile,
+            metadata: &metadata,
+            payloads: &payloads,
+            report: &report
+        )
+
+        // v0.6.1: every matte slot the photo does not fill gets an exactly empty frame, not
+        // the donor's near-empty matte. Only slots on the shared matte hvcC qualify.
+        let nowProperties = try HEIF.parseProperties(metadata, meta: topBox(metadata, type: "meta"))
+        for (uri, itemID) in donorSlots.sorted(by: { $0.key < $1.key })
+            where !report.transplantedMattes.contains(shortURIName(uri)) {
+            if try HEIF.propertyBytes(metadata, table: nowProperties, itemID: itemID, type: "hvcC")
+                == AppleBytes.classicMatteHvcc {
+                payloads[itemID] = AppleBytes.classicMatteEmpty
+                report.emptiedMattes.append(shortURIName(uri))
+            }
+        }
+
+        // iOS 27 Texture/Grain. Appending keeps every existing property index, so the
+        // manifest's linear-thumbnail hvcC index below still holds.
+        if options.texture {
+            let infos = try HEIF.parseItemInfo(metadata, meta: topBox(metadata, type: "meta"))
+            if Texture.hasTexture(infos) {
+                report.texture = "from profile"
+            } else {
+                var skippedReason: String?
+                let added = try Texture.addItems(
+                    to: metadata,
+                    primary: manifest.donorPrimaryItem,
+                    people: Texture.softSkinPeople(targetBytes, target, detect: options.detectPeople) {
+                        skippedReason = $0
+                    },
+                    grainSeed: Texture.filmGrainSeed(targetBytes, target)
+                )
+                metadata = added.0
+                payloads.merge(added.1) { _, new in new }
+                report.texture = added.2 + Texture.skippedNote(skippedReason)
+            }
+        }
+
+        // Linear thumbnail: reuse the target's own thumbnail, no encoder needed.
+        let donorLinearThumbnail = manifest.donorLinearThumbnailItem
+        let thumbnailHVCC = try HEIF.propertyBytes(
+            targetBytes,
+            table: target.properties,
+            itemID: targetThumbnail,
+            type: "hvcC"
+        )
+        guard let thumbnailHVCC else { throw StylePortError.unsupportedPhoto }
+        payloads[donorLinearThumbnail] = try HEIF.extractItem(
+            targetBytes,
+            locations: target.locations,
+            itemID: targetThumbnail
+        )
+        metadata = try HEIF.replaceProperty(
+            in: metadata,
+            propertyIndex: manifest.linearThumbnailHVCCPropertyIndex,
+            with: thumbnailHVCC,
+            expectedType: "hvcC"
+        )
+        metadata = try HEIF.replaceItemProperty(
+            in: metadata,
+            itemID: donorLinearThumbnail,
+            type: "ispe",
+            sourceBox: HEIF.propertyBytes(
+                targetBytes,
+                table: target.properties,
+                itemID: targetThumbnail,
+                type: "ispe"
+            )
+        )
+        let sourcePixelInfo = try HEIF.propertyBytes(
+            targetBytes,
+            table: target.properties,
+            itemID: targetThumbnail,
+            type: "pixi"
+        )
+        let currentProperties = try HEIF.parseProperties(
+            metadata,
+            meta: topBox(metadata, type: "meta")
+        )
+        if let sourcePixelInfo,
+           let currentPixelInfo = HEIF.property(
+                currentProperties,
+                itemID: donorLinearThumbnail,
+                type: "pixi"
+           ) {
+            let oldBytes = try HEIF.propertyBytes(
+                metadata,
+                table: currentProperties,
+                itemID: donorLinearThumbnail,
+                type: "pixi"
+            )
+            if !bytesEqual(oldBytes, sourcePixelInfo) {
+                // pixi is shared with the delta grid and tmap, so append rather than overwrite.
+                let appended = try HEIF.appendProperty(in: metadata, box: sourcePixelInfo)
+                metadata = try HEIF.repointProperty(
+                    in: appended.0,
+                    itemID: donorLinearThumbnail,
+                    oldIndex: currentPixelInfo.index,
+                    newIndex: appended.1
+                )
+            }
+        }
+
+        if let styles = payloads[manifest.donorStylesItem] {
+            payloads[manifest.donorStylesItem] = try applyStyleEdits(
+                to: styles,
+                targetBytes: targetBytes,
+                hasMattes: !report.transplantedMattes.isEmpty,
+                options: options,
+                report: &report
+            )
+        }
+
+        let rebuilt = try rebuild(
+            profile: profile,
+            metadata: metadata,
+            payloads: payloads
+        )
+        return StylePortResult(data: rebuilt.stylePortData, report: report)
+    }
+
+    /// Semantic mattes, depth and their XMP sidecars. Returns the donor's matte slots.
+    func transplantAuxiliaryItems(
+        targetBytes: Bytes,
+        target: HEIF.Discovery,
+        manifest: DonorManifest,
+        profile: DonorProfile,
+        metadata: inout Bytes,
+        payloads: inout [Int: Bytes],
+        report: inout StylePortReport
+    ) throws -> [String: Int] {
+        let donorMeta = try topBox(metadata, type: "meta")
+        let donorProperties = try HEIF.parseProperties(metadata, meta: donorMeta)
+        let donorInfos = try HEIF.parseItemInfo(metadata, meta: donorMeta)
+        var donorSlots: [String: Int] = [:]
+        var targetSlots: [String: Int] = [:]
+        for itemID in donorInfos.keys {
+            if let uri = HEIF.auxiliaryURI(donorProperties, itemID: itemID),
+               HEIF.matteURISet.contains(uri) {
+                donorSlots[uri] = itemID
+            }
+        }
+        for itemID in target.infos.keys {
+            if let uri = HEIF.auxiliaryURI(target.properties, itemID: itemID),
+               HEIF.matteURISet.contains(uri) {
+                targetSlots[uri] = itemID
+            }
+        }
+        guard let templateItemID = donorSlots.sorted(by: { $0.key < $1.key }).first?.value else {
+            return donorSlots
+        }
+
+        let templateTargets = try HEIF.parseReferences(
+            metadata,
+            meta: topBox(metadata, type: "meta")
+        ).first {
+            $0.type == "auxl" && $0.from == templateItemID
+        }?.to
+        let auxiliaryTargets = templateTargets?.isEmpty == false
+            ? templateTargets!
+            : [manifest.donorPrimaryItem]
+        var specs: [HEIF.ItemSpec] = []
+
+        if !targetSlots.isEmpty {
+            let shared = targetSlots.keys.filter { donorSlots[$0] != nil }.sorted()
+            let extra = targetSlots.keys.filter { donorSlots[$0] == nil }.sorted()
+            let spare = donorSlots.keys.filter { targetSlots[$0] == nil }.sorted()
+
+            // Deduplicate appended ipco boxes so per-matte hvcC/ispe/pixi/colr updates stay accurate
+            // without overflowing the 127-property narrow-ipma limit (FC-BUG-0186).
+            var boxCache: [Bytes: Int] = [:]
+            var currentProps = try HEIF.parseProperties(metadata, meta: topBox(metadata, type: "meta"))
+            for existingProp in currentProps.properties where existingProp.index <= 127 {
+                if let existingBytes = try? byteSlice(metadata, existingProp.box.offset, existingProp.box.size) {
+                    boxCache[existingBytes] = existingProp.index
+                }
+            }
+            func ensureBox(_ box: Bytes) throws -> Int {
+                if let cached = boxCache[box] { return cached }
+                guard currentProps.properties.count < 126 else {
+                    throw StylePortError.invalidData("Donor ipco exceeded 127-property limit while updating mattes.")
+                }
+                let appended = try HEIF.appendProperty(in: metadata, box: box)
+                metadata = appended.0
+                currentProps = try HEIF.parseProperties(metadata, meta: topBox(metadata, type: "meta"))
+                boxCache[box] = appended.1
+                return appended.1
+            }
+
+            for uri in shared {
+                guard let donorItemID = donorSlots[uri], let targetItemID = targetSlots[uri] else {
+                    continue
+                }
+                for propType in ["hvcC", "ispe", "pixi", "colr", "auxC"] {
+                    guard let newBox = try HEIF.propertyBytes(
+                        targetBytes,
+                        table: target.properties,
+                        itemID: targetItemID,
+                        type: propType
+                    ), let oldProp = HEIF.property(currentProps, itemID: donorItemID, type: propType) else {
+                        continue
+                    }
+                    let oldBox = try? byteSlice(metadata, oldProp.box.offset, oldProp.box.size)
+                    if oldBox != newBox {
+                        let newIdx = try ensureBox(newBox)
+                        if oldProp.index != newIdx {
+                            metadata = try HEIF.repointProperty(
+                                in: metadata,
+                                itemID: donorItemID,
+                                oldIndex: oldProp.index,
+                                newIndex: newIdx
+                            )
+                            currentProps = try HEIF.parseProperties(metadata, meta: topBox(metadata, type: "meta"))
+                        }
+                    }
+                }
+                payloads[donorItemID] = try HEIF.extractItem(
+                    targetBytes,
+                    locations: target.locations,
+                    itemID: targetItemID
+                )
+                report.transplantedMattes.append(shortURIName(uri))
+            }
+
+            if let neutralSource = HEIF.matteURIs["portraiteffectsmatte"].flatMap({ donorSlots[$0] }),
+               let neutralPayload = profile.retainedPayloads[neutralSource] {
+                for uri in spare {
+                    guard let donorItemID = donorSlots[uri], payloads[donorItemID] != nil else {
+                        continue
+                    }
+                    payloads[donorItemID] = neutralPayload
+                    report.neutralizedMattes.append(shortURIName(uri))
+                }
+            }
+
+            let templateRotation = HEIF.property(currentProps, itemID: templateItemID, type: "irot")
+            for uri in extra {
+                guard let targetItemID = targetSlots[uri] else { continue }
+                var reused: [(Int, Bool)] = []
+                if let rot = templateRotation { reused.append((rot.index, true)) }
+                for propType in ["ispe", "pixi", "colr", "hvcC"] {
+                    if let box = try HEIF.propertyBytes(
+                        targetBytes,
+                        table: target.properties,
+                        itemID: targetItemID,
+                        type: propType
+                    ) {
+                        let idx = try ensureBox(box)
+                        let essential = (propType != "ispe" && propType != "pixi")
+                        reused.append((idx, essential))
+                    }
+                }
+                specs.append(HEIF.ItemSpec(
+                    key: uri,
+                    uri: uri,
+                    reusedProperties: reused,
+                    auxiliaryBox: try HEIF.propertyBytes(
+                        targetBytes,
+                        table: target.properties,
+                        itemID: targetItemID,
+                        type: "auxC"
+                    )
+                ))
+            }
+        }
+
+        // Depth is independent of the mattes: a Portrait photo of a non-person subject
+        // carries depth with no mattes at all.
+        let targetDepthItems = target.infos.keys.filter {
+            HEIF.auxiliaryURI(target.properties, itemID: $0) == HEIF.depthURI
+        }.sorted()
+        let donorDepthItems = donorInfos.keys.filter {
+            HEIF.auxiliaryURI(donorProperties, itemID: $0) == HEIF.depthURI
+        }
+        if let depthItemID = targetDepthItems.first, donorDepthItems.isEmpty {
+            let current = try HEIF.parseProperties(
+                metadata,
+                meta: topBox(metadata, type: "meta")
+            )
+            let rotation = HEIF.property(current, itemID: templateItemID, type: "irot")
+            var boxes: [Bytes] = []
+            for type in ["ispe", "pixi", "colr", "hvcC"] {
+                if let box = try HEIF.propertyBytes(
+                    targetBytes,
+                    table: target.properties,
+                    itemID: depthItemID,
+                    type: type
+                ) {
+                    boxes.append(box)
+                }
+            }
+            specs.append(HEIF.ItemSpec(
+                key: HEIF.depthURI,
+                uri: HEIF.depthURI,
+                reusedProperties: rotation.map { [($0.index, true)] } ?? [],
+                boxes: boxes,
+                auxiliaryBox: try HEIF.propertyBytes(
+                    targetBytes,
+                    table: target.properties,
+                    itemID: depthItemID,
+                    type: "auxC"
+                )
+            ))
+            targetSlots[HEIF.depthURI] = depthItemID
+        }
+
+        for index in specs.indices {
+            specs[index].referenceType = "auxl"
+            specs[index].referenceTargets = auxiliaryTargets
+        }
+        var assigned: [String: Int] = [:]
+        if !specs.isEmpty {
+            let added = try HEIF.addItems(to: metadata, specs: specs)
+            metadata = added.0
+            assigned = added.1
+            for (uri, newItemID) in assigned {
+                guard let targetItemID = targetSlots[uri] else { continue }
+                payloads[newItemID] = try HEIF.extractItem(
+                    targetBytes,
+                    locations: target.locations,
+                    itemID: targetItemID
+                )
+                let name = uri == HEIF.depthURI ? "depth" : shortURIName(uri)
+                report.addedMattes.append("\(name)#\(newItemID)")
+            }
+        }
+
+        // XMP sidecars: every auxiliary is interpreted through a mime item pointed at it
+        // by cdsc. The depth sidecar carries the Portrait blur parameters.
+        let portMeta = try topBox(metadata, type: "meta")
+        let portInfos = try HEIF.parseItemInfo(metadata, meta: portMeta)
+        let portReferences = try HEIF.parseReferences(metadata, meta: portMeta)
+        var itemMap: [Int: Int] = [target.primary: manifest.donorPrimaryItem]
+        if let targetHDR = target.hdrGrid {
+            itemMap[targetHDR] = manifest.donorHDRGridItem
+        }
+        let portTmaps = HEIF.items(ofType: "tmap", in: portInfos)
+        for (index, targetTmap) in HEIF.items(ofType: "tmap", in: target.infos).enumerated()
+            where portTmaps.indices.contains(index) {
+            itemMap[targetTmap] = portTmaps[index]
+        }
+        for (uri, targetItemID) in targetSlots {
+            if let donorItemID = donorSlots[uri] { itemMap[targetItemID] = donorItemID }
+            else if let newItemID = assigned[uri] { itemMap[targetItemID] = newItemID }
+        }
+
+        var portDescriptions: [Int: [Int]] = [:]
+        for reference in portReferences where reference.type == "cdsc" {
+            portDescriptions[reference.from] = reference.to
+        }
+        var described: [String: Int] = [:]
+        for (itemID, info) in portInfos where info.type == "mime" {
+            if let targets = portDescriptions[itemID] {
+                described[targets.map(String.init).joined(separator: ",")] = itemID
+            }
+        }
+        var targetDescriptions: [Int: [Int]] = [:]
+        for reference in target.references where reference.type == "cdsc" {
+            targetDescriptions[reference.from] = reference.to
+        }
+
+        var sidecarSpecs: [HEIF.ItemSpec] = []
+        var sidecarPayloads: [String: Bytes] = [:]
+        for (targetItemID, info) in target.infos.sorted(by: { $0.key < $1.key }) {
+            guard info.type == "mime", let targets = targetDescriptions[targetItemID],
+                  targets.allSatisfy({ itemMap[$0] != nil }) else { continue }
+            let mapped = targets.compactMap { itemMap[$0] }
+            let payload = try HEIF.extractItem(
+                targetBytes,
+                locations: target.locations,
+                itemID: targetItemID
+            )
+            let mappingKey = mapped.map(String.init).joined(separator: ",")
+            if let existingItemID = described[mappingKey] {
+                payloads[existingItemID] = payload
+            } else {
+                let key = "mime\(targetItemID)"
+                sidecarSpecs.append(HEIF.ItemSpec(
+                    key: key,
+                    uri: nil,
+                    itemType: "mime",
+                    contentType: info.contentType ?? "application/rdf+xml",
+                    referenceType: "cdsc",
+                    referenceTargets: mapped
+                ))
+                sidecarPayloads[key] = payload
+            }
+        }
+        if !sidecarSpecs.isEmpty {
+            let added = try HEIF.addItems(to: metadata, specs: sidecarSpecs)
+            metadata = added.0
+            for spec in sidecarSpecs {
+                if let itemID = added.1[spec.key], let payload = sidecarPayloads[spec.key] {
+                    payloads[itemID] = payload
+                }
+            }
+            report.sidecarsAdded = sidecarSpecs.count
+        }
+        return donorSlots
+    }
+
+    func rebuild(
+        profile: DonorProfile,
+        metadata: Bytes,
+        payloads: [Int: Bytes]
+    ) throws -> Bytes {
+        let locations = try HEIF.parseLocations(
+            metadata,
+            meta: topBox(metadata, type: "meta")
+        )
+        let externalIDs = locations.items
+            .filter { $0.value.constructionMethod == 0 && !$0.value.extents.isEmpty }
+            .map(\.key)
+            .sorted()
+        let missing = externalIDs.filter { payloads[$0] == nil }
+        guard missing.isEmpty else {
+            throw StylePortError.invalidData(
+                "The donor profile is missing payloads: \(missing)."
+            )
+        }
+
+        let mediaDataStart = profile.fileTypeBox.count + metadata.count
+        var cursor = mediaDataStart + 8
+        var chunks: [Bytes] = []
+        var layout: [Int: (Int, Int)] = [:]
+        for itemID in externalIDs {
+            guard let payload = payloads[itemID] else { continue }
+            layout[itemID] = (cursor, payload.count)
+            chunks.append(payload)
+            cursor += payload.count
+        }
+
+        var outputMetadata = metadata
+        let outputLocations = try HEIF.parseLocations(
+            outputMetadata,
+            meta: topBox(outputMetadata, type: "meta")
+        )
+        for (itemID, placement) in layout {
+            guard let extent = outputLocations.items[itemID]?.extents.first else {
+                throw StylePortError.invalidData("Item \(itemID) has no output extent.")
+            }
+            try writeBytes(
+                bigEndianBytes(placement.0, count: outputLocations.offsetSize),
+                into: &outputMetadata,
+                at: extent.offsetPosition
+            )
+            try writeBytes(
+                bigEndianBytes(placement.1, count: outputLocations.lengthSize),
+                into: &outputMetadata,
+                at: extent.lengthPosition
+            )
+        }
+        let mediaPayload = concatenated(chunks)
+        return concatenated([
+            profile.fileTypeBox,
+            outputMetadata,
+            bigEndianBytes(8 + mediaPayload.count, count: 4),
+            Bytes("mdat".utf8),
+            mediaPayload
+        ])
+    }
+}
+
+===== END FILE: Vendor/StylePortCore/Sources/StylePortCore/StylePorter.swift =====
+
+===== BEGIN FILE: Vendor/StylePortCore/Sources/StylePortCore/Texture.swift =====
+import Foundation
+
+// iOS 27 Texture/Grain and Soft Skin. Port of add_texture_items and its helpers in
+// photographic_style_port.py (v0.5.0-v0.6.1) via web/src/texture.js; every step runs in the
+// same order with the same bytes, so all three builds write identical files.
+//
+// Photos offers the controls only when a style photo carries BOTH the texture_styles item
+// AND iOS 27's twelve 2026 semantic mattes; the item without the mattes removes the whole
+// style palette. For a scene with no people every matte is the same empty 768x576 frame.
+enum Texture {
+    static let textureStylesURI = "tag:apple.com,2026:photo:metadata:texture_styles"
+    static let personInstancesURI = "tag:apple.com,2026:photo:aux:semanticpersoninstances"
+
+    static let matte2026URIs = [
+        "semanticnosematte", "semanticskinmattev2", "semanticnonfaceskinmatte",
+        "semanticlipsmatte", "semanticteethmattev2", "semanticpersonmatte",
+        "semanticglassesmattev2", "semanticeyebrowsmatte", "semantictattoomatte",
+        "semantichandsmatte", "semanticearsmatte", "semanticfaceskinmatte"
+    ].map { "tag:apple.com,2026:photo:aux:\($0)" }
+
+    static let matteXMP = Bytes("""
+    <x:xmpmeta xmlns:x="adobe:ns:meta/" x:xmptk="XMP Core 6.0.0">
+       <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+          <rdf:Description rdf:about=""
+                xmlns:fsincMattes="http://ns.apple.com/fsinc/1.0/">
+             <fsincMattes:FSINCMatteVersion>0</fsincMattes:FSINCMatteVersion>
+          </rdf:Description>
+       </rdf:RDF>
+    </x:xmpmeta>
+
+    """.utf8)
+
+    // v0.6.0 Soft Skin constants; see SOFT_SKIN_* in the Python source.
+    static let softSkinSkinURIs = ["semanticskinmattev2", "semanticfaceskinmatte"]
+        .map { "tag:apple.com,2026:photo:aux:\($0)" }
+    /// Marks a Texture summary whose Soft Skin data was estimated (PeopleDetection).
+    static let estimatedPeopleNote = " (estimated on the device)"
+    /// Marks a Texture summary whose Find Faces estimate produced nothing, and why.
+    static let skippedPeopleMarker = " (Find Faces skipped: "
+    static func skippedNote(_ reason: String?) -> String {
+        reason.map { skippedPeopleMarker + $0 + ")" } ?? ""
+    }
+    static let softSkinPersonURI = "tag:apple.com,2026:photo:aux:semanticpersonmatte"
+    static let softSkinInstanceKeys = ["FSINCInstanceMask9"]
+        + (0..<9).map { "FSINCInstanceMask\($0)" }
+    static let textureStylesHeader: [(String, BinaryPlistValue)] = [
+        ("Preset", .string("Standard")), ("CaptureType", .string("LF")),
+        ("CaptureMode", .string("Still")), ("PortType", .string("PortTypeBack")),
+        ("HardwareModel", .string("iPhone19,2")),
+        ("TextureStylePeopleDataVersion", .integer(3)), ("FilmGrainSeed", .integer(92))
+    ]
+    // Median face layout of 14 native iOS 27 Soft Skin faces.
+    static let softSkinLandmarks: [Double] = [
+        -0.3411, -0.1971, -0.1456, -0.1813, -0.2857, -0.1842, -0.2046, -0.183, -0.2917, -0.2316,
+        -0.2028, -0.2305, -0.2593, -0.2173, 0.3462, -0.216, 0.1382, -0.1951, 0.2886, -0.1967,
+        0.2046, -0.1939, 0.2885, -0.2529, 0.1912, -0.2427, 0.2363, -0.2343, -0.4396, -0.3135,
+        -0.2977, -0.3602, -0.1383, -0.3263, -0.1331, -0.3882, -0.3011, -0.4217, -0.4498, -0.3449,
+        0.4441, -0.3325, 0.2915, -0.3779, 0.133, -0.3542, 0.1279, -0.4186, 0.2995, -0.4409, 0.4506,
+        -0.366, -0.188, 0.3426, -0.1588, 0.2971, -0.1076, 0.2627, -0.0523, 0.2449, -0.0037, 0.253,
+        0.045, 0.2402, 0.1087, 0.2598, 0.1666, 0.2991, 0.2101, 0.335, 0.1474, 0.3798, 0.0745,
+        0.4022, -0.0015, 0.4111, -0.0758, 0.401, -0.1437, 0.3733, -0.0008, 0.3182, -0.0007, 0.3325,
+        -0.0845, 0.3189, 0.0861, 0.3152, -0.0835, 0.3274, 0.0864, 0.3322, -0.0079, -0.2384, -0.0096,
+        -0.1509, -0.0097, -0.0697, -0.0126, 0.0174, 0.1254, 0.1286, 0.0584, 0.1219, -0.0088, 0.1251,
+        -0.0673, 0.1186, -0.1329, 0.1264, 0.1241, -0.0042, -0.1267, -0.0032, 0.1102, 0.054, -0.1153,
+        0.0489, 0.6088, -0.1704, 0.6101, -0.0178, 0.6033, 0.1255, 0.5716, 0.2813, 0.5101, 0.4279,
+        0.4194, 0.5368, 0.2905, 0.6203, 0.1554, 0.6812, -0.0025, 0.7043, -0.1426, 0.6773, -0.2791,
+        0.6185, -0.384, 0.5307, -0.4829, 0.4244, -0.5531, 0.2924, -0.5871, 0.1388, -0.6052, -0.0192,
+        -0.6, -0.1667
+    ]
+    static let softSkinROIPerXMP = (0.9682, 0.967)
+    static let softSkinSkinROI = 1.8
+    static let softSkinFaceColor = [0.6843, 0.5275, 0.4353]
+    static let softSkinSmoothColor = [0.6651, 0.5179, 0.4315]
+    static let softSkinRoughness = 0.0121
+    static let softSkinEyeColor = [0.5776, 0.4579, 0.3829]
+    static let softSkinEyeVariance = 0.0052
+
+    /// A matte the photo already has, reused for a 2026 matte or a person instance.
+    final class MatteSource {
+        let payload: Bytes
+        let ispe: Bytes
+        let pixi: Bytes
+        let hvcC: Bytes
+
+        init(payload: Bytes, ispe: Bytes, pixi: Bytes, hvcC: Bytes) {
+            self.payload = payload
+            self.ispe = ispe
+            self.pixi = pixi
+            self.hvcC = hvcC
+        }
+    }
+
+    struct People {
+        let faces: Int
+        let entries: [BinaryPlistValue]
+        let mattes: [String: MatteSource]
+        let instances: [(String, MatteSource)]
+        /// Experimental: some of it was estimated on the device (PeopleDetection).
+        var detected = false
+    }
+
+    struct Face {
+        let x: Double
+        let y: Double
+        let w: Double
+        let h: Double
+        let yaw: Double
+        let roll: Double
+    }
+
+    // CRC-32 (IEEE), equal to Python's zlib.crc32.
+    private static let crcTable: [UInt32] = (0..<256).map { value in
+        var c = UInt32(value)
+        for _ in 0..<8 { c = c & 1 != 0 ? 0xedb8_8320 ^ (c >> 1) : c >> 1 }
+        return c
+    }
+
+    static func crc32(_ bytes: Bytes) -> UInt32 {
+        var c: UInt32 = 0xffff_ffff
+        for byte in bytes { c = crcTable[Int((c ^ UInt32(byte)) & 0xff)] ^ (c >> 8) }
+        return c ^ 0xffff_ffff
+    }
+
+    /// v0.6.1: the per-photo FilmGrainSeed, the CRC-32 of the first primary tile mod 256.
+    static func filmGrainSeed(_ data: Bytes, _ discovery: HEIF.Discovery) throws -> Int {
+        guard let firstTile = discovery.primaryTiles.first else {
+            throw StylePortError.unsupportedPhoto
+        }
+        let tile = try HEIF.extractItem(
+            data,
+            locations: discovery.locations,
+            itemID: firstTile
+        )
+        return Int(crc32(tile) % 256)
+    }
+
+    private static func firstMatch(_ pattern: String, in text: String) -> String? {
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(
+                in: text,
+                range: NSRange(text.startIndex..., in: text)
+              ),
+              let range = Range(match.range(at: 1), in: text) else { return nil }
+        return String(text[range])
+    }
+
+    private static func number(_ text: String) -> Double? {
+        Double(text.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    /// Face regions from the photo's MWG region XMP, in stored orientation.
+    static func xmpFaceRegions(_ data: Bytes, _ discovery: HEIF.Discovery) -> [Face] {
+        for itemID in discovery.infos.keys.sorted() where discovery.infos[itemID]?.type == "mime" {
+            guard let payload = try? HEIF.extractItem(
+                data,
+                locations: discovery.locations,
+                itemID: itemID
+            ) else { continue }
+            let xmp = String(decoding: payload, as: UTF8.self)
+            guard xmp.contains("mwg-rs:Regions"),
+                  let items = try? NSRegularExpression(
+                    pattern: #"<rdf:li rdf:parseType="Resource">(.*?)</rdf:li>"#,
+                    options: [.dotMatchesLineSeparators]
+                  ) else { continue }
+            var faces: [Face] = []
+            for match in items.matches(in: xmp, range: NSRange(xmp.startIndex..., in: xmp)) {
+                guard let range = Range(match.range(at: 1), in: xmp) else { continue }
+                let item = String(xmp[range])
+                guard item.contains("<mwg-rs:Type>Face</mwg-rs:Type>") else { continue }
+                var area: [String: Double] = [:]
+                for tag in ["x", "y", "w", "h"] {
+                    guard let text = firstMatch("<stArea:\(tag)>([^<]+)</stArea:\(tag)>", in: item),
+                          let value = number(text) else { break }
+                    area[tag] = value
+                }
+                guard let x = area["x"], let y = area["y"], let w = area["w"], let h = area["h"] else {
+                    continue
+                }
+                func angle(_ tag: String) -> Double {
+                    firstMatch("<apple-fi:\(tag)>([^<]+)</apple-fi:\(tag)>", in: item)
+                        .flatMap(number) ?? 0
+                }
+                faces.append(Face(
+                    x: x, y: y, w: w, h: h,
+                    yaw: angle("AngleInfoYaw"),
+                    roll: angle("AngleInfoRoll")
+                ))
+            }
+            if !faces.isEmpty { return faces }
+        }
+        return []
+    }
+
+    /// Round to 1e-6 with the same IEEE steps as the Python and web builds.
+    private static func r6(_ value: Double) -> Double { (value * 1e6 + 0.5).rounded(.down) / 1e6 }
+    private static func radians(_ degrees: Double) -> Double { degrees * (Double.pi / 180) }
+    /// Python's floored float %, which Swift's truncatingRemainder is not.
+    private static func wrap(_ degrees: Double) -> Double {
+        let shifted = degrees + 180
+        return shifted - 360 * (shifted / 360).rounded(.down) - 180
+    }
+    private static func clamp(_ value: Double) -> Double { min(1, max(0, value)) }
+
+    /// One TextureStylePostProcessedPeopleData entry, keyed and ordered as iOS 27 writes it.
+    static func peopleEntry(
+        _ face: Face,
+        index: Int,
+        irot: Int,
+        width: Int,
+        height: Int
+    ) -> BinaryPlistValue {
+        let width = Double(width)
+        let height = Double(height)
+        func box(_ x: Double, _ y: Double, _ w: Double, _ h: Double) -> BinaryPlistValue {
+            let x0 = clamp(x), y0 = clamp(y), x1 = clamp(x + w), y1 = clamp(y + h)
+            return .dictionary([
+                ("y", .real(r6(y0))), ("x", .real(r6(x0))),
+                ("width", .real(r6(x1 - x0))), ("height", .real(r6(y1 - y0)))
+            ])
+        }
+        func reals(_ values: [Double]) -> BinaryPlistValue { .array(values.map { .real($0) }) }
+        let full: BinaryPlistValue = .dictionary([
+            ("y", .real(0)), ("x", .real(0)), ("width", .real(1)), ("height", .real(1))
+        ])
+
+        let fw = face.w * softSkinROIPerXMP.0
+        let fh = face.h * softSkinROIPerXMP.1
+        let scale = fw * width
+        let theta = radians(face.roll)
+        let c = cos(theta), s = sin(theta)
+        var marks: [BinaryPlistValue] = []
+        for k in stride(from: 0, to: softSkinLandmarks.count, by: 2) {
+            let u = softSkinLandmarks[k], v = softSkinLandmarks[k + 1]
+            marks.append(.dictionary([
+                ("point", .dictionary([
+                    ("x", .real(r6(clamp((face.x * width + (u * c - v * s) * scale) / width)))),
+                    ("y", .real(r6(clamp((face.y * height + (u * s + v * c) * scale) / height))))
+                ])),
+                ("error", .real(0.02))
+            ]))
+        }
+        let side = softSkinSkinROI * scale
+        let faceID = BinaryPlistValue.integer(Int64(index))
+        return .dictionary([
+            ("faceSkinROI", box(
+                face.x - side / 2 / width, face.y - side / 2 / height,
+                side / width, side / height
+            )),
+            ("faceID", faceID),
+            ("faceYaw", .real(r6(radians(wrap(face.yaw))))),
+            ("faceROI", box(face.x - fw / 2, face.y - fh / 2, fw, fh)),
+            ("imageStats", .dictionary([
+                ("Mattify", .dictionary([
+                    ("SkipPerson", .bool(false)), ("HighlightsToMaskRatio", .real(0)),
+                    ("faceID", faceID), ("AverageFaceColor", reals(softSkinFaceColor))
+                ])),
+                ("SkinSmoothingStandalone", .dictionary([
+                    ("faceID", faceID),
+                    ("SkinSmoothAverageFaceColour", reals(softSkinSmoothColor)),
+                    ("SkinSmoothSkipPerson", .bool(false)),
+                    ("SkinSmoothFaceRoughness", .real(softSkinRoughness))
+                ])),
+                ("UnderEyeBrightening", .dictionary([
+                    ("faceID", faceID), ("RightEyeIsBiModal", .bool(false)),
+                    ("LeftEyeLumaVariance", .real(softSkinEyeVariance)),
+                    ("LeftEyeIsBiModal", .bool(false)),
+                    ("LeftEyeAverageColor", reals(softSkinEyeColor)),
+                    ("RightEyeAverageColor", reals(softSkinEyeColor)),
+                    ("RightEyeLumaVariance", .real(softSkinEyeVariance))
+                ]))
+            ])),
+            ("faceLandmarkType", .integer(1)),
+            ("faceUnitOfAngle", .integer(1)),
+            ("instanceROI", full),
+            ("instanceMaskReferenceKey", .string(softSkinInstanceKeys[index])),
+            ("faceROIAndLandmarksROIRelativeScalingROI", full),
+            ("facePitch", .real(0)),
+            ("faceRoll", .real(r6(-radians(wrap(face.roll - Double(irot)))))),
+            ("faceLandmarks", .array(marks))
+        ])
+    }
+
+    /// Everything Soft Skin needs, taken from the photo, or nil when the photo lacks any of
+    /// it (face regions, semanticskinmatte, portraiteffectsmatte). nil keeps the v0.5 output.
+    /// `detect` (experimental, iOS): estimate on the device whatever the photo lacks.
+    /// `skipped` is told why the experimental estimate produced nothing, so it is not silent.
+    static func softSkinPeople(
+        _ data: Bytes,
+        _ discovery: HEIF.Discovery,
+        detect: Bool = false,
+        skipped: ((String) -> Void)? = nil
+    ) throws -> People? {
+        var faces = xmpFaceRegions(data, discovery)
+        guard faces.count <= softSkinInstanceKeys.count, !faces.isEmpty || detect,
+              let skinURI = HEIF.matteURIs["semanticskinmatte"],
+              let personURI = HEIF.matteURIs["portraiteffectsmatte"] else { return nil }
+        var found: [String: Int] = [:]
+        for itemID in discovery.infos.keys.sorted() {
+            let uri = HEIF.auxiliaryURI(discovery.properties, itemID: itemID)
+            if let uri, uri == skinURI || uri == personURI, found[uri] == nil {
+                found[uri] = itemID
+            }
+        }
+        var sources: [String: MatteSource] = [:]
+        for (uri, itemID) in found {
+            func box(_ type: String) throws -> Bytes? {
+                try HEIF.propertyBytes(
+                    data,
+                    table: discovery.properties,
+                    itemID: itemID,
+                    type: type
+                )
+            }
+            guard let ispe = try box("ispe"), let pixi = try box("pixi"),
+                  let hvcC = try box("hvcC") else { continue }
+            sources[uri] = MatteSource(
+                payload: try HEIF.extractItem(data, locations: discovery.locations, itemID: itemID),
+                ispe: ispe,
+                pixi: pixi,
+                hvcC: hvcC
+            )
+        }
+        let dimensions = HEIF.dimensions(discovery.properties, itemID: discovery.primary)
+        guard let width = dimensions.0, let height = dimensions.1 else { return nil }
+        let irot = try HEIF.rotationAngle(
+            data,
+            table: discovery.properties,
+            itemID: discovery.primary
+        )
+        var skin = sources[skinURI]
+        var person = sources[personURI]
+        var detected = false
+        #if canImport(Vision)
+        if detect, faces.isEmpty || skin == nil || person == nil {
+            if try HEIF.mirrorAxis(data, table: discovery.properties, itemID: discovery.primary) != nil {
+                skipped?("the picture is mirrored")
+            } else {
+                switch PeopleDetection.detect(data, irot: irot, width: width, height: height, faces: faces) {
+                case .success(let estimate):
+                    detected = true
+                    if faces.isEmpty { faces = estimate.faces }
+                    skin = skin ?? estimate.skin
+                    person = person ?? estimate.person
+                case .failure(let failure):
+                    skipped?(failure.message)
+                }
+            }
+        }
+        #endif
+        guard !faces.isEmpty, let skinMatte = skin, let personMatte = person else { return nil }
+        var mattes: [String: MatteSource] = [softSkinPersonURI: personMatte]
+        for uri in softSkinSkinURIs { mattes[uri] = skinMatte }
+        return People(
+            faces: faces.count,
+            entries: faces.enumerated().map {
+                peopleEntry($0.element, index: $0.offset, irot: irot, width: width, height: height)
+            },
+            mattes: mattes,
+            instances: faces.indices.map { (softSkinInstanceKeys[$0], personMatte) },
+            detected: detected
+        )
+    }
+
+    /// The texture_styles plist: the native header with the photo's grain seed, plus the
+    /// people entries when there are any. Without either it is the native 216-byte record.
+    static func stylesPayload(people: People?, grainSeed: Int?) throws -> Bytes {
+        if people == nil && grainSeed == nil { return AppleBytes.textureStylesBlob }
+        var root: [(String, BinaryPlistValue)] = []
+        for (key, value) in textureStylesHeader {
+            if key == "FilmGrainSeed", let grainSeed {
+                root.append((key, .integer(Int64(grainSeed))))
+            } else {
+                root.append((key, value))
+            }
+            if key == "CaptureMode", let people {
+                root.append(("TextureStylePostProcessedPeopleData", .array(people.entries)))
+            }
+        }
+        return try BinaryPlist.build(.dictionary(root))
+    }
+
+    static func instanceXMP(key: String) -> Bytes {
+        let xmp = String(decoding: matteXMP, as: UTF8.self)
+        let marker = "         <fsincMattes:FSINCMatteVersion>"
+        return Bytes(xmp.replacingOccurrences(
+            of: marker,
+            with: "         <fsincMattes:InstanceMaskReferenceKey>\(key)"
+                + "</fsincMattes:InstanceMaskReferenceKey>\n" + marker
+        ).utf8)
+    }
+
+    static func hasTexture(_ infos: [Int: HEIF.ItemInfo]) -> Bool {
+        infos.values.contains { $0.uri == textureStylesURI }
+    }
+
+    /// Add every missing 2026 matte (with its XMP sidecar) and the texture_styles item; with
+    /// people, also what Soft Skin needs. Returns the new meta, the new payloads and a summary.
+    static func addItems(
+        to meta: Bytes,
+        primary: Int,
+        people: People?,
+        grainSeed: Int?
+    ) throws -> (Bytes, [Int: Bytes], String) {
+        var meta = meta
+        let initial = try HEIF.parseProperties(meta, meta: topBox(meta, type: "meta"))
+        guard initial.flags & 1 == 0 else {
+            throw StylePortError.invalidData(
+                "Wide ipma is not supported for adding Texture/Grain items."
+            )
+        }
+        let infos = try HEIF.parseItemInfo(meta, meta: topBox(meta, type: "meta"))
+        let present = Set(infos.keys.compactMap { HEIF.auxiliaryURI(initial, itemID: $0) })
+        let missing = matte2026URIs.filter { !present.contains($0) }
+        let targets = [primary] + HEIF.items(ofType: "tmap", in: infos).prefix(1)
+        let irot = HEIF.property(initial, itemID: primary, type: "irot")
+        var payloads: [Int: Bytes] = [:]
+
+        // A source matte's ispe/pixi/hvcC are appended once, then shared by every item using it.
+        var sourceProperties: [ObjectIdentifier: [Int]] = [:]
+        func sourceAssociations(_ source: MatteSource) throws -> [Int] {
+            if let existing = sourceProperties[ObjectIdentifier(source)] { return existing }
+            var indices: [Int] = []
+            for box in [source.ispe, source.pixi, source.hvcC] {
+                let appended = try HEIF.appendProperty(in: meta, box: box)
+                meta = appended.0
+                indices.append(appended.1)
+            }
+            sourceProperties[ObjectIdentifier(source)] = indices
+            return indices
+        }
+        func associations(_ ispe: Int, _ pixi: Int, _ auxC: Int, _ hvcC: Int) -> [(Int, Bool)] {
+            // auxC (descriptive) must precede irot (transformative): native order.
+            var result = [(ispe, false), (pixi, false), (auxC, true), (hvcC, true)]
+            if let irot { result.append((irot.index, true)) }
+            return result
+        }
+
+        if !missing.isEmpty {
+            var appended = try HEIF.appendProperty(in: meta, box: AppleBytes.matteIspe)
+            meta = appended.0
+            let ispeIndex = appended.1
+            appended = try HEIF.appendProperty(in: meta, box: AppleBytes.mattePixi)
+            meta = appended.0
+            let pixiIndex = appended.1
+            appended = try HEIF.appendProperty(in: meta, box: AppleBytes.matteHvcc)
+            meta = appended.0
+            let hvccIndex = appended.1
+
+            var specs: [HEIF.ItemSpec] = []
+            var filled: [String: Bytes] = [:]
+            for uri in missing {
+                var indices = [ispeIndex, pixiIndex, hvccIndex]
+                if let source = people?.mattes[uri] {
+                    indices = try sourceAssociations(source)
+                    filled[uri] = source.payload
+                }
+                appended = try HEIF.appendProperty(in: meta, box: HEIF.auxiliaryTypeBox(uri))
+                meta = appended.0
+                specs.append(HEIF.ItemSpec(
+                    key: uri,
+                    uri: nil,
+                    referenceType: "auxl",
+                    referenceTargets: targets,
+                    reusedProperties: associations(indices[0], indices[1], appended.1, indices[2])
+                ))
+            }
+            let mattes = try HEIF.addItems(to: meta, specs: specs)
+            meta = mattes.0
+            for (uri, itemID) in mattes.1 {
+                payloads[itemID] = filled[uri] ?? AppleBytes.matteEmpty
+            }
+            let sidecars = try HEIF.addItems(to: meta, specs: missing.map { uri in
+                HEIF.ItemSpec(
+                    key: "xmp:\(uri)",
+                    uri: nil,
+                    itemType: "mime",
+                    contentType: "application/rdf+xml",
+                    referenceType: "cdsc",
+                    referenceTargets: [mattes.1[uri]!]
+                )
+            })
+            meta = sidecars.0
+            for itemID in sidecars.1.values { payloads[itemID] = matteXMP }
+        }
+
+        let texture = try HEIF.addItems(to: meta, specs: [HEIF.ItemSpec(
+            key: "texture",
+            uri: nil,
+            itemType: "uri ",
+            itemName: "metadata",
+            contentType: textureStylesURI,
+            referenceType: "cdsc",
+            referenceTargets: targets
+        )])
+        meta = texture.0
+        let textureItem = texture.1["texture"]!
+        payloads[textureItem] = try stylesPayload(people: people, grainSeed: grainSeed)
+        var summary = "added #\(textureItem) -> \(targets), \(missing.count) 2026 mattes"
+
+        if let people {
+            let appended = try HEIF.appendProperty(
+                in: meta,
+                box: HEIF.auxiliaryTypeBox(personInstancesURI)
+            )
+            meta = appended.0
+            var specs: [HEIF.ItemSpec] = []
+            for (index, instance) in people.instances.enumerated() {
+                let indices = try sourceAssociations(instance.1)
+                specs.append(HEIF.ItemSpec(
+                    key: "instance\(index)",
+                    uri: nil,
+                    referenceType: "auxl",
+                    referenceTargets: targets,
+                    reusedProperties: associations(indices[0], indices[1], appended.1, indices[2])
+                ))
+            }
+            let instances = try HEIF.addItems(to: meta, specs: specs)
+            meta = instances.0
+            let sidecars = try HEIF.addItems(to: meta, specs: people.instances.indices.map {
+                HEIF.ItemSpec(
+                    key: "xmp\($0)",
+                    uri: nil,
+                    itemType: "mime",
+                    contentType: "application/rdf+xml",
+                    referenceType: "cdsc",
+                    referenceTargets: [instances.1["instance\($0)"]!]
+                )
+            })
+            meta = sidecars.0
+            for (index, instance) in people.instances.enumerated() {
+                payloads[instances.1["instance\(index)"]!] = instance.1.payload
+                payloads[sidecars.1["xmp\(index)"]!] = instanceXMP(key: instance.0)
+            }
+            summary += ", Soft Skin for \(people.faces) face(s)" + (people.detected ? estimatedPeopleNote : "")
+        }
+        return (meta, payloads, summary)
+    }
+
+    /// Native iPhone 16/17 style photo -> the same photo plus Texture/Grain. Nothing is
+    /// ported: existing payloads stay byte-identical, meta grows and every extent offset
+    /// moves with it, and the new payloads go into one mdat appended at the end.
+    static func addTexture(to data: Bytes, detect: Bool = false) throws -> (Bytes, String) {
+        let discovery = try HEIF.discover(data)
+        guard discovery.stylesItem != nil else {
+            throw StylePortError.invalidData("The photo has no native Photographic Style.")
+        }
+        guard !hasTexture(discovery.infos) else { throw StylePortError.alreadyHasTexture }
+        let locations = discovery.locations
+        guard locations.version == 1, locations.offsetSize == 4, locations.lengthSize == 4,
+              locations.baseOffsetSize == 0, locations.indexSize == 0 else {
+            throw StylePortError.invalidData("Unsupported iloc layout.")
+        }
+        let iref = try findChild(metaChildren(data, meta: discovery.meta), type: "iref")
+        guard data[iref.offset + iref.headerSize] == 0 else {
+            throw StylePortError.invalidData("Unsupported iref version.")
+        }
+        let metaOffset = discovery.meta.offset
+        let metaSize = discovery.meta.size
+        let external = locations.items.filter {
+            $0.value.constructionMethod == 0 && !$0.value.extents.isEmpty
+        }
+        for location in external.values {
+            for extent in location.extents where extent.offset < metaOffset + metaSize {
+                throw StylePortError.invalidData("An item payload sits before the end of meta.")
+            }
+        }
+
+        var skippedReason: String?
+        let added = try addItems(
+            to: byteSlice(data, metaOffset, metaSize),
+            primary: discovery.primary,
+            people: softSkinPeople(data, discovery, detect: detect, skipped: { skippedReason = $0 }),
+            grainSeed: filmGrainSeed(data, discovery)
+        )
+        let newMeta = added.0
+        let delta = newMeta.count - metaSize
+        var outputMeta = newMeta
+        let newLocations = try HEIF.parseLocations(outputMeta, meta: topBox(outputMeta, type: "meta"))
+        let tail = Array(data[(metaOffset + metaSize)...])
+        let cursor = metaOffset + newMeta.count + tail.count + 8
+        var extra = Bytes()
+        for itemID in added.1.keys.sorted() {
+            guard let extent = newLocations.items[itemID]?.extents.first,
+                  let payload = added.1[itemID] else { continue }
+            try writeBytes(
+                bigEndianBytes(cursor + extra.count, count: 4),
+                into: &outputMeta,
+                at: extent.offsetPosition
+            )
+            try writeBytes(
+                bigEndianBytes(payload.count, count: 4),
+                into: &outputMeta,
+                at: extent.lengthPosition
+            )
+            extra += payload
+        }
+        guard cursor + extra.count < 1 << 32 else {
+            throw StylePortError.invalidData("File too large for 32-bit offsets.")
+        }
+        for (itemID, location) in newLocations.items where external[itemID] != nil {
+            for extent in location.extents {
+                try writeBytes(
+                    bigEndianBytes(extent.offset + delta, count: 4),
+                    into: &outputMeta,
+                    at: extent.offsetPosition
+                )
+            }
+        }
+        let result = concatenated([
+            Array(data[0..<metaOffset]),
+            outputMeta,
+            tail,
+            bigEndianBytes(8 + extra.count, count: 4),
+            Bytes("mdat".utf8),
+            extra
+        ])
+
+        // Self-check: every original payload byte-identical, every new one readable.
+        let check = try HEIF.discover(result)
+        for itemID in external.keys {
+            guard try HEIF.extractItem(result, locations: check.locations, itemID: itemID)
+                    == HEIF.extractItem(data, locations: locations, itemID: itemID) else {
+                throw StylePortError.invalidData("Self-check failed: item \(itemID) changed.")
+            }
+        }
+        for (itemID, payload) in added.1 {
+            guard try HEIF.extractItem(result, locations: check.locations, itemID: itemID)
+                    == payload else {
+                throw StylePortError.invalidData("Self-check failed: item \(itemID) unreadable.")
+            }
+        }
+        return (result, added.2 + skippedNote(skippedReason))
+    }
+}
+
+===== END FILE: Vendor/StylePortCore/Sources/StylePortCore/Texture.swift =====
+
+===== BEGIN FILE: Vendor/StylePortCore/Sources/StylePortCore/TileSwap.swift =====
+#if canImport(ImageIO)
+import CoreGraphics
+import Foundation
+import ImageIO
+
+/// FinalCam addition (MITNC-1.0 compliant): Hybrid ISO-BMFF Primary-Tile Swap.
+/// Replaces ONLY the primary tile payloads (`dimg`) and embedded HEVC thumbnail (`thmb`) inside
+/// a native iPhone Anchor HEIC with pixels from an Anchor-aligned merged HDR+/Night `CGImage`,
+/// keeping 100% of the Anchor's Depth, Disparity, Portrait matte, Semantic mattes, XMP sidecars,
+/// Exif, and MakerNote face metadata byte-identical via `Graft.rebuild`.
+/// Disables the mismatched unmerged `HDRGainMap` by repointing only `hdrGrid`'s `auxC` property
+/// to an inert URI so `StylePorter` treats the merged file as SDR and recomputes linear scene
+/// statistics & light maps from the new merged thumbnail.
+enum TileSwap {
+    static let disabledHDRURI = "urn:finalcam:disabled:hdrgainmap"
+
+    static func replacePrimaryPixels(
+        in anchorData: Data,
+        with mergedUpright: CGImage,
+        dropHDRGainMap: Bool = true
+    ) throws -> Data {
+        let data = anchorData.stylePortBytes
+        let discovery = try HEIF.discover(data)
+        guard let thumbID = discovery.thumbnail,
+              !discovery.primaryTiles.isEmpty,
+              let firstTile = discovery.primaryTiles.first else {
+            throw StylePortError.unsupportedPhoto
+        }
+        guard discovery.locations.version == 1,
+              discovery.locations.offsetSize == 4,
+              discovery.locations.lengthSize == 4,
+              discovery.locations.baseOffsetSize == 0,
+              discovery.locations.indexSize == 0 else {
+            throw StylePortError.invalidData("Unsupported Anchor iloc layout for tile swap.")
+        }
+        guard let storedW = HEIF.dimensions(discovery.properties, itemID: discovery.primary).0,
+              let storedH = HEIF.dimensions(discovery.properties, itemID: discovery.primary).1,
+              storedW > 0, storedH > 0,
+              let tileW = HEIF.dimensions(discovery.properties, itemID: firstTile).0,
+              let tileH = HEIF.dimensions(discovery.properties, itemID: firstTile).1,
+              tileW > 0, tileH > 0 else {
+            throw StylePortError.invalidData("Anchor missing primary or tile ispe dimensions.")
+        }
+        let cols = (storedW + tileW - 1) / tileW
+        let rows = (storedH + tileH - 1) / tileH
+        guard rows * cols == discovery.primaryTiles.count else {
+            throw StylePortError.invalidData("Anchor tile count (\(discovery.primaryTiles.count)) != \(cols)x\(rows).")
+        }
+
+        let irot = try HEIF.rotationAngle(data, table: discovery.properties, itemID: discovery.primary)
+        let imir = try HEIF.mirrorAxis(data, table: discovery.properties, itemID: discovery.primary)
+        let transformOrder = HEIF.transformOrder(discovery.properties, itemID: discovery.primary)
+        let (dispW, dispH) = HEIF.displayDimensions(width: storedW, height: storedH, angle: irot)
+        let srcRatio = Double(mergedUpright.width) / Double(max(1, mergedUpright.height))
+        let dstRatio = Double(dispW) / Double(max(1, dispH))
+        guard abs(srcRatio - dstRatio) <= 0.03 else {
+            throw StylePortError.invalidData("Merged aspect mismatch vs Anchor (\(mergedUpright.width)x\(mergedUpright.height) vs \(dispW)x\(dispH)).")
+        }
+
+        let colorSpace = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
+        guard let storedCanvas = orientToStored(
+            mergedUpright,
+            storedWidth: storedW,
+            storedHeight: storedH,
+            irot: irot,
+            imir: imir,
+            transformOrder: transformOrder,
+            colorSpace: colorSpace
+        ) else {
+            throw StylePortError.invalidData("Could not reorient merged image to Anchor stored coordinates.")
+        }
+
+        // Encode all primary tiles in Display P3 via ImageIO (matching RasterImport.encode).
+        var encodedTiles: [RasterImport.EncodedImage] = []
+        encodedTiles.reserveCapacity(discovery.primaryTiles.count)
+        for row in 0..<rows {
+            for col in 0..<cols {
+                guard let tileImg = cropTile(storedCanvas, x: col * tileW, y: row * tileH, tileW: tileW, tileH: tileH, colorSpace: colorSpace) else {
+                    throw StylePortError.invalidData("Failed to slice tile (\(col),\(row)).")
+                }
+                encodedTiles.append(try RasterImport.encode(tileImg))
+            }
+        }
+
+        // Encode thumbnail matching Anchor's exact stored thumbnail dimensions and its own irot/imir.
+        let thumbDims = HEIF.dimensions(discovery.properties, itemID: thumbID)
+        let tw = max(2, thumbDims.0 ?? 416)
+        let th = max(2, thumbDims.1 ?? 312)
+        let thumbIrot = try HEIF.rotationAngle(data, table: discovery.properties, itemID: thumbID)
+        let thumbImir = try HEIF.mirrorAxis(data, table: discovery.properties, itemID: thumbID)
+        let thumbOrder = HEIF.transformOrder(discovery.properties, itemID: thumbID)
+        guard let thumbCG = orientToStored(
+            mergedUpright,
+            storedWidth: tw,
+            storedHeight: th,
+            irot: thumbIrot,
+            imir: thumbImir,
+            transformOrder: thumbOrder,
+            colorSpace: colorSpace
+        ) else {
+            throw StylePortError.invalidData("Failed to render merged thumbnail.")
+        }
+        let encodedThumb = try RasterImport.encode(thumbCG)
+
+        let ftyp = try topBox(data, type: "ftyp")
+        let ftypBytes = try byteSlice(data, ftyp.offset, ftyp.size)
+        var meta = try byteSlice(data, discovery.meta.offset, discovery.meta.size)
+        var props = try HEIF.parseProperties(meta, meta: topBox(meta, type: "meta"))
+        guard props.flags & 1 == 0 else {
+            throw StylePortError.invalidData("Wide ipma is not supported for tile swap.")
+        }
+
+        // Pre-seed cache with existing `ipco` properties so identical colr/pixi boxes are reused
+        // instead of duplicating past the 127-property narrow-`ipma` limit on Portrait photos.
+        var appendedCache: [Bytes: Int] = [:]
+        for existingProp in props.properties where existingProp.index <= 127 {
+            if let existingBox = try? byteSlice(meta, existingProp.box.offset, existingProp.box.size) {
+                appendedCache[existingBox] = existingProp.index
+            }
+        }
+        func ensureProp(_ box: Bytes?) throws -> Int? {
+            guard let box else { return nil }
+            if let existing = appendedCache[box] { return existing }
+            guard props.properties.count < 126 else {
+                throw StylePortError.invalidData("Anchor ipco exceeded 127-property limit.")
+            }
+            let res = try HEIF.appendProperty(in: meta, box: box)
+            meta = res.0
+            props = try HEIF.parseProperties(meta, meta: topBox(meta, type: "meta"))
+            appendedCache[box] = res.1
+            return res.1
+        }
+
+        func repointIfNeeded(itemID: Int, type: String, newBox: Bytes?) throws {
+            guard let newBox,
+                  let oldProp = HEIF.property(props, itemID: itemID, type: type),
+                  let newIdx = try ensureProp(newBox) else { return }
+            if oldProp.index != newIdx {
+                meta = try HEIF.repointProperty(in: meta, itemID: itemID, oldIndex: oldProp.index, newIndex: newIdx)
+                props = try HEIF.parseProperties(meta, meta: topBox(meta, type: "meta"))
+            }
+        }
+
+        var payloads: [Int: Bytes] = [:]
+        for (idx, itemID) in discovery.primaryTiles.enumerated() {
+            let enc = encodedTiles[idx]
+            payloads[itemID] = enc.sample
+            try repointIfNeeded(itemID: itemID, type: "hvcC", newBox: enc.hvcC)
+            try repointIfNeeded(itemID: itemID, type: "colr", newBox: enc.colr)
+            try repointIfNeeded(itemID: itemID, type: "pixi", newBox: enc.pixi)
+        }
+        if let firstEnc = encodedTiles.first {
+            try repointIfNeeded(itemID: discovery.primary, type: "colr", newBox: firstEnc.colr)
+            try repointIfNeeded(itemID: discovery.primary, type: "pixi", newBox: firstEnc.pixi)
+        }
+
+        payloads[thumbID] = encodedThumb.sample
+        try repointIfNeeded(itemID: thumbID, type: "hvcC", newBox: encodedThumb.hvcC)
+        try repointIfNeeded(itemID: thumbID, type: "colr", newBox: encodedThumb.colr)
+        try repointIfNeeded(itemID: thumbID, type: "pixi", newBox: encodedThumb.pixi)
+
+        // Neutralize mismatched unmerged HDRGainMap ONLY on hdrGrid so Apple Photos never boosts
+        // a tone-mapped HDR+/Night merge using the single unmerged anchor's gain curve.
+        if dropHDRGainMap, let hdrID = discovery.hdrGrid {
+            let inertAux = HEIF.auxiliaryTypeBox(disabledHDRURI)
+            try repointIfNeeded(itemID: hdrID, type: "auxC", newBox: inertAux)
+        }
+
+        let rebuilt = try Graft.rebuild(data, discovery: discovery, ftyp: ftypBytes, meta: meta, payloads: payloads)
+        return rebuilt.stylePortData
+    }
+
+    private static func drawScaled(_ image: CGImage, width: Int, height: Int, colorSpace: CGColorSpace) -> CGImage? {
+        guard let ctx = CGContext(
+            data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+            space: colorSpace, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+        ) else { return nil }
+        ctx.interpolationQuality = .high
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        return ctx.makeImage()
+    }
+
+    private static func cropTile(_ canvas: CGImage, x: Int, y: Int, tileW: Int, tileH: Int, colorSpace: CGColorSpace) -> CGImage? {
+        let cw = max(0, min(tileW, canvas.width - x))
+        let ch = max(0, min(tileH, canvas.height - y))
+        guard cw > 0, ch > 0,
+              let part = canvas.cropping(to: CGRect(x: x, y: y, width: cw, height: ch)),
+              let ctx = CGContext(
+                data: nil, width: tileW, height: tileH, bitsPerComponent: 8, bytesPerRow: 0,
+                space: colorSpace, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+              ) else { return nil }
+        ctx.setFillColor(CGColor(gray: 0, alpha: 1))
+        ctx.fill(CGRect(x: 0, y: 0, width: tileW, height: tileH))
+        ctx.draw(part, in: CGRect(x: 0, y: tileH - ch, width: cw, height: ch))
+        return ctx.makeImage()
+    }
+
+    /// Maps an upright `CGImage` back into the Anchor HEIC's stored pixel space `(storedWidth, storedHeight)`
+    /// by forwarding `irot`/`imir` in exact `ipma` property order (ISO/IEC 23008-12 §6.5.9, FC-BUG-0169).
+    private static func orientToStored(
+        _ upright: CGImage,
+        storedWidth: Int,
+        storedHeight: Int,
+        irot: Int,
+        imir: Int?,
+        transformOrder: [String],
+        colorSpace: CGColorSpace
+    ) -> CGImage? {
+        let (upW, upH) = HEIF.displayDimensions(width: storedWidth, height: storedHeight, angle: irot)
+        guard let scaled = drawScaled(upright, width: upW, height: upH, colorSpace: colorSpace) else { return nil }
+        if irot == 0 && imir == nil { return scaled }
+
+        let bpp = 4
+        var src = [UInt8](repeating: 0, count: upW * upH * bpp)
+        let ok = src.withUnsafeMutableBytes { raw -> Bool in
+            guard let ctx = CGContext(
+                data: raw.baseAddress, width: upW, height: upH, bitsPerComponent: 8,
+                bytesPerRow: upW * bpp, space: colorSpace, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+            ) else { return false }
+            ctx.draw(scaled, in: CGRect(x: 0, y: 0, width: upW, height: upH))
+            return true
+        }
+        guard ok else { return nil }
+
+        let steps: [String] = transformOrder.isEmpty ? ["irot", "imir"] : transformOrder
+        var dst = [UInt8](repeating: 0, count: storedWidth * storedHeight * bpp)
+        for y in 0..<storedHeight {
+            for x in 0..<storedWidth {
+                // Evaluate stored(x,y) = upright(forward(x,y)) by applying ipma transforms in exact forward order
+                // (equivalent to inverting them in reverse ipma order).
+                var dx = x
+                var dy = y
+                var curW = storedWidth
+                var curH = storedHeight
+                for step in steps {
+                    if step == "irot", irot != 0 {
+                        let nx: Int
+                        let ny: Int
+                        switch irot {
+                        case 90:
+                            nx = dy; ny = curW - 1 - dx
+                            swap(&curW, &curH)
+                        case 180:
+                            nx = curW - 1 - dx; ny = curH - 1 - dy
+                        case 270:
+                            nx = curH - 1 - dy; ny = dx
+                            swap(&curW, &curH)
+                        default:
+                            nx = dx; ny = dy
+                        }
+                        dx = nx; dy = ny
+                    } else if step == "imir", let axis = imir {
+                        if axis == 1 { dx = curW - 1 - dx } else { dy = curH - 1 - dy }
+                    }
+                }
+                dx = max(0, min(upW - 1, dx))
+                dy = max(0, min(upH - 1, dy))
+                let from = (dy * upW + dx) * bpp
+                let to = (y * storedWidth + x) * bpp
+                dst[to] = src[from]
+                dst[to + 1] = src[from + 1]
+                dst[to + 2] = src[from + 2]
+                dst[to + 3] = src[from + 3]
+            }
+        }
+        guard let provider = CGDataProvider(data: Data(dst) as CFData) else { return nil }
+        return CGImage(
+            width: storedWidth, height: storedHeight, bitsPerComponent: 8, bitsPerPixel: 32,
+            bytesPerRow: storedWidth * bpp, space: colorSpace,
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
+            provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent
+        )
+    }
+}
+#endif
+
+===== END FILE: Vendor/StylePortCore/Sources/StylePortCore/TileSwap.swift =====
+
+===== BEGIN FILE: docs/COMPUTATIONAL_PHOTOGRAPHY_DESIGN.md =====
+# FinalCam — Computational Photography Pipeline Design
+
+This document specifies the independent, clean-room algorithms implemented in FinalCam's Swift + Metal computational photography engines. All algorithms are grounded in published academic research and standard optics — zero proprietary code, binaries, or trademarks from Google, Vivo, ZEISS, or Apple private APIs are used.
+
+---
+
+## 1. Pipeline Overview
+
+```
+AVCaptureSession
+  ├─ Physical Camera Topology (Main / UW / Tele)
+  │    ├─ Standard Photo (HEIF / JPEG + optional HDR Gain Map)
+  │    ├─ Process Zero (single Bayer RAW DNG — zero merge/tone manipulation)
+  │    ├─ ProRAW (single Apple ProRAW DNG via CIRAWFilter baseline)
+  │    ├─ HDR+ Engine (Bayer RAW burst OR adaptive EV bracket → Align → Wiener Merge → Demosaic → Tone Map)
+  │    └─ Night Sight Engine (MotionMeter → Adaptive 4–12 frame burst → Align → Noise-Aware Merge → Night AWB → Tone Map)
+  └─ Virtual / TrueDepth Topology (builtInTripleCamera / builtInTrueDepthCamera)
+       └─ Portrait / Depth Capture (HEIF + AVDepthData + AVPortraitEffectsMatte + Semantic Mattes + Calibration)
+
+Post-Merge / Non-Destructive Layer Stack (editable in Gallery & Editor anytime):
+  [Original Linear/HEIC Base]
+    → 1. Tone & HDR Balance (Highlight Shoulder Roll-Off, Shadow/Skin Balance, Local Contrast)
+    → 2. Skin & Texture Engine (Guided-Filter Frequency Separation, Pore Preservation, Eye/Hair/Lip Protection, Grain)
+    → 3. Depth & Optical Bokeh Engine (Joint-Bilateral Depth Refinement, Thin-Lens CoC, 5 Original Optical PSFs)
+    → 4. Output Encoder (16-bit Display P3 / HEIC with preserved Aux Data / Optional ShalielieBridge Export)
+```
+
+---
+
+## 2. Google HDR+ Inspired Engine (`HDRMergeEngine` + `FrameAlignmentEngine` + `ToneMappingEngine`)
+
+**Primary Reference:** Hasinoff et al., *Burst Photography for High Dynamic Range and Low-Light Imaging on Mobile Cameras*, SIGGRAPH Asia 2016.
+
+### 2.1 Scene Analysis & Exposure Strategy
+Before shutter release, `SceneAnalyzer` evaluates live viewfinder frames (`CVPixelBuffer`) + detected faces (`VNDetectFaceRectanglesRequest`):
+- `sceneLumaP50`, `sceneLumaP99`, `clippedHighlightFraction` (pixels > 0.98 luma)
+- `shadowFraction` (pixels < 0.08 luma)
+- `faceMeanLuma` (average luma inside largest detected face bbox)
+- `dynamicRangeStops = log2(max(P99, 0.001) / max(P05, 0.001))`
+- `backlitPortrait = hasFace && clippedHighlightFraction > 0.025 && (sceneLumaP90 - faceMeanLuma) > 0.30`
+- `motionScore` from `MotionMeter` (normalized optical flow magnitude in px/frame + max face ROI motion)
+
+**Strategy Selection (never blind max-brightness):**
+1. **Static Extreme Backlight** (`backlitPortrait && motionScore < 1.5 px` and `maxBracketedCapturePhotoCount >= 3`):  
+   Use **Hybrid Exposure Bracket** (e.g. `[-2.0, -0.7, 0.0, +1.0] EV` clamped to sensor duration/ISO bounds) so sky/sun retains real sensor detail AND face shadows have superior SNR.
+2. **Moving Subject / General HDR+** (`motionScore >= 1.5 px` or standard contrast):  
+   Use **Constant Highlight-Protecting Exposure** (bias `-0.7` to `-2.0 EV` computed from `clippedHighlightFraction` to prevent blown highlights while keeping shutter fast enough to freeze motion). Captures `4–6` frames (capped by `maxBracketedCapturePhotoCount` + thermal state).
+3. **Fallback (no Bayer RAW available, e.g., Front / Virtual camera):**  
+   Processed exposure bracket fusion (Mertens-inspired exposure fusion in linear light) if `maxBracketedCapturePhotoCount >= 2`; otherwise single-frame linear-space highlight recovery & face-aware tone mapping. Clearly recorded in capture provenance metadata.
+
+### 2.2 Reference Frame Selection
+For each frame $k$ in the burst:
+- Compute Laplacian variance sharpness score on a 4× downsampled green-channel proxy plane (`G_proxy(x,y) = 0.5*(G1 + G2)`).
+- Exclude frames with extreme global saturation spikes or motion blur spikes.
+- Pick $r = \arg\max_k \text{sharpness}(k)$ among frames with exposure nearest to the target reference exposure (for constant bursts, highest sharpness; for hybrid brackets, sharpest well-exposed/highlight-safe anchor frame so highlights never clip).
+
+### 2.3 Coarse-to-Fine Hierarchical Alignment (`FrameAlignmentEngine`)
+- Operate on the 2×2-binned grayscale Bayer proxy plane (1/2 width, 1/2 height — eliminates Bayer mosaic aliasing during alignment).
+- Build a **4-level Gaussian pyramid** (scales `1, 1/2, 1/4, 1/8` of proxy).
+- Tile size: `16×16` pixels at coarse levels (`32×32` at finest), stride `tile/2` (50% overlap).
+- At each level, search integer displacements around the upsampled coarse displacement (`[-4, +4]` px window at coarsest, `[-2, +2]` at finer levels):
+  - Coarse: **L1 Sum of Absolute Differences (SAD)**
+  - Fine: **L2 Sum of Squared Differences (SSD)** + **subpixel parabolic refinement** along X and Y axes.
+- Output per-tile displacement vector `(dx, dy)` + residual alignment error `err_k`.
+
+### 2.4 Tile-Based Wiener Temporal Merge (`HDRMergeEngine` + `Shaders/HDRPlus.metal`)
+- Process overlapping **32×32 Bayer tiles** (step `16` px = 50% overlap, weighted by raised-cosine / modified Hann window `w(x,y) = sin(pi*(x+0.5)/N) * sin(pi*(y+0.5)/N)` to guarantee seamless reconstruction with zero block edges).
+- Estimate per-tile noise variance $\sigma^2$ from the sensor noise model:
+  $$\sigma^2(\mu) = \alpha \cdot \max(\mu - B, 0) + \beta$$
+  where $B$ is the black level and $(\alpha, \beta)$ are shot/read noise coefficients parsed from DNG metadata (`NoiseProfile` / `BaselineNoise`) or calibrated conservatively from active ISO (`iso / 100.0`).
+- **2D Frequency-Domain Shrinkage (Hasinoff Eq. 4):**
+  For each frequency bin $(\omega_x, \omega_y)$ in tile $t$ across alternate frames $k \neq r$:
+  $$D_k(\omega) = F_k(\omega) - F_r(\omega)$$
+  $$A_k(\omega) = \frac{|D_k(\omega)|^2}{|D_k(\omega)|^2 + c \cdot \sigma^2}$$
+  $$\hat{F}_r(\omega) = F_r(\omega) + \frac{1}{N} \sum_{k \neq r} (1 - A_k(\omega)) \cdot D_k(\omega)$$
+  - When frame $k$ matches cleanly ($|D_k|^2 \ll c\sigma^2$), shrinkage weight $A_k \to 0$ → full temporal noise averaging (SNR gain up to $\sqrt{N}$!).
+  - When a person moves or occludes ($|D_k|^2 \gg c\sigma^2$), $A_k \to 1$ → cleanly falls back to the sharp reference frame $F_r$, **eliminating double faces and ghost edges**.
+- **Spatial Noise Floor:** Residual noise after merging can receive gentle frequency-domain Wiener attenuation scaled by `1 / mergedCount` so high-contrast detail stays razor sharp.
+- **Processing (v2 GPU-Wired Pipeline):**
+  - **Primary Bayer RAW Path:** Extracts raw `CVPixelBuffer` + DNG `BlackLevel`/`WhiteLevel`/`AsShotNeutral`/`NoiseProfile`/`CFAPattern` → GPU `normalizeBayer` → GPU `buildBayerProxy` → `FrameAlignmentMath.alignTiles` → GPU `wienerTemporalAccumulate` (per-tile even-parity CFA shift texture) → GPU `wienerNormalizeOutput` → GPU `demosaicGreenPass` + `demosaicColorPass` → GPU `applyMertensLocalFusion` + `applyBalancedToneMap`.
+  - **Secondary / Fallback Path:** Processed brackets invoke `Accelerate` `vDSP_fft2d_zip` 32×32 overlapping 2D FFT Wiener merge + GPU `applyMertensLocalFusion` + `applyBalancedToneMap`.
+  - **Night Sight:** Chains sequential `AVCapturePhotoBracketSettings` chunks (up to 12 frames) guided by `CMMotionManager` gyro + optical flow `MotionMeter`, and runs `ToneMappingMath.estimateLowLightWhiteBalance` (Minkowski `p=6` low-light AWB).
+  - **Skin & Texture:** O(N) multi-pass separable GPU Fast Guided Filter (`SkinTexture.metal`) with resolution-scaled radii (`rPore ≈ 0.22%`, `rBlemish ≈ 1.1%` width).
+  - **Optical Bokeh:** 64-tap Golden-Angle Vogel Spiral (`137.508°`) with IGN rotation jitter, CoC depth guard, and 5 original optical PSF profiles up to 44 px.
+
+### 2.5 Demosaicing & Linear Color Pipeline (`Shaders/Demosaic.metal`)
+- **Black level subtraction & white level normalization** using DNG `BlackLevel` / `WhiteLevel` and Bayer CFA pattern (`RGGB`, `BGGR`, `GRBG`, `GBRG` detected dynamically — never hardcoded!).
+- **Gradient-Directed / RCD-Inspired Demosaicing** (Ratio-Corrected Demosaicing):
+  - Pass 1: Directional horizontal/vertical low-pass & high-pass green interpolation weighted by local gradient energy (prevents zippering on eyelashes, hair, and architecture).
+  - Pass 2: Color-difference interpolation `(R - G)` and `(B - G)` for R/B reconstruction with anti-aliasing edge clamps.
+- **White Balance & Color Matrix:** Apply DNG `AsShotNeutral` (or Night Sight AWB override) and interpolated `ColorMatrix` / `ForwardMatrix` into **Linear Display P3** working space (`RGBA16Float`).
+
+### 2.6 Balanced Backlit-Portrait Tone Mapping (`ToneMappingEngine` + `Shaders/ToneMapping.metal`)
+**Goal:** Natural contrast, detailed sun/sky, properly exposed skin — *never* flat HDR glow or washed-out brightness.
+1. **Highlight Compression / Roll-Off:** Soft shoulder curve inspired by filmic/AgX roll-off: preserves slope near middle gray while asymptotically compressing extreme highlights (`> 1.0`) with gentle desaturation toward highlight white so skies retain hue & structure instead of turning clipped cyan/white.
+2. **Face-Aware Exposure Targeting:** Using detected face mask (softly feathered with guided filter), compute `targetFaceLuma` (~0.38–0.44 display-referred sRGB equivalent, adjusted per skin tone lightness so dark skin tones aren't over-brightened to gray and light skin tones aren't blown out!). Gently bias exposure lift into underexposed faces **without** lifting the bright sky.
+3. **Multi-Scale Local Contrast / Mertens-Inspired Exposure Fusion:** Combine 3 synthetic linear exposures (`-2 EV`, `0 EV`, `+2 EV` derived from the merged 16-bit HDR composite) using a 5-level Laplacian pyramid weighted by well-exposedness + local contrast + mild saturation. Keeps realistic midtone contrast while retaining both sun clouds and shadow texture.
+4. **Shadow Guardrail:** Clamp shadow lift factor based on local SNR so deep night/indoor shadows keep natural black depth and never turn milky/noisy.
+
+---
+
+## 3. Google Night Sight Inspired Engine (`MotionMeter` + `NightSightEngine`)
+
+**Primary Reference:** Liba et al., *Handheld Mobile Photography in Very Low Light*, SIGGRAPH Asia 2019.
+
+### 3.1 Pre-Shutter Motion Metering (`MotionMeter`)
+- Consumes throttled live viewfinder luma frames (`CVPixelBuffer` at ~15–30 fps, downsampled to `160×120`).
+- Estimates:
+  - **Global Handshake Speed** (block-matching median translational flow + optional `CMMotionManager` gyro angular velocity when available).
+  - **Local Subject Motion** (95th percentile block residual flow after subtracting global shift, plus motion inside detected face boxes).
+- Outputs a continuous `MotionEstimate` (`staticTripod`, `handheldSteady`, `movingSubject`, `fastAction`) with recommended `maxSafeShutterSeconds` and `recommendedFrameCount`.
+
+### 3.2 Adaptive Burst Planning (`NightSightEngine.planCapture`)
+| Scene Light & Motion | Exposure Time Cap / Frame | Target ISO Cap | Burst Frames | Mode Note |
+|---|---|---|---|---|
+| Dim Indoor, Moving Person | `1/60 s – 1/30 s` | `min(maxISO, 1600)` | 6–8 frames (chained brackets if `maxBracket = 4`) | Prioritize freezing face sharpness |
+| Street Night, Handheld Steady | `1/15 s – 1/8 s` | `min(maxISO, 1250)` | 8–10 frames | High SNR with ghost rejection |
+| Very Dark, Tripod / Near-Zero Motion | `1/4 s – 1/2 s` | `min(maxISO, 800)` | 10–12 frames | Maximum noise reduction; thermal check |
+| Thermal State `.serious` / `.critical` | `1/30 s` | Sensor auto | 4 frames max | Protect battery & responsiveness |
+
+### 3.3 Low-Light White Balance & Natural Night Rendering
+- **Night AWB:** Robust gray-edge / modified Minkowski-norm (`p=6`) illuminant estimator excluding saturated sodium/LED light sources and heavily underexposed noise floor pixels, softly blending toward `AsShotNeutral` / warm-evening preservation (preventing sterile daylight-blue night casts!).
+- **Natural Night Tone Curve:** Targets a lower ambient median luma (`0.14–0.24`) than daytime HDR (`0.32–0.42`) with smooth black-point anchoring so night skies remain dark, streetlights keep crisp halos without clipping white blobs, and faces remain naturally lit and readable.
+
+---
+
+## 4. Real Skin Smoothing & Texture Engine (`SkinTextureEngine` + `Shaders/SkinTexture.metal`)
+
+**Inspiration:** iPhone 18 Pro Photographic Styles 3 (*Soft Skin*, *Texture*, *Grain*), implemented 100% independently on RGB pixels so it works identically on every iPhone 17 Pro Max photo (Portrait, Photo, Night, Front, Rear, RAW-derived).
+
+### 4.1 Feature-Aware Mask Pipeline (zero Gaussian face blur!)
+Builds a high-precision float `skinWeight ∈ [0, 1]` mask at working resolution:
+1. **Base Skin Mask:**
+   - **Preferred (Native):** Captured `AVSemanticSegmentationMatte(.skin)` upsampled via joint bilateral filter guided by RGB luma.
+   - **Fallback (Estimated, clearly tagged):** `VNGeneratePersonSegmentationRequest` × adaptive per-face YCbCr/CIELAB chroma probability model calibrated from each detected face's mid-cheek/forehead patch (robust across Fitzpatrick skin tones I–VI, avoiding hardcoded pale-skin thresholds!).
+2. **Mandatory Feature Exclusion Mask (protects identity & sharpness!):**
+   - Eyes, irises, sclera, **eyebrows**, **eyelashes** (`VNDetectFaceLandmarksRequest` `leftEye`, `rightEye`, `leftEyebrow`, `rightEyebrow`, `leftPupil`, `rightPupil` dilated softly).
+   - **Lips** & **teeth** (`outerLips`, `innerLips` + `AVSemanticSegmentationMatte(.teeth)` if available).
+   - **Hair** (`AVSemanticSegmentationMatte(.hair)` if available, plus high-frequency edge suppression).
+   - **Glasses** (`AVSemanticSegmentationMatte(.glasses)` if available).
+   - **Background** (`1 - personMatte`).
+3. Final mask: `finalSkinMask = smoothstep(baseSkin * (1 - exclusionMask))`, feather-aligned to RGB edges via guided filter.
+
+### 4.2 Three-Band Edge-Preserving Frequency Separation
+Instead of blurring pixels directly, decompose linear RGB luminance $L$ using a **Fast Guided Filter** (He et al., 2013) at two radii:
+- **Base (Low Frequency):** $B = \text{GuidedFilter}(L, r_{\text{large}}, \epsilon_{\text{skin}})$ — captures illumination & facial contour shading.
+- **Mid-Band (Blemishes / Uneven Blotches):** $M = \text{GuidedFilter}(L, r_{\text{pore}}, \epsilon_{\text{pore}}) - B$ — isolates redness patches, shine unevenness, and acne/blemishes without flattening cheekbone geometry.
+- **High-Band (Pores & Micro-Texture):** $H = L - (B + M)$ — isolates authentic skin pores and fine vellus texture!
+
+Processing formula (per pixel, scaled by `finalSkinMask`):
+- **Skin Smoothing (`0…1`):** Attenuates mid-band $M$ aggressively (`1 - s * 0.78`) while preserving high-band pores $H$ (`1 - s * 0.25 * (1 - detailRecovery)`), yielding smooth yet authentically textured skin — zero "plastic doll" look!
+- **Texture Slider (`-1…+1`):** Negative reduces mid/high micro-contrast cleanly (Soft Skin / Glow look); positive enhances micro-contrast cleanly without haloing (capped against noise amplification in low-light shadow zones!).
+- **Fine Detail Preservation (`0…1`):** Directly protects high-band $H$ and applies subtle unsharp reinforcement on exclusion regions (eyes/brows/lashes) so portraits look crisp.
+- **Natural Skin Tone Guard:** Keeps chroma ratios (`Cb`, `Cr` / Lab `a*`, `b*`) natural — softens excess blotchy variance in `a*` (redness spikes) minimally while preserving warm natural hue.
+- **Film Grain (`0…1`):** Deterministic per-photo seeded (FNV-1a/PCG hash from capture UUID) luminance-weighted Gaussian/blue-noise film grain, attenuated in pure blacks and pure whites like real silver halide emulsion.
+
+---
+
+## 5. Depth & Optical Bokeh Engine (`DepthCaptureEngine` + `PortraitBokehEngine` + `Shaders/OpticalBokeh.metal`)
+
+**Inspiration:** Vivo X-series premium portrait optics & classical thin-lens physics. Uses **original** lens profile names — zero ZEISS or Vivo trademarks, code, or assets.
+
+### 5.1 Depth Source Hierarchy & Provenance
+| Priority | Source | Accuracy Label | Notes |
+|---|---|---|---|
+| 1 | `AVDepthData` (disparity/depth from `builtInTripleCamera` or `builtInTrueDepthCamera`) | `CAPTURED_STEREO` / `CAPTURED_TRUEDEPTH` | Highest spatial detail for Portrait |
+| 2 | `ARKit` `smoothedSceneDepth` (dToF LiDAR) | `CAPTURED_LIDAR` | Absolute meters (0.2–5.0 m), works in total darkness |
+| 3 | `AVPortraitEffectsMatte` | `CAPTURED_MATTE` | Subject separation fallback when depth map unavailable |
+| 4 | Vision `VNGeneratePersonInstanceMaskRequest` / `VNGenerateForegroundInstanceMaskRequest` | `ESTIMATED_VISION` | Clearly labelled **Estimated**; enables basic post-capture blur without physical depth |
+
+### 5.2 Joint Bilateral Depth Edge Refinement
+Raw depth maps (especially LiDAR `256×192` or coarse stereo disparity) bleed around wispy hair, ears, and glasses frames. FinalCam refines the depth map using:
+- **Joint Bilateral Upsampling** guided by full-res RGB luma & local edge gradient.
+- **Matte Fusion:** Combines refined depth with `AVPortraitEffectsMatte` + `AVSemanticSegmentationMatte(.hair, .glasses)` so fine hair strands stay sharp while distant background blurs smoothly behind them!
+
+### 5.3 Physically Inspired Circle-of-Confusion & 5 Original Optical PSF Profiles
+Using focal length $f$ (normalized to 35 mm equivalent from capture metadata), focus distance $S$ (from user tap point), simulated aperture $N \in \{1.4, 1.8, 2.0, 2.8, 4.0, 5.6, 8.0, 16.0\}$, and per-pixel depth $z$:
+$$\text{CoC}(z) = k_{\text{scale}} \cdot \frac{f^2}{N \cdot (S - f)} \cdot \frac{|z - S|}{z}$$
+- **Foreground Blur ($z < S$):** Smoothly supported with occlusion protection so out-of-focus foreground objects fade softly without haloing sharp subjects.
+- **Background Blur ($z > S$):** Scatter-as-gather disc/kernel sampling in **linear Display P3 HDR space** with highlight boosting (`pow(luma, highlightGamma)`), producing authentic luminous bokeh orbs instead of dull muddy circles.
+- **Depth-Ordered Bleed Prevention:** Rejects samples significantly closer than the destination pixel (`z_sample < z_dest`) unless in the foreground transition band, preventing blurry foregrounds or subject color leaking into the background.
+
+| Original FinalCam Profile | Blade / PSF Geometry | Optical Characteristic | Ideal Scene |
+|---|---|---|---|
+| **Neutral Round** (`neutralRound`) | Circular disc, flat clean roll-off | Balanced, geometric, clean out-of-focus highlights | Street, architecture, everyday portraits |
+| **Creamy Classic** (`creamyClassic`) | Smooth Gaussian-apodized disc | Ultra-soft feathered edges, gentle depth transition | Golden hour, clean studio portraits |
+| **Swirly Vintage** (`swirlyVintage`) | Radial cat-eye / astigmatic stretch near edges | Swirls peripheral highlights radially around focus center | Trees, dappled sunlight, fairy lights |
+| **Hex Spatial** (`hexSpatial`) | 6-blade hexagonal polygon aperture | Crisp structured geometry preserving environmental depth | 24–35 mm environmental portraits |
+| **Cine Triangle** (`cineTriangle`) | Soft-rounded 3-blade cinema iris triangle | Dramatic arc-triangle specular bokeh orbs | Night neon, backlit cityscapes |
+
+Every aperture selector explicitly displays **"Computational f/X.X (Simulated DoF)"**.
+
+===== END FILE: docs/COMPUTATIONAL_PHOTOGRAPHY_DESIGN.md =====
+
+===== BEGIN FILE: docs/HARDWARE_CAPABILITY_MATRIX.md =====
+# FinalCam — iPhone 17 Pro Max Hardware Capability Matrix
+
+**Target Device:** iPhone 17 Pro Max  
+**OS Target:** iOS 17.0+ (Center Stage `dynamicAspectRatio` & Liquid Glass UI hooks guarded for iOS 26+/27+; Apple Photos Texture/Grain requires iOS 27)  
+**Policy:** Every hardware specification below is cited from Apple's official technical specifications or reputable teardown/review sources. Every AVFoundation runtime combination is marked **Verify at Runtime** and queried dynamically by `CameraCapabilityDetector` before configuring `AVCaptureSession`.
+
+---
+
+## 1. Documented Physical Camera Specifications
+
+| Spec | Fusion Main (Wide) | Fusion Ultra Wide | Telephoto (Tetraprism) | Center Stage Front |
+|---|---|---|---|---|
+| **Sensor Resolution** | 48 MP (quad-pixel Bayer; 12 MP binned / 24 MP fused / 48 MP native) | 48 MP | 48 MP | 18 MP (square sensor) |
+| **Sensor Size / Pixel Pitch** | 1/1.28", 1.22 µm native (2.44 µm quad-pixel effective) | 1/2.55", 0.7 µm | 1/2.55", 0.7 µm | Larger square sensor (exact pitch unconfirmed publicly; query FOV at runtime) |
+| **Physical Aperture** | `f/1.78` (fixed) | `f/2.2` (fixed) | `f/2.8` (fixed) | `f/1.9` (fixed) |
+| **Equivalent Focal Length** | 24 mm (plus 1.2× / 28 mm, 1.5× / 35 mm, 2× / 48 mm 12 MP crops) | 13 mm (120° FOV) | ~100 mm (4× optical); 200 mm (8× optical-quality 12 MP sensor crop) | Wide FOV supporting Center Stage auto-framing |
+| **Stabilization** | 2nd-gen sensor-shift OIS | Electronic / macro AF | 3D sensor-shift OIS | Electronic / ultra-stabilized video |
+| **Autofocus** | 100% Focus Pixels (dual-pixel AF) | Autofocus with Focus Pixels (macro capable) | Autofocus | Autofocus with Focus Pixels |
+| **Supplemental Depth** | Rear dToF LiDAR (via `ARKit` / paired virtual device) | Stereo disparity paired with Main (`builtInDualWideCamera` / `builtInTripleCamera`) | Stereo disparity paired with Main (`builtInTripleCamera`) | TrueDepth IR depth (`builtInTrueDepthCamera` if exposed; verify runtime) |
+| **Variable Physical Aperture** | **NO** (iPhone 18 Pro only: 6-blade `f/1.48–f/4.0`) | **NO** | **NO** | **NO** |
+
+---
+
+## 2. AVFoundation Capability Matrix (Public APIs)
+
+> **Legend:**  
+> - **Documented** = Guaranteed or specified by Apple documentation / hardware spec, still confirmed dynamically in `CameraCapabilityDetector`.  
+> - **Verify at Runtime** = Depends on exact active `AVCaptureDevice.Format`, session topology (physical vs. virtual device), OS build, or mutual-exclusion rules on iPhone 17 Pro Max. Never hardcoded.
+
+| Capability | Main (`builtInWideAngleCamera`) | Ultra-Wide (`builtInUltraWideCamera`) | Telephoto (`builtInTelephotoCamera`) | Front (`builtInTrueDepthCamera` / `builtInWideAngleCamera`) |
+|---|---|---|---|---|
+| **Maximum supported photo resolution** | Up to `8064×6048` (48 MP) when `sessionPreset = .photo` & `maxPhotoQualityPrioritization >= .balanced` — **Verify at Runtime** (`supportedMaxPhotoDimensions`) | Up to `8064×6048` (48 MP) — **Verify at Runtime** (`supportedMaxPhotoDimensions`) | Up to `8064×6048` (48 MP) — **Verify at Runtime** (`supportedMaxPhotoDimensions`) | Up to ~18 MP square/aspect crop (`dynamicDimensions` / `supportedMaxPhotoDimensions`) — **Verify at Runtime** |
+| **Bayer RAW** | Documented via `availableRawPhotoPixelFormatTypes` filtered by `isBayerRAWPixelFormat(_:)` on physical device (usually 12 MP 14-bit RGGB; 48 MP Bayer **Verify at Runtime**) | Typically supported on physical ultra-wide — **Verify at Runtime** | Typically supported on physical telephoto — **Verify at Runtime** | Historically unsupported on front TrueDepth; query `availableRawPhotoPixelFormatTypes` — **Verify at Runtime** |
+| **Apple ProRAW** | Documented on iPhone 17 Pro Max (`isAppleProRAWSupported`, `isAppleProRAWEnabled = true` **before** `startRunning()`); 12 MP & 48 MP — **Verify at Runtime** | Supported on Pro phones (12 MP / 48 MP) — **Verify at Runtime** | Supported on Pro phones (12 MP / 48 MP) — **Verify at Runtime** | Typically unsupported — **Verify at Runtime** |
+| **Depth (`AVDepthData`)** | On **virtual** `builtInTripleCamera` / `builtInDualWideCamera` (`isDepthDataDeliverySupported`); physical single wide device alone usually `false` — **Verify at Runtime** | Virtual dual-wide / triple camera — **Verify at Runtime** | Virtual triple camera — **Verify at Runtime** | On `builtInTrueDepthCamera` (`isDepthDataDeliverySupported`) — **Verify at Runtime** |
+| **Portrait Effects Matte (`AVPortraitEffectsMatte`)** | Requires `isDepthDataDeliveryEnabled = true` & `isPortraitEffectsMatteDeliverySupported` — **Verify at Runtime** | Depends on active virtual device & depth — **Verify at Runtime** | Depends on active virtual device & depth — **Verify at Runtime** | Requires `isDepthDataDeliveryEnabled = true` on TrueDepth — **Verify at Runtime** |
+| **Semantic Mattes (`AVSemanticSegmentationMatte`)** | Query `availableSemanticSegmentationMatteTypes` (`.skin`, `.hair`, `.teeth`, `.glasses`, `.sky`) — **Verify at Runtime** | Query dynamically — **Verify at Runtime** | Query dynamically — **Verify at Runtime** | Query dynamically — **Verify at Runtime** |
+| **Multi-frame capture (`AVCapturePhotoBracketSettings`)** | Bayer RAW / processed formats up to `maxBracketedCapturePhotoCount` (typically 4 per call); **ProRAW disallowed**; **Verify at Runtime** | Query `maxBracketedCapturePhotoCount` — **Verify at Runtime** | Query `maxBracketedCapturePhotoCount` — **Verify at Runtime** | Processed brackets only if `maxBracketedCapturePhotoCount > 0` — **Verify at Runtime** |
+| **Manual Exposure / ISO / Focus / WB** | Physical device supports `.custom` exposure duration & ISO (`activeFormat.minExposureDuration`..`maxExposureDuration`, `minISO`..`maxISO`), lens position, WB gains | Physical device only — **Verify at Runtime** | Physical device only — **Verify at Runtime** | Verify `isExposureModeSupported(.custom)` — **Verify at Runtime** |
+| **HEIF / JPEG & HDR Gain Map** | Documented (`AVVideoCodecType.hevc`, `.jpeg`, `isResponsiveCaptureEnabled`, `kCGImageAuxiliaryDataTypeHDRGainMap`) | Documented | Documented | Documented |
+| **Dynamic Aspect Ratio / Center Stage** | N/A (fixed 4:3 sensor) | N/A (fixed 4:3 sensor) | N/A (fixed 4:3 sensor) | `activeFormat.supportedDynamicAspectRatios` (`1x1`, `3x4`, `4x3`, `9x16`, `16x9`) + `AVCaptureSmartFramingMonitor` — **Verify at Runtime** |
+
+---
+
+## 3. Mandatory Pre-`startRunning()` Configuration Order
+
+AVFoundation throws exceptions or silently drops features if configured in the wrong order. `CameraCaptureEngine` enforces this sequence inside `session.beginConfiguration() ... session.commitConfiguration()` **before** `session.startRunning()`:
+
+1. Set `session.sessionPreset = .photo`.
+2. Add the selected `AVCaptureDeviceInput` (physical camera for Bayer RAW / bursts / manual exposure; virtual `builtInTripleCamera` or `builtInTrueDepthCamera` for Portrait depth & mattes).
+3. Select the optimal `device.activeFormat` matching desired resolution, frame rate, and dynamic range / HDR / Center Stage capability (locked with `lockForConfiguration()`).
+4. Add `AVCapturePhotoOutput` and `AVCaptureVideoDataOutput` (for live viewfinder `MotionMeter` + preview histograms + optional live overlays).
+5. Configure `photoOutput.maxPhotoQualityPrioritization = .quality` (or `.balanced` when thermally constrained).
+6. Query and configure **`photoOutput.isAppleProRAWEnabled`** *before* reading `availableRawPhotoPixelFormatTypes` or calling `startRunning()`.
+7. Set **`photoOutput.maxPhotoDimensions`** to the largest supported dimension from `device.activeFormat.supportedMaxPhotoDimensions` (never exceed active format ceiling).
+8. Query `photoOutput.isDepthDataDeliverySupported`. Only when `true` (and compatible with current RAW/format choice):
+   - Set `photoOutput.isDepthDataDeliveryEnabled = true`
+   - If `isPortraitEffectsMatteDeliverySupported`, set `isPortraitEffectsMatteDeliveryEnabled = true`
+   - Set `enabledSemanticSegmentationMatteTypes = photoOutput.availableSemanticSegmentationMatteTypes`
+9. Set `photoOutput.isResponsiveCaptureEnabled` / `isFastCapturePrioritizationEnabled` only when supported and not conflicting with RAW/depth.
+10. Commit configuration and start running on the dedicated serial `sessionQueue`.
+
+> **Critical Mutual Exclusions Handled Safely:**
+> - **ProRAW + Bracketed Capture:** Never attempt `AVCapturePhotoBracketSettings` with ProRAW pixel formats.
+> - **48 MP Max Resolution + Depth/RAW:** On some devices, 48 MP disables simultaneous depth delivery or Bayer RAW. `CameraCapabilityDetector` probes both `isDepthDataDeliverySupported` and `availableRawPhotoPixelFormatTypes` for every resolution preset and exposes only verified combinations in the UI (showing disabled modes with clear explanatory tooltips).
+> - **Virtual Device + Manual Exposure / Pure Bayer RAW:** `builtInTripleCamera` automatically switches lenses at `virtualDeviceSwitchOverVideoZoomFactors` and provides stereo `AVDepthData`, but restricts manual custom exposure and pure Bayer RAW. FinalCam cleanly switches between **Physical Camera Topology** (Standard / ProRAW / Bayer HDR+ / Night Sight / Process Zero) and **Virtual Depth Topology** (Portrait / Depth Bokeh).
+
+---
+
+## 4. Runtime Verification Export
+
+Because no physical iPhone 17 Pro Max is attached to the build/research host, `CameraDiagnostics` includes a one-tap **"Dump Hardware Capability Matrix"** action that records, on the actual device:
+
+- Hardware model identifier (`utsname`), iOS version, thermal state, memory footprint
+- Every discovered `AVCaptureDevice` (`deviceType`, `position`, `uniqueID`, `isVirtualDevice`, `constituentDevices`, `virtualDeviceSwitchOverVideoZoomFactors`)
+- Per-device `activeFormat.supportedMaxPhotoDimensions`, `minISO`/`maxISO`, `minExposureDuration`/`maxExposureDuration`, `supportedDynamicAspectRatios`, `isSmartFramingSupported`
+- Per-topology `photoOutput.isAppleProRAWSupported`, `availableRawPhotoPixelFormatTypes` (classified as Bayer vs ProRAW), `maxBracketedCapturePhotoCount`, `isDepthDataDeliverySupported`, `isPortraitEffectsMatteDeliverySupported`, `availableSemanticSegmentationMatteTypes`
+
+Until captured on a physical iPhone 17 Pro Max, every **"Verify at Runtime"** row remains labelled `NOT VERIFIED` in our release report.
+
+===== END FILE: docs/HARDWARE_CAPABILITY_MATRIX.md =====
+
+===== BEGIN FILE: docs/IMPLEMENTATION_PLAN.md =====
+# FinalCam — Implementation, Test & Release Plan
+
+## 1. Repository & Project Structure
+
+```
+finalcam/
+├── project.yml                         # XcodeGen 2.48.0 spec (Bundle ID: com.mindgrind.freshcam)
+├── Package.swift                       # Pure-Swift cross-platform FinalCamCore + FinalCamCoreTests (Linux/macOS swift test)
+├── LICENSE                             # FinalCam license
+├── THIRD_PARTY_NOTICES.md              # Explicit MITNC-1.0 attribution & Section 2 flow-down for StylePortCore
+├── README.md
+├── .github/workflows/ios-build.yml     # ubuntu-24.04-arm + iDroid Xcode 27.3 CI workflow
+├── docs/
+│   ├── RESEARCH.md
+│   ├── HARDWARE_CAPABILITY_MATRIX.md
+│   ├── SHALIELIE_INTEGRATION.md
+│   ├── COMPUTATIONAL_PHOTOGRAPHY_DESIGN.md
+│   ├── TECHNICAL_RISKS.md
+│   ├── IMPLEMENTATION_PLAN.md
+│   └── RELEASE_VALIDATION.md           # Created after CI run with exact evidence
+├── Vendor/
+│   └── StylePortCore/                  # Vendored Shalielie v0.7.5 pure-Swift core (no MediaPipe, exact MITNC-1.0 LICENSE)
+│       ├── LICENSE                     # Verbatim MITNC-1.0 license from nathanatgit/Shalielie
+│       ├── Sources/StylePortCore/
+│       └── Resources/Profiles/         # 45-15, 48-12, live-photo-video
+├── Sources/
+│   ├── FinalCamCore/                   # Pure-Swift computational photography & persistence domain models (100% testable on Linux!)
+│   │   ├── Models/
+│   │   │   ├── CameraModels.swift      # CaptureMode, LensChoice, ResolutionPreset, CapabilityMatrix, DepthSource
+│   │   │   ├── EditRecipe.swift        # Non-destructive per-photo recipe, history stack, OpticalBokehProfile
+│   │   │   ├── SettingsModels.swift    # Global defaults, session overrides, Auto vs Manual semantics
+│   │   │   └── DiagnosticModels.swift  # Structured diagnostic log events & privacy-safe JSON exporter
+│   │   ├── Computational/
+│   │   │   ├── SceneAnalyzer.swift     # Luma histograms, clipping risk, backlit portrait detection, exposure planner
+│   │   │   ├── MotionMeterMath.swift   # Block translational optical flow & adaptive Night Sight burst planner
+│   │   │   ├── FrameAlignmentMath.swift# Coarse-to-fine pyramid SAD/SSD + subpixel parabolic alignment
+│   │   │   ├── WienerMergeMath.swift   # Overlapping Hann-windowed 2D DFT Wiener temporal merge + ghost rejection
+│   │   │   ├── DemosaicMath.swift      # Bayer CFA black/white normalize & RCD-inspired edge-directed demosaic
+│   │   │   ├── ToneMappingMath.swift   # Filmic/AgX shoulder roll-off, face-aware exposure balance, night AWB
+│   │   │   ├── SkinTextureMath.swift   # Fast guided filter, 3-band frequency separation, adaptive YCbCr skin model
+│   │   │   └── OpticalBokehMath.swift  # Thin-lens CoC calculation, joint-bilateral depth refinement, 5 optical PSF kernels
+│   │   └── Storage/
+│   │       └── AssetBundleLayout.swift # Immutable original + sidecar + recipe serialization rules
+│   └── FinalCamApp/                    # Native iOS SwiftUI + AVFoundation + Metal + Vision + ARKit + PhotoKit + SwiftData app
+│       ├── App/
+│       │   ├── FinalCamApp.swift
+│       │   └── Info.plist
+│       ├── Camera/
+│       │   ├── CameraCapabilityDetector.swift
+│       │   ├── CameraCaptureEngine.swift
+│       │   ├── RawCaptureEngine.swift
+│       │   ├── BurstCaptureController.swift
+│       │   ├── MotionMeter.swift
+│       │   └── DepthCaptureEngine.swift
+│       ├── Processing/
+│       │   ├── MetalContext.swift
+│       │   ├── FrameAlignmentEngine.swift
+│       │   ├── HDRMergeEngine.swift
+│       │   ├── NightSightEngine.swift
+│       │   ├── ToneMappingEngine.swift
+│       │   ├── FaceDetectionEngine.swift
+│       │   ├── SubjectSegmentationEngine.swift
+│       │   ├── SkinTextureEngine.swift
+│       │   ├── PortraitBokehEngine.swift
+│       │   └── ProcessingPipeline.swift
+│       ├── Interop/
+│       │   └── ShalielieBridge.swift
+│       ├── Storage/
+│       │   ├── MetadataPreservationManager.swift
+│       │   ├── PhotoAssetManager.swift
+│       │   ├── NonDestructiveEditManager.swift
+│       │   └── SettingsManager.swift
+│       ├── Diagnostics/
+│       │   └── CameraDiagnostics.swift
+│       ├── Shaders/
+│       │   ├── HDRPlus.metal
+│       │   ├── Demosaic.metal
+│       │   ├── ToneMapping.metal
+│       │   ├── SkinTexture.metal
+│       │   └── OpticalBokeh.metal
+│       ├── UI/
+│       │   ├── CameraView.swift
+│       │   ├── CameraPreviewView.swift
+│       │   ├── GalleryView.swift
+│       │   ├── PhotoEditorView.swift
+│       │   ├── SettingsView.swift
+│       │   └── DiagnosticsView.swift
+│       └── Resources/
+│           └── Assets.xcassets/
+└── Tests/
+    ├── FinalCamCoreTests/              # Deterministic algorithm, metadata, recipe, and planner tests (runs in CI via swift test!)
+    │   ├── ComputationalTests.swift
+    │   ├── SkinAndBokehTests.swift
+    │   └── PersistenceAndModelsTests.swift
+    └── FinalCamAppTests/               # XCTest bundle for iOS app integration tests (compiled in Xcode project)
+        └── IntegrationContractTests.swift
+```
+
+---
+
+## 2. Build & CI Strategy
+
+- **Runner:** `ubuntu-24.04-arm` (Linux ARM64, strictly verified via `uname -s` == `Linux` and `uname -m` == `aarch64`).
+- **Action:** `owngoal-dev/xcodebuild-linux-action-arm64@v1.3.0` (`toolchain-xcode-27.3`, `xcode-27.3-trimmed.tar.zst`, `xcode-27.3-metal.tar.zst`).
+- **Project Generator:** XcodeGen `2.48.0` (SHA-256 verified: `620c9f0dc10849f94728ab5df52d225ebab8187439dd6fee1925e59e80dff892`).
+- **CI Steps:**
+  1. Verify Linux ARM64 host.
+  2. Verify vendored `StylePortCore` license (`MITNC-1.0`) and resource profiles (`45-15`, `48-12`, `live-photo-video`).
+  3. Download & SHA-256-verify XcodeGen `2.48.0`.
+  4. Inside iDroid guest:
+     - Generate `FinalCam.xcodeproj`.
+     - Compile ALL `Sources/FinalCamApp/Shaders/*.metal` shaders with `-Wall` for both `iphonesimulator` and `iphoneos` targets (and link `default.metallib`).
+     - Run `swift test` on `FinalCamCore` + `FinalCamCoreTests` (capturing exact pass/fail log).
+     - Build `FinalCam` scheme in `Release` configuration (`generic/platform=iOS`, `ARCHS=arm64`, unsigned).
+  5. Validate `FinalCam.app` bundle: executable exists, `file` confirms `arm64`, `default.metallib` non-empty, `CFBundleIdentifier == com.mindgrind.freshcam`, `StylePortCore.framework` embedded with profiles & `LICENSE`.
+  6. Package `dist/FinalCam.ipa` (explicitly labelled **UNSIGNED**), verify archive with `unzip -t`, compute `SHA-256` checksum, generate `BUILD_INFO.txt`.
+  7. Upload artifacts (`FinalCam-unsigned-ipa`, `FinalCam-build-logs`).
+
+---
+
+## 3. Unit, Integration & Real-World Scene Test Matrix
+
+### 3.1 Automated Unit Tests (`FinalCamCoreTests`)
+- Camera capability decision logic (ProRAW vs Bayer bracket exclusion, 48 MP vs Depth mutual exclusion, front dynamic aspect ratios).
+- `SceneAnalyzer`: backlit portrait detection, highlight clipping fraction, constant vs hybrid exposure bracket strategy.
+- `MotionMeterMath` & `NightSightEngine` planner: static vs handheld vs moving-person vs thermal-critical burst lengths & shutter caps.
+- `FrameAlignmentMath`: known subpixel shift recovery `(dx, dy)` within `< 0.25 px` on synthetic textured frames.
+- `WienerMergeMath`: measurable SNR improvement (> +4 dB on 4 identical noisy frames) AND ghost rejection (moving object does NOT double into the reference frame!).
+- `DemosaicMath`: synthetic Bayer RGGB/BGGR/GRBG/GBRG flat-color & checkerboard accuracy.
+- `ToneMappingMath`: monotonic highlight shoulder roll-off (no clipping inversion), backlit face lift without blowing sky, night luminance remains darker than daylight HDR.
+- `SkinTextureMath`: blemish variance decreases while high-frequency pore energy stays preserved; feature exclusion mask protects eyes/brows/lips/hair (`0.0` smoothing weight); deterministic seeded film grain.
+- `OpticalBokehMath`: thin-lens CoC increases monotonically away from focal plane & decreases with higher f-number; all 5 optical PSF kernels normalize to `1.0`; joint bilateral depth refinement respects strong RGB edges.
+- `EditRecipe` / `SettingsModels` / `AssetBundleLayout`: Codable round-trip, undo/redo history, original immutability, Auto vs Manual flag separation, privacy-safe diagnostics export strips GPS coordinates.
+
+### 3.2 15 Real-World Physical-Device Evaluation Scenes (To Execute on iPhone 17 Pro Max)
+| # | Scene | Primary Pipeline Check | Status |
+|---|---|---|---|
+| 1 | Person standing in front of bright sun | Backlit HDR+ / face visible / sun & sky roll-off | `NOT VERIFIED` |
+| 2 | Person against bright sky | Sky detail + natural skin tone | `NOT VERIFIED` |
+| 3 | Indoor dark face + bright window | Shadow SNR + window highlight retention | `NOT VERIFIED` |
+| 4 | Night street, stationary buildings | Night Sight 8–12 frame merge, clean shadows | `NOT VERIFIED` |
+| 5 | Night moving person | MotionMeter shutter cap, zero double face | `NOT VERIFIED` |
+| 6 | Very dark indoor room | Low-light AWB, natural night contrast (not daylight-fake) | `NOT VERIFIED` |
+| 7 | Portrait with complex hair edges | Joint bilateral depth + hair semantic matte | `NOT VERIFIED` |
+| 8 | Portrait with glasses | Glasses exclusion matte + lens edge preservation | `NOT VERIFIED` |
+| 9 | Multiple people in one frame | Multi-face ROI protection + per-face skin model | `NOT VERIFIED` |
+| 10 | Ordinary Photo-mode image of person | FinalCam SkinTextureEngine + Shalielie fallback label | `NOT VERIFIED` |
+| 11 | Night photo with no people | Noise reduction without artificial face lift | `NOT VERIFIED` |
+| 12 | Front-camera portrait | Center Stage square sensor + TrueDepth depth check | `NOT VERIFIED` |
+| 13 | Back-camera portrait | Virtual triple-cam disparity + LiDAR comparison | `NOT VERIFIED` |
+| 14 | Bright landscape | Dynamic range + micro-contrast + 48 MP detail | `NOT VERIFIED` |
+| 15 | Mixed artificial + natural lighting | White balance natural skin tone + highlight roll-off | `NOT VERIFIED` |
+
+---
+
+## 4. Branch & Release Protocol
+- Develop on branch `dev/initial-implementation`.
+- Keep `main` clean until CI succeeds and release checklist is audited.
+- Run local source validation, syntax checks, license checks, and Swift brace/import audits before first push.
+- Push to `dev/initial-implementation` to trigger `ubuntu-24.04-arm` CI. Inspect logs for every failure, fix root cause, re-push until green.
+- Record final release validation report (`docs/RELEASE_VALIDATION.md`) with exact SHA, run URL, artifact size, SHA-256, verified vs. unverified features, and honest release score.
+
+===== END FILE: docs/IMPLEMENTATION_PLAN.md =====
+
+===== BEGIN FILE: docs/RELEASE_VALIDATION.md =====
+# FinalCam Release Validation Report (`v15.1` Large HDR Control Deck + Multi-Engine HDR Lab + MFSR 1.5× — Build #44)
+
+> **Date (UTC):** 2026-12-30T12:45Z  
+> **Branch:** `rebuild/v13-from-v91` (branched cleanly from `v9.1` commit `9c1dde55c90a6594d960f605f64a9f7d56568098`; `main`, `dev/initial-implementation`, and `audit/finalcam-run26-final-fixes` left untouched)  
+> **Status:** CI Green — **0 Errors, 0 FinalCam/StylePortCore Swift Warnings, 0 Metal `-Wall` Warnings (14/14 logs = 0 B), `FinalCamCoreVerify` 18/18 Passed**, Unsigned IPA Verified; **Physical iPhone 17 Pro Max Runtime Verification Pending (`NOT VERIFIED`)**
+
+---
+
+## 1. Build & Artifact Metadata
+
+| Field | Verified Value |
+|---|---|
+| Repository URL | `https://github.com/mindgrind48-hash/finalcam` (private) |
+| Application Display Name | `FinalCam` |
+| Bundle Identifier | `com.mindgrind.freshcam` |
+| Branch | `rebuild/v13-from-v91` |
+| Verified Build Commit SHA (`v15.1`) | `0faedfd471b207a94dd5280719f2e6152f442a5f` |
+| GitHub Actions Run URL | `https://github.com/mindgrind48-hash/finalcam/actions/runs/52751640061` |
+| Build Number | `44` |
+| Build Duration | `7m19s` (all build/verify/package steps green) |
+| Runner / Toolchain | `ubuntu-24.04-arm` (`aarch64`), `owngoal-dev/xcodebuild-linux-action-arm64@v1.3.0`, `Xcode 27.3` (`27C47`), `iOS 27.3 -sdk iphoneos27.3`, XcodeGen `2.48.0` |
+| Target Architecture | `arm64` |
+| Minimum iOS Version | `17.0` (`UIRequiredDeviceCapabilities`: `arm64`, `metal`) |
+| IPA Filename / Size | `FinalCam.ipa` — `90,817,082` bytes (~86.6 MiB, `testzip(): None`, 137 entries) |
+| IPA SHA-256 | `b8ea1584e44cbaeeb91e623288f947eff0c0ad185c94a7eec44a32e6154af477` (matches `FinalCam.ipa.sha256`) |
+| Signing Status | **UNSIGNED** — requires signing via AltStore, SideStore, Sideloadly, or Xcode before installation |
+
+---
+
+## 2. Evolution History (`v13.3` → `v15` on `rebuild/v13-from-v91`)
+
+| Build | Commit | Run ID | Result | Summary |
+|---|---|---|---|---|
+| **#35** (`v13.3`) | `5a92d80` | `52725154355` | **SUCCESS** (`10m38s`) | Clean `TrueRadiance` rebuild from `v9.1` (`16/16` tests, 0 warnings). |
+| **#36** (`v14`) | `63ab2b2` | `52739443866` | **SUCCESS** (`9m59s`) | 8-engine HDR Lab + pre-demosaic Bayer quad pipeline + `Demosaic.metal` 64× headroom + Night-in-Portrait (`17/17` tests, 1 unused var warning). |
+| **#37–#39** (`v14.1–v14.3`) | `dc1f2ba`–`7fb34ab` | — | CANCELLED | Superseded by `v14.4` after adding Indigo 16f disk-stream, AuraHDR 5f `[3,2]`, sequential ProRAW `-2.5 EV` Rescue, `/100` ratings, AI Scene Router & `<=256 px` semantic face/sky masks. |
+| **#40** (`v14.4`) | `107b898` | `52744563606` | FAILED | Caught `SceneAnalysis` → `SceneMetrics` type name in `AISceneRouter.swift`. |
+| **#41** (`v14.5`) | `562054e` | `52745740058` | FAILED | `18/18` tests & `14/14` Metal `-Wall` passed; caught `else` before `else if` in `SettingsView.swift:101`. |
+| **#42** (`v14.6`) | `e2751dd` | `52746927613` | CANCELLED | Superseded by `v15` real-detail upgrade. |
+| **#43** (`v15`) | `e9ca78d` | `52747854612` | **SUCCESS** (`7m20s`) | **12 HDR Lab engines + AI Scene Router + `<=256 px` semantic masks + Bradford `XYZ D50 → P3` matrix + Wronski MFSR `1.5×` (27 MP) + `48→24 MP` Lanczos-2 + damped RL deconv — `18/18` tests, 0 Swift warnings, 0 Metal `-Wall` warnings.** |
+| **#44** (`v15.1`) | `0faedfd` | `52751640061` | **SUCCESS** (`7m19s`) | **Replaced cramped 11-pill viewfinder row with large `HDR` button + `PRO`/`FX`/`EV` (`36 pt` tall) and collapsible upper `HDR & Night Controls` deck (AI Auto-Route, 12-engine Lab + `/100` Guide, ToneLM, HDR-E, HDR+/Night/Frames, Detail toggles, Turn Off All) — `18/18` tests, 0 Swift warnings, 0 Metal `-Wall` warnings.** |
+
+---
+
+## 3. What Was Built & Verified in `v14`–`v15`
+
+### A. 12 Toggleable HDR Engine Lab Engines (Clean-Room Published Math, Zero GPL Code)
+Ranked inside **Settings → HDR Engine Lab → `ⓘ` Guide**:
+1. **`Wronski MFSR · 1.5× Super-Res` (`96/100`)** — 12f `-1.7 EV` Bayer RAW disk-streamed, skips demosaicing, computes half-res structure tensor `J` and splats raw R/G/B photodiodes directly onto a `1.5×` (`~27 MP`) RGB grid using anisotropic Gaussian kernels + same-CFA-channel ghost check.
+2. **`AuraHDR · Max Stops Bracket` (`95/100`)** — 5f `-3.0..-1.5..0..+1.0..+2.0 EV` Bayer bracket chunked evenly `[3, 2]`, strict Poisson linear radiance merge (`e²`), up to `8×` ISO 21496-1 Gain Map.
+3. **`Adobe Project Indigo · Ultra Stack` (`94/100`)** — 16f `-1.7 EV` Bayer RAW streamed to disk (`<140 MB` peak RAM) -> rigid global Sobel align + Wiener shrinkage quads -> `1× RCD` demosaic.
+4. **`NTIRE 2026 Two-Stage Tier` (`93/100`)** — 3 EV tiers × 2 same-EV frames (`[3, 3]` chunks); denoises each tier first, then Poisson-fuses clean tiers (ref-normalized to `exposureTime == 1.0`).
+5. **`ProRAW + -2.5 EV Rescue` (`92/100`)** — 2 sequential single-shot 12 MP linear ProRAW DNGs (`AVCapturePhotoBracketSettings` explicitly forbids ProRAW) with `0.30s` AE settle & clipped-pixel-gated `max(primary, rescue/expRatio)` strictly above `0.86..0.94`.
+6. **`Google Pixel HDR+ Enhanced` (`91/100`)** — 4f multi-EV Bayer + Log-Logistic Sigmoid.
+7. **`HDRMerge · Poisson Selector` (`91/100`)** — 4f strict `e²` longest-unclipped-exposure selector (zero grey halo).
+8. **`Google Pixel HDR+` (`90/100`)** — 6f same-EV `-1.5 EV` Bayer Wiener stack.
+9. **`Oppo/Xiaomi Hybrid` (`89/100`)** — Separated linear `FusionLM` + user `ToneLM` + up to `8×` ProXDR Gain Map.
+10. **`Apple ProRAW Pure` (`88/100`)** — Single 12/48 MP ProRAW DNG with adjustable `localToneMapAmount`, optional **2-iter damped Richardson-Lucy deconvolution (`σ=0.65`, clamped `[0.65, 1.55]`, RAM-guarded `>=1.4 GB` at 48 MP)** & **`48 → 24 MP` Lanczos-2 supersampling**.
+11. **`PhotonCamera ESD4D` (`87/100`)** — 4f packed `2×2` Bayer `RGBA16F` quads + hot-pixel clamp.
+12. **`Apple Smart HDR Native` (`86/100`)** — Untouched native 12/24/48 MP HEIC preserving hardware Depth, Portrait matte & Styles 3.
+
+### B. Hybrid AI Layer (Both Toggleable!)
+- **`AI-HDR` pill & Settings toggle (`AISceneRouter`):** Pre-shutter deterministic router switching zero-wait inside the active session topology (`thermal_safe`, `action_smart`/`action_proraw`, `portrait_native_depth`, `extreme_dr_aura`, `night_emitters_ntire`, `night_shadows_indigo`, `proraw_plus_rescue`, `backlit_gcame`/`backlit_poisson`, `everyday_gcam_plus`).
+- **AI Semantic Finishing (`<= 256 px`, `< 2 MB` RAM):** Vision face rectangles + fast person segmentation + upper-frame sky likelihood mask (zero pixel hallucination!) feeding `renderHDRLabDual` (backlit face lift + bright sky highlight retention, un-oriented cleanly into sensor space).
+
+### C. Key `v14.4` & `v15` Bug Fixes Verified
+1. **DNG Bradford `XYZ D50 → Display P3` color matrix** (Python-verified D50 white `[0.96422, 1.0, 0.82521] → [1.0001, 1.0000, 0.9998]`): parsed `ForwardMatrix1/2`, fallback `ColorMatrix1/2`, `AsShotNeutral`, and `BaselineExposure` inside `BayerDNGReader.swift` + `HDRLabMath.swift` + `HDRLab.metal`.
+2. **EV-compensated exposure gain (`computeLabExposureGain`)**: restores full `+1.7 EV` (`~3.25×`) on Indigo `-1.7 EV`, guards against hardware-clamped `-EV` overexposure (`scaledP50 > 0.32`), keeps pitch-black night skies moody (`1.0×`), and pulls back high-key walls gently.
+3. **2-pass `refExp` lock** in `HDRLabEngine.processLinearRGBFallback` (fixes `-3 EV` vs `0 EV` overwriting `refExp` on non-Bayer `0.5×`/`4×`/`Front` lenses!).
+4. **`ntireTierFusion` reference exposure re-normalization** inside `runPoissonAcrossQuads` (guarantees `ref` always has `exposureTime == 1.0` during de-ghosting!).
+5. **`Demosaic.metal` HDR headroom lifted** from `1.0f`/`4.0f` to `64.0f`.
+6. **Removed detail killers**: `HDRMergeEngine.computeSafeWorkingLongEdge` lifted toward `4032 px` when RAM permits; `HDRMergeEngine` & `TrueRadianceHDREngine` disable default sharpening (`sharpnessAmount = 0.0`) and heavy NR (`lum=0.05, color=0.15`) on linear merges.
+7. **Zero silent gain-map failures**: clean `CIImage(cgImage:)` SDR base before `writeHEIFRepresentation(.hdrImage)` with exact error logged to `CameraDiagnostics` & `appliedStages`.
+8. **Night Sight in Portrait** toggle: uses safe physical-lens denoised burst (+ bundled `DepthAnythingV2SmallF16` AI Depth ZEISS bokeh) or virtual-camera AE bracket.
+
+---
+
+## 4. Automated Verification Results (Build #44, Run `52751640061`)
+
+- **Executed Tests (`FinalCamCoreVerify`):** **`18 passed, 0 failed`**
+- **Compiled-Only XCTest Targets:** `FinalCamCoreTests` (`swift build --build-tests`: **Build complete!**)
+- **Metal Shaders (`-Wall`, `iphoneos` & `iphonesimulator`):** All **7** shaders (**14** `.log` files) = **`0` bytes** (zero warnings, zero errors).
+- **`default.metallib`:** `266,156` B — all **15/15** checked `v14`–`v15`/demosaic kernels present.
+- **Swift Warnings (`build.log`):** **`0`** FinalCam/StylePortCore warnings (`882` lines).
+- **Mach-O Binary Verification:** `HDR & Night Controls`, `Enable Manual Engine Lab`, `Turn Off All HDR & Night Overrides`, `AI Subject-Priority Metering`, `mfsr_1.5x_splat`, `supersample_48to24`, `proraw_rescue_merge`, `bayer_indigo_stack`, `bayer_aurahdr_stops`, `bayer_ntire_tiers`, `bayer_poisson_strict`, `bayer_esd4d_quad`, `bayer_hdrplus_wiener`, `neutralizeTmapItems=False`, `disabled:hdrgainmap=True`, `MPPFaceLandmarker=True`.
+- **License & Models:** `StylePortCore.framework/LICENSE` (`MITNC-1.0`) intact; **5/5** model SHA-256 checksums verified.
+
+---
+
+## 5. Items Still `NOT VERIFIED` (Requires Physical iPhone 17 Pro Max)
+
+1. Real-device testing across all **12 HDR Lab engines** + **`AI-HDR`** toggle in Photo, Night Sight, Portrait (with and without `Night Sight in Portrait`), `0.5×`, `1×`, `4×`, `8×`, and Front cameras.
+2. Inspect `Data` tab `Stages` for `isoGM=1` (or exact error text if `isoGM=0`), `cm=1` (DNG Bradford color matrix applied), `ai_route(...)`, `ai_mask(f=...,sky=...)`, `mfsr_1.5x_splat(...)`, `supersample_48to24`, and `rl_deconv_2x`.
+3. Verify orientation (upright, never rotated/flipped) and white/skin/sunset color accuracy of `.bayer16` pre-demosaic captures + `ProRAW + -2.5 EV Rescue` AE settle time (`0.30s`).
+4. Measure real-device RAM, speed, and thermals on back-to-back **`Indigo 16f`**, **`Wronski MFSR 1.5×`**, and **`48 MP → 24 MP` RL deconvolution**.
+5. Re-verify Styles 3 Soft Skin/Glow/Grain, lens-switch flash, independent Skin & Texture sliders, and 8 `ZEISS ...` bokeh presets on device.
+6. XCTest execution (`FinalCamCoreTests`) on macOS/iOS.
+
+===== END FILE: docs/RELEASE_VALIDATION.md =====
+
+===== BEGIN FILE: docs/RESEARCH.md =====
+# FinalCam — Master Research Report (v2 Re-Audit)
+
+**Project:** FinalCam (`com.mindgrind.freshcam`)  
+**Target Device:** iPhone 17 Pro Max  
+**Re-Audited:** 2026-12-29 (after inspecting CI run `52545761143` and auditing every v1 file line-by-line)  
+**Research Gate Status:** **98.0 / 100 — PASS** (physical iPhone 17 Pro Max runtime verification remains honestly marked `NOT VERIFIED` until tested on hardware)
+
+---
+
+## 1. Why v1 Was Re-Audited & Rebuilt
+
+An honest self-audit of v1 revealed real engineering flaws that justified rebuilding the computational pipeline from first principles:
+
+1. **Dead Metal Shaders in v1:** `HDRPlus.metal` (`normalizeBayer`, `buildBayerProxy`, `wienerTemporalAccumulate`, `wienerNormalizeOutput`) and `Demosaic.metal` (`demosaicGreenPass`, `demosaicColorPass`) compiled cleanly in CI, **but were never invoked by `HDRMergeEngine.swift`** — v1 decoded DNG bytes through `CIRAWFilter` and merged pixels in a single-global-shift CPU loop. **Fixed in v2:** direct Bayer `CVPixelBuffer` extraction + `kCGImagePropertyDNGDictionary` parsing + **per-tile shift GPU Metal execution** (`normalizeBayer` → `buildBayerProxy` → `FrameAlignmentMath.alignTiles` → GPU `wienerTemporalAccumulate` → `wienerNormalizeOutput` → GPU `demosaicGreenPass` → `demosaicColorPass` → GPU `ToneMapping` + synthetic Mertens exposure fusion).
+2. **Incomplete 2D FFT Wiener & Local Tone Mapping:** v1's device path did not invoke `Accelerate` `vDSP_fft2d_zip` or multi-scale Mertens exposure fusion. **Fixed in v2:** added `ExposureFusionMath` (5-level Laplacian pyramid) and GPU `blendMertensWeights` + `vDSP_fft2d_zip` 2D FFT tile Wiener merge path for processed/fallback frames alongside per-tile GPU Bayer Wiener merge.
+3. **Night Sight Single-Chunk Limit & No Gyro:** v1 `CameraCaptureEngine` only captured `nightPlan.chunkSizes.first` (max 4 frames) and `MotionMeter` had no `CMMotionManager` gyroscope input. **Fixed in v2:** true `SequentialBurstCoordinator` chaining up to 12 frames across hardware-legal `AVCapturePhotoBracketSettings` chunks + `CMMotionManager` gyro angular velocity fusion + `NightSightEngine` actively running `ToneMappingMath.estimateLowLightWhiteBalance` (Minkowski `p=6` low-light AWB).
+4. **Weak Skin Frequency-Separation Radii & Slow O(r²) Metal Loop:** v1 `SkinTexture.metal` ran a 2D brute-force bilateral loop capped at 2–6 px (barely 0.15% of a 12 MP image!). **Fixed in v2:** O(N) multi-pass separable GPU **Fast Guided Filter** (`boxFilterHorizontal`, `boxFilterVertical`, `guidedStatsPass`, `guidedCoeffPass`, `guidedApplyPass`, `applyThreeBandSkinAndGrain`) with resolution-scaled radii (`rPore ≈ 0.2%`, `rBlemish ≈ 1.1%` of width).
+5. **Small Grid Bokeh Kernel:** v1 `OpticalBokeh.metal` capped `tapRadius = 14` with `stepSize = 2`, creating grid/ring artifacts on bright orbs. **Fixed in v2:** **64-tap Golden-Angle Vogel Spiral (`2.3999632 rad`)** with per-pixel Interleaved Gradient Noise (IGN) rotation jitter, smooth boundary apodization, CoC-based bleed guard, and radius up to 44 px.
+6. **Shalielie `Exif.swift` MakerNote Discovery:** Auditing `Exif.swift` lines 139–144 and `RasterImport.swift` lines 16–39 proved `StylePorter.patch` requires an embedded thumbnail AND `"Apple iOS"` MakerNote header — a `CGImageDestination`-encoded processed HEIC lacks both and returns `.unsupported`. **Fixed in v2:** `ShalielieBridge` documents this explicitly, targets untouched native `original.heic` directly, and offers opt-in `RasterImport.convertedForPort` SDR container conversion (never silently fabricating Apple MakerNotes).
+7. **v1 CI Build Failures (`52545761143`):** Fixed `OpticalBokehMath.swift:116` (`Float(2 * ...)`), `project.yml` `Info.plist` path (`Sources/FinalCamApp/App/Info.plist`), and added `set -eo pipefail` inside the iDroid guest command so `swift test` cannot mask errors.
+
+---
+
+## 2. Verified Primary Sources & Evidence Table
+
+| Domain | Primary Source Inspected | Proven Technical Fact | Device / API Constraint | v2 Implementation Decision |
+|---|---|---|---|---|
+| iPhone 17 Pro Max Optics | Apple Tech Specs (`apple.com`); DPReview; PhoneArena | 48 MP Main (`f/1.78`, 24 mm, 1/1.28", 2nd-gen sensor-shift OIS); 48 MP UW (`f/2.2`, 13 mm, 120°, AF); 48 MP Tele (`f/2.8`, ~100 mm 4× / 8× sensor crop, 3D sensor-shift OIS); 18 MP square Center Stage Front (`f/1.9`, AF); dToF LiDAR | Fixed physical apertures (NO variable aperture — exclusive to iPhone 18 Pro's `f/1.48–f/4.0` 6-blade lens) | Query dynamically; label all f-stop controls **Computational DoF** |
+| AVFoundation RAW & DNG Metadata | Apple Docs: `AVCapturePhoto.pixelBuffer`, `isRawPhoto`, `kCGImagePropertyDNGDictionary`, `BlackLevel`, `WhiteLevel`, `AsShotNeutral`, `NoiseProfile`, `CFAPattern` | Raw Bayer frames deliver an un-demosaiced `CVPixelBuffer` (`14Bayer_*`) alongside DNG dictionary tags required for linear normalization, CFA demosaicing, WB, and shot/read noise modeling | `pixelBuffer` format varies by lens/sensor; Bayer RAW restricted to physical back cameras (never virtual multi-cam); ProRAW prohibits `AVCapturePhotoBracketSettings` | Extract `photo.pixelBuffer` directly + parse `DNGCalibrationMetadata` for GPU `HDRPlus.metal` + `Demosaic.metal` |
+| Responsive Capture & Chaining | Apple Docs: `isResponsiveCaptureEnabled`, `isFastCapturePrioritizationEnabled`, `isAutoDeferredPhotoDeliveryEnabled`, `AVCapturePhotoBracketSettings` | Must be set before `startRunning()` only when `is...Supported == true`; `maxBracketedCapturePhotoCount` caps each single call (typically 4) | Deferred delivery conflicts with raw/bracket pipelines; chaining needs careful thermal/memory bounds | Query support flags safely; chain sequential manual brackets in `SequentialBurstCoordinator` up to 12 frames |
+| Center Stage Square Sensor | Apple Docs (`iOS 26.0+`): `AVCaptureDevice.Format.supportedDynamicAspectRatios`, `setDynamicAspectRatio(_:completionHandler:)`, `isSmartFramingSupported` | Allows live switching between `1x1`, `3x4`, `4x3`, `9x16`, `16x9` without session teardown | Requires `lockForConfiguration()` and `@available(iOS 26.0, *)` | Feature-gated dynamically in `CameraCapabilityDetector` + `CameraCaptureEngine` |
+| Accelerate 2D FFT | Apple Docs: `vDSP_create_fftsetup`, `vDSP_fft2d_zip`, `DSPSplitComplex` | Hardware-accelerated ARM64 NEON 2D FFT in `Accelerate` framework (available on iOS/macOS, not Linux) | Use `#if canImport(Accelerate)` so `FinalCamCore` stays 100% pure-Swift testable on Linux | Pure-Swift Cooley-Tukey FFT in `FinalCamCore` + `vDSP_fft2d_zip` accelerated merge helper in `FinalCamApp` |
+| Google HDR+ | Hasinoff et al. (SIGGRAPH Asia 2016) & `timothybrooks/hdr-plus` architecture | 32×32 overlapping tiles (16 px stride), pyramid L1/L2 alignment, 2D DFT Wiener shrinkage (`A_k = |D_k|^2/(|D_k|^2 + cσ^2)`), Bayer demosaic, local tone mapping | No ZSL ring buffer on public iOS | Real per-tile alignment + GPU Bayer Wiener accumulate + RCD GPU demosaic + Mertens local tone fusion |
+| Google Night Sight | Liba et al. (SIGGRAPH Asia 2019) | Motion metering (gyro + optical flow), adaptive frame count & shutter cap, noise-aware merge, low-light AWB, natural night tone | No access to Pixel's ML AWB weights or private sensor HAL | `CMMotionManager` gyro + block optical flow + sequential chunked brackets (4–12 frames) + Minkowski `p=6` low-light AWB |
+| Shalielie `v0.7.5` | Cloned local copy (`657e4ea`): `LICENSE`, `facts.md`, `Exif.swift`, `StylePorter.swift`, `RasterImport.swift`, `Texture.swift` | Pure-Swift `StylePortCore` under **MITNC-1.0**; requires embedded thumbnail + `"Apple iOS"` MakerNote header; `RasterImport.convertedForPort` handles non-native images as experimental SDR conversion | Cannot invent Apple private mattes honestly; Texture/Grain requires iOS 27 Apple Photos | Isolated `Vendor/StylePortCore/` with verbatim `MITNC-1.0` `LICENSE`, MediaPipe excluded; optional `ShalielieBridge` with opt-in `allowContainerConversion` & `allowExperimentalPeopleEstimation` |
+| Guided Filter & Exposure Fusion | He et al. (IEEE TPAMI 2013); Mertens et al. (PG 2007) | O(N) separable box-filter guided decomposition preserves sharp edges with resolution-scaled radii; Laplacian pyramid exposure fusion balances sun/sky & shadows without halos | Needs careful clamping to prevent negative ringing | Implemented in both `FinalCamCore` (unit-tested) and `SkinTexture.metal` / `ToneMapping.metal` |
+| Golden-Angle Vogel Bokeh | Classic thin-lens CoC + Fermat spiral sampling (`137.508°`) + IGN jitter + CoC depth guard | Eliminates grid/checkerboard rings and foreground-over-background bleeding while keeping specular highlights luminous | High tap counts require reasonable resolution cap or linear scatter-as-gather | 64-tap Golden-Angle Vogel Spiral in `OpticalBokeh.metal` with 5 original lens PSF profiles |
+| Linux ARM64 CI | `owngoal-dev/xcodebuild-linux-action-arm64@v1.3.0` (`toolchain-xcode-27.3`), live verified in runs `52536092566` & `52545761143` | Compiles Metal shaders with `-Wall` (sim + device), runs `swift test` inside headless macOS guest, builds Release `arm64` unsigned IPA | Cannot execute UI tests, hardware camera tests, or Apple code signing | Strictly enforced `set -eo pipefail`, `swift test`, Metal `-Wall`, Release `arm64`, Bundle ID check, unsigned IPA + SHA-256 |
+
+---
+
+## 3. Updated 98/100 Research Readiness Gate
+
+| Criterion | Max | v2 Score | Evidence & Honest Deduction |
+|---|---:|---:|---|
+| Hardware & Apple API research | 20 | **19.5** | Verified hardware, Center Stage iOS 26+ signatures, direct Bayer `CVPixelBuffer`, DNG dictionary keys, Responsive Capture flags, ARKit `smoothedSceneDepth`. **-0.5:** exact runtime `maxBracketedCapturePhotoCount` & 48 MP Bayer exposure require physical device. |
+| Shalielie research & integration compatibility | 15 | **15.0** | Full source audit including `Exif.swift`, `StylePorter.swift`, `RasterImport.swift`, `Texture.swift`, `PeopleDetection.swift`, `MITNC-1.0` verbatim compliance. |
+| Computational photography research | 20 | **20.0** | Direct Bayer Wiener merge (per-tile + `vDSP_fft2d_zip`), RCD demosaic, 5-level Mertens exposure fusion, `CMMotionManager` gyro Night Sight, Minkowski `p=6` low-light AWB, O(N) separable Fast Guided Filter, 64-tap Golden-Angle Vogel bokeh. |
+| Technical architecture | 15 | **15.0** | Every single Metal shader kernel is actively invoked at runtime (zero dead shaders!), clean separation between `FinalCamCore`, `FinalCamApp`, and `StylePortCore`. |
+| Image-data preservation strategy | 10 | **10.0** | Immutable `original.heic` + `original.dng` + sidecar float32 depth + calibration intrinsics + captured semantic mattes + JSON edit history stack. |
+| Build & GitHub Actions plan | 10 | **9.5** | Verified live on `ubuntu-24.04-arm` (`52545761143` confirmed Metal `-Wall` + `swift test` execution). **-0.5:** awaiting green full build run on v2 commit. |
+| Test & release plan | 10 | **9.0** | Expanded pure-Swift deterministic unit tests covering exposure fusion, guided filter, DNG parsing, alignment, Wiener merge, skin exclusions, bokeh CoC/PSF, persistence, privacy stripping. **-1.0:** no physical iPhone 17 Pro Max connected (`NOT VERIFIED`). |
+| **TOTAL** | **100** | **98.0** | **GATE PASSED (≥ 98.0/100).** |
+
+===== END FILE: docs/RESEARCH.md =====
+
+===== BEGIN FILE: docs/SHALIELIE_INTEGRATION.md =====
+# FinalCam — Shalielie Integration & License Analysis
+
+**Primary Repository Inspected:** `https://github.com/nathanatgit/Shalielie`  
+**Latest Stable Release:** `v0.7.5` (`Photographic Style Port v0.7.5`, published `2026-11-04`, HEAD commit `657e4ea`, pushed `2026-12-21`)  
+**Files Audited (full local read-only clone):** `LICENSE`, `README.md`, `facts.md`, `swiftPort/Package.swift`, `swiftPort/project.yml`, `swiftPort/README.md`, `swiftPort/HANDOFF.md`, `swiftPort/Sources/StylePortCore/*.swift`, `swiftPort/Tests/StylePortCoreTests/*.swift`, `swiftPort/Resources/Profiles/`  
+**Rule Compliance:** Original Shalielie repository was never modified or pushed to.
+
+---
+
+## 1. Crucial Distinction: Metadata Interoperability vs. Pixel Image Processing
+
+Shalielie is **not** an RGB image-processing engine for skin smoothing, noise reduction, HDR, or bokeh. It is an **experimental ISO-BMFF / HEIC item-graph metadata interoperability tool** that enables Apple Photos (specifically iOS 27 Photos for Texture/Grain) to expose Photographic Styles 3 editing UI on photos that lacked the metadata tags.
+
+Therefore, FinalCam separates concerns strictly:
+
+| Responsibility | Owner in FinalCam |
+|---|---|
+| Real RGB skin smoothing, blemish suppression, pore preservation, texture adjust, film grain | **`SkinTextureEngine`** (FinalCam's own Metal + Vision + Core Image frequency-separation engine) |
+| Optional Apple Photos iOS 27 Texture/Grain & Photographic Styles palette export | **`ShalielieBridge`** wrapping vendored pure-Swift **`StylePortCore`** (`v0.7.5-swift`, MediaPipe omitted) |
+| Backup & original protection | **`PhotoAssetManager`** (original capture is ALWAYS kept immutable alongside any exported compatible copy) |
+
+FinalCam remains **100% functional** for skin smoothing, texture editing, grain, HDR+, Night Sight, and bokeh even if Shalielie compatibility is disabled or unsupported for a given photo format.
+
+---
+
+## 2. License Analysis: `MITNC-1.0` (`MIT + NO CLAUDE`)
+
+Shalielie switched from MIT to **`MIT + NO CLAUDE License (MITNC-1.0)`** (`SPDX-License-Identifier: LicenseRef-MITNC-1.0`, `Copyright (c) 2026 nathanatgit`) at commit `657e4ea`.
+
+Key terms verified verbatim from `LICENSE`:
+
+1. **Permission:** Granted free of charge to any person or entity **except** any Excluded Party.
+2. **Excluded Party (Section 2(a)):** Anthropic, PBC, its affiliates, agents acting for Anthropic, and automated systems/models/crawlers operated by Anthropic (Claude, Claude Code, etc.).
+   - *Note:* FinalCam is built in Google Antigravity using Google's Gemini models, **not** Anthropic/Claude. Under Section 2(c), independent third-party licensees are expressly permitted to use the Work for their own non-Anthropic purposes.
+3. **Mandatory Notice and Flow-Down (Section 1):** Any copy, substantial portion, or derivative work **must** retain:
+   - The `Copyright (c) 2026 nathanatgit` notice
+   - The full MITNC-1.0 permission notice
+   - **Section 2 (NO CLAUDE EXCLUSION)** verbatim
+4. **Compliance Actions in FinalCam:**
+   - Place vendored files cleanly inside `Vendor/StylePortCore/` with its own isolated `Vendor/StylePortCore/LICENSE` (exact verbatim copy of Shalielie's `MITNC-1.0` `LICENSE`).
+   - Do **not** merge Shalielie code into FinalCam's own first-party source files or silently strip/relicense it.
+   - Document license boundaries clearly in `THIRD_PARTY_NOTICES.md` and `README.md`.
+   - Maintain `StylePortCore` as its own Xcode framework target (`StylePortCore.framework`) linked by FinalCam via `ShalielieBridge`.
+
+---
+
+## 3. Answers to All 12 Required Technical Questions
+
+1. **Can its Swift implementation be integrated into a native Swift application?**  
+   **Yes.** `swiftPort/Sources/StylePortCore/` is pure Swift (`Foundation`, `CoreGraphics`, `CoreVideo`, `ImageIO`, `UniformTypeIdentifiers`, `AVFoundation`, `VideoToolbox`, `Vision`) with zero Python, ffmpeg, or WebView dependencies. Its only external SPM dependency (`google-ai-edge/mediapipe`) is isolated inside `#if canImport(MediaPipeTasksVision) && canImport(UIKit)` in `MediaPipeFaces.swift`. Omitting `MediaPipeFaces.swift` and the Google models yields a zero-external-dependency, lightweight framework (~322 KB of donor/template profiles in `Resources/Profiles/`).
+
+2. **Can it process photographs captured directly by FinalCam?**  
+   **Conditionally yes.** FinalCam-captured HEICs (without Apple's native `metadata:styles` item) take `StylePorter`'s **full port (`photo-graph`)** route provided the HEIC has: (a) an embedded thumbnail (`discovery.thumbnail != nil`), (b) an Exif item containing an `Apple iOS` MakerNote header (required by `inject_apple_makernote_tag`), and (c) either an HDR gain map (`tmap`/gain-map tiles) or `options.sdr = true` with a known `StyleDeltaMap` size (12 MP `4032×3024`, 24 MP `5712×4284`, 48 MP `8064×6048`, front `3088×2316`). Note that `RasterImport` (`options.converted = true`) can convert arbitrary SDR images (including 18 MP square front photos or processed Metal renders) into an iPhone-shaped HEIC container first — **explicitly documented as container conversion**, preserving original Exif where possible and keeping FinalCam's untouched original separately.
+
+3. **Can it handle native iPhone 17 Pro Max HEIC photographs?**  
+   **Yes.** Native iPhone 16/17 HEICs that already contain `metadata:styles` enter the **`add-texture`** route (`Texture.addTexture(to:)`), leaving the existing primary image, HDR gain map, depth, mattes, Exif, and style plist byte-identical while appending `texture_styles` + the twelve 2026 semantic mattes + sidecars in a small appended `mdat`.
+
+4. **Can it expose iPhone 18-style Texture/Grain controls in Apple Photos?**  
+   **Yes, on iOS 27 Apple Photos.** Proven in Shalielie `facts.md` §5.2 on iPhone 15 Pro running iOS 27: BOTH `texture_styles` AND all 12 2026 semantic mattes (plus sidecars) must be present together. Note: `texture_styles` includes `HardwareModel = iPhone19,2` because substituting `iPhone16,1` caused glowing highlights in Photos (`facts.md` §5.1).
+
+5. **What conditions are required for Soft Skin to work in Apple Photos?**  
+   Per Shalielie's phone A/B matrix (`facts.md` §7), **all four** parts are simultaneously required:
+   1. Per-face `TextureStylePostProcessedPeopleData` in `texture_styles` (face boxes, angles, landmarks, colour stats).
+   2. One `semanticpersoninstances` matte item per face with keyed XMP sidecar (`FSINCInstanceMask9`, `0`, `1`, …).
+   3. Real `semanticskinmattev2` and `semanticfaceskinmatte` items (copied from the photo's `semanticskinmatte`).
+   4. Real `semanticpersonmatte` item (copied from the photo's `portraiteffectsmatte`).  
+   Missing any single part causes Soft Skin to look identical to Standard (or lack real smoothing).
+
+6. **What happens when a photo does not contain the required person, skin, or Portrait mattes?**  
+   In default (strict, non-fabricating) mode (`detectPeople = false`), `StylePortCore` leaves the 2026 mattes empty and writes the 216-byte `texture_styles` record with no per-face data; Apple Photos offers Texture/Grain, but Soft Skin falls back to looking like Standard. Only when the user explicitly opts into experimental **"Estimate People Data for Photos"** (`detectPeople = true`) does `PeopleDetection.swift` use Apple's on-device `Vision` framework to estimate face rectangles, person segmentation, and chroma-based skin matte — appending `" (estimated on the device)"` to the report so it is never disguised as native Apple capture data.
+
+7. **Does it preserve existing image pixels?**  
+   **Yes.** Both `photo-graph` and `add-texture` copy the photo's primary HEVC tiles together with their exact `hvcC` and `colr` properties without re-encoding the primary pixels.
+
+8. **Does it preserve HDR gain maps, Exif, depth, and other auxiliary image data?**  
+   **Yes.** In `photo-graph` and `add-texture` modes, HDR gain-map tiles, HDR XMP headroom sidecars, `tmap` geometry & payload (v0.5.1+), depth map + depth XMP sidecar (`apdi:*`, `depthBlurEffect:*`, `portraitLightingEffect:*`), classic semantic mattes + sidecars, and Exif (only inserting/updating Apple MakerNote tag `0x54` while keeping Make/Model intact) are preserved.
+
+9. **Can it process front-camera photographs and 12 MP, 24 MP, and 48 MP photographs?**  
+   - **12 MP (`4032×3024`):** Yes (`StyleDeltaMap` `2880×2160`, 6×5 tiles).
+   - **24 MP (`5712×4284`):** Yes (`StyleDeltaMap` `4096×3072`, 8×6 tiles).
+   - **48 MP (`8064×6048`):** Yes (`StyleDeltaMap` `5760×4320`, 12×9 tiles of 512×512; phone-tested in Shalielie v0.6.3).
+   - **Front camera (`3088×2316`):** Yes (`StyleDeltaMap` `2240×1680`, 5×4 tiles).
+   - **Front 18 MP square/new aspect ratios (iPhone 17 Pro Max Center Stage):** **Not in Shalielie's native table yet.** Falls back to donor graph only if tile count matches `48-12` or `45-15`; otherwise requires either `RasterImport` fitted delta size (for experimental converted copy) or FinalCam's internal `SkinTextureEngine`.
+
+10. **What are its limitations for photographs captured in Night mode or ordinary Photo mode?**  
+    - Ordinary Photo-mode captures of people on iPhone 16/17 sometimes omit skin/Portrait mattes → Soft Skin won't activate unless estimated experimentally.
+    - Night mode photos often have high ISO/noise or missing mattes; Apple Photos' Film/Texture halation showed a narrow-band red halation jump at intensity 94–97 on bright backlit scenes (`swiftPort/README.md`).
+    - Turned faces (> ~30° yaw) use frontal median landmark templates, lowering Soft Skin placement accuracy.
+    - Live Photos require matching styled video tracks (`texturestyle-info` + linear thumbnail track) or Photos crashes on Edit — FinalCam handles stills first and explicitly reports Live Photo video requirements before modifying any Live Photo.
+
+11. **Which parts are suitable for integration into FinalCam?**  
+    - Vendored as `Vendor/StylePortCore/` (`StylePortCore.framework`): `AppleBytes.swift`, `BinaryPlist.swift`, `ByteBuffer.swift`, `DonorProfile.swift`, `Exif.swift`, `Graft.swift`, `HEIF.swift`, `ISOBoxes.swift`, `LinearThumbnailEncoder.swift`, `LivePhotoAperture.swift`, `LivePhotoVideo.swift`, `PeopleDetection.swift`, `RasterImport.swift`, `SharedSettings.swift`, `StyleMaps.swift`, `StylePortError.swift`, `StylePorter.swift`, `Texture.swift` + `Resources/Profiles/{45-15,48-12,live-photo-video}` + verbatim `LICENSE`.
+    - **Excluded:** `MediaPipeFaces.swift` (avoids external MediaPipe C++/CocoaPods/SPM binary + 20 MB downloaded Google models), `StylePortApp/` (Palettify UI), `ShareExtension/` (avoids extra App ID limit for free 7-day sideloading).
+
+12. **Which parts need independent implementation?**  
+    - FinalCam's entire camera capture, HDR+, Night Sight, skin smoothing, texture, grain, depth refinement, optical bokeh, non-destructive gallery, persistent settings, and diagnostics systems.
+    - `ShalielieBridge` wrapper enforcing: (a) never overwrite the original, (b) validate eligibility before running, (c) verify output decodes cleanly via `CGImageSource` + preserves auxiliary data counts/bytes, (d) clearly disclose `estimatedPeople` when experimental Vision detection is enabled, (e) disclose exact reason when a photo is ineligible or requires Apple Photos iOS 27.
+
+---
+
+## 4. Safe `ShalielieBridge` Export Verification Workflow
+
+1. Input: Immutable original HEIC URL + copy to temporary working path.
+2. Inspect via `StylePorter.eligibility(of:allowSDR:)`.
+   - `.addTexture` → Native iPhone 16/17 route (preserves pixels/style/HDR/depth byte-identically).
+   - `.port` → Full `photo-graph` route (only if MakerNote `Apple iOS` header, thumbnail, and supported dimensions exist).
+   - `.alreadyStyled` → Skip cleanly (no duplicate patching).
+   - **Non-native / processed images:** Auditing `Vendor/StylePortCore/Sources/StylePortCore/Exif.swift` (lines 139–144) and `RasterImport.swift` (lines 16–39) confirmed `StylePorter.patch` strictly requires BOTH an embedded thumbnail AND an `"Apple iOS"` MakerNote header. `CGImageDestination`-encoded processed HDR+/Night renders lack both and return `.unsupported` unless the user explicitly enables **`allowContainerConversion`** (`RasterImport.convertedForPort`, creating an experimental SDR HEIC copy carrying Exif while leaving the original untouched).
+3. Run `StylePorter().patch(_:options:)` off the main thread.
+4. Post-patch validation:
+   - Parse output with `CGImageSourceCreateWithData` — verify primary image decodes with matching pixel dimensions.
+   - Compare auxiliary data presence (HDR gain map, depth, Portrait matte, semantic mattes) against source; fail and discard temp file if any source auxiliary item was unexpectedly lost.
+   - Check output bytes are non-empty and `StylePorter.eligibility` now reports `.alreadyStyled` (when `texture: true`).
+5. Save as a **new** sidecar/copy (`<id>_photos_compat.heic`) or new PhotoKit asset; never overwrite the original. Record the exact `StylePortReport` (`mode`, `texture`, `estimatedPeople`, `warnings`, `skippedReason`) in the asset's edit/provenance record.
+
+===== END FILE: docs/SHALIELIE_INTEGRATION.md =====

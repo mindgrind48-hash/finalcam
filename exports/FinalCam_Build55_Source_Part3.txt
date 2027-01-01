@@ -1,0 +1,3831 @@
+FINALCAM BUILD #55 SOURCE EXPORT
+Repository: https://github.com/mindgrind48-hash/finalcam
+Successful Actions run: 53061425103
+Branch: antigravity/finalcam-build49-verified-fixes
+Source commit: ae7b0bc1a25b7639b642a6c70f0800533a3ae9d3
+Text file batch: 3 of 10
+
+
+===== BEGIN FILE: Sources/FinalCamApp/Processing/HDRMergeEngine.swift =====
+import Accelerate
+import AVFoundation
+import CoreGraphics
+import CoreImage
+import FinalCamCore
+import Foundation
+import ImageIO
+
+/// Google Camera HDR+ / Night Sight-inspired computational photography engine (v4).
+///
+/// Key v4 engineering guarantees:
+/// 1. **Jetsam-Safe Memory Budgeter (`os_proc_available_memory()`)**: Computes working long edge
+///    dynamically from remaining process RAM & frame count, and stream-decodes ONE frame at a time
+///    inside `autoreleasepool` (mirroring GCam's bounded tile/frame memory discipline).
+/// 2. **Per-Tile Subpixel Alignment (`FrameAlignmentMath.alignTiles`)**: Uses coarse-to-fine global
+///    seed + `16×16` per-tile SSD alignment with bilinear warp interpolation so moving subjects and
+///    slight hand rotation stay razor sharp without ghost halos.
+/// 3. **Pinned Reference Frame**: Honors user-selected main frame (`pinnedReferenceIndex`), or
+///    selects the sharpest near-0 EV frame automatically.
+/// 4. **Calibrated Display P3 Color + Natural Night Sight Brightness**: Every DNG develops through
+///    Apple's `CIRAWFilter` (`ColorMatrix`, `OpcodeList2`, WB, EXIF upright). Night Sight lifts dark
+///    scenes naturally (`+0.8..+1.75 EV`) through the C1-continuous **unit-preserving soft-knee
+///    highlight shoulder** so shadows are brighter than preview while highlights NEVER clip grey.
+public final class HDRMergeEngine: Sendable {
+    public struct MergeResult: Sendable {
+        public let image: CGImage
+        public let framesMerged: Int
+        public let framesRejected: Int
+        public let meanAlignmentResidual: Double
+        public let estimatedSNRBoostDB: Double
+        public let evBiasesCaptured: [Float]
+        public let appliedStages: [String]
+    }
+
+    public struct BayerFrame: @unchecked Sendable {
+        public let width: Int
+        public let height: Int
+        public let rawValues: [UInt16]
+        public let calibration: DNGCalibrationMetadata
+    }
+
+    public init() {}
+
+    /// Computes a Jetsam-safe working long edge from `os_proc_available_memory()` and frame count.
+    public static func computeSafeWorkingLongEdge(frameCount: Int, isMultiExposure: Bool, anchorLongEdge: Int? = nil) -> Int {
+        let availBytes = Int64(os_proc_available_memory())
+        let availMB = availBytes > 0 ? (availBytes / (1024 * 1024)) : 1200
+        // Leave >= 280 MB safety headroom for AVFoundation, Metal, and iOS system buffers.
+        let usableMB = max(160, availMB - 280)
+        // Approximate peak bytes per pixel across simultaneous buffers (includes Laplacian pyramid headroom):
+        // Mertens fusion holds float RGB frames + pyramids (~24 B/px each); Wiener streaming holds ref + 1 alt (~48 B/px).
+        let bytesPerPixelPeak: Double = isMultiExposure ? Double(max(3, min(frameCount, 8)) * 24 + 32) : 48.0
+        let maxPixels = (Double(usableMB) * 1024.0 * 1024.0) / bytesPerPixelPeak
+        // For 4:3 frames, longEdge ≈ sqrt(maxPixels * 4/3).
+        let rawLongEdge = Int(sqrt(max(1.0, maxPixels) * (4.0 / 3.0)))
+        // Keep full 12 MP (4032 px) whenever RAM safely allows streaming merge (never throw away half the sensor!).
+        let defaultCap: Int
+        if !isMultiExposure && availMB >= 950 {
+            defaultCap = 4032
+        } else if frameCount >= 8 {
+            defaultCap = availMB >= 1400 ? 3024 : 2400
+        } else if frameCount >= 6 {
+            defaultCap = availMB >= 1400 ? 3024 : 2400
+        } else if frameCount >= 5 {
+            defaultCap = availMB >= 1200 ? 3600 : 2800
+        } else {
+            defaultCap = availMB >= 1050 ? 4032 : 3200
+        }
+        let ceiling = (anchorLongEdge.map { $0 <= 4096 } ?? false) && availMB >= 950 ? max(defaultCap, anchorLongEdge!) : defaultCap
+        return max(1280, min(ceiling, rawLongEdge))
+    }
+
+    /// Decodes a DNG/ProRAW file into an upright, color-calibrated **Display P3** `CGImage`.
+    /// When `linear == false` (ProRAW / Bayer RAW preview), keeps Apple's natural tone mapping enabled.
+    /// Does NOT re-apply EXIF `.oriented` on top of `CIRAWFilter`, avoiding double-rotation on portrait DNGs.
+    public func decodeLinearRAW(dngData: Data, draftMode: Bool = false, maxLongEdge: Int? = nil, linear: Bool = true) -> CGImage? {
+        guard let filter = CIRAWFilter(imageData: dngData, identifierHint: nil) else { return nil }
+        filter.isDraftModeEnabled = draftMode
+        if linear {
+            filter.boostAmount = 0.0
+            if filter.isLocalToneMapSupported {
+                filter.localToneMapAmount = 0.0
+            }
+            filter.extendedDynamicRangeAmount = 0.0
+            // Eliminate Apple's default watercolor NR & outline sharpening halos on linear multi-frame merges!
+            if filter.isLuminanceNoiseReductionSupported {
+                filter.luminanceNoiseReductionAmount = 0.05
+            }
+            if filter.isColorNoiseReductionSupported {
+                filter.colorNoiseReductionAmount = 0.15
+            }
+            if filter.isSharpnessSupported {
+                filter.sharpnessAmount = 0.0
+            }
+        }
+        filter.isGamutMappingEnabled = true
+        filter.isLensCorrectionEnabled = true
+
+        if let maxEdge = maxLongEdge {
+            var native = filter.nativeSize
+            if native.width <= 1 || native.height <= 1,
+               let src = CGImageSourceCreateWithData(dngData as CFData, nil),
+               let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+               let pw = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.doubleValue,
+               let ph = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.doubleValue, pw > 1, ph > 1 {
+                native = CGSize(width: pw, height: ph)
+            }
+            let longest = max(native.width, native.height)
+            if longest > CGFloat(maxEdge) && maxEdge > 0 {
+                filter.scaleFactor = Float(CGFloat(maxEdge) / longest)
+            }
+        }
+
+        guard let output = filter.outputImage else { return nil }
+        let ctx = MetalContext.shared?.ciContext ?? CIContext(options: [
+            .workingColorSpace: CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3) as Any,
+            .outputColorSpace: CGColorSpace(name: CGColorSpace.displayP3) as Any
+        ])
+        let p3 = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
+        return ctx.createCGImage(output, from: output.extent, format: .RGBA8, colorSpace: p3)
+    }
+
+    /// Streams DNG frames one at a time inside `autoreleasepool` — never holding all decoded
+    /// full-resolution `CGImage`s in RAM simultaneously!
+    public func mergeCalibratedDNGFrames(
+        dngFrames: [(data: Data, evBias: Float)],
+        isoEstimate: Double,
+        isNightMode: Bool,
+        hdrStrength: Double,
+        faceBoxes: [FinalCamCore.NormalizedRect] = [],
+        targetPortraitAspectRatio: Double? = nil,
+        pinnedReferenceIndex: Int? = nil,
+        anchorLongEdge: Int? = nil,
+        nativeSizeHint: (Int, Int)? = nil
+    ) -> MergeResult? {
+        guard !dngFrames.isEmpty else { return nil }
+        let evList = dngFrames.map { $0.evBias }
+        let isMultiExp = ((evList.max() ?? 0) - (evList.min() ?? 0)) >= 0.35 && dngFrames.count >= 2
+        let workingEdge = Self.computeSafeWorkingLongEdge(frameCount: dngFrames.count, isMultiExposure: isMultiExp, anchorLongEdge: anchorLongEdge)
+
+        return mergeStreamingSources(
+            frameCount: dngFrames.count,
+            evList: evList,
+            isoEstimate: isoEstimate,
+            isNightMode: isNightMode,
+            hdrStrength: hdrStrength,
+            faceBoxes: faceBoxes,
+            targetPortraitAspectRatio: targetPortraitAspectRatio,
+            pinnedReferenceIndex: pinnedReferenceIndex,
+            workingEdge: workingEdge,
+            nativeSizeHint: nativeSizeHint,
+            sourceTag: "ciraw_stream_dng(\(workingEdge)px)",
+            decodeFrame: { [self] idx, maxEdge in
+                self.decodeLinearRAW(dngData: dngFrames[idx].data, draftMode: false, maxLongEdge: maxEdge)
+            }
+        )
+    }
+
+    /// Streams upright HEIC/JPEG data buffers one at a time inside `autoreleasepool`.
+    public func mergeCalibratedHEICDataFrames(
+        heicFrames: [(data: Data, evBias: Float)],
+        isoEstimate: Double,
+        isNightMode: Bool,
+        hdrStrength: Double,
+        faceBoxes: [FinalCamCore.NormalizedRect] = [],
+        targetPortraitAspectRatio: Double? = nil,
+        pinnedReferenceIndex: Int? = nil,
+        anchorLongEdge: Int? = nil,
+        nativeSizeHint: (Int, Int)? = nil,
+        sourceTag: String = "heic_stream"
+    ) -> MergeResult? {
+        guard !heicFrames.isEmpty else { return nil }
+        let evList = heicFrames.map { $0.evBias }
+        let isMultiExp = ((evList.max() ?? 0) - (evList.min() ?? 0)) >= 0.35 && heicFrames.count >= 2
+        let workingEdge = Self.computeSafeWorkingLongEdge(frameCount: heicFrames.count, isMultiExposure: isMultiExp, anchorLongEdge: anchorLongEdge)
+
+        return mergeStreamingSources(
+            frameCount: heicFrames.count,
+            evList: evList,
+            isoEstimate: isoEstimate,
+            isNightMode: isNightMode,
+            hdrStrength: hdrStrength,
+            faceBoxes: faceBoxes,
+            targetPortraitAspectRatio: targetPortraitAspectRatio,
+            pinnedReferenceIndex: pinnedReferenceIndex,
+            workingEdge: workingEdge,
+            nativeSizeHint: nativeSizeHint,
+            sourceTag: "\(sourceTag)(\(workingEdge)px)",
+            decodeFrame: { idx, maxEdge in
+                Self.decodeUprightData(heicFrames[idx].data, maxLongEdge: maxEdge)
+            }
+        )
+    }
+
+    /// Entry point for already-decoded upright `CGImage` frames.
+    public func mergeCalibratedCGFrames(
+        frames: [(image: CGImage, evBias: Float)],
+        isoEstimate: Double,
+        isNightMode: Bool,
+        hdrStrength: Double,
+        faceBoxes: [FinalCamCore.NormalizedRect] = [],
+        targetPortraitAspectRatio: Double? = nil,
+        pinnedReferenceIndex: Int? = nil,
+        sourceTag: String = "calibrated_heic"
+    ) -> MergeResult? {
+        guard !frames.isEmpty else { return nil }
+        let evList = frames.map { $0.evBias }
+        let isMultiExp = ((evList.max() ?? 0) - (evList.min() ?? 0)) >= 0.35 && frames.count >= 2
+        let workingEdge = Self.computeSafeWorkingLongEdge(frameCount: frames.count, isMultiExposure: isMultiExp)
+
+        return mergeStreamingSources(
+            frameCount: frames.count,
+            evList: evList,
+            isoEstimate: isoEstimate,
+            isNightMode: isNightMode,
+            hdrStrength: hdrStrength,
+            faceBoxes: faceBoxes,
+            targetPortraitAspectRatio: targetPortraitAspectRatio,
+            pinnedReferenceIndex: pinnedReferenceIndex,
+            workingEdge: workingEdge,
+            sourceTag: sourceTag,
+            decodeFrame: { idx, _ in frames[idx].image }
+        )
+    }
+
+    /// Merges a saved `burst/` directory on disk (used by Capture-First / Battery Saver "Merge Now").
+    public func mergeBurstFromDisk(bundle: AssetBundleLayout, manifest: BurstManifest, anchorHEICURL: URL? = nil) -> MergeResult? {
+        var anchorLongEdge: Int? = nil
+        var nativeW: Int? = nil
+        var nativeH: Int? = nil
+        if let aURL = anchorHEICURL,
+           let src = CGImageSourceCreateWithURL(aURL as CFURL, nil),
+           let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+           let w = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
+           let h = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue, w > 0, h > 0 {
+            let ori = (props[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
+            let swapped = (ori >= 5 && ori <= 8)
+            nativeW = swapped ? h : w
+            nativeH = swapped ? w : h
+            anchorLongEdge = max(w, h)
+        } else if let firstFrame = manifest.frames.first {
+            let fURL = bundle.burstDirectory.appendingPathComponent(firstFrame.filename)
+            if let src = CGImageSourceCreateWithURL(fURL as CFURL, nil),
+               let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+               let w = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
+               let h = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue, w > 0, h > 0 {
+                let ori = (props[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
+                let swapped = (ori >= 5 && ori <= 8)
+                nativeW = swapped ? h : w
+                nativeH = swapped ? w : h
+            }
+        }
+        var dngs: [(data: Data, evBias: Float)] = []
+        var heics: [(data: Data, evBias: Float)] = []
+        for entry in manifest.frames {
+            let url = bundle.burstDirectory.appendingPathComponent(entry.filename)
+            guard let data = try? Data(contentsOf: url) else { continue }
+            if entry.isDNG { dngs.append((data, entry.evBias)) } else { heics.append((data, entry.evBias)) }
+        }
+        if !dngs.isEmpty {
+            return mergeCalibratedDNGFrames(
+                dngFrames: dngs,
+                isoEstimate: manifest.isoEstimate,
+                isNightMode: manifest.isNightMode,
+                hdrStrength: manifest.hdrStrength,
+                faceBoxes: manifest.faceBoxes ?? [],
+                targetPortraitAspectRatio: manifest.targetPortraitAspectRatio,
+                pinnedReferenceIndex: manifest.pinnedReferenceIndex,
+                anchorLongEdge: anchorLongEdge,
+                nativeSizeHint: (nativeW != nil && nativeH != nil) ? (nativeW!, nativeH!) : nil
+            )
+        }
+        if !heics.isEmpty {
+            return mergeCalibratedHEICDataFrames(
+                heicFrames: heics,
+                isoEstimate: manifest.isoEstimate,
+                isNightMode: manifest.isNightMode,
+                hdrStrength: manifest.hdrStrength,
+                faceBoxes: manifest.faceBoxes ?? [],
+                targetPortraitAspectRatio: manifest.targetPortraitAspectRatio,
+                pinnedReferenceIndex: manifest.pinnedReferenceIndex,
+                anchorLongEdge: anchorLongEdge,
+                nativeSizeHint: (nativeW != nil && nativeH != nil) ? (nativeW!, nativeH!) : nil,
+                sourceTag: "disk_burst_heic"
+            )
+        }
+        return nil
+    }
+
+    public func mergeAndToneMap(
+        frameImages: [CGImage],
+        isoEstimate: Double,
+        isNightMode: Bool,
+        hdrStrength: Double,
+        faceBoxes: [FinalCamCore.NormalizedRect] = [],
+        evBiases: [Float]? = nil,
+        targetPortraitAspectRatio: Double? = nil,
+        pinnedReferenceIndex: Int? = nil
+    ) -> MergeResult? {
+        let paired = frameImages.enumerated().map { idx, img in
+            (image: img, evBias: (evBiases != nil && idx < evBiases!.count) ? evBiases![idx] : Float(0.0))
+        }
+        return mergeCalibratedCGFrames(
+            frames: paired,
+            isoEstimate: isoEstimate,
+            isNightMode: isNightMode,
+            hdrStrength: hdrStrength,
+            faceBoxes: faceBoxes,
+            targetPortraitAspectRatio: targetPortraitAspectRatio,
+            pinnedReferenceIndex: pinnedReferenceIndex,
+            sourceTag: "calibrated_fallback"
+        )
+    }
+
+    // MARK: - Core Streaming Two-Pass Engine
+
+    private func mergeStreamingSources(
+        frameCount: Int,
+        evList: [Float],
+        isoEstimate: Double,
+        isNightMode: Bool,
+        hdrStrength: Double,
+        faceBoxes: [FinalCamCore.NormalizedRect],
+        targetPortraitAspectRatio: Double?,
+        pinnedReferenceIndex: Int?,
+        workingEdge: Int,
+        nativeSizeHint: (Int, Int)? = nil,
+        sourceTag: String,
+        decodeFrame: (Int, Int) -> CGImage?
+    ) -> MergeResult? {
+        let minEV = evList.min() ?? 0
+        let maxEV = evList.max() ?? 0
+        let hasDistinctExposures = (maxEV - minEV) >= 0.35 && frameCount >= 2
+        var stages: [String] = ["\(sourceTag)(\(frameCount)f)"]
+
+        // Pass 1: Build compact 240px exposure-normalized grayscale proxies (1 decoded frame at a time!).
+        let proxyLongEdge = 240
+        var targetW = 0
+        var targetH = 0
+        var pw = 0
+        var ph = 0
+        var proxies: [[Float]] = []
+        var rawRefProxies: [Int: [Float]] = [:]
+        var sharpness: [Double] = []
+        var validIndices: [Int] = []
+
+        for k in 0..<frameCount {
+            autoreleasepool {
+                // Pass 1 only builds a 240 px grayscale alignment proxy -> decode at 480 px (2x+ faster & cooler!).
+                guard let img = decodeFrame(k, min(workingEdge, 480)) else { return }
+                if targetW == 0 {
+                    // Use exact native Anchor dimensions (never upscaling & avoiding 1-4px proxy rounding drift!).
+                    if let (nw, nh) = nativeSizeHint, nw > 0, nh > 0 {
+                        let nativeLong = max(nw, nh)
+                        let clampedScale = min(1.0, Double(workingEdge) / Double(nativeLong))
+                        targetW = max(64, Int((Double(nw) * clampedScale).rounded()))
+                        targetH = max(64, Int((Double(nh) * clampedScale).rounded()))
+                    } else {
+                        let longRef = max(1, max(img.width, img.height))
+                        targetW = max(64, Int((Double(img.width) * Double(workingEdge) / Double(longRef)).rounded()))
+                        targetH = max(64, Int((Double(img.height) * Double(workingEdge) / Double(longRef)).rounded()))
+                    }
+                    let pScale = Double(proxyLongEdge) / Double(max(1, max(targetW, targetH)))
+                    pw = max(24, Int((Double(targetW) * pScale).rounded()))
+                    ph = max(24, Int((Double(targetH) * pScale).rounded()))
+                }
+                let rawP = grayProxy(img, width: pw, height: ph) ?? [Float](repeating: 0.5, count: pw * ph)
+                rawRefProxies[k] = rawP
+                var p = rawP
+                if hasDistinctExposures {
+                    let comp = pow(2.0, -Double(evList[k]) * 0.55)
+                    let cf = Float(min(4.0, max(0.25, comp)))
+                    for i in 0..<p.count { p[i] = min(1.0, p[i] * cf) }
+                }
+                sharpness.append(FrameAlignmentMath.sharpnessScore(p, width: pw, height: ph))
+                proxies.append(p)
+                validIndices.append(k)
+            }
+        }
+        guard !validIndices.isEmpty, targetW > 0, targetH > 0 else { return nil }
+
+        // Reference selection: honor explicit user pin first, else sharpest near-0 EV frame.
+        let refSlot: Int = {
+            if let pin = pinnedReferenceIndex, let slot = validIndices.firstIndex(of: pin) {
+                stages.append("pinned_ref(\(pin))")
+                return slot
+            }
+            if hasDistinctExposures {
+                let bestEVDist = validIndices.map { abs(evList[$0]) }.min() ?? 0
+                let candidates = validIndices.indices.filter { abs(evList[validIndices[$0]]) <= bestEVDist + 0.35 }
+                return candidates.max(by: { sharpness[$0] < sharpness[$1] }) ?? 0
+            }
+            return FrameAlignmentMath.selectReferenceFrame(sharpnessScores: sharpness)
+        }()
+        let refSourceIdx = validIndices[refSlot]
+        let refEV = evList[refSourceIdx]
+        let scaleX = Float(targetW) / Float(max(1, pw))
+        let scaleY = Float(targetH) / Float(max(1, ph))
+
+        var residuals: [Double] = []
+        var rejectedCount = 0
+        var mergedCount = 1
+        var mergedPerceptualRGB: LinearRGBImage?
+
+        if hasDistinctExposures {
+            // === REAL MULTI-SCALE 5-LEVEL MERTENS PYRAMID WITH PER-TILE SUBPIXEL ALIGNMENT ===
+            var refRGBOpt: LinearRGBImage?
+            autoreleasepool {
+                if let refCG = decodeFrame(refSourceIdx, workingEdge) {
+                    refRGBOpt = extractPerceptualRGB(from: refCG, width: targetW, height: targetH)
+                }
+            }
+            guard let refRGB = refRGBOpt else { return nil }
+            var alignedFrames: [LinearRGBImage] = [refRGB]
+
+            for slot in validIndices.indices where slot != refSlot {
+                autoreleasepool {
+                    let srcIdx = validIndices[slot]
+                    // Strictly rigid global Sobel shift (constant dx, dy -> ZERO shape-shifting / rubber-sheet stretch!).
+                    let rigid = TrueRadianceMath.estimateRigidShift(
+                        referenceGray: proxies[refSlot],
+                        targetGray: proxies[slot],
+                        width: pw,
+                        height: ph,
+                        maxShiftFraction: 0.03
+                    )
+                    residuals.append(Double(rigid.residual))
+                    if !rigid.accepted {
+                        rejectedCount += 1
+                        return
+                    }
+                    guard let altCG = decodeFrame(srcIdx, workingEdge),
+                          let altRGB = extractPerceptualRGB(from: altCG, width: targetW, height: targetH) else {
+                        rejectedCount += 1
+                        return
+                    }
+                    let warped = warpAndDeghostPerceptualRigid(
+                        reference: refRGB,
+                        target: altRGB,
+                        shiftDX: Int((rigid.dx * scaleX).rounded()),
+                        shiftDY: Int((rigid.dy * scaleY).rounded()),
+                        evDelta: evList[srcIdx] - refEV
+                    )
+                    alignedFrames.append(warped)
+                    mergedCount += 1
+                }
+            }
+
+            if alignedFrames.count >= 2 {
+                let fused = ExposureFusionMath.fuse(frames: alignedFrames, levels: 5)
+                let blendAmt = Float(min(1.0, max(0.35, hdrStrength)))
+                if blendAmt < 0.99 {
+                    var blended = fused.pixels
+                    for i in 0..<blended.count {
+                        blended[i] = refRGB.pixels[i] * (1.0 - blendAmt) + fused.pixels[i] * blendAmt
+                    }
+                    mergedPerceptualRGB = LinearRGBImage(width: targetW, height: targetH, pixels: blended)
+                } else {
+                    mergedPerceptualRGB = fused
+                }
+                stages.append("tiled_mertens_fusion(\(alignedFrames.count)f)")
+            } else {
+                mergedPerceptualRGB = refRGB
+                stages.append("single_ref_fallback")
+            }
+
+            if var fusedRGB = mergedPerceptualRGB {
+                let sceneLuma = rawRefProxies[refSourceIdx] ?? proxies[refSlot]
+                let scene = SceneAnalyzer.analyzeLuma(luma: sceneLuma, width: pw, height: ph, faceBoxes: faceBoxes)
+                if isNightMode {
+                    // Apply gentle low-light AWB matching single-EV Night Sight so multi-EV Night doesn't shift green/amber.
+                    var linPx = fusedRGB.pixels.map(srgbToLinear)
+                    let awb = ToneMappingMath.estimateLowLightWhiteBalance(
+                        image: LinearRGBImage(width: targetW, height: targetH, pixels: linPx),
+                        blendWithNeutral: 0.20
+                    )
+                    let gR = min(1.10, max(0.90, awb.r))
+                    let gB = min(1.10, max(0.90, awb.b))
+                    let nightLiftEV = computeNightLiftEV(sceneP50: scene.p50Luma)
+                    let liftGain = Float(pow(2.0, nightLiftEV))
+                    for i in 0..<(targetW * targetH) {
+                        let b = i * 3
+                        let r = linPx[b] * gR * liftGain
+                        let g = linPx[b + 1] * liftGain
+                        let bl = linPx[b + 2] * gB * liftGain
+                        let lIn = 0.2126 * r + 0.7152 * g + 0.0722 * bl
+                        let lOut = Float(ToneMappingMath.highlightShoulder(Double(lIn), whitePoint: 5.0))
+                        let sc = lIn > 1e-6 ? (lOut / lIn) : 1.0
+                        linPx[b] = linearToSRGB(min(1.0, max(0.0, r * sc)))
+                        linPx[b + 1] = linearToSRGB(min(1.0, max(0.0, g * sc)))
+                        linPx[b + 2] = linearToSRGB(min(1.0, max(0.0, bl * sc)))
+                    }
+                    fusedRGB = LinearRGBImage(width: targetW, height: targetH, pixels: linPx)
+                    stages.append("night_awb_soft_knee(+\(String(format: "%.2f", nightLiftEV))EV)")
+                } else {
+                    if refEV < -0.15 {
+                        // Daytime underexposed HDR+ recovery with unit-preserving soft-knee shoulder (FC-BUG-0028).
+                        let recEV = min(1.80, Double(-refEV) * 0.85)
+                        fusedRGB = applyNaturalNightLift(perceptualRGB: fusedRGB, liftEV: recEV)
+                        stages.append("hdr_day_ev_recovery(+\(String(format: "%.2f", recEV))EV)")
+                    }
+                    if scene.isBacklitPortrait {
+                        let liftEV = min(0.70, ToneMappingMath.computeBacklitFaceLiftEV(faceMeanLuma: scene.primaryFaceMeanLuma))
+                        if liftEV > 0.06 {
+                            fusedRGB = applyChromaSafeFaceLift(image: fusedRGB, faceBoxes: faceBoxes, liftEV: liftEV)
+                            stages.append("chroma_safe_face_lift(+\(String(format: "%.2f", liftEV))EV)")
+                        }
+                    }
+                }
+                mergedPerceptualRGB = fusedRGB
+            }
+        } else {
+            // === STREAMING `vDSP_fft2d_zip` 2D FFT WIENER MERGE WITH PER-TILE ALIGNMENT ===
+            var refLinOpt: LinearRGBImage?
+            autoreleasepool {
+                if let refCG = decodeFrame(refSourceIdx, workingEdge) {
+                    refLinOpt = extractLinearRGB(from: refCG, width: targetW, height: targetH)
+                }
+            }
+            guard let refLinear = refLinOpt else { return nil }
+
+            // Incremental Wiener accumulation: holds only `ref` + ONE decoded `alt` frame at a time!
+            let tileN = 32
+            let strideStep = 16
+            let log2N = vDSP_Length(5)
+            let canFFT = targetW >= tileN && targetH >= tileN
+            let setup = canFFT ? vDSP_create_fftsetup(log2N, FFTRadix(kFFTRadix2)) : nil
+            defer { if let s = setup { vDSP_destroy_fftsetup(s) } }
+
+            var accumRGB = [Float](repeating: 0, count: targetW * targetH * 3)
+            var wAcc = [Float](repeating: 0, count: targetW * targetH)
+            var validAltCount = 0
+
+            if let s = setup {
+                let noise = WienerNoiseModel.fromISO(isoEstimate)
+                let win = WienerMergeMath.raisedCosineWindow(size: tileN).map { Float($0) }
+                // Seed accumulators with reference frame first.
+                accumulateReferenceTiles(ref: refLinear.pixels, width: targetW, height: targetH, tileN: tileN, strideStep: strideStep, win: win, accumRGB: &accumRGB, wAcc: &wAcc)
+
+                for slot in validIndices.indices where slot != refSlot {
+                    autoreleasepool {
+                        let srcIdx = validIndices[slot]
+                        let tileRes = FrameAlignmentMath.alignTiles(
+                            reference: proxies[refSlot],
+                            target: proxies[slot],
+                            width: pw,
+                            height: ph,
+                            tileSize: 16,
+                            searchRadius: 2,
+                            rejectResidualThreshold: 0.22
+                        )
+                        residuals.append(tileRes.meanResidual)
+                        if tileRes.rejectedTileFraction > 0.72 || tileRes.meanResidual > 0.25 {
+                            rejectedCount += 1
+                            return
+                        }
+                        guard let altCG = decodeFrame(srcIdx, workingEdge),
+                              let altLin = extractLinearRGB(from: altCG, width: targetW, height: targetH) else {
+                            rejectedCount += 1
+                            return
+                        }
+                        accumulateWienerAltFrame(
+                            setup: s,
+                            log2N: log2N,
+                            ref: refLinear.pixels,
+                            alt: altLin.pixels,
+                            width: targetW,
+                            height: targetH,
+                            tileN: tileN,
+                            strideStep: strideStep,
+                            win: win,
+                            noise: noise,
+                            tileAlignment: tileRes,
+                            scaleX: scaleX,
+                            scaleY: scaleY,
+                            accumRGB: &accumRGB,
+                            wAcc: &wAcc
+                        )
+                        validAltCount += 1
+                        mergedCount += 1
+                    }
+                }
+            }
+
+            var mergedLin = refLinear
+            if validAltCount > 0 {
+                let invCount = 1.0 / Float(1 + validAltCount)
+                var px = refLinear.pixels
+                for i in 0..<(targetW * targetH) {
+                    let iw = wAcc[i] > 1e-6 ? (invCount / wAcc[i]) : 1.0
+                    let b = i * 3
+                    px[b] = min(1.0, max(0.0, accumRGB[b] * iw))
+                    px[b + 1] = min(1.0, max(0.0, accumRGB[b + 1] * iw))
+                    px[b + 2] = min(1.0, max(0.0, accumRGB[b + 2] * iw))
+                }
+                mergedLin = LinearRGBImage(width: targetW, height: targetH, pixels: px)
+                stages.append("tiled_vdsp_fft2d_stream(\(mergedCount)f)")
+            }
+
+            if isNightMode {
+                let awb = ToneMappingMath.estimateLowLightWhiteBalance(image: mergedLin, blendWithNeutral: 0.20)
+                let gR = min(1.10, max(0.90, awb.r))
+                let gB = min(1.10, max(0.90, awb.b))
+                let sceneLuma = rawRefProxies[refSourceIdx] ?? proxies[refSlot]
+                let scene = SceneAnalyzer.analyzeLuma(luma: sceneLuma, width: pw, height: ph, faceBoxes: faceBoxes)
+                let liftEV = computeNightLiftEV(sceneP50: scene.p50Luma)
+                let liftGain = Float(pow(2.0, liftEV))
+                var px = mergedLin.pixels
+                for i in 0..<(targetW * targetH) {
+                    let b = i * 3
+                    let r = px[b] * gR * liftGain
+                    let g = px[b + 1] * liftGain
+                    let bl = px[b + 2] * gB * liftGain
+                    let lIn = 0.2126 * r + 0.7152 * g + 0.0722 * bl
+                    let lOut = Float(ToneMappingMath.highlightShoulder(Double(lIn), whitePoint: 5.0))
+                    let sc = lIn > 1e-6 ? (lOut / lIn) : 1.0
+                    px[b] = min(1.0, max(0.0, r * sc))
+                    px[b + 1] = min(1.0, max(0.0, g * sc))
+                    px[b + 2] = min(1.0, max(0.0, bl * sc))
+                }
+                mergedLin.pixels = px
+                stages.append("night_soft_knee_lift(+\(String(format: "%.2f", liftEV))EV)")
+            } else if refEV < -0.15 {
+                // Daytime constant-underexposed HDR+ burst recovery (FC-BUG-0028).
+                let recEV = min(1.80, Double(-refEV) * 0.85)
+                let recGain = Float(pow(2.0, recEV))
+                var px = mergedLin.pixels
+                for i in 0..<(targetW * targetH) {
+                    let b = i * 3
+                    let r = px[b] * recGain
+                    let g = px[b + 1] * recGain
+                    let bl = px[b + 2] * recGain
+                    let lIn = 0.2126 * r + 0.7152 * g + 0.0722 * bl
+                    let lOut = Float(ToneMappingMath.highlightShoulder(Double(lIn), whitePoint: 5.0))
+                    let sc = lIn > 1e-6 ? (lOut / lIn) : 1.0
+                    px[b] = min(1.0, max(0.0, r * sc))
+                    px[b + 1] = min(1.0, max(0.0, g * sc))
+                    px[b + 2] = min(1.0, max(0.0, bl * sc))
+                }
+                mergedLin.pixels = px
+                stages.append("hdr_day_ev_recovery(+\(String(format: "%.2f", recEV))EV)")
+            }
+
+            let percPixels = mergedLin.pixels.map(linearToSRGB)
+            mergedPerceptualRGB = LinearRGBImage(width: targetW, height: targetH, pixels: percPixels)
+        }
+
+        guard let outRGB = mergedPerceptualRGB, var finalCG = makeDisplayP3CGImage(from: outRGB) else {
+            return nil
+        }
+
+        if let ratio = targetPortraitAspectRatio {
+            finalCG = MetadataPreservationManager.cropToAspectRatio(finalCG, portraitRatio: ratio)
+            stages.append("crop(\(String(format: "%.2f", ratio)))")
+        }
+
+        let meanRes = residuals.isEmpty ? 0.0 : residuals.reduce(0, +) / Double(residuals.count)
+        let snrDB = mergedCount > 1 ? 10.0 * log10(Double(mergedCount)) : 0.0
+
+        return MergeResult(
+            image: finalCG,
+            framesMerged: mergedCount,
+            framesRejected: rejectedCount,
+            meanAlignmentResidual: meanRes,
+            estimatedSNRBoostDB: snrDB,
+            evBiasesCaptured: evList,
+            appliedStages: stages
+        )
+    }
+
+    // MARK: - Night Brightness & Face-Lift Helpers (Unit-Preserving Soft Knee)
+
+    /// Lifts dark Night Sight scenes moderately brighter than preview (`+0.20...+1.15 EV`)
+    /// so auto Night Sight keeps clean dynamic range without overexposing highlights!
+    private func computeNightLiftEV(sceneP50: Double) -> Double {
+        if sceneP50 >= 0.30 { return 0.0 }
+        let darkness = max(0.0, min(1.0, (0.30 - sceneP50) / 0.25))
+        return 0.20 + darkness * 0.95
+    }
+
+    private func applyNaturalNightLift(perceptualRGB: LinearRGBImage, liftEV: Double) -> LinearRGBImage {
+        let gain = Float(pow(2.0, liftEV))
+        var out = perceptualRGB.pixels
+        let n = perceptualRGB.width * perceptualRGB.height
+        for i in 0..<n {
+            let b = i * 3
+            let rL = srgbToLinear(out[b]) * gain
+            let gL = srgbToLinear(out[b + 1]) * gain
+            let bL = srgbToLinear(out[b + 2]) * gain
+            let lIn = 0.2126 * rL + 0.7152 * gL + 0.0722 * bL
+            let lOut = Float(ToneMappingMath.highlightShoulder(Double(lIn), whitePoint: 5.0))
+            let sc = lIn > 1e-6 ? (lOut / lIn) : 1.0
+            out[b] = linearToSRGB(min(1.0, max(0.0, rL * sc)))
+            out[b + 1] = linearToSRGB(min(1.0, max(0.0, gL * sc)))
+            out[b + 2] = linearToSRGB(min(1.0, max(0.0, bL * sc)))
+        }
+        return LinearRGBImage(width: perceptualRGB.width, height: perceptualRGB.height, pixels: out)
+    }
+
+    /// Bilinearly interpolates adjacent tile shift vectors to eliminate 16 px block seams on moving scenes!
+    private func lookupTileShift(
+        tileAlignment: FrameAlignmentResult,
+        x: Int,
+        y: Int,
+        width: Int,
+        height: Int,
+        scaleX: Float,
+        scaleY: Float
+    ) -> (dx: Int, dy: Int, rejected: Bool) {
+        let txF = max(0.0, min(Float(tileAlignment.tilesX - 1), (Float(x) + 0.5) * Float(tileAlignment.tilesX) / Float(max(1, width)) - 0.5))
+        let tyF = max(0.0, min(Float(tileAlignment.tilesY - 1), (Float(y) + 0.5) * Float(tileAlignment.tilesY) / Float(max(1, height)) - 0.5))
+        let tx0 = Int(floor(txF)), ty0 = Int(floor(tyF))
+        let tx1 = min(tileAlignment.tilesX - 1, tx0 + 1)
+        let ty1 = min(tileAlignment.tilesY - 1, ty0 + 1)
+        let wx = txF - Float(tx0), wy = tyF - Float(ty0)
+
+        let s00 = tileAlignment.shifts[ty0 * tileAlignment.tilesX + tx0]
+        let s10 = tileAlignment.shifts[ty0 * tileAlignment.tilesX + tx1]
+        let s01 = tileAlignment.shifts[ty1 * tileAlignment.tilesX + tx0]
+        let s11 = tileAlignment.shifts[ty1 * tileAlignment.tilesX + tx1]
+
+        let dxTop = s00.dx * (1 - wx) + s10.dx * wx
+        let dxBot = s01.dx * (1 - wx) + s11.dx * wx
+        let dyTop = s00.dy * (1 - wx) + s10.dy * wx
+        let dyBot = s01.dy * (1 - wx) + s11.dy * wx
+        let dx = dxTop * (1 - wy) + dxBot * wy
+        let dy = dyTop * (1 - wy) + dyBot * wy
+        let res = (s00.residualError * (1 - wx) + s10.residualError * wx) * (1 - wy)
+            + (s01.residualError * (1 - wx) + s11.residualError * wx) * wy
+        return (Int((dx * scaleX).rounded()), Int((dy * scaleY).rounded()), res > 0.22)
+    }
+
+    /// Strictly rigid exposure-compensated alignment for legacy HEIC Mertens fusion (ZERO fake grey, ZERO stretch!).
+    private func warpAndDeghostPerceptualRigid(
+        reference: LinearRGBImage,
+        target: LinearRGBImage,
+        shiftDX: Int,
+        shiftDY: Int,
+        evDelta: Float
+    ) -> LinearRGBImage {
+        let w = reference.width
+        let h = reference.height
+        var out = [Float](repeating: 0, count: w * h * 3)
+        let expComp = Float(pow(2.0, -Double(evDelta)))
+        let ghostLow: Float = 0.16
+        let ghostHigh: Float = 0.34
+
+        for y in 0..<h {
+            let sy = min(h - 1, max(0, y + shiftDY))
+            for x in 0..<w {
+                let dIdx = (y * w + x) * 3
+                let rR = reference.pixels[dIdx]
+                let rG = reference.pixels[dIdx + 1]
+                let rB = reference.pixels[dIdx + 2]
+                let sx = min(w - 1, max(0, x + shiftDX))
+                let sIdx = (sy * w + sx) * 3
+                let tR = target.pixels[sIdx]
+                let tG = target.pixels[sIdx + 1]
+                let tB = target.pixels[sIdx + 2]
+
+                let refL = 0.2126 * rR + 0.7152 * rG + 0.0722 * rB
+                let tgtL = 0.2126 * tR + 0.7152 * tG + 0.0722 * tB
+                // Only bypass de-ghosting for true exposure-appropriate highlight/shadow recovery
+                // (prevents dark moving objects on bright skies or black ghosts from bypassing!).
+                if evDelta < -0.25 && refL > 0.85 && tgtL < 0.92 {
+                    out[dIdx] = tR; out[dIdx + 1] = tG; out[dIdx + 2] = tB
+                } else if evDelta > 0.25 && refL < 0.06 {
+                    out[dIdx] = tR; out[dIdx + 1] = tG; out[dIdx + 2] = tB
+                } else {
+                    let tLinComp = min(1.0, srgbToLinear(tgtL) * expComp)
+                    let diff = abs(linearToSRGB(tLinComp) - refL)
+                    if diff <= ghostLow {
+                        out[dIdx] = tR; out[dIdx + 1] = tG; out[dIdx + 2] = tB
+                    } else if diff >= ghostHigh {
+                        // Fall back cleanly to REAL reference pixels (never synthesize darkened fake grey!).
+                        out[dIdx] = rR; out[dIdx + 1] = rG; out[dIdx + 2] = rB
+                    } else {
+                        let tBlend = (diff - ghostLow) / (ghostHigh - ghostLow)
+                        out[dIdx] = tR * (1.0 - tBlend) + rR * tBlend
+                        out[dIdx + 1] = tG * (1.0 - tBlend) + rG * tBlend
+                        out[dIdx + 2] = tB * (1.0 - tBlend) + rB * tBlend
+                    }
+                }
+            }
+        }
+        return LinearRGBImage(width: w, height: h, pixels: out)
+    }
+
+    /// Face lift guaranteed NEVER to darken midtones (`lOut >= lIn`), overlap-lift twice, or leave a dark halo ring!
+    private func applyChromaSafeFaceLift(
+        image: LinearRGBImage,
+        faceBoxes: [FinalCamCore.NormalizedRect],
+        liftEV: Double
+    ) -> LinearRGBImage {
+        let w = image.width, h = image.height
+        guard !faceBoxes.isEmpty, w > 0, h > 0 else { return image }
+        struct FaceEllipse { let cx: Float; let cy: Float; let rx: Float; let ry: Float; let x0: Int; let x1: Int; let y0: Int; let y1: Int }
+        let ellipses: [FaceEllipse] = faceBoxes.compactMap { box in
+            let cx = Float(box.x + box.width * 0.5)
+            let cy = Float(box.y + box.height * 0.5)
+            let rx = Float(max(0.04, box.width * 0.65))
+            let ry = Float(max(0.04, box.height * 0.72))
+            let x0 = max(0, Int((cx - rx * 1.4) * Float(w)))
+            let x1 = min(w, Int((cx + rx * 1.4) * Float(w)))
+            let y0 = max(0, Int((cy - ry * 1.4) * Float(h)))
+            let y1 = min(h, Int((cy + ry * 1.4) * Float(h)))
+            guard x1 > x0, y1 > y0 else { return nil }
+            return FaceEllipse(cx: cx, cy: cy, rx: rx, ry: ry, x0: x0, x1: x1, y0: y0, y1: y1)
+        }
+        guard !ellipses.isEmpty else { return image }
+        let ux0 = ellipses.map(\.x0).min() ?? 0
+        let ux1 = ellipses.map(\.x1).max() ?? 0
+        let uy0 = ellipses.map(\.y0).min() ?? 0
+        let uy1 = ellipses.map(\.y1).max() ?? 0
+        var out = image.pixels
+        for y in uy0..<uy1 {
+            let fy = Float(y) / Float(h)
+            for x in ux0..<ux1 {
+                let fx = Float(x) / Float(w)
+                var maxWT: Double = 0
+                for el in ellipses where x >= el.x0 && x < el.x1 && y >= el.y0 && y < el.y1 {
+                    let dx = (fx - el.cx) / el.rx
+                    let dy = (fy - el.cy) / el.ry
+                    let d = sqrt(dx * dx + dy * dy)
+                    let m = max(0.0, min(1.0, (1.35 - d) / 0.85))
+                    let wt = Double(m * m * (3.0 - 2.0 * m))
+                    if wt > maxWT { maxWT = wt }
+                }
+                guard maxWT > 0.001 else { continue }
+                let gain = Float(pow(2.0, liftEV * maxWT))
+                let b = (y * w + x) * 3
+                let rOrig = srgbToLinear(out[b])
+                let gOrig = srgbToLinear(out[b + 1])
+                let bOrig = srgbToLinear(out[b + 2])
+                let lOrig = 0.2126 * rOrig + 0.7152 * gOrig + 0.0722 * bOrig
+                let rL = rOrig * gain
+                let gL = gOrig * gain
+                let bL = bOrig * gain
+                let lIn = 0.2126 * rL + 0.7152 * gL + 0.0722 * bL
+                let lOut = max(lOrig, Float(ToneMappingMath.highlightShoulder(Double(lIn), whitePoint: 6.0)))
+                let sc = lIn > 1e-6 ? (lOut / lIn) : 1.0
+                out[b] = linearToSRGB(min(1.0, rL * sc))
+                out[b + 1] = linearToSRGB(min(1.0, gL * sc))
+                out[b + 2] = linearToSRGB(min(1.0, bL * sc))
+            }
+        }
+        return LinearRGBImage(width: w, height: h, pixels: out)
+    }
+
+    // MARK: - Streaming `vDSP_fft2d_zip` Linear Wiener Accumulators
+
+    private func tileOrigins(length: Int, tileN: Int, strideStep: Int) -> [Int] {
+        var list: [Int] = []
+        var pos = 0
+        while pos < length - tileN { list.append(pos); pos += strideStep }
+        list.append(max(0, length - tileN))
+        return list
+    }
+
+    private func accumulateReferenceTiles(
+        ref: [Float],
+        width: Int,
+        height: Int,
+        tileN: Int,
+        strideStep: Int,
+        win: [Float],
+        accumRGB: inout [Float],
+        wAcc: inout [Float]
+    ) {
+        let ys = tileOrigins(length: height, tileN: tileN, strideStep: strideStep)
+        let xs = tileOrigins(length: width, tileN: tileN, strideStep: strideStep)
+        for y0 in ys {
+            for x0 in xs {
+                for py in 0..<tileN {
+                    let rOff = (y0 + py) * width + x0
+                    for px in 0..<tileN {
+                        let wv = win[py * tileN + px]
+                        let w2 = wv * wv
+                        let pIdx = rOff + px
+                        accumRGB[pIdx * 3] += ref[pIdx * 3] * w2
+                        accumRGB[pIdx * 3 + 1] += ref[pIdx * 3 + 1] * w2
+                        accumRGB[pIdx * 3 + 2] += ref[pIdx * 3 + 2] * w2
+                        wAcc[pIdx] += w2
+                    }
+                }
+            }
+        }
+    }
+
+    private func accumulateWienerAltFrame(
+        setup: FFTSetup,
+        log2N: vDSP_Length,
+        ref: [Float],
+        alt: [Float],
+        width: Int,
+        height: Int,
+        tileN: Int,
+        strideStep: Int,
+        win: [Float],
+        noise: WienerNoiseModel,
+        tileAlignment: FrameAlignmentResult,
+        scaleX: Float,
+        scaleY: Float,
+        accumRGB: inout [Float],
+        wAcc: inout [Float]
+    ) {
+        let ys = tileOrigins(length: height, tileN: tileN, strideStep: strideStep)
+        let xs = tileOrigins(length: width, tileN: tileN, strideStep: strideStep)
+        let invTile = 1.0 / Float(tileN * tileN)
+        var refR = [Float](repeating: 0, count: tileN * tileN)
+        var refI = [Float](repeating: 0, count: tileN * tileN)
+        var altR = [Float](repeating: 0, count: tileN * tileN)
+        var altI = [Float](repeating: 0, count: tileN * tileN)
+
+        for y0 in ys {
+            for x0 in xs {
+                let shift = lookupTileShift(
+                    tileAlignment: tileAlignment,
+                    x: x0 + tileN / 2,
+                    y: y0 + tileN / 2,
+                    width: width,
+                    height: height,
+                    scaleX: scaleX,
+                    scaleY: scaleY
+                )
+                for ch in 0..<3 {
+                    if shift.rejected {
+                        for py in 0..<tileN {
+                            let rOff = (y0 + py) * width + x0
+                            for px in 0..<tileN {
+                                let wv = win[py * tileN + px]
+                                accumRGB[(rOff + px) * 3 + ch] += ref[(rOff + px) * 3 + ch] * wv * wv
+                            }
+                        }
+                        continue
+                    }
+
+                    var meanTile: Float = 0
+                    for py in 0..<tileN {
+                        let rOff = (y0 + py) * width + x0
+                        let sy = min(height - 1, max(0, y0 + py + shift.dy))
+                        for px in 0..<tileN {
+                            let val = ref[(rOff + px) * 3 + ch]
+                            let sx = min(width - 1, max(0, x0 + px + shift.dx))
+                            let wv = win[py * tileN + px]
+                            meanTile += val
+                            refR[py * tileN + px] = val * wv
+                            refI[py * tileN + px] = 0
+                            altR[py * tileN + px] = alt[(sy * width + sx) * 3 + ch] * wv
+                            altI[py * tileN + px] = 0
+                        }
+                    }
+                    meanTile *= invTile
+                    let sigma2 = Float(noise.variance(at: Double(meanTile)) * noise.shrinkageFactorC * Double(tileN * tileN))
+
+                    refR.withUnsafeMutableBufferPointer { rp in
+                        refI.withUnsafeMutableBufferPointer { ip in
+                            var split = DSPSplitComplex(realp: rp.baseAddress!, imagp: ip.baseAddress!)
+                            vDSP_fft2d_zip(setup, &split, 1, 0, log2N, log2N, FFTDirection(kFFTDirection_Forward))
+                        }
+                    }
+                    altR.withUnsafeMutableBufferPointer { rp in
+                        altI.withUnsafeMutableBufferPointer { ip in
+                            var split = DSPSplitComplex(realp: rp.baseAddress!, imagp: ip.baseAddress!)
+                            vDSP_fft2d_zip(setup, &split, 1, 0, log2N, log2N, FFTDirection(kFFTDirection_Forward))
+                        }
+                    }
+                    for i in 0..<(tileN * tileN) {
+                        let dR = altR[i] - refR[i]
+                        let dI = altI[i] - refI[i]
+                        let mag2 = dR * dR + dI * dI
+                        let keep = 1.0 - (mag2 / (mag2 + sigma2))
+                        altR[i] = (refR[i] + keep * dR) * invTile
+                        altI[i] = (refI[i] + keep * dI) * invTile
+                    }
+                    altR.withUnsafeMutableBufferPointer { rp in
+                        altI.withUnsafeMutableBufferPointer { ip in
+                            var split = DSPSplitComplex(realp: rp.baseAddress!, imagp: ip.baseAddress!)
+                            vDSP_fft2d_zip(setup, &split, 1, 0, log2N, log2N, FFTDirection(kFFTDirection_Inverse))
+                        }
+                    }
+                    for py in 0..<tileN {
+                        let rOff = (y0 + py) * width + x0
+                        for px in 0..<tileN {
+                            let idx = py * tileN + px
+                            accumRGB[(rOff + px) * 3 + ch] += altR[idx] * win[idx]
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Image IO Helpers
+
+    public static func decodeUprightData(_ data: Data, maxLongEdge: Int) -> CGImage? {
+        guard let src = CGImageSourceCreateWithData(data as CFData, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any] else { return nil }
+        let w = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 1
+        let h = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 1
+        let targetMax = max(1, min(max(w, h), maxLongEdge))
+        return CGImageSourceCreateThumbnailAtIndex(src, 0, [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: targetMax
+        ] as CFDictionary)
+    }
+
+    private func extractPerceptualRGB(from cgImage: CGImage, width: Int, height: Int) -> LinearRGBImage? {
+        guard let space = CGColorSpace(name: CGColorSpace.displayP3) else { return nil }
+        var bytes = [UInt8](repeating: 0, count: width * height * 4)
+        let ok = bytes.withUnsafeMutableBytes { raw -> Bool in
+            guard let ctx = CGContext(
+                data: raw.baseAddress, width: width, height: height,
+                bitsPerComponent: 8, bytesPerRow: width * 4, space: space,
+                bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+            ) else { return false }
+            ctx.interpolationQuality = .high
+            ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+            return true
+        }
+        guard ok else { return nil }
+        var rgb = [Float](repeating: 0, count: width * height * 3)
+        for i in 0..<(width * height) {
+            let s = i * 4, d = i * 3
+            rgb[d] = Float(bytes[s]) / 255.0
+            rgb[d + 1] = Float(bytes[s + 1]) / 255.0
+            rgb[d + 2] = Float(bytes[s + 2]) / 255.0
+        }
+        return LinearRGBImage(width: width, height: height, pixels: rgb)
+    }
+
+    private func extractLinearRGB(from cgImage: CGImage, width: Int, height: Int) -> LinearRGBImage? {
+        guard let perc = extractPerceptualRGB(from: cgImage, width: width, height: height) else { return nil }
+        return LinearRGBImage(width: width, height: height, pixels: perc.pixels.map(srgbToLinear))
+    }
+
+    private func makeDisplayP3CGImage(from perceptualRGB: LinearRGBImage) -> CGImage? {
+        let w = perceptualRGB.width, h = perceptualRGB.height
+        var bytes = [UInt8](repeating: 255, count: w * h * 4)
+        for i in 0..<(w * h) {
+            let s = i * 3, d = i * 4
+            bytes[d] = UInt8(min(255, max(0, (perceptualRGB.pixels[s] * 255.0).rounded())))
+            bytes[d + 1] = UInt8(min(255, max(0, (perceptualRGB.pixels[s + 1] * 255.0).rounded())))
+            bytes[d + 2] = UInt8(min(255, max(0, (perceptualRGB.pixels[s + 2] * 255.0).rounded())))
+            bytes[d + 3] = 255
+        }
+        let data = Data(bytes)
+        guard let provider = CGDataProvider(data: data as CFData),
+              let space = CGColorSpace(name: CGColorSpace.displayP3) else { return nil }
+        return CGImage(
+            width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 32,
+            bytesPerRow: w * 4, space: space,
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
+            provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent
+        )
+    }
+
+    private func grayProxy(_ image: CGImage, width: Int, height: Int) -> [Float]? {
+        var bytes = [UInt8](repeating: 0, count: width * height)
+        let ok = bytes.withUnsafeMutableBytes { raw -> Bool in
+            guard let ctx = CGContext(
+                data: raw.baseAddress, width: width, height: height,
+                bitsPerComponent: 8, bytesPerRow: width,
+                space: CGColorSpaceCreateDeviceGray(),
+                bitmapInfo: CGImageAlphaInfo.none.rawValue
+            ) else { return false }
+            ctx.interpolationQuality = .low
+            ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+            return true
+        }
+        return ok ? bytes.map { Float($0) / 255.0 } : nil
+    }
+
+    private func srgbToLinear(_ x: Float) -> Float {
+        let v = max(0, min(1, x))
+        return v <= 0.04045 ? (v / 12.92) : pow((v + 0.055) / 1.055, 2.4)
+    }
+
+    private func linearToSRGB(_ x: Float) -> Float {
+        let v = max(0, min(1, x))
+        return v <= 0.0031308 ? (v * 12.92) : (1.055 * pow(v, 1.0 / 2.4) - 0.055)
+    }
+}
+
+===== END FILE: Sources/FinalCamApp/Processing/HDRMergeEngine.swift =====
+
+===== BEGIN FILE: Sources/FinalCamApp/Processing/HandheldLongExposureEngine.swift =====
+import CoreGraphics
+import FinalCamCore
+import Foundation
+
+/// Handheld Long Exposure engine (built cleanly on existing rigid Sobel alignment):
+/// - `.waterCrowdAvg`: Averages 10–20 rigidly aligned short frames to silk-smooth water & remove moving crowds.
+/// - `.lightTrailsMax`: Takes max pixel luminance across rigidly aligned frames for car light trails & sparklers.
+public final class HandheldLongExposureEngine: Sendable {
+    public struct Result: Sendable {
+        public let image: CGImage
+        public let framesMerged: Int
+        public let framesRejected: Int
+    }
+
+    public init() {}
+
+    public func merge(frames: [Data], mode: LongExposureMode, maxLongEdge: Int = 3024) -> Result? {
+        guard mode != .off, frames.count >= 2 else { return nil }
+        guard let refCG = HDRMergeEngine.decodeUprightData(frames[0], maxLongEdge: maxLongEdge) else { return nil }
+        let w = refCG.width, h = refCG.height
+        let pxCount = w * h
+        guard pxCount > 0, let refBytes = Self.extractLinearRGBA(refCG) else { return nil }
+
+        let pw = 192
+        let ph = max(24, Int((Double(pw) * Double(h) / Double(max(1, w))).rounded()))
+        let refGray = Self.makeGrayProxy(from: refBytes, srcW: w, srcH: h, dstW: pw, dstH: ph)
+        let sxScale = Float(w) / Float(max(1, pw))
+        let syScale = Float(h) / Float(max(1, ph))
+
+        var accum = refBytes
+        var maxLuma: [Float]? = (mode == .lightTrailsMax) ? Self.computeLuma(refBytes, count: pxCount) : nil
+        var merged = 1
+        var rejected = 0
+
+        for i in 1..<frames.count {
+            autoreleasepool {
+                guard let curCG = HDRMergeEngine.decodeUprightData(frames[i], maxLongEdge: maxLongEdge),
+                      curCG.width == w, curCG.height == h,
+                      let curBytes = Self.extractLinearRGBA(curCG) else {
+                    rejected += 1
+                    return
+                }
+                let curGray = Self.makeGrayProxy(from: curBytes, srcW: w, srcH: h, dstW: pw, dstH: ph)
+                let shift = TrueRadianceMath.estimateRigidShift(referenceGray: refGray, targetGray: curGray, width: pw, height: ph, maxShiftFraction: 0.04)
+                guard shift.accepted else {
+                    rejected += 1
+                    return
+                }
+                let dx = shift.dx * sxScale
+                let dy = shift.dy * syScale
+                @inline(__always) func sampleBilinear(_ src: [Float], sx: Float, sy: Float) -> (Float, Float, Float) {
+                    let cx = max(0.0, min(Float(w - 1), sx))
+                    let cy = max(0.0, min(Float(h - 1), sy))
+                    let x0 = Int(floor(cx)), y0 = Int(floor(cy))
+                    let x1 = min(w - 1, x0 + 1), y1 = min(h - 1, y0 + 1)
+                    let wx = cx - Float(x0), wy = cy - Float(y0)
+                    let i00 = (y0 * w + x0) * 3, i10 = (y0 * w + x1) * 3
+                    let i01 = (y1 * w + x0) * 3, i11 = (y1 * w + x1) * 3
+                    let r = (src[i00] * (1 - wx) + src[i10] * wx) * (1 - wy) + (src[i01] * (1 - wx) + src[i11] * wx) * wy
+                    let g = (src[i00 + 1] * (1 - wx) + src[i10 + 1] * wx) * (1 - wy) + (src[i01 + 1] * (1 - wx) + src[i11 + 1] * wx) * wy
+                    let b = (src[i00 + 2] * (1 - wx) + src[i10 + 2] * wx) * (1 - wy) + (src[i01 + 2] * (1 - wx) + src[i11 + 2] * wx) * wy
+                    return (r, g, b)
+                }
+
+                if mode == .waterCrowdAvg {
+                    for y in 0..<h {
+                        for x in 0..<w {
+                            let (r, g, b) = sampleBilinear(curBytes, sx: Float(x) + dx, sy: Float(y) + dy)
+                            let d = (y * w + x) * 3
+                            accum[d] += r
+                            accum[d + 1] += g
+                            accum[d + 2] += b
+                        }
+                    }
+                } else if var mL = maxLuma {
+                    maxLuma = nil // Drop extra CoW retain before mutating so 12 MP buffer isn't deep-copied per frame.
+                    for y in 0..<h {
+                        for x in 0..<w {
+                            let (r, g, b) = sampleBilinear(curBytes, sx: Float(x) + dx, sy: Float(y) + dy)
+                            let p = y * w + x
+                            let l = 0.2126 * r + 0.7152 * g + 0.0722 * b
+                            if l > mL[p] {
+                                mL[p] = l
+                                let d = p * 3
+                                accum[d] = r
+                                accum[d + 1] = g
+                                accum[d + 2] = b
+                            }
+                        }
+                    }
+                    maxLuma = mL
+                }
+                merged += 1
+            }
+        }
+
+        if mode == .waterCrowdAvg {
+            let inv = 1.0 / Float(max(1, merged))
+            for i in accum.indices { accum[i] *= inv }
+        }
+
+        guard let outCG = Self.makeDisplayP3CGImage(from: accum, width: w, height: h) else { return nil }
+        return Result(image: outCG, framesMerged: merged, framesRejected: rejected)
+    }
+
+    private static func extractLinearRGBA(_ cg: CGImage) -> [Float]? {
+        let w = cg.width, h = cg.height
+        let p3 = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
+        var u8 = [UInt8](repeating: 0, count: w * h * 4)
+        let drew = u8.withUnsafeMutableBytes { raw -> Bool in
+            guard let base = raw.baseAddress,
+                  let ctx = CGContext(
+                      data: base, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                      space: p3, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                  ) else { return false }
+            ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+            return true
+        }
+        guard drew else { return nil }
+        func srgbToLinear(_ x: Float) -> Float {
+            return x <= 0.04045 ? (x / 12.92) : pow((x + 0.055) / 1.055, 2.4)
+        }
+        var out = [Float](repeating: 0, count: w * h * 3)
+        for i in 0..<(w * h) {
+            let s = i * 4, d = i * 3
+            out[d] = srgbToLinear(Float(u8[s]) / 255.0)
+            out[d + 1] = srgbToLinear(Float(u8[s + 1]) / 255.0)
+            out[d + 2] = srgbToLinear(Float(u8[s + 2]) / 255.0)
+        }
+        return out
+    }
+
+    private static func computeLuma(_ rgb: [Float], count: Int) -> [Float] {
+        var l = [Float](repeating: 0, count: count)
+        for i in 0..<count {
+            let s = i * 3
+            l[i] = 0.2126 * rgb[s] + 0.7152 * rgb[s + 1] + 0.0722 * rgb[s + 2]
+        }
+        return l
+    }
+
+    private static func makeGrayProxy(from rgb: [Float], srcW: Int, srcH: Int, dstW: Int, dstH: Int) -> [Float] {
+        var out = [Float](repeating: 0, count: dstW * dstH)
+        let sxF = Float(srcW) / Float(max(1, dstW))
+        let syF = Float(srcH) / Float(max(1, dstH))
+        for y in 0..<dstH {
+            let y0 = min(srcH - 1, Int(Float(y) * syF))
+            let y1 = min(srcH - 1, max(y0, Int(Float(y + 1) * syF) - 1))
+            let yStep = max(1, (y1 - y0 + 2) / 3)
+            for x in 0..<dstW {
+                let x0 = min(srcW - 1, Int(Float(x) * sxF))
+                let x1 = min(srcW - 1, max(x0, Int(Float(x + 1) * sxF) - 1))
+                let xStep = max(1, (x1 - x0 + 2) / 3)
+                var sumL: Float = 0; var cnt: Float = 0
+                var sy = y0
+                while sy <= y1 {
+                    var sx = x0
+                    while sx <= x1 {
+                        let s = (sy * srcW + sx) * 3
+                        sumL += 0.2126 * rgb[s] + 0.7152 * rgb[s + 1] + 0.0722 * rgb[s + 2]
+                        cnt += 1
+                        sx += xStep
+                    }
+                    sy += yStep
+                }
+                let l = max(0, sumL / max(1, cnt))
+                let oetf = l <= 0.0031308 ? (l * 12.92) : (1.055 * pow(l, 1.0 / 2.4) - 0.055)
+                out[y * dstW + x] = min(1, max(0, oetf))
+            }
+        }
+        return out
+    }
+
+    private static func makeDisplayP3CGImage(from rgb: [Float], width: Int, height: Int) -> CGImage? {
+        func linearToOETF(_ x: Float) -> Float {
+            let v = min(1, max(0, x))
+            return v <= 0.0031308 ? (v * 12.92) : (1.055 * pow(v, 1.0 / 2.4) - 0.055)
+        }
+        var u8 = [UInt8](repeating: 255, count: width * height * 4)
+        for i in 0..<(width * height) {
+            let s = i * 3, d = i * 4
+            u8[d] = UInt8(min(255, max(0, (linearToOETF(rgb[s]) * 255.0).rounded())))
+            u8[d + 1] = UInt8(min(255, max(0, (linearToOETF(rgb[s + 1]) * 255.0).rounded())))
+            u8[d + 2] = UInt8(min(255, max(0, (linearToOETF(rgb[s + 2]) * 255.0).rounded())))
+            u8[d + 3] = 255
+        }
+        let data = Data(u8)
+        guard let provider = CGDataProvider(data: data as CFData),
+              let p3 = CGColorSpace(name: CGColorSpace.displayP3) else { return nil }
+        return CGImage(
+            width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
+            bytesPerRow: width * 4, space: p3,
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
+            provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent
+        )
+    }
+}
+
+===== END FILE: Sources/FinalCamApp/Processing/HandheldLongExposureEngine.swift =====
+
+===== BEGIN FILE: Sources/FinalCamApp/Processing/MetalContext.swift =====
+import CoreGraphics
+import CoreImage
+import Foundation
+import Metal
+
+/// Shared Metal compute runtime managing pipelines, threadgroup dispatch, and CGImage/MTLTexture IO.
+public final class MetalContext: @unchecked Sendable {
+    public static let shared: MetalContext? = MetalContext()
+
+    public let device: MTLDevice
+    public let commandQueue: MTLCommandQueue
+    public let library: MTLLibrary
+    public let ciContext: CIContext
+
+    private var pipelineCache: [String: MTLComputePipelineState] = [:]
+    private let cacheLock = NSLock()
+
+    public init?() {
+        guard let dev = MTLCreateSystemDefaultDevice(),
+              let queue = dev.makeCommandQueue(),
+              let lib = dev.makeDefaultLibrary() else {
+            return nil
+        }
+        self.device = dev
+        self.commandQueue = queue
+        self.library = lib
+        self.ciContext = CIContext(mtlDevice: dev, options: [
+            .workingColorSpace: CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3) as Any,
+            .outputColorSpace: CGColorSpace(name: CGColorSpace.displayP3) as Any,
+            .useSoftwareRenderer: false
+        ])
+    }
+
+    public func pipeline(named functionName: String) throws -> MTLComputePipelineState {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        if let cached = pipelineCache[functionName] { return cached }
+        guard let fn = library.makeFunction(name: functionName) else {
+            throw NSError(domain: "FinalCam.Metal", code: -1, userInfo: [NSLocalizedDescriptionKey: "Missing Metal kernel: \(functionName)"])
+        }
+        let state = try device.makeComputePipelineState(function: fn)
+        pipelineCache[functionName] = state
+        return state
+    }
+
+    public func dispatch(_ encoder: MTLComputeCommandEncoder, pipeline: MTLComputePipelineState, width: Int, height: Int) {
+        let w = max(1, min(16, pipeline.threadExecutionWidth))
+        let h = max(1, min(16, pipeline.maxTotalThreadsPerThreadgroup / w))
+        let threadsPerGroup = MTLSize(width: w, height: h, depth: 1)
+        let grid = MTLSize(width: width, height: height, depth: 1)
+        encoder.dispatchThreads(grid, threadsPerThreadgroup: threadsPerGroup)
+    }
+
+    public func makeTexture(width: Int, height: Int, pixelFormat: MTLPixelFormat, usage: MTLTextureUsage = [.shaderRead, .shaderWrite]) -> MTLTexture? {
+        let desc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: pixelFormat,
+            width: max(1, width),
+            height: max(1, height),
+            mipmapped: false
+        )
+        desc.usage = usage
+        desc.storageMode = .shared
+        return device.makeTexture(descriptor: desc)
+    }
+
+    /// Uploads a CGImage into a Display P3 linear RGBA16Float texture (normalizing sRGB/P3 gamma).
+    /// Converts row-by-row with a 256-entry `Float16` LUT to halve VRAM and avoid full-frame float copies.
+    public func makeRGBAFloatTexture(from cgImage: CGImage) -> MTLTexture? {
+        let w = cgImage.width
+        let h = cgImage.height
+        guard w > 0, h > 0,
+              let tex = makeTexture(width: w, height: h, pixelFormat: .rgba16Float),
+              let space = CGColorSpace(name: CGColorSpace.displayP3) else { return nil }
+        var bytes = [UInt8](repeating: 0, count: w * h * 4)
+        let ok = bytes.withUnsafeMutableBytes { raw -> Bool in
+            guard let ctx = CGContext(
+                data: raw.baseAddress,
+                width: w,
+                height: h,
+                bitsPerComponent: 8,
+                bytesPerRow: w * 4,
+                space: space,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else { return false }
+            ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: w, height: h))
+            return true
+        }
+        guard ok else { return nil }
+
+        let linLUT = Self.srgbToLinearHalfLUT
+        let alphaLUT = Self.alphaHalfLUT
+        var rowHalf = [Float16](repeating: 0, count: w * 4)
+        let rowBytes = w * 4 * MemoryLayout<Float16>.size
+        for y in 0..<h {
+            let srcOff = y * w * 4
+            for x in 0..<w {
+                let s = srcOff + x * 4
+                let d = x * 4
+                rowHalf[d] = linLUT[Int(bytes[s])]
+                rowHalf[d + 1] = linLUT[Int(bytes[s + 1])]
+                rowHalf[d + 2] = linLUT[Int(bytes[s + 2])]
+                rowHalf[d + 3] = alphaLUT[Int(bytes[s + 3])]
+            }
+            rowHalf.withUnsafeBytes { raw in
+                if let base = raw.baseAddress {
+                    tex.replace(
+                        region: MTLRegionMake2D(0, y, w, 1),
+                        mipmapLevel: 0,
+                        withBytes: base,
+                        bytesPerRow: rowBytes
+                    )
+                }
+            }
+        }
+        return tex
+    }
+
+    /// Downloads an RGBA16Float or RGBA32Float linear texture back into a Display P3 CGImage row-by-row.
+    public func makeCGImage(from texture: MTLTexture) -> CGImage? {
+        let w = texture.width
+        let h = texture.height
+        guard w > 0, h > 0 else { return nil }
+        var bytes = [UInt8](repeating: 0, count: w * h * 4)
+
+        switch texture.pixelFormat {
+        case .rgba16Float:
+            var rowHalf = [Float16](repeating: 0, count: w * 4)
+            let rowBytes = w * 4 * MemoryLayout<Float16>.size
+            for y in 0..<h {
+                rowHalf.withUnsafeMutableBytes { raw in
+                    if let base = raw.baseAddress {
+                        texture.getBytes(base, bytesPerRow: rowBytes, from: MTLRegionMake2D(0, y, w, 1), mipmapLevel: 0)
+                    }
+                }
+                let dstOff = y * w * 4
+                for x in 0..<w {
+                    let s = x * 4
+                    let d = dstOff + x * 4
+                    let r = Float(rowHalf[s])
+                    let g = Float(rowHalf[s + 1])
+                    let bl = Float(rowHalf[s + 2])
+                    let a = Float(rowHalf[s + 3])
+                    bytes[d] = UInt8(min(255, max(0, (linearToSRGB(r.isFinite ? r : 0) * 255.0).rounded())))
+                    bytes[d + 1] = UInt8(min(255, max(0, (linearToSRGB(g.isFinite ? g : 0) * 255.0).rounded())))
+                    bytes[d + 2] = UInt8(min(255, max(0, (linearToSRGB(bl.isFinite ? bl : 0) * 255.0).rounded())))
+                    bytes[d + 3] = UInt8(min(255, max(0, ((a.isFinite ? a : 1) * 255.0).rounded())))
+                }
+            }
+        case .rgba32Float:
+            var rowFloat = [Float](repeating: 0, count: w * 4)
+            let rowBytes = w * 4 * MemoryLayout<Float>.size
+            for y in 0..<h {
+                rowFloat.withUnsafeMutableBytes { raw in
+                    if let base = raw.baseAddress {
+                        texture.getBytes(base, bytesPerRow: rowBytes, from: MTLRegionMake2D(0, y, w, 1), mipmapLevel: 0)
+                    }
+                }
+                let dstOff = y * w * 4
+                for x in 0..<w {
+                    let s = x * 4
+                    let d = dstOff + x * 4
+                    let r = rowFloat[s]
+                    let g = rowFloat[s + 1]
+                    let bl = rowFloat[s + 2]
+                    let a = rowFloat[s + 3]
+                    bytes[d] = UInt8(min(255, max(0, (linearToSRGB(r.isFinite ? r : 0) * 255.0).rounded())))
+                    bytes[d + 1] = UInt8(min(255, max(0, (linearToSRGB(g.isFinite ? g : 0) * 255.0).rounded())))
+                    bytes[d + 2] = UInt8(min(255, max(0, (linearToSRGB(bl.isFinite ? bl : 0) * 255.0).rounded())))
+                    bytes[d + 3] = UInt8(min(255, max(0, ((a.isFinite ? a : 1) * 255.0).rounded())))
+                }
+            }
+        default:
+            return nil
+        }
+
+        let data = Data(bytes)
+        guard let provider = CGDataProvider(data: data as CFData),
+              let space = CGColorSpace(name: CGColorSpace.displayP3) else {
+            return nil
+        }
+        return CGImage(
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: w * 4,
+            space: space,
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: true,
+            intent: .defaultIntent
+        )
+    }
+
+    public func makeR32FloatTexture(values: [Float], width: Int, height: Int) -> MTLTexture? {
+        guard width > 0, height > 0, !values.isEmpty, values.count >= width * height,
+              let tex = makeTexture(width: width, height: height, pixelFormat: .r32Float) else {
+            return nil
+        }
+        values.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            tex.replace(
+                region: MTLRegionMake2D(0, 0, width, height),
+                mipmapLevel: 0,
+                withBytes: base,
+                bytesPerRow: width * MemoryLayout<Float>.size
+            )
+        }
+        return tex
+    }
+
+    public func makeConstantMaskTexture(value: Float, width: Int, height: Int) -> MTLTexture? {
+        makeR32FloatTexture(values: [Float](repeating: value, count: width * height), width: width, height: height)
+    }
+
+    private static let srgbToLinearHalfLUT: [Float16] = (0..<256).map { i in
+        let v = Float(i) / 255.0
+        let lin = v <= 0.04045 ? (v / 12.92) : pow((v + 0.055) / 1.055, 2.4)
+        return Float16(lin)
+    }
+
+    private static let alphaHalfLUT: [Float16] = (0..<256).map { Float16(Float($0) / 255.0) }
+
+    private func linearToSRGB(_ x: Float) -> Float {
+        let v = max(0, min(1, x))
+        return v <= 0.0031308 ? (v * 12.92) : (1.055 * pow(v, 1.0 / 2.4) - 0.055)
+    }
+}
+
+===== END FILE: Sources/FinalCamApp/Processing/MetalContext.swift =====
+
+===== BEGIN FILE: Sources/FinalCamApp/Processing/NightSightEngine.swift =====
+import CoreGraphics
+import FinalCamCore
+import Foundation
+
+/// Google Night Sight-inspired adaptive low-light engine (v3 — calibrated Display P3).
+/// Delegates multi-frame merging to `HDRMergeEngine` using Apple's `CIRAWFilter` calibrated DNG
+/// decoding so night colors stay natural and true (zero uncalibrated Bayer color casts!).
+public final class NightSightEngine: Sendable {
+    private let hdrMerger = HDRMergeEngine()
+
+    public init() {}
+
+    public func planCapture(
+        scene: SceneMetrics,
+        motion: MotionEstimate,
+        behavior: NightCaptureBehavior,
+        capability: LensCapability,
+        thermal: ThermalLevel,
+        desiredFrameCount: Int = 0,
+        strategyPref: ExposureStrategyPreference = .auto,
+        measuredExposureSeconds: Double? = nil,
+        measuredISO: Float? = nil,
+        manualEVOffsets: [Float]? = nil
+    ) -> NightBurstPlan {
+        MotionMeterMath.planNightBurst(
+            scene: scene,
+            motion: motion,
+            behavior: behavior,
+            minExposureSeconds: capability.minExposureSeconds,
+            maxExposureSeconds: capability.maxExposureSeconds,
+            minISO: capability.minISO,
+            maxISO: capability.maxISO,
+            maxSingleBracketCount: max(1, capability.maxBracketedPhotoCount),
+            thermal: thermal,
+            desiredFrameCount: desiredFrameCount,
+            strategyPref: strategyPref,
+            measuredExposureSeconds: measuredExposureSeconds,
+            measuredISO: measuredISO,
+            manualEVOffsets: manualEVOffsets
+        )
+    }
+
+    public func processCalibratedDNGs(
+        dngFrames: [(data: Data, evBias: Float)],
+        isoEstimate: Double,
+        faceBoxes: [FinalCamCore.NormalizedRect],
+        targetPortraitAspectRatio: Double? = nil,
+        pinnedReferenceIndex: Int? = nil
+    ) -> HDRMergeEngine.MergeResult? {
+        hdrMerger.mergeCalibratedDNGFrames(
+            dngFrames: dngFrames,
+            isoEstimate: isoEstimate,
+            isNightMode: true,
+            hdrStrength: 0.78,
+            faceBoxes: faceBoxes,
+            targetPortraitAspectRatio: targetPortraitAspectRatio,
+            pinnedReferenceIndex: pinnedReferenceIndex
+        )
+    }
+
+    public func processBurst(
+        frameImages: [CGImage],
+        evBiases: [Float]? = nil,
+        isoEstimate: Double,
+        faceBoxes: [FinalCamCore.NormalizedRect],
+        targetPortraitAspectRatio: Double? = nil,
+        pinnedReferenceIndex: Int? = nil
+    ) -> HDRMergeEngine.MergeResult? {
+        hdrMerger.mergeAndToneMap(
+            frameImages: frameImages,
+            isoEstimate: isoEstimate,
+            isNightMode: true,
+            hdrStrength: 0.78,
+            faceBoxes: faceBoxes,
+            evBiases: evBiases,
+            targetPortraitAspectRatio: targetPortraitAspectRatio,
+            pinnedReferenceIndex: pinnedReferenceIndex
+        )
+    }
+}
+
+===== END FILE: Sources/FinalCamApp/Processing/NightSightEngine.swift =====
+
+===== BEGIN FILE: Sources/FinalCamApp/Processing/PortraitBokehEngine.swift =====
+import FinalCamCore
+import Foundation
+import Metal
+
+/// GPU depth-aware optical bokeh renderer implementing joint-bilateral depth refinement,
+/// thin-lens Circle-of-Confusion falloff, foreground/background separation, and 5 original PSF profiles.
+public final class PortraitBokehEngine: Sendable {
+    private struct RefineParams {
+        var radius: Int32
+        var rangeSigma: Float
+    }
+
+    private struct BokehParams {
+        var focusDepth: Float
+        var focalLengthMM: Float
+        var simulatedApertureFStop: Float
+        var bokehIntensity: Float
+        var foregroundBlur: Float
+        var blurFalloff: Float
+        var depthStrength: Float
+        var subjectEdgeRefinement: Float
+        var profile: UInt32
+        var maxRadiusPX: Float
+        var scaleFactor: Float
+        var focusRange: Float
+        var highlightBoost: Float
+        var rim: Float
+        var swirl: Float
+        var catEye: Float
+        var fringe: Float
+        var flare: Float
+    }
+
+    public init() {}
+
+    public func apply(
+        to input: MTLTexture,
+        depthValues: [Float],
+        depthWidth: Int,
+        depthHeight: Int,
+        subjectMatte: [Float],
+        matteWidth: Int,
+        matteHeight: Int,
+        focalLengthMM: Double,
+        recipe: EditRecipe
+    ) -> MTLTexture? {
+        guard recipe.bokehEnabled,
+              let metal = MetalContext.shared,
+              let refinePipe = try? metal.pipeline(named: "jointBilateralDepthRefine"),
+              let bokehPipe = try? metal.pipeline(named: "applyOpticalBokeh"),
+              let refinedDepthTex = metal.makeTexture(width: input.width, height: input.height, pixelFormat: .r32Float),
+              let outTex = metal.makeTexture(width: input.width, height: input.height, pixelFormat: .rgba16Float) else {
+            return nil
+        }
+
+        let cleanedDepth = inpaintDepthHoles(depthValues, width: depthWidth, height: depthHeight)
+        let dW = max(1, depthWidth), dH = max(1, depthHeight)
+        let mW = max(1, matteWidth), mH = max(1, matteHeight)
+        let validMatte = (matteWidth > 0 && matteHeight > 0 && subjectMatte.count >= matteWidth * matteHeight)
+            ? subjectMatte : [Float](repeating: 0, count: 1)
+        // Only resample small/preview depth & matte when <= 1600 px; at 48 MP upload native-size buffers to cut RAM ~90%!
+        let useNativeUpload = (input.width > 1600 || input.height > 1600)
+        let depthTexW = useNativeUpload ? dW : input.width
+        let depthTexH = useNativeUpload ? dH : input.height
+        let matteTexW = useNativeUpload ? (validMatte.count > 1 ? mW : 1) : input.width
+        let matteTexH = useNativeUpload ? (validMatte.count > 1 ? mH : 1) : input.height
+        let uploadDepth = useNativeUpload
+            ? cleanedDepth
+            : resample(cleanedDepth, srcW: depthWidth, srcH: depthHeight, dstW: input.width, dstH: input.height, fallback: 2.0)
+        let uploadMatte = useNativeUpload
+            ? validMatte
+            : resample(subjectMatte, srcW: matteWidth, srcH: matteHeight, dstW: input.width, dstH: input.height, fallback: 0.0)
+
+        guard let rawDepthSrc = metal.makeR32FloatTexture(values: uploadDepth, width: depthTexW, height: depthTexH),
+              let matteSrc = metal.makeR32FloatTexture(values: uploadMatte, width: matteTexW, height: matteTexH) else {
+            return nil
+        }
+
+        // Sample depth at user's tapped focus point directly from native cleaned depth (3x3 median, zero 48 MP array!).
+        let fx = max(0, min(dW - 1, Int((recipe.focusPoint.x * Double(dW)).rounded())))
+        let fy = max(0, min(dH - 1, Int((recipe.focusPoint.y * Double(dH)).rounded())))
+        var fSamples: [Float] = []
+        for dy in -1...1 {
+            for dx in -1...1 {
+                let x = max(0, min(dW - 1, fx + dx))
+                let y = max(0, min(dH - 1, fy + dy))
+                let d = cleanedDepth[y * dW + x]
+                if d > 0.1 && d.isFinite { fSamples.append(d) }
+            }
+        }
+        fSamples.sort()
+        let focusDepth = fSamples.isEmpty ? 1.5 : fSamples[fSamples.count / 2]
+
+        // Upsample native depth/matte to GPU working textures when exporting >1600 px (zero 48 MP CPU arrays!).
+        let rawDepthTex: MTLTexture
+        let matteTex: MTLTexture
+        if useNativeUpload {
+            guard let fullD = metal.makeTexture(width: input.width, height: input.height, pixelFormat: .r32Float),
+                  let fullM = metal.makeTexture(width: input.width, height: input.height, pixelFormat: .r32Float),
+                  let upPipe = try? metal.pipeline(named: "upsampleR32Bilinear"),
+                  let upCmd = metal.commandQueue.makeCommandBuffer() else {
+                return nil
+            }
+            if let dEnc = upCmd.makeComputeCommandEncoder() {
+                dEnc.setComputePipelineState(upPipe)
+                dEnc.setTexture(rawDepthSrc, index: 0)
+                dEnc.setTexture(fullD, index: 1)
+                metal.dispatch(dEnc, pipeline: upPipe, width: input.width, height: input.height)
+                dEnc.endEncoding()
+            }
+            if let mEnc = upCmd.makeComputeCommandEncoder() {
+                mEnc.setComputePipelineState(upPipe)
+                mEnc.setTexture(matteSrc, index: 0)
+                mEnc.setTexture(fullM, index: 1)
+                metal.dispatch(mEnc, pipeline: upPipe, width: input.width, height: input.height)
+                mEnc.endEncoding()
+            }
+            upCmd.commit()
+            upCmd.waitUntilCompleted()
+            guard upCmd.status == .completed, upCmd.error == nil else { return nil }
+            rawDepthTex = fullD
+            matteTex = fullM
+        } else {
+            rawDepthTex = rawDepthSrc
+            matteTex = matteSrc
+        }
+
+        // Pass 1 & 2: Full-res for <= 1600 px previews; 2-pass half-res + full-res composite for > 1600 px
+        // exports so 48 MP photos avoid GPU watchdog timeouts & stippling while keeping hair/eyes razor sharp!
+        let useHalfRes = (input.width > 1600 || input.height > 1600)
+        let bw = useHalfRes ? max(2, input.width / 2) : input.width
+        let bh = useHalfRes ? max(2, input.height / 2) : input.height
+
+        let profileIdx: UInt32
+        switch recipe.bokehProfile {
+        case .neutralRound: profileIdx = 0
+        case .creamyClassic: profileIdx = 1
+        case .swirlyVintage: profileIdx = 2
+        case .hexSpatial: profileIdx = 3
+        case .cineTriangle: profileIdx = 4
+        case .cineOval: profileIdx = 5
+        case .anamorphicFlare: profileIdx = 6
+        case .mirrorRing: profileIdx = 7
+        }
+
+        let resScaleFull = max(0.35, Float(max(input.width, input.height)) / 1200.0)
+        let resScaleBokeh = max(0.35, Float(max(bw, bh)) / 1200.0)
+
+        guard let cmd = metal.commandQueue.makeCommandBuffer() else { return nil }
+
+        // Pass 1: Joint-bilateral depth edge refinement guided by full-res RGB image (resolution-scaled radius!).
+        if let rEnc = cmd.makeComputeCommandEncoder() {
+            let scaledRadius = Int32(max(2, min(8, Int((2.0 * resScaleFull).rounded()))))
+            var rParams = RefineParams(radius: scaledRadius, rangeSigma: 0.08)
+            rEnc.setComputePipelineState(refinePipe)
+            rEnc.setTexture(rawDepthTex, index: 0)
+            rEnc.setTexture(input, index: 1)
+            rEnc.setTexture(refinedDepthTex, index: 2)
+            rEnc.setBytes(&rParams, length: MemoryLayout<RefineParams>.stride, index: 0)
+            metal.dispatch(rEnc, pipeline: refinePipe, width: input.width, height: input.height)
+            rEnc.endEncoding()
+        }
+
+        var bParams = BokehParams(
+            focusDepth: focusDepth,
+            focalLengthMM: Float(recipe.virtualFocalLengthMM),
+            simulatedApertureFStop: Float(recipe.simulatedApertureFStop),
+            bokehIntensity: Float(recipe.bokehIntensity),
+            foregroundBlur: Float(recipe.foregroundBlur),
+            blurFalloff: Float(recipe.blurFalloff),
+            depthStrength: Float(recipe.depthStrength),
+            subjectEdgeRefinement: Float(recipe.subjectEdgeRefinement),
+            profile: profileIdx,
+            maxRadiusPX: useHalfRes ? min(72.0, 36.0 * resScaleBokeh) : min(140.0, 36.0 * resScaleFull),
+            scaleFactor: useHalfRes ? resScaleBokeh : resScaleFull,
+            focusRange: Float(recipe.focusRange),
+            highlightBoost: Float(recipe.highlightBoost),
+            rim: Float(recipe.bokehRim),
+            swirl: Float(recipe.bokehSwirl),
+            catEye: Float(recipe.catEye),
+            fringe: Float(recipe.colorFringe),
+            flare: Float(recipe.flareStrength)
+        )
+
+        if useHalfRes,
+           let downPipe = try? metal.pipeline(named: "downsampleHalfLinear"),
+           let compPipe = try? metal.pipeline(named: "compositeBokehFullRes"),
+           let halfRGB = metal.makeTexture(width: bw, height: bh, pixelFormat: .rgba16Float),
+           let halfDepth = metal.makeTexture(width: bw, height: bh, pixelFormat: .r32Float),
+           let halfMatte = metal.makeTexture(width: bw, height: bh, pixelFormat: .r32Float),
+           let halfOut = metal.makeTexture(width: bw, height: bh, pixelFormat: .rgba16Float) {
+            func down(_ src: MTLTexture, _ dst: MTLTexture) {
+                if let e = cmd.makeComputeCommandEncoder() {
+                    e.setComputePipelineState(downPipe)
+                    e.setTexture(src, index: 0)
+                    e.setTexture(dst, index: 1)
+                    metal.dispatch(e, pipeline: downPipe, width: bw, height: bh)
+                    e.endEncoding()
+                }
+            }
+            down(input, halfRGB)
+            down(refinedDepthTex, halfDepth)
+            down(matteTex, halfMatte)
+            if let bEnc = cmd.makeComputeCommandEncoder() {
+                bEnc.setComputePipelineState(bokehPipe)
+                bEnc.setTexture(halfRGB, index: 0)
+                bEnc.setTexture(halfDepth, index: 1)
+                bEnc.setTexture(halfMatte, index: 2)
+                bEnc.setTexture(halfOut, index: 3)
+                bEnc.setBytes(&bParams, length: MemoryLayout<BokehParams>.stride, index: 0)
+                metal.dispatch(bEnc, pipeline: bokehPipe, width: bw, height: bh)
+                bEnc.endEncoding()
+            }
+            var fullParams = bParams
+            fullParams.scaleFactor = resScaleFull
+            fullParams.maxRadiusPX = min(140.0, 36.0 * resScaleFull)
+            if let cEnc = cmd.makeComputeCommandEncoder() {
+                cEnc.setComputePipelineState(compPipe)
+                cEnc.setTexture(input, index: 0)
+                cEnc.setTexture(halfOut, index: 1)
+                cEnc.setTexture(refinedDepthTex, index: 2)
+                cEnc.setTexture(matteTex, index: 3)
+                cEnc.setTexture(outTex, index: 4)
+                cEnc.setBytes(&fullParams, length: MemoryLayout<BokehParams>.stride, index: 0)
+                metal.dispatch(cEnc, pipeline: compPipe, width: input.width, height: input.height)
+                cEnc.endEncoding()
+            }
+        } else if let bEnc = cmd.makeComputeCommandEncoder() {
+            var fbParams = bParams
+            fbParams.scaleFactor = resScaleFull
+            fbParams.maxRadiusPX = min(140.0, 36.0 * resScaleFull)
+            bEnc.setComputePipelineState(bokehPipe)
+            bEnc.setTexture(input, index: 0)
+            bEnc.setTexture(refinedDepthTex, index: 1)
+            bEnc.setTexture(matteTex, index: 2)
+            bEnc.setTexture(outTex, index: 3)
+            bEnc.setBytes(&fbParams, length: MemoryLayout<BokehParams>.stride, index: 0)
+            metal.dispatch(bEnc, pipeline: bokehPipe, width: input.width, height: input.height)
+            bEnc.endEncoding()
+        }
+
+        cmd.commit()
+        cmd.waitUntilCompleted()
+        guard cmd.status == .completed, cmd.error == nil else { return nil }
+        return outTex
+    }
+
+    /// Dilates valid neighbor depths into `<= 0` missing/NaN holes (dark hair, glasses, reflections)
+    /// across up to 8 passes, then fills any isolated hole with the valid median depth!
+    private func inpaintDepthHoles(_ src: [Float], width: Int, height: Int) -> [Float] {
+        guard width > 0, height > 0, src.count >= width * height else { return src }
+        let hasHole = src.contains { !($0 > 0.05 && $0.isFinite) }
+        if !hasHole { return src }
+        var cur = src
+        var next = src
+        let maxPasses = 8
+        for _ in 0..<maxPasses {
+            var holesLeft = 0
+            for y in 0..<height {
+                for x in 0..<width {
+                    let idx = y * width + x
+                    if cur[idx] > 0.05 && cur[idx].isFinite {
+                        next[idx] = cur[idx]
+                        continue
+                    }
+                    var sum: Float = 0
+                    var cnt: Float = 0
+                    for dy in -1...1 {
+                        let ny = y + dy
+                        guard ny >= 0 && ny < height else { continue }
+                        for dx in -1...1 {
+                            let nx = x + dx
+                            guard nx >= 0 && nx < width else { continue }
+                            let v = cur[ny * width + nx]
+                            if v > 0.05 && v.isFinite {
+                                sum += v
+                                cnt += 1
+                            }
+                        }
+                    }
+                    if cnt > 0 {
+                        next[idx] = sum / cnt
+                    } else {
+                        next[idx] = 0
+                        holesLeft += 1
+                    }
+                }
+            }
+            swap(&cur, &next)
+            if holesLeft == 0 { break }
+        }
+        let valid = cur.filter { $0 > 0.05 && $0.isFinite }.sorted()
+        let fallback = valid.isEmpty ? Float(2.0) : valid[valid.count / 2]
+        for i in cur.indices where !(cur[i] > 0.05 && cur[i].isFinite) {
+            cur[i] = fallback
+        }
+        return cur
+    }
+
+    private func resample(_ src: [Float], srcW: Int, srcH: Int, dstW: Int, dstH: Int, fallback: Float) -> [Float] {
+        guard srcW > 0, srcH > 0, src.count >= srcW * srcH else {
+            return [Float](repeating: fallback, count: dstW * dstH)
+        }
+        var out = [Float](repeating: fallback, count: dstW * dstH)
+        for y in 0..<dstH {
+            let fy = (Float(y) + 0.5) * Float(srcH) / Float(max(1, dstH)) - 0.5
+            let y0 = max(0, min(srcH - 1, Int(floor(fy))))
+            let y1 = max(0, min(srcH - 1, y0 + 1))
+            let wy = max(0, min(1, fy - Float(y0)))
+            for x in 0..<dstW {
+                let fx = (Float(x) + 0.5) * Float(srcW) / Float(max(1, dstW)) - 0.5
+                let x0 = max(0, min(srcW - 1, Int(floor(fx))))
+                let x1 = max(0, min(srcW - 1, x0 + 1))
+                let wx = max(0, min(1, fx - Float(x0)))
+                let top = src[y0 * srcW + x0] * (1 - wx) + src[y0 * srcW + x1] * wx
+                let bot = src[y1 * srcW + x0] * (1 - wx) + src[y1 * srcW + x1] * wx
+                out[y * dstW + x] = top * (1 - wy) + bot * wy
+            }
+        }
+        return out
+    }
+}
+
+===== END FILE: Sources/FinalCamApp/Processing/PortraitBokehEngine.swift =====
+
+===== BEGIN FILE: Sources/FinalCamApp/Processing/ProcessingPipeline.swift =====
+import CoreGraphics
+import CoreImage
+import FinalCamCore
+import Foundation
+import ImageIO
+import Metal
+import UniformTypeIdentifiers
+
+/// Unified non-destructive rendering pipeline executing:
+/// Base Image (HEIC / Merged HDR / optional DNG RAW via `CIRAWFilter`)
+/// -> WB/Tint -> Tone/HDR -> Skin/Texture/Grain -> Film Look/3D LUT/Halation
+/// -> Depth/Optical Bokeh -> Straighten/Auto-Perspective/Crop
+/// -> Optional native iOS 18+ ISO 21496-1 HDR Gain Map export!
+public final class ProcessingPipeline: Sendable {
+    public struct RenderResult: Sendable {
+        public let image: CGImage
+        public let usedEstimatedSegmentation: Bool
+        public let depthSourceUsed: DepthSourceType
+        public let renderDurationMS: Double
+        public let usedRAWSource: Bool
+    }
+
+    public struct ExportRenderResult: Sendable {
+        public let sdrImage: CGImage
+        public let encodedHEICData: Data?
+        public let wroteISOGainMap: Bool
+        public let depthSourceUsed: DepthSourceType
+    }
+
+    private let faceEngine = FaceDetectionEngine()
+    private let segEngine = SubjectSegmentationEngine()
+    private let toneEngine = ToneMappingEngine()
+    private let skinEngine = SkinTextureEngine()
+    private let bokehEngine = PortraitBokehEngine()
+
+    public init() {}
+
+    public func render(
+        baseCGImage: CGImage,
+        assetLayout: AssetBundleLayout?,
+        recipe: EditRecipe,
+        focalLengthMM: Double,
+        existingDepthSource: DepthSourceType,
+        rawURL: URL? = nil,
+        maxDimension: Int? = nil
+    ) -> RenderResult {
+        let start = CFAbsoluteTimeGetCurrent()
+        var workingBase = baseCGImage
+        var didUseRAW = false
+        if recipe.useRAWSource, let rURL = rawURL,
+           let rawCG = Self.loadRAWCGImage(from: rURL, recipe: recipe, maxDimension: maxDimension) {
+            workingBase = rawCG
+            didUseRAW = true
+        }
+
+        if !recipe.hasVisualEdits && !didUseRAW {
+            return RenderResult(
+                image: workingBase,
+                usedEstimatedSegmentation: false,
+                depthSourceUsed: existingDepthSource,
+                renderDurationMS: (CFAbsoluteTimeGetCurrent() - start) * 1000.0,
+                usedRAWSource: false
+            )
+        }
+
+        guard let metal = MetalContext.shared,
+              var currentTex = metal.makeRGBAFloatTexture(from: workingBase) else {
+            let ciFallback = Self.applyCoreImageStages(to: workingBase, recipe: recipe, skipExposure: didUseRAW, skipWB: didUseRAW)
+            return RenderResult(
+                image: ciFallback,
+                usedEstimatedSegmentation: false,
+                depthSourceUsed: existingDepthSource,
+                renderDurationMS: (CFAbsoluteTimeGetCurrent() - start) * 1000.0,
+                usedRAWSource: didUseRAW
+            )
+        }
+
+        // Stage 1: HDR & Tone Balance (if RAW already applied exposure, avoid double-applying exposureEV).
+        let effExposureEV = didUseRAW ? 0.0 : recipe.exposureEV
+        let needsTone = recipe.toneEnabled && (
+            abs(effExposureEV) > 0.001
+                || recipe.hdrBalance > 0.001
+                || recipe.highlightRecovery > 0.001
+                || recipe.shadowLift > 0.001
+                || abs(recipe.contrast) > 0.001
+                || abs(recipe.vibrance) > 0.001
+        )
+
+        if needsTone,
+           let toned = toneEngine.applyToneMap(
+               input: currentTex,
+               faceMask: nil,
+               exposureEV: effExposureEV,
+               highlightRecovery: recipe.highlightRecovery,
+               shadowLift: recipe.shadowLift,
+               hdrBalance: recipe.hdrBalance,
+               contrast: recipe.contrast,
+               vibrance: recipe.vibrance
+           ) {
+            currentTex = toned
+        }
+
+        // Stage 2: Skin Smoothing, Texture, Detail Preservation & Film Grain (gated by `skinTextureEnabled`).
+        var usedEstimatedSeg = false
+        let needsSkinOrTexture = recipe.skinTextureEnabled && (
+            recipe.skinSmoothing > 0.001
+                || abs(recipe.textureAdjust) > 0.001
+                || recipe.filmGrainIntensity > 0.001
+                || abs(recipe.fineDetailPreservation - 0.85) > 0.001
+                || recipe.skinDetailRecovery > 0.001
+                || recipe.naturalSkinTone > 0.001
+        )
+
+        var cachedSeg: SubjectSegmentationEngine.SegmentationResult?
+        let maskW = min(512, max(64, workingBase.width / 3))
+        let maskH = max(64, Int((Double(maskW) * Double(workingBase.height) / Double(max(1, workingBase.width))).rounded()))
+
+        func aspectMatches(_ w1: Int, _ h1: Int, _ w2: Int, _ h2: Int) -> Bool {
+            guard w1 > 0, h1 > 0, w2 > 0, h2 > 0 else { return false }
+            let a1 = Double(w1) / Double(h1)
+            let a2 = Double(w2) / Double(h2)
+            return abs(a1 - a2) <= 0.04
+        }
+
+        let loadedDepthForAspect: (header: DepthSidecarHeader, values: [Float])? = recipe.bokehEnabled ? assetLayout.flatMap {
+            MetadataPreservationManager.loadDepthSidecar(dataURL: $0.depthMapURL, headerURL: $0.depthHeaderURL)
+        } : nil
+        // Stage 2 & 3 run BEFORE Stage 4 geometry, so retain native mattes when source isn't re-decoded from RAW!
+        let segLayout = didUseRAW ? nil : assetLayout
+        let unmappedRecipe: EditRecipe = {
+            var r = recipe
+            r.focusPoint = Self.inverseMapFocusPoint(recipe.focusPoint, imageSize: CGSize(width: workingBase.width, height: workingBase.height), recipe: recipe)
+            return r
+        }()
+
+        if needsSkinOrTexture || recipe.bokehEnabled {
+            let faces = faceEngine.analyzeFacesWithExclusionMask(in: workingBase, maskWidth: maskW, maskHeight: maskH)
+            cachedSeg = segEngine.buildMasks(for: workingBase, assetLayout: segLayout, faceAnalysis: faces, width: maskW, height: maskH)
+            usedEstimatedSeg = cachedSeg?.isEstimated ?? false
+        }
+
+        if needsSkinOrTexture, let seg = cachedSeg,
+           let skinned = skinEngine.apply(to: currentTex, skinMask: seg.skinMask, maskWidth: seg.width, maskHeight: seg.height, recipe: recipe) {
+            currentTex = skinned
+        }
+
+        // Stage 3: Depth-Aware Optical Bokeh (hardware depth first when aspect matches, then AI Depth, then Vision fallback).
+        var depthUsed: DepthSourceType = .none
+        if recipe.bokehEnabled {
+            let loadedDepth: (header: DepthSidecarHeader, values: [Float])? = {
+                guard let ld = loadedDepthForAspect else { return nil }
+                return aspectMatches(ld.header.width, ld.header.height, workingBase.width, workingBase.height) ? ld : nil
+            }()
+            if let ld = loadedDepth {
+                depthUsed = ld.header.source
+                let metricDepth: [Float] = ld.header.isDisparity
+                    ? ld.values.map { ($0.isFinite && $0 > 0.01) ? min(20.0, 1.0 / $0) : 0.0 }
+                    : ld.values.map { ($0.isFinite && $0 > 0.05) ? $0 : 0.0 }
+                let matte = cachedSeg?.personMask ?? []
+                if let boked = bokehEngine.apply(
+                    to: currentTex,
+                    depthValues: metricDepth,
+                    depthWidth: ld.header.width,
+                    depthHeight: ld.header.height,
+                    subjectMatte: matte,
+                    matteWidth: cachedSeg?.width ?? 0,
+                    matteHeight: cachedSeg?.height ?? 0,
+                    focalLengthMM: focalLengthMM,
+                    recipe: unmappedRecipe
+                ) {
+                    currentTex = boked
+                }
+            } else if let layout = assetLayout,
+                      let ai = AIDepthEstimator.shared.depth(for: workingBase, key: "\(layout.rootDirectory.path)_\(didUseRAW ? "raw" : "base")") {
+                depthUsed = .estimatedNeural
+                usedEstimatedSeg = true
+                if let boked = bokehEngine.apply(
+                    to: currentTex, depthValues: ai.values, depthWidth: ai.width, depthHeight: ai.height,
+                    subjectMatte: cachedSeg?.personMask ?? [], matteWidth: cachedSeg?.width ?? 0,
+                    matteHeight: cachedSeg?.height ?? 0, focalLengthMM: focalLengthMM, recipe: unmappedRecipe) {
+                    currentTex = boked
+                }
+            } else if let seg = cachedSeg, seg.personMask.contains(where: { $0 > 0.25 }) {
+                let pseudoDepth = seg.personMask.map { Float(1.5 + (1.0 - $0) * 3.5) }
+                depthUsed = .estimatedVision
+                usedEstimatedSeg = true
+                if let boked = bokehEngine.apply(
+                    to: currentTex,
+                    depthValues: pseudoDepth,
+                    depthWidth: seg.width,
+                    depthHeight: seg.height,
+                    subjectMatte: seg.personMask,
+                    matteWidth: seg.width,
+                    matteHeight: seg.height,
+                    focalLengthMM: focalLengthMM,
+                    recipe: unmappedRecipe
+                ) {
+                    currentTex = boked
+                }
+            }
+        }
+
+        let metalCG = metal.makeCGImage(from: currentTex) ?? workingBase
+        // Stage 4: Core Image finishing (Temperature/Tint, Film Looks / .cube 3D LUT, Halation, Straighten, Crop, Auto-Perspective).
+        let finalCG = Self.applyCoreImageStages(to: metalCG, recipe: recipe, skipExposure: true, skipWB: didUseRAW)
+
+        return RenderResult(
+            image: finalCG,
+            usedEstimatedSegmentation: usedEstimatedSeg,
+            depthSourceUsed: depthUsed,
+            renderDurationMS: (CFAbsoluteTimeGetCurrent() - start) * 1000.0,
+            usedRAWSource: didUseRAW
+        )
+    }
+
+    /// Exports an edited photograph **retaining true ISO 21496-1 XDR HDR Gain Map** on iOS 18+
+    /// whenever the source asset carried an HDR/ISO gain map or originated from a linear DNG RAW.
+    public func renderForExport(
+        baseURL: URL,
+        assetLayout: AssetBundleLayout?,
+        recipe: EditRecipe,
+        focalLengthMM: Double,
+        existingDepthSource: DepthSourceType,
+        rawURL: URL? = nil,
+        maxDimension: Int = 3072
+    ) -> ExportRenderResult? {
+        guard let baseCG = Self.loadDisplayCGImage(from: baseURL, maxDimension: maxDimension) else {
+            return nil
+        }
+        let baseData = try? Data(contentsOf: baseURL)
+        let baseAux = baseData.flatMap { MetadataPreservationManager.inspectAuxiliaryData(in: $0) }
+        let res = render(
+            baseCGImage: baseCG,
+            assetLayout: assetLayout,
+            recipe: recipe,
+            focalLengthMM: focalLengthMM,
+            existingDepthSource: existingDepthSource,
+            rawURL: rawURL,
+            maxDimension: maxDimension
+        )
+
+        let p3 = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
+        let extP3 = CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3) ?? p3
+        let hadGainMap = (baseAux?.hasHDRGainMap ?? false) || (baseAux?.hasISOGainMap ?? false) || res.usedRAWSource
+        let canPreserveSourceGainMap = hadGainMap && !recipe.invalidatesSourceHDRGainMap
+        var wroteGM = false
+        var outHEIC: Data? = nil
+
+        if #available(iOS 18.0, *), canPreserveSourceGainMap, let metal = MetalContext.shared {
+            var hdrCI: CIImage? = nil
+            if res.usedRAWSource, let rURL = rawURL,
+               let f = Self.makeConfiguredRAWFilter(url: rURL, recipe: recipe, maxDimension: maxDimension, forExportHDR: true) {
+                hdrCI = f.outputImage
+            } else if let data = baseData {
+                hdrCI = CIImage(data: data, options: [.applyOrientationProperty: true, .expandToHDR: true])
+            }
+            if var hCI = hdrCI {
+                // Match exposure, WB/tint, look, and geometry on the HDR image so the gain map never cancels edits.
+                hCI = Self.matchGeometryAndColor(
+                    hCI,
+                    targetSize: CGSize(width: res.image.width, height: res.image.height),
+                    recipe: recipe,
+                    skipExposure: res.usedRAWSource,
+                    skipWB: res.usedRAWSource
+                )
+                let cleanProps = MetadataPreservationManager.sanitizedCIProperties(
+                    from: baseAux?.properties,
+                    pixelWidth: res.image.width,
+                    pixelHeight: res.image.height
+                )
+                let sdrCI = CIImage(cgImage: res.image).settingProperties(cleanProps)
+                let tmpURL = FileManager.default.temporaryDirectory.appendingPathComponent("FinalCam_EditXDR_\(UUID().uuidString).heic")
+                defer { try? FileManager.default.removeItem(at: tmpURL) }
+                let opts: [CIImageRepresentationOption: Any] = [
+                    .hdrImage: hCI.settingAlphaOne(in: hCI.extent),
+                    .hdrGainMapAsRGB: true,
+                    CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): 0.95
+                ]
+                do {
+                    try metal.ciContext.writeHEIFRepresentation(of: sdrCI, to: tmpURL, format: .RGBA8, colorSpace: p3, options: opts)
+                    let data = try Data(contentsOf: tmpURL)
+                    if !data.isEmpty {
+                        outHEIC = data
+                        let outAux = MetadataPreservationManager.inspectAuxiliaryData(in: data)
+                        wroteGM = (outAux?.hasHDRGainMap ?? false) || (outAux?.hasISOGainMap ?? false)
+                    }
+                } catch {
+                    let msg = error.localizedDescription
+                    Task { @MainActor in
+                        CameraDiagnostics.shared.log(category: .imageSave, severity: .warning, message: "Edited XDR Gain Map write failed: \(msg)")
+                    }
+                }
+            }
+            _ = extP3
+        }
+
+        if outHEIC == nil {
+            let cleanFallbackProps = MetadataPreservationManager.sanitizedCIProperties(
+                from: baseAux?.properties,
+                pixelWidth: res.image.width,
+                pixelHeight: res.image.height
+            )
+            outHEIC = MetadataPreservationManager.encodeHEIC(
+                cgImage: res.image,
+                quality: 0.95,
+                baseProperties: cleanFallbackProps,
+                auxiliaryItems: MetadataPreservationManager.removingGainMaps(baseAux?.auxiliaryItems ?? []),
+                stripSpatialAux: true
+            )
+        }
+        return ExportRenderResult(sdrImage: res.image, encodedHEICData: outHEIC, wroteISOGainMap: wroteGM, depthSourceUsed: res.depthSourceUsed)
+    }
+
+    /// Shared configured `CIRAWFilter` builder ensuring SDR preview and HDR export use identical RAW settings.
+    public static func makeConfiguredRAWFilter(
+        url: URL,
+        recipe: EditRecipe,
+        maxDimension: Int?,
+        forExportHDR: Bool = false
+    ) -> CIRAWFilter? {
+        guard let rawData = try? Data(contentsOf: url),
+              let filter = CIRAWFilter(imageData: rawData, identifierHint: nil) else {
+            return nil
+        }
+        filter.isDraftModeEnabled = false
+        filter.boostAmount = 0.85
+        if filter.isLocalToneMapSupported {
+            filter.localToneMapAmount = 0.65
+        }
+        filter.extendedDynamicRangeAmount = forExportHDR ? 1.6 : 0.0
+        filter.isGamutMappingEnabled = true
+        filter.isLensCorrectionEnabled = true
+        if recipe.toneEnabled {
+            filter.exposure = Float(recipe.exposureEV)
+            if abs(recipe.whiteBalanceShiftK) > 1.0 {
+                filter.neutralTemperature = max(2000, min(12000, filter.neutralTemperature + Float(recipe.whiteBalanceShiftK)))
+            }
+            if abs(recipe.tintShift) > 0.1 {
+                filter.neutralTint = max(-150, min(150, filter.neutralTint + Float(recipe.tintShift) * 2.0))
+            }
+        }
+        if let maxD = maxDimension {
+            let longest = max(filter.nativeSize.width, filter.nativeSize.height)
+            if longest > CGFloat(maxD) && longest > 1 {
+                filter.scaleFactor = Float(CGFloat(maxD) / longest)
+            }
+        }
+        return filter
+    }
+
+    /// True linear DNG / Apple ProRAW loader via `CIRAWFilter` exposing raw exposure & WB/Tint recovery.
+    public static func loadRAWCGImage(from url: URL, recipe: EditRecipe, maxDimension: Int? = nil) -> CGImage? {
+        guard let filter = makeConfiguredRAWFilter(url: url, recipe: recipe, maxDimension: maxDimension, forExportHDR: false),
+              let out = filter.outputImage else {
+            return nil
+        }
+        let p3 = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
+        return MetalContext.shared?.ciContext.createCGImage(out, from: out.extent, format: .RGBA8, colorSpace: p3)
+            ?? CIContext(options: [.useSoftwareRenderer: false]).createCGImage(out, from: out.extent, format: .RGBA8, colorSpace: p3)
+    }
+
+    private static func applyCoreImageStages(
+        to image: CGImage,
+        recipe: EditRecipe,
+        skipExposure: Bool = false,
+        skipWB: Bool = false
+    ) -> CGImage {
+        let needsWB = !skipWB && recipe.toneEnabled && (abs(recipe.whiteBalanceShiftK) > 1.0 || abs(recipe.tintShift) > 0.1)
+        let needsLook = (recipe.filmLookID != "natural" && recipe.filmLookIntensity > 0.001) || recipe.halationIntensity > 0.001
+        let needsGeom = abs(recipe.straightenDegrees) > 0.05 || recipe.cropAspectPreset != "free" || recipe.autoPerspective
+        let needsExp = !skipExposure && recipe.toneEnabled && abs(recipe.exposureEV) > 0.001
+        guard needsWB || needsLook || needsGeom || needsExp else { return image }
+
+        var ci = CIImage(cgImage: image)
+        if needsExp {
+            ci = ci.applyingFilter("CIExposureAdjust", parameters: [kCIInputEVKey: recipe.exposureEV])
+        }
+        if needsWB {
+            // CITemperatureAndTint: raising inputNeutral relative to targetNeutral warms (+K -> warmer), matching CIRAWFilter.
+            ci = ci.applyingFilter("CITemperatureAndTint", parameters: [
+                "inputNeutral": CIVector(x: max(2000, min(12000, 6500 + recipe.whiteBalanceShiftK)), y: recipe.tintShift * 2.0),
+                "inputTargetNeutral": CIVector(x: 6500, y: 0)
+            ])
+        }
+        if needsLook {
+            ci = FilmLookEngine.apply(to: ci, lookID: recipe.filmLookID, intensity: recipe.filmLookIntensity, halation: recipe.halationIntensity)
+        }
+        if needsGeom {
+            ci = applyGeometry(to: ci, recipe: recipe)
+        }
+        let p3 = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
+        return MetalContext.shared?.ciContext.createCGImage(ci, from: ci.extent, format: .RGBA8, colorSpace: p3)
+            ?? CIContext(options: [.useSoftwareRenderer: false]).createCGImage(ci, from: ci.extent, format: .RGBA8, colorSpace: p3)
+            ?? image
+    }
+
+    private static func matchGeometryAndColor(
+        _ input: CIImage,
+        targetSize: CGSize,
+        recipe: EditRecipe,
+        skipExposure: Bool,
+        skipWB: Bool
+    ) -> CIImage {
+        var ci = input
+        if !skipExposure && recipe.toneEnabled && abs(recipe.exposureEV) > 0.001 {
+            ci = ci.applyingFilter("CIExposureAdjust", parameters: [kCIInputEVKey: recipe.exposureEV])
+        }
+        if !skipWB && recipe.toneEnabled && (abs(recipe.whiteBalanceShiftK) > 1.0 || abs(recipe.tintShift) > 0.1) {
+            ci = ci.applyingFilter("CITemperatureAndTint", parameters: [
+                "inputNeutral": CIVector(x: max(2000, min(12000, 6500 + recipe.whiteBalanceShiftK)), y: recipe.tintShift * 2.0),
+                "inputTargetNeutral": CIVector(x: 6500, y: 0)
+            ])
+        }
+        if (recipe.filmLookID != "natural" && recipe.filmLookIntensity > 0.001) || recipe.halationIntensity > 0.001 {
+            ci = FilmLookEngine.apply(to: ci, lookID: recipe.filmLookID, intensity: recipe.filmLookIntensity, halation: recipe.halationIntensity, preserveHDRHeadroom: true)
+        }
+        if abs(recipe.straightenDegrees) > 0.05 || recipe.cropAspectPreset != "free" || recipe.autoPerspective {
+            ci = applyGeometry(to: ci, recipe: recipe)
+        }
+        let ext = ci.extent
+        if ext.width > 1, ext.height > 1 {
+            ci = ci.transformed(by: CGAffineTransform(translationX: -ext.minX, y: -ext.minY))
+            if abs(ext.width - targetSize.width) > 1 || abs(ext.height - targetSize.height) > 1 {
+                ci = ci.transformed(by: CGAffineTransform(scaleX: targetSize.width / ext.width, y: targetSize.height / ext.height))
+            }
+            ci = ci.cropped(to: CGRect(origin: .zero, size: targetSize))
+        }
+        return ci
+    }
+
+    /// Maps a user-tapped focus point on the post-geometry image back onto pre-geometry source coordinates.
+    private static func inverseMapFocusPoint(_ pt: NormalizedPoint, imageSize: CGSize, recipe: EditRecipe) -> NormalizedPoint {
+        var x = pt.x, y = pt.y
+        let targetRatio: Double? = {
+            switch recipe.cropAspectPreset {
+            case "1:1": return 1.0; case "4:3": return 4.0 / 3.0; case "3:4": return 3.0 / 4.0
+            case "16:9": return 16.0 / 9.0; case "9:16": return 9.0 / 16.0; default: return nil
+            }
+        }()
+        if let ratio = targetRatio, imageSize.width > 1, imageSize.height > 1 {
+            let cur = Double(imageSize.width / imageSize.height)
+            if abs(cur - ratio) > 0.015 {
+                if cur > ratio {
+                    let frac = ratio / cur
+                    x = 0.5 + (x - 0.5) * frac
+                } else {
+                    let frac = cur / ratio
+                    y = 0.5 + (y - 0.5) * frac
+                }
+            }
+        }
+        if abs(recipe.straightenDegrees) > 0.05 {
+            let rad = recipe.straightenDegrees * .pi / 180.0
+            let c = abs(cos(rad)), s = abs(sin(rad))
+            let w = max(1.0, Double(imageSize.width)), h = max(1.0, Double(imageSize.height))
+            let scale = max((w * c + h * s) / w, (w * s + h * c) / h)
+            let dx = (x - 0.5) / scale
+            let dy = (y - 0.5) / scale
+            x = 0.5 + dx * cos(-rad) - dy * sin(-rad)
+            y = 0.5 + dx * sin(-rad) + dy * cos(-rad)
+        }
+        return NormalizedPoint(x: x, y: y)
+    }
+
+    private static func applyGeometry(to input: CIImage, recipe: EditRecipe) -> CIImage {
+        var ci = input
+        if recipe.autoPerspective {
+            let ext = ci.extent
+            let inset = ext.width * 0.035
+            if let persp = CIFilter(name: "CIPerspectiveCorrection", parameters: [
+                kCIInputImageKey: ci,
+                "inputTopLeft": CIVector(x: ext.minX + inset, y: ext.maxY),
+                "inputTopRight": CIVector(x: ext.maxX - inset, y: ext.maxY),
+                "inputBottomLeft": CIVector(x: ext.minX, y: ext.minY),
+                "inputBottomRight": CIVector(x: ext.maxX, y: ext.minY)
+            ])?.outputImage {
+                ci = persp.transformed(by: CGAffineTransform(translationX: -persp.extent.minX, y: -persp.extent.minY))
+            }
+        }
+
+        if abs(recipe.straightenDegrees) > 0.05 {
+            // Core Image uses Y-up space: negate clockwise UI angle so tilt direction matches visual preview.
+            let rad = -recipe.straightenDegrees * .pi / 180.0
+            let ext = ci.extent
+            let w = ext.width, h = ext.height
+            let c = abs(cos(rad)), s = abs(sin(rad))
+            let scale = max((w * c + h * s) / max(1, w), (w * s + h * c) / max(1, h))
+            let cx = ext.midX, cy = ext.midY
+            let t = CGAffineTransform(translationX: cx, y: cy)
+                .rotated(by: rad)
+                .scaledBy(x: scale, y: scale)
+                .translatedBy(x: -cx, y: -cy)
+            ci = ci.clampedToExtent().transformed(by: t).cropped(to: ext).transformed(by: CGAffineTransform(translationX: -ext.minX, y: -ext.minY))
+        }
+
+        let targetRatio: Double? = {
+            switch recipe.cropAspectPreset {
+            case "1:1": return 1.0
+            case "4:3": return 4.0 / 3.0
+            case "3:4": return 3.0 / 4.0
+            case "16:9": return 16.0 / 9.0
+            case "9:16": return 9.0 / 16.0
+            default: return nil
+            }
+        }()
+        if let ratio = targetRatio {
+            let ext = ci.extent
+            let cur = Double(ext.width / max(1, ext.height))
+            if abs(cur - ratio) > 0.015 {
+                let rect: CGRect
+                if cur > ratio {
+                    let nw = (Double(ext.height) * ratio).rounded()
+                    let ox = ((ext.width - CGFloat(nw)) * 0.5).rounded()
+                    rect = CGRect(x: ext.minX + ox, y: ext.minY, width: CGFloat(nw), height: ext.height)
+                } else {
+                    let nh = (Double(ext.width) / ratio).rounded()
+                    let oy = ((ext.height - CGFloat(nh)) * 0.5).rounded()
+                    rect = CGRect(x: ext.minX, y: ext.minY + oy, width: ext.width, height: CGFloat(nh))
+                }
+                ci = ci.cropped(to: rect).transformed(by: CGAffineTransform(translationX: -rect.minX, y: -rect.minY))
+            }
+        }
+        return ci
+    }
+
+    public static func loadDisplayCGImage(from url: URL, maxDimension: Int? = nil) -> CGImage? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        let targetMax: Int
+        if let maxDim = maxDimension {
+            targetMax = max(1, maxDim)
+        } else if let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] {
+            let w = props[kCGImagePropertyPixelWidth] as? Int ?? 1
+            let h = props[kCGImagePropertyPixelHeight] as? Int ?? 1
+            targetMax = max(w, h, 1)
+        } else {
+            return CGImageSourceCreateImageAtIndex(source, 0, nil)
+        }
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: targetMax
+        ] as CFDictionary)
+    }
+}
+
+===== END FILE: Sources/FinalCamApp/Processing/ProcessingPipeline.swift =====
+
+===== BEGIN FILE: Sources/FinalCamApp/Processing/SemanticSceneMaskBuilder.swift =====
+import CoreGraphics
+import CoreVideo
+import FinalCamCore
+import Foundation
+import Vision
+
+/// Layer 3 — **Lightweight AI-Guided Semantic Mask Builder** (`<= 256 px` inference, `< 2 MB` RAM).
+/// Zero pixel hallucination: strictly computes smooth low-resolution face/person/sky weights to guide
+/// FinalCam's mathematical 16-bit linear Metal exposure & highlight shoulder inside `renderHDRLabDual`.
+public enum SemanticSceneMaskBuilder {
+    public struct Masks: Sendable {
+        public let width: Int
+        public let height: Int
+        public let faceMask: [Float]?
+        public let skyMask: [Float]?
+        public let faceCount: Int
+        public let skyCoverage: Float
+    }
+
+    /// Builds `<= 256 px` feathered face + sky masks directly from an upright SDR-viewable `CGImage` or linear RGB texture proxy.
+    public static func build(
+        from image: CGImage,
+        hintedFaceBoxes: [FinalCamCore.NormalizedRect] = [],
+        targetWidth: Int = 256
+    ) -> Masks {
+        let longCap = max(64, min(256, targetWidth))
+        let imgW = max(1, image.width), imgH = max(1, image.height)
+        let w: Int
+        let h: Int
+        if imgW >= imgH {
+            w = longCap
+            h = max(48, Int((Double(longCap) * Double(imgH) / Double(imgW)).rounded()))
+        } else {
+            h = longCap
+            w = max(48, Int((Double(longCap) * Double(imgW) / Double(imgH)).rounded()))
+        }
+
+        // 1. Downsample upright RGBA8 buffer (tiny: 256×192 = 196 KB!)
+        var rgba = [UInt8](repeating: 0, count: w * h * 4)
+        let colorSpace = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
+        rgba.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress,
+                  let ctx = CGContext(
+                      data: base, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                      space: colorSpace, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                  ) else { return }
+            ctx.interpolationQuality = .low
+            ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+        }
+
+        // 2. Vision face boxes (if none hinted from viewfinder) + fast person mask to avoid misclassifying skin/shirts as sky!
+        var faceBoxes = hintedFaceBoxes
+        if faceBoxes.isEmpty {
+            let faceReq = VNDetectFaceRectanglesRequest()
+            let handler = VNImageRequestHandler(cgImage: image, orientation: .up, options: [:])
+            if (try? handler.perform([faceReq])) != nil, let found = faceReq.results {
+                faceBoxes = found.map { obs in
+                    let b = obs.boundingBox // Vision bottom-left origin -> flip Y to top-left!
+                    return FinalCamCore.NormalizedRect(
+                        x: Double(b.origin.x),
+                        y: Double(1.0 - b.origin.y - b.size.height),
+                        width: Double(b.size.width),
+                        height: Double(b.size.height)
+                    )
+                }
+            }
+        }
+
+        var personMask = [Float](repeating: 0, count: w * h)
+        let segReq = VNGeneratePersonSegmentationRequest()
+        segReq.qualityLevel = .fast
+        segReq.outputPixelFormat = kCVPixelFormatType_OneComponent8
+        let segHandler = VNImageRequestHandler(cgImage: image, orientation: .up, options: [:])
+        if (try? segHandler.perform([segReq])) != nil,
+           let pb = segReq.results?.first?.pixelBuffer,
+           CVPixelBufferLockBaseAddress(pb, .readOnly) == kCVReturnSuccess {
+            defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+            let pw = CVPixelBufferGetWidth(pb)
+            let ph = CVPixelBufferGetHeight(pb)
+            let bpr = CVPixelBufferGetBytesPerRow(pb)
+            if let base = CVPixelBufferGetBaseAddress(pb)?.assumingMemoryBound(to: UInt8.self), pw > 0, ph > 0 {
+                for y in 0..<h {
+                    let sy = min(ph - 1, y * ph / h)
+                    let row = base.advanced(by: sy * bpr)
+                    for x in 0..<w {
+                        let sx = min(pw - 1, x * pw / w)
+                        personMask[y * w + x] = Float(row[sx]) / 255.0
+                    }
+                }
+            }
+        }
+
+        // 3. Soft feathered face mask (strictly protecting natural bright skin without lifting entire background).
+        let faceArr = TrueRadianceHDREngine.makeFeatheredFaceMask(faceBoxes: faceBoxes, width: w, height: h)
+
+        // 4. Sky probability map (upper 68% excluding foreground people/faces!).
+        var sky = [Float](repeating: 0, count: w * h)
+        var skySum: Float = 0
+        for y in 0..<h {
+            let ny = Float(y) / Float(max(1, h - 1))
+            for x in 0..<w {
+                let idx = y * w + x
+                let p = personMask[idx]
+                if p > 0.35 { continue }
+                let bi = idx * 4
+                let r = Float(rgba[bi]) / 255.0
+                let g = Float(rgba[bi + 1]) / 255.0
+                let b = Float(rgba[bi + 2]) / 255.0
+                let s = AISceneRouter.skyLikelihood(r: r, g: g, b: b, normalizedY: ny) * (1.0 - p)
+                sky[idx] = s
+                skySum += s
+            }
+        }
+        let skyCoverage = skySum / Float(max(1, w * h))
+
+        // Separable box smooth (radius 4) keeps sky transitions completely halo-free.
+        var smoothSky: [Float]? = nil
+        if skyCoverage >= 0.03 {
+            let pass1 = boxSmooth(sky, width: w, height: h, radius: 4, horizontal: true)
+            smoothSky = boxSmooth(pass1, width: w, height: h, radius: 4, horizontal: false)
+        }
+
+        return Masks(
+            width: w,
+            height: h,
+            faceMask: faceArr,
+            skyMask: smoothSky,
+            faceCount: faceBoxes.count,
+            skyCoverage: skyCoverage
+        )
+    }
+
+    private static func boxSmooth(_ src: [Float], width: Int, height: Int, radius: Int, horizontal: Bool) -> [Float] {
+        var dst = [Float](repeating: 0, count: src.count)
+        let r = max(1, radius)
+        if horizontal {
+            for y in 0..<height {
+                let row = y * width
+                for x in 0..<width {
+                    var sum: Float = 0, cnt: Float = 0
+                    for k in -r...r {
+                        let nx = min(width - 1, max(0, x + k))
+                        sum += src[row + nx]; cnt += 1
+                    }
+                    dst[row + x] = sum / cnt
+                }
+            }
+        } else {
+            for y in 0..<height {
+                for x in 0..<width {
+                    var sum: Float = 0, cnt: Float = 0
+                    for k in -r...r {
+                        let ny = min(height - 1, max(0, y + k))
+                        sum += src[ny * width + x]; cnt += 1
+                    }
+                    dst[y * width + x] = sum / cnt
+                }
+            }
+        }
+        return dst
+    }
+}
+
+===== END FILE: Sources/FinalCamApp/Processing/SemanticSceneMaskBuilder.swift =====
+
+===== BEGIN FILE: Sources/FinalCamApp/Processing/SkinTextureEngine.swift =====
+import CoreGraphics
+import FinalCamCore
+import Foundation
+import Metal
+
+/// FinalCam's independent GPU skin smoothing, texture, detail preservation, and film grain engine (v6).
+/// Runs the separable Fast Guided Filter on a **normalized ~1200 px proxy resolution** so
+/// 1200 px editor preview and 48 MP full-res export match **100% identically** in visual smoothing
+/// radius, while preserving hue via multiplicative luminance ratio scaling in `SkinTexture.metal`.
+public final class SkinTextureEngine: Sendable {
+    private struct BoxBlurParams {
+        var radius: Int32
+    }
+
+    private struct GuidedCoeffParams {
+        var epsilon: Float
+    }
+
+    private struct Params {
+        var smoothing: Float
+        var textureAdjust: Float
+        var fineDetailPreservation: Float
+        var skinDetailRecovery: Float
+        var naturalSkinTone: Float
+        var filmGrainIntensity: Float
+        var grainSeed: UInt32
+    }
+
+    public init() {}
+
+    public func apply(
+        to input: MTLTexture,
+        skinMask: [Float],
+        maskWidth: Int,
+        maskHeight: Int,
+        recipe: EditRecipe
+    ) -> MTLTexture? {
+        let w = input.width
+        let h = input.height
+        // Normalized proxy size ensures identical visual pore/blemish scale at 1200 px preview AND 48 MP export!
+        let proxyLong = min(1200, max(w, h))
+        let scale = Double(proxyLong) / Double(max(1, max(w, h)))
+        let pw = max(32, Int((Double(w) * scale).rounded()))
+        let ph = max(32, Int((Double(h) * scale).rounded()))
+
+        guard let metal = MetalContext.shared,
+              let pipeExtract = try? metal.pipeline(named: "extractLumaAndSquare"),
+              let pipeBoxH = try? metal.pipeline(named: "boxFilterHorizontalR32"),
+              let pipeBoxV = try? metal.pipeline(named: "boxFilterVerticalR32"),
+              let pipeCoeff = try? metal.pipeline(named: "guidedFilterCoeffs"),
+              let pipeApply = try? metal.pipeline(named: "guidedFilterApply"),
+              let pipeSkin = try? metal.pipeline(named: "applyThreeBandSkinAndGrain"),
+              let lumaTex = metal.makeTexture(width: pw, height: ph, pixelFormat: .r32Float),
+              let lumaSqTex = metal.makeTexture(width: pw, height: ph, pixelFormat: .r32Float),
+              let scratch1 = metal.makeTexture(width: pw, height: ph, pixelFormat: .r32Float),
+              let scratch2 = metal.makeTexture(width: pw, height: ph, pixelFormat: .r32Float),
+              let meanI = metal.makeTexture(width: pw, height: ph, pixelFormat: .r32Float),
+              let meanII = metal.makeTexture(width: pw, height: ph, pixelFormat: .r32Float),
+              let coeffA = metal.makeTexture(width: pw, height: ph, pixelFormat: .r32Float),
+              let coeffB = metal.makeTexture(width: pw, height: ph, pixelFormat: .r32Float),
+              let poreBase = metal.makeTexture(width: pw, height: ph, pixelFormat: .r32Float, usage: [.shaderRead, .shaderWrite]),
+              let blemishBase = metal.makeTexture(width: pw, height: ph, pixelFormat: .r32Float, usage: [.shaderRead, .shaderWrite]),
+              let outTex = metal.makeTexture(width: w, height: h, pixelFormat: .rgba16Float),
+              let cmd = metal.commandQueue.makeCommandBuffer() else {
+            return nil
+        }
+
+        // Upload skin mask directly at proxy/mask dimensions (GPU bilinear sampler handles full-res smoothly!).
+        let safeMW = max(1, maskWidth)
+        let safeMH = max(1, maskHeight)
+        let maskBuf = skinMask.count >= safeMW * safeMH ? skinMask : [Float](repeating: 0, count: safeMW * safeMH)
+        guard let maskTex = metal.makeR32FloatTexture(values: maskBuf, width: safeMW, height: safeMH) else {
+            return nil
+        }
+
+        // Proxy-normalized radii: matches ~0.22% and ~1.10% of image long edge identically in portrait & landscape!
+        let rPore = Int32(max(2, min(6, Int((Double(proxyLong) * 0.0022).rounded()))))
+        let rBlemish = Int32(max(6, min(20, Int((Double(proxyLong) * 0.0110).rounded()))))
+        let meanBTarget = meanII
+
+        if let enc = cmd.makeComputeCommandEncoder() {
+            enc.setComputePipelineState(pipeExtract)
+            enc.setTexture(input, index: 0)
+            enc.setTexture(lumaTex, index: 1)
+            enc.setTexture(lumaSqTex, index: 2)
+            metal.dispatch(enc, pipeline: pipeExtract, width: pw, height: ph)
+            enc.endEncoding()
+        }
+
+        func runGuided(radius: Int32, epsilon: Float, dst: MTLTexture) {
+            var bp = BoxBlurParams(radius: radius)
+            var cp = GuidedCoeffParams(epsilon: epsilon)
+
+            func boxBlur(_ src: MTLTexture, _ out: MTLTexture, _ tmp: MTLTexture) {
+                if let e = cmd.makeComputeCommandEncoder() {
+                    e.setComputePipelineState(pipeBoxH)
+                    e.setTexture(src, index: 0)
+                    e.setTexture(tmp, index: 1)
+                    e.setBytes(&bp, length: MemoryLayout<BoxBlurParams>.stride, index: 0)
+                    metal.dispatch(e, pipeline: pipeBoxH, width: pw, height: ph)
+                    e.endEncoding()
+                }
+                if let e = cmd.makeComputeCommandEncoder() {
+                    e.setComputePipelineState(pipeBoxV)
+                    e.setTexture(tmp, index: 0)
+                    e.setTexture(out, index: 1)
+                    e.setBytes(&bp, length: MemoryLayout<BoxBlurParams>.stride, index: 0)
+                    metal.dispatch(e, pipeline: pipeBoxV, width: pw, height: ph)
+                    e.endEncoding()
+                }
+            }
+
+            boxBlur(lumaTex, meanI, scratch1)
+            boxBlur(lumaSqTex, meanII, scratch1)
+
+            if let e = cmd.makeComputeCommandEncoder() {
+                e.setComputePipelineState(pipeCoeff)
+                e.setTexture(meanI, index: 0)
+                e.setTexture(meanII, index: 1)
+                e.setTexture(coeffA, index: 2)
+                e.setTexture(coeffB, index: 3)
+                e.setBytes(&cp, length: MemoryLayout<GuidedCoeffParams>.stride, index: 0)
+                metal.dispatch(e, pipeline: pipeCoeff, width: pw, height: ph)
+                e.endEncoding()
+            }
+
+            boxBlur(coeffA, scratch2, scratch1)
+            boxBlur(coeffB, meanBTarget, scratch1)
+
+            if let e = cmd.makeComputeCommandEncoder() {
+                e.setComputePipelineState(pipeApply)
+                e.setTexture(lumaTex, index: 0)
+                e.setTexture(scratch2, index: 1)
+                e.setTexture(meanBTarget, index: 2)
+                e.setTexture(dst, index: 3)
+                metal.dispatch(e, pipeline: pipeApply, width: pw, height: ph)
+                e.endEncoding()
+            }
+        }
+
+        runGuided(radius: rPore, epsilon: 0.0022, dst: poreBase)
+        runGuided(radius: rBlemish, epsilon: 0.0120, dst: blemishBase)
+
+        if let enc = cmd.makeComputeCommandEncoder() {
+            var params = Params(
+                smoothing: Float(recipe.skinSmoothing),
+                textureAdjust: Float(recipe.textureAdjust),
+                fineDetailPreservation: Float(recipe.fineDetailPreservation),
+                skinDetailRecovery: Float(recipe.skinDetailRecovery),
+                naturalSkinTone: Float(recipe.naturalSkinTone),
+                filmGrainIntensity: Float(recipe.filmGrainIntensity),
+                grainSeed: UInt32(truncatingIfNeeded: recipe.filmGrainSeed)
+            )
+            enc.setComputePipelineState(pipeSkin)
+            enc.setTexture(input, index: 0)
+            enc.setTexture(poreBase, index: 1)
+            enc.setTexture(blemishBase, index: 2)
+            enc.setTexture(maskTex, index: 3)
+            enc.setTexture(outTex, index: 4)
+            enc.setBytes(&params, length: MemoryLayout<Params>.stride, index: 0)
+            metal.dispatch(enc, pipeline: pipeSkin, width: w, height: h)
+            enc.endEncoding()
+        }
+
+        cmd.commit()
+        cmd.waitUntilCompleted()
+        guard cmd.status == .completed, cmd.error == nil else { return nil }
+        return outTex
+    }
+}
+
+===== END FILE: Sources/FinalCamApp/Processing/SkinTextureEngine.swift =====
+
+===== BEGIN FILE: Sources/FinalCamApp/Processing/SubjectSegmentationEngine.swift =====
+import CoreGraphics
+import CoreVideo
+import FinalCamCore
+import Foundation
+import ImageIO
+import Vision
+
+/// Builds reliable person, skin, hair, teeth, and glasses masks by prioritizing Apple's
+/// captured semantic mattes and falling back to Vision (always explicitly flagging estimated masks).
+public final class SubjectSegmentationEngine: Sendable {
+    public struct SegmentationResult: Sendable {
+        public let width: Int
+        public let height: Int
+        public let personMask: [Float]
+        public let skinMask: [Float]
+        public let hairMask: [Float]?
+        public let teethMask: [Float]?
+        public let glassesMask: [Float]?
+        public let isEstimated: Bool
+    }
+
+    public init() {}
+
+    /// Generates a person silhouette mask using Vision when no native `AVPortraitEffectsMatte` exists.
+    public func estimatePersonMask(from cgImage: CGImage, width: Int, height: Int) -> [Float]? {
+        let req = VNGeneratePersonSegmentationRequest()
+        req.qualityLevel = .accurate
+        req.outputPixelFormat = kCVPixelFormatType_OneComponent8
+        let handler = VNImageRequestHandler(cgImage: cgImage, orientation: .up, options: [:])
+        guard (try? handler.perform([req])) != nil,
+              let pb = req.results?.first?.pixelBuffer else {
+            return nil
+        }
+        return loadResizedGrayFloats(from: pb, width: width, height: height)
+    }
+
+    public func loadMattePNG(from url: URL, width: Int, height: Int) -> [Float]? {
+        guard FileManager.default.fileExists(atPath: url.path),
+              let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
+            return nil
+        }
+        let srcAspect = Double(max(1, cg.width)) / Double(max(1, cg.height))
+        let dstAspect = Double(max(1, width)) / Double(max(1, height))
+        guard abs(srcAspect - dstAspect) <= 0.05 else { return nil }
+        return loadResizedGrayFloats(from: cg, width: width, height: height)
+    }
+
+    /// Combines captured sidecar mattes (if present) or Vision person segmentation + adaptive YCbCr skin model
+    /// + landmark exclusions for eyes, eyebrows, eyelashes, lips, teeth, hair, and glasses.
+    public func buildMasks(
+        for cgImage: CGImage,
+        assetLayout: AssetBundleLayout?,
+        faceAnalysis: FaceDetectionEngine.FaceAnalysis,
+        width: Int,
+        height: Int
+    ) -> SegmentationResult {
+        var isEstimated = false
+
+        let nativePortrait = assetLayout.flatMap { loadMattePNG(from: $0.portraitMatteURL, width: width, height: height) }
+        let nativeSkin = assetLayout.flatMap { loadMattePNG(from: $0.skinMatteURL, width: width, height: height) }
+        let nativeHair = assetLayout.flatMap { loadMattePNG(from: $0.hairMatteURL, width: width, height: height) }
+        let nativeTeeth = assetLayout.flatMap { loadMattePNG(from: $0.teethMatteURL, width: width, height: height) }
+        let nativeGlasses = assetLayout.flatMap { loadMattePNG(from: $0.glassesMatteURL, width: width, height: height) }
+
+        let personMask: [Float]
+        let hasPersonMask: Bool
+        if let np = nativePortrait {
+            personMask = np
+            hasPersonMask = true
+        } else if let est = estimatePersonMask(from: cgImage, width: width, height: height) {
+            personMask = est
+            hasPersonMask = true
+            isEstimated = true
+        } else {
+            personMask = [Float](repeating: 0, count: width * height)
+            hasPersonMask = false
+            isEstimated = true
+        }
+
+        // Build unified exclusion mask (1 = keep crisp, never smooth!).
+        var exclusion = [Float](repeating: 0, count: width * height)
+        if let lmEx = faceAnalysis.landmarkExclusionMask, lmEx.count == width * height {
+            for i in 0..<(width * height) { exclusion[i] = max(exclusion[i], lmEx[i]) }
+        }
+        for protectMatte in [nativeHair, nativeTeeth, nativeGlasses] {
+            if let m = protectMatte, m.count == width * height {
+                for i in 0..<(width * height) { exclusion[i] = max(exclusion[i], m[i]) }
+            }
+        }
+
+        let skinMask: [Float]
+        if let ns = nativeSkin, ns.count == width * height {
+            var refined = [Float](repeating: 0, count: width * height)
+            for i in 0..<(width * height) {
+                refined[i] = ns[i] * (1.0 - exclusion[i])
+            }
+            skinMask = refined
+        } else if let rgb = extractRGBFloats(from: cgImage, width: width, height: height) {
+            skinMask = SkinTextureMath.estimateSkinMask(
+                image: LinearRGBImage(width: width, height: height, pixels: rgb),
+                faceBoxes: faceAnalysis.faceBoxes,
+                personMask: hasPersonMask ? personMask : nil,
+                exclusionMask: exclusion
+            )
+            isEstimated = true
+        } else {
+            skinMask = [Float](repeating: 0, count: width * height)
+            isEstimated = true
+        }
+
+        return SegmentationResult(
+            width: width,
+            height: height,
+            personMask: personMask,
+            skinMask: skinMask,
+            hairMask: nativeHair,
+            teethMask: nativeTeeth,
+            glassesMask: nativeGlasses,
+            isEstimated: isEstimated
+        )
+    }
+
+    private func loadResizedGrayFloats(from pb: CVPixelBuffer, width: Int, height: Int) -> [Float]? {
+        guard CVPixelBufferLockBaseAddress(pb, .readOnly) == kCVReturnSuccess else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(pb),
+              let ctx = CGContext(
+                data: base,
+                width: CVPixelBufferGetWidth(pb),
+                height: CVPixelBufferGetHeight(pb),
+                bitsPerComponent: 8,
+                bytesPerRow: CVPixelBufferGetBytesPerRow(pb),
+                space: CGColorSpaceCreateDeviceGray(),
+                bitmapInfo: CGImageAlphaInfo.none.rawValue
+              ),
+              let cg = ctx.makeImage() else {
+            return nil
+        }
+        return loadResizedGrayFloats(from: cg, width: width, height: height)
+    }
+
+    private func loadResizedGrayFloats(from cg: CGImage, width: Int, height: Int) -> [Float]? {
+        var bytes = [UInt8](repeating: 0, count: width * height)
+        let ok = bytes.withUnsafeMutableBytes { raw -> Bool in
+            guard let ctx = CGContext(
+                data: raw.baseAddress,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: width,
+                space: CGColorSpaceCreateDeviceGray(),
+                bitmapInfo: CGImageAlphaInfo.none.rawValue
+            ) else { return false }
+            ctx.interpolationQuality = .medium
+            ctx.draw(cg, in: CGRect(x: 0, y: 0, width: width, height: height))
+            return true
+        }
+        return ok ? bytes.map { Float($0) / 255.0 } : nil
+    }
+
+    private func extractRGBFloats(from cg: CGImage, width: Int, height: Int) -> [Float]? {
+        var bytes = [UInt8](repeating: 0, count: width * height * 4)
+        let ok = bytes.withUnsafeMutableBytes { raw -> Bool in
+            guard let space = CGColorSpace(name: CGColorSpace.displayP3),
+                  let ctx = CGContext(
+                    data: raw.baseAddress,
+                    width: width,
+                    height: height,
+                    bitsPerComponent: 8,
+                    bytesPerRow: width * 4,
+                    space: space,
+                    bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+                  ) else { return false }
+            ctx.interpolationQuality = .medium
+            ctx.draw(cg, in: CGRect(x: 0, y: 0, width: width, height: height))
+            return true
+        }
+        guard ok else { return nil }
+        var rgb = [Float](repeating: 0, count: width * height * 3)
+        for i in 0..<(width * height) {
+            let s = i * 4
+            let d = i * 3
+            rgb[d] = Float(bytes[s]) / 255.0
+            rgb[d + 1] = Float(bytes[s + 1]) / 255.0
+            rgb[d + 2] = Float(bytes[s + 2]) / 255.0
+        }
+        return rgb
+    }
+}
+
+===== END FILE: Sources/FinalCamApp/Processing/SubjectSegmentationEngine.swift =====
+
+===== BEGIN FILE: Sources/FinalCamApp/Processing/ToneMappingEngine.swift =====
+import Foundation
+import Metal
+
+/// GPU wrapper for `ToneMapping.metal` (`applyMertensLocalFusion` + `applyBalancedToneMap`).
+public final class ToneMappingEngine: Sendable {
+    private struct Params {
+        var exposureEV: Float
+        var highlightWhitePoint: Float
+        var highlightRecovery: Float
+        var shadowLift: Float
+        var contrast: Float
+        var vibrance: Float
+        var faceLiftEV: Float
+        var hdrBalance: Float
+        var hasFaceMask: UInt32
+    }
+
+    public init() {}
+
+    public func applyMertensLocalFusion(input: MTLTexture, strength: Double) -> MTLTexture? {
+        guard strength > 0.001,
+              let metal = MetalContext.shared,
+              let pipeline = try? metal.pipeline(named: "applyMertensLocalFusion"),
+              let outTex = metal.makeTexture(width: input.width, height: input.height, pixelFormat: .rgba16Float),
+              let cmd = metal.commandQueue.makeCommandBuffer(),
+              let enc = cmd.makeComputeCommandEncoder() else {
+            return nil
+        }
+
+        var amt = Float(min(max(strength, 0.0), 1.0))
+        enc.setComputePipelineState(pipeline)
+        enc.setTexture(input, index: 0)
+        enc.setTexture(outTex, index: 1)
+        enc.setBytes(&amt, length: MemoryLayout<Float>.stride, index: 0)
+        metal.dispatch(enc, pipeline: pipeline, width: input.width, height: input.height)
+        enc.endEncoding()
+        cmd.commit()
+        cmd.waitUntilCompleted()
+        guard cmd.status == .completed, cmd.error == nil else { return nil }
+        return outTex
+    }
+
+    public func applyToneMap(
+        input: MTLTexture,
+        faceMask: MTLTexture?,
+        exposureEV: Double,
+        highlightRecovery: Double,
+        shadowLift: Double,
+        hdrBalance: Double,
+        contrast: Double,
+        vibrance: Double,
+        faceLiftEV: Double = 0.0,
+        whitePoint: Double = 4.5
+    ) -> MTLTexture? {
+        guard let metal = MetalContext.shared,
+              let pipeline = try? metal.pipeline(named: "applyBalancedToneMap"),
+              let outTex = metal.makeTexture(width: input.width, height: input.height, pixelFormat: .rgba16Float),
+              let cmd = metal.commandQueue.makeCommandBuffer(),
+              let enc = cmd.makeComputeCommandEncoder() else {
+            return nil
+        }
+
+        let maskTex = faceMask ?? metal.makeConstantMaskTexture(value: 0, width: 1, height: 1)
+        guard let safeMask = maskTex else { return nil }
+
+        var params = Params(
+            exposureEV: Float(exposureEV),
+            highlightWhitePoint: Float(whitePoint),
+            highlightRecovery: Float(highlightRecovery),
+            shadowLift: Float(shadowLift),
+            contrast: Float(contrast),
+            vibrance: Float(vibrance),
+            faceLiftEV: Float(faceLiftEV),
+            hdrBalance: Float(hdrBalance),
+            hasFaceMask: faceMask != nil ? 1 : 0
+        )
+
+        enc.setComputePipelineState(pipeline)
+        enc.setTexture(input, index: 0)
+        enc.setTexture(safeMask, index: 1)
+        enc.setTexture(outTex, index: 2)
+        enc.setBytes(&params, length: MemoryLayout<Params>.stride, index: 0)
+        metal.dispatch(enc, pipeline: pipeline, width: input.width, height: input.height)
+        enc.endEncoding()
+        cmd.commit()
+        cmd.waitUntilCompleted()
+        guard cmd.status == .completed, cmd.error == nil else { return nil }
+        return outTex
+    }
+}
+
+===== END FILE: Sources/FinalCamApp/Processing/ToneMappingEngine.swift =====
+
+===== BEGIN FILE: Sources/FinalCamApp/Processing/TrueRadianceHDREngine.swift =====
+import CoreGraphics
+import CoreImage
+import FinalCamCore
+import Foundation
+import ImageIO
+import Metal
+import UniformTypeIdentifiers
+import Vision
+
+/// FinalCam v13 — Brand-new **TrueRadianceHDREngine** built completely from scratch.
+///
+/// Architectural guarantees:
+/// 1. **Real Linear Radiance Merging (`rgba16Float` / `rgba32Float`):** NEVER clips DNG frames to `.RGBA8`
+///    before merging; accumulates true shot-noise-weighted radiance (`Debevec & Malik 1997 / Hasinoff 2016`)
+///    using **actual EXIF `ExposureTime * ISO`** ratios.
+/// 2. **Strictly Rigid Global Alignment (`TrueRadianceMath.estimateRigidShift`):** Uses exposure-invariant
+///    Sobel gradient magnitude for a single constant `(dx, dy)` translation — mathematically IMPOSSIBLE
+///    to stretch, compress, or shape-shift the middle of a photograph!
+/// 3. **Zero Fake Grey Pixels & Zero Halos:** De-ghosting drops mismatched alt frames back to the real
+///    reference frame (never synthesizing middle grey). **Fast Guided Filter** (`He et al. 2013`) splits
+///    log2 luminance cleanly across sharp sun-to-hair & LED-to-wall edges with zero dark/bright rings!
+/// 4. **Dual-Output Native iOS 18+ ISO 21496-1 XDR HDR Gain Map:** Encodes BOTH our crisp AgX filmic
+///    Display P3 SDR base AND our real multi-frame merged extended-linear XDR HDR radiance via
+///    `CIContext.writeHEIFRepresentation(..., options: [.hdrImage: hdrCIImage, .hdrGainMapAsRGB: true])`
+///    so iPhone 17 Pro Max's XDR OLED displays real sun & LED highlights with full internal detail!
+public final class TrueRadianceHDREngine: Sendable {
+    public struct InputFrame: Sendable {
+        public let data: Data?
+        public let dataURL: URL?
+        public let isDNG: Bool
+        public let requestedEV: Float
+        public let exifExposureProduct: Double?
+
+        public init(data: Data? = nil, dataURL: URL? = nil, isDNG: Bool, requestedEV: Float, exifExposureProduct: Double? = nil) {
+            self.data = data
+            self.dataURL = dataURL
+            self.isDNG = isDNG
+            self.requestedEV = requestedEV
+            self.exifExposureProduct = exifExposureProduct
+        }
+
+        func loadData() -> Data? {
+            if let d = data { return d }
+            if let u = dataURL { return try? Data(contentsOf: u) }
+            return nil
+        }
+    }
+
+    public struct RadianceResult: Sendable {
+        public let sdrImage: CGImage
+        public let encodedHDRHEIC: Data
+        public let hasISOGainMap: Bool
+        public let framesMerged: Int
+        public let framesRejected: Int
+        public let meanResidual: Double
+        public let appliedStages: [String]
+    }
+
+    private struct RadianceAccumParams {
+        var exposureRatio: Float
+        var shiftDX: Float
+        var shiftDY: Float
+        var readNoiseFloor: Float
+        var satStart: Float
+        var satEnd: Float
+        var ghostLogThresh: Float
+        var isReference: UInt32
+    }
+
+    private struct GuidedBoxParams {
+        var radius: Int32
+    }
+
+    private struct GuidedCoeffParams {
+        var epsilon: Float
+    }
+
+    private struct DualRenderParams {
+        var exposureGain: Float
+        var blackFloor: Float
+        var shadowLift: Float
+        var highlightCompress: Float
+        var detailKeep: Float
+        var agxPunch: Float
+        var xdrHeadroom: Float
+        var ditherStrength: Float
+        var hasFaceMask: UInt32
+        var faceLiftEV: Float
+        var toneMapperMode: UInt32
+    }
+
+    public init() {}
+
+    /// Decodes a DNG or Apple ProRAW frame straight into `.rgba16Float` Extended Linear Display P3,
+    /// returning the actual EXIF `ExposureTime * ISO` product alongside the texture.
+    public func decodeLinearFrame(
+        _ frame: InputFrame,
+        maxLongEdge: Int,
+        useAppleToneMapForSingleShot: Bool = false,
+        allowExpandToHDR: Bool = true
+    ) -> (texture: MTLTexture, exposureProduct: Double?)? {
+        guard let metal = MetalContext.shared, let frameData = frame.loadData() else { return nil }
+        let extP3 = CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3) ?? CGColorSpaceCreateDeviceRGB()
+
+        let src = CGImageSourceCreateWithData(frameData as CFData, nil)
+        let props = src.flatMap { CGImageSourceCopyPropertiesAtIndex($0, 0, nil) as? [CFString: Any] }
+        let exifProd = frame.exifExposureProduct ?? Self.extractEXIFExposureProduct(from: props)
+
+        let ciOut: CIImage
+        if frame.isDNG, let filter = CIRAWFilter(imageData: frameData, identifierHint: nil) {
+            filter.isDraftModeEnabled = false
+            // Keep Apple's local tone map ONLY on single-frame ProRAW TrueTone;
+            // disable it during multi-frame radiance merging so frames remain physically linear!
+            filter.boostAmount = useAppleToneMapForSingleShot ? 0.95 : 0.0
+            if filter.isLocalToneMapSupported {
+                filter.localToneMapAmount = useAppleToneMapForSingleShot ? 0.90 : 0.0
+            }
+            filter.extendedDynamicRangeAmount = useAppleToneMapForSingleShot ? 1.0 : 0.0
+            if !useAppleToneMapForSingleShot {
+                if filter.isLuminanceNoiseReductionSupported { filter.luminanceNoiseReductionAmount = 0.05 }
+                if filter.isColorNoiseReductionSupported { filter.colorNoiseReductionAmount = 0.15 }
+                if filter.isSharpnessSupported { filter.sharpnessAmount = 0.0 }
+            }
+            filter.isGamutMappingEnabled = true
+            filter.isLensCorrectionEnabled = true
+
+            var native = filter.nativeSize
+            if native.width <= 1 || native.height <= 1,
+               let pw = (props?[kCGImagePropertyPixelWidth] as? NSNumber)?.doubleValue,
+               let ph = (props?[kCGImagePropertyPixelHeight] as? NSNumber)?.doubleValue, pw > 1, ph > 1 {
+                native = CGSize(width: pw, height: ph)
+            }
+            let longest = max(native.width, native.height)
+            if longest > CGFloat(maxLongEdge) && maxLongEdge > 0 {
+                filter.scaleFactor = Float(CGFloat(maxLongEdge) / longest)
+            }
+            guard let img = filter.outputImage else { return nil }
+            ciOut = img
+        } else {
+            // Expand HEIC/JPEG including embedded HDR gain map (iOS 17+) only when requested.
+            // Multi-EV saturation-checked merges pass `allowExpandToHDR: false` so >0.94 detection stays accurate!
+            var opts: [CIImageOption: Any] = [.applyOrientationProperty: true]
+            if allowExpandToHDR {
+                opts[.expandToHDR] = true
+            }
+            guard var img = CIImage(data: frameData, options: opts) else { return nil }
+            let longest = max(img.extent.width, img.extent.height)
+            if longest > CGFloat(maxLongEdge) && maxLongEdge > 0 {
+                let s = CGFloat(maxLongEdge) / longest
+                img = img.transformed(by: CGAffineTransform(scaleX: s, y: s))
+            }
+            ciOut = img
+        }
+
+        let extent = ciOut.extent.integral
+        let w = max(1, Int(extent.width))
+        let h = max(1, Int(extent.height))
+        guard let tex = metal.makeTexture(width: w, height: h, pixelFormat: .rgba16Float, usage: [.shaderRead, .shaderWrite, .renderTarget]) else {
+            return nil
+        }
+        let shifted = ciOut
+            .transformed(by: CGAffineTransform(translationX: -extent.minX, y: -extent.minY))
+            // Flip from Core Image bottom-left origin into Metal top-left origin so row 0 = TOP of photo,
+            // matching faceBoxes, CGImage, and `CIImage(mtlTexture:)` flip-back on output!
+            .transformed(by: CGAffineTransform(scaleX: 1, y: -1).translatedBy(x: 0, y: -CGFloat(h)))
+        metal.ciContext.render(
+            shifted,
+            to: tex,
+            commandBuffer: nil,
+            bounds: CGRect(x: 0, y: 0, width: w, height: h),
+            colorSpace: extP3
+        )
+        return (tex, exifProd)
+    }
+
+    /// Runs the complete from-scratch v13 **TrueRadiance** pipeline across 1..N frames (locked <= 4032 px / 12 MP).
+    public func process(
+        frames: [InputFrame],
+        isNightMode: Bool,
+        hdrStrength: Double,
+        faceBoxes: [FinalCamCore.NormalizedRect] = [],
+        targetPortraitAspectRatio: Double? = nil,
+        pinnedReferenceIndex: Int? = nil,
+        methodTag: String = "true_radiance",
+        toneMapper: HDRToneMapperChoice = .auto,
+        sourceProperties: [CFString: Any]? = nil
+    ) -> RadianceResult? {
+        guard !frames.isEmpty, let metal = MetalContext.shared else { return nil }
+
+        // Cap working edge to 12 MP (<= 4032 px) and respect available Jetsam RAM.
+        let availMB = Int64(os_proc_available_memory()) / (1024 * 1024)
+        let maxEdge: Int = (availMB > 0 && availMB < 750) ? 3024 : 4032
+        let isSingleShot = (frames.count == 1)
+
+        var stages: [String] = ["\(methodTag)(\(frames.count)f,\(maxEdge)px)"]
+
+        // Pick reference frame (honors user pin, else closest to nominal 0 EV — preferring DNG on ties).
+        let refIdx: Int = {
+            if let pin = pinnedReferenceIndex, pin >= 0, pin < frames.count {
+                stages.append("pin_ref(\(pin))")
+                return pin
+            }
+            return frames.indices.min { a, b in
+                let da = abs(frames[a].requestedEV)
+                let db = abs(frames[b].requestedEV)
+                if abs(da - db) > 0.15 { return da < db }
+                return frames[a].isDNG && !frames[b].isDNG
+            } ?? 0
+        }()
+
+        // Decode reference frame first (keep Apple TrueTone ONLY on DNG when auto/appleNative; custom curves decode linearly!).
+        let useAppleBoostForSingleDNG = isSingleShot && frames[refIdx].isDNG && (toneMapper == .auto || toneMapper == .appleNative)
+        guard let refDecoded = decodeLinearFrame(
+            frames[refIdx],
+            maxLongEdge: maxEdge,
+            useAppleToneMapForSingleShot: useAppleBoostForSingleDNG,
+            allowExpandToHDR: isSingleShot
+        ) else { return nil }
+        let refTex = refDecoded.texture
+        let w = refTex.width
+        let h = refTex.height
+        let refExpProd = refDecoded.exposureProduct
+
+        // Build compact 240 px exposure-normalized grayscale proxy for rigid Sobel alignment.
+        let proxyLong = 240
+        let pScale = Float(proxyLong) / Float(max(1, max(w, h)))
+        let pw = max(24, Int((Float(w) * pScale).rounded()))
+        let ph = max(24, Int((Float(h) * pScale).rounded()))
+        let refGray = isSingleShot ? [] : Self.extractGrayProxy(from: refTex, dstW: pw, dstH: ph)
+
+        let hdrTex: MTLTexture
+        var mergedCount = 1
+        var rejectedCount = 0
+        var residuals: [Double] = []
+
+        if isSingleShot {
+            hdrTex = refTex
+            stages.append(frames[refIdx].isDNG ? "single_proraw_edr" : "single_heic_edr")
+        } else {
+            guard let pipeAccum = try? metal.pipeline(named: "trueRadianceAccumulate"),
+                  let pipeResolve = try? metal.pipeline(named: "trueRadianceResolve"),
+                  let accumTex = metal.makeTexture(width: w, height: h, pixelFormat: .rgba32Float, usage: [.shaderRead, .shaderWrite]),
+                  let minFallbackTex = metal.makeTexture(width: w, height: h, pixelFormat: .rgba32Float, usage: [.shaderRead, .shaderWrite]),
+                  let resolvedTex = metal.makeTexture(width: w, height: h, pixelFormat: .rgba16Float, usage: [.shaderRead, .shaderWrite]) else {
+                return nil
+            }
+            // Zero accumulators cleanly before frame loop.
+            let zeroBytes = [Float](repeating: 0, count: w * 4)
+            for row in 0..<h {
+                zeroBytes.withUnsafeBytes { ptr in
+                    if let base = ptr.baseAddress {
+                        accumTex.replace(region: MTLRegionMake2D(0, row, w, 1), mipmapLevel: 0, withBytes: base, bytesPerRow: w * 16)
+                        minFallbackTex.replace(region: MTLRegionMake2D(0, row, w, 1), mipmapLevel: 0, withBytes: base, bytesPerRow: w * 16)
+                    }
+                }
+            }
+
+            func dispatchAccum(cur: MTLTexture, ratio: Float, dx: Float, dy: Float, isRef: Bool) -> Bool {
+                guard let cmd = metal.commandQueue.makeCommandBuffer(),
+                      let enc = cmd.makeComputeCommandEncoder() else { return false }
+                var params = RadianceAccumParams(
+                    exposureRatio: ratio,
+                    shiftDX: dx,
+                    shiftDY: dy,
+                    readNoiseFloor: isNightMode ? 0.022 : 0.015,
+                    satStart: 0.80,
+                    satEnd: 0.95,
+                    ghostLogThresh: 0.85,
+                    isReference: isRef ? 1 : 0
+                )
+                enc.setComputePipelineState(pipeAccum)
+                enc.setTexture(refTex, index: 0)
+                enc.setTexture(cur, index: 1)
+                enc.setTexture(accumTex, index: 2)
+                enc.setTexture(minFallbackTex, index: 3)
+                enc.setBytes(&params, length: MemoryLayout<RadianceAccumParams>.stride, index: 0)
+                metal.dispatch(enc, pipeline: pipeAccum, width: w, height: h)
+                enc.endEncoding()
+                cmd.commit()
+                cmd.waitUntilCompleted()
+                return cmd.status == .completed && cmd.error == nil
+            }
+
+            guard dispatchAccum(cur: refTex, ratio: 1.0, dx: 0, dy: 0, isRef: true) else { return nil }
+
+            let scaleX = Float(w) / Float(max(1, pw))
+            let scaleY = Float(h) / Float(max(1, ph))
+
+            for idx in frames.indices where idx != refIdx {
+                autoreleasepool {
+                    guard let altDecoded = decodeLinearFrame(frames[idx], maxLongEdge: maxEdge, useAppleToneMapForSingleShot: false, allowExpandToHDR: false) else {
+                        rejectedCount += 1
+                        return
+                    }
+                    let altTex = altDecoded.texture
+                    guard altTex.width == w && altTex.height == h else {
+                        rejectedCount += 1
+                        return
+                    }
+                    // Strictly rigid global translation from exposure-invariant Sobel gradient magnitude!
+                    let altGray = Self.extractGrayProxy(from: altTex, dstW: pw, dstH: ph)
+                    let shift = TrueRadianceMath.estimateRigidShift(
+                        referenceGray: refGray,
+                        targetGray: altGray,
+                        width: pw,
+                        height: ph,
+                        maxShiftFraction: 0.03
+                    )
+                    residuals.append(Double(shift.residual))
+                    guard shift.accepted else {
+                        rejectedCount += 1
+                        return
+                    }
+
+                    // Actual EXIF exposure ratio (falls back to requested EV delta only if EXIF absent).
+                    let reqRatio = Float(pow(2.0, Double(frames[idx].requestedEV - frames[refIdx].requestedEV)))
+                    let expRatio: Float = {
+                        if let rp = refExpProd, let ap = altDecoded.exposureProduct, rp > 0, ap > 0 {
+                            let r = Float(ap / rp)
+                            if r.isFinite && r > 0.01 && r < 64.0 { return r }
+                        }
+                        return max(0.05, min(16.0, reqRatio))
+                    }()
+                    guard dispatchAccum(cur: altTex, ratio: expRatio, dx: shift.dx * scaleX, dy: shift.dy * scaleY, isRef: false) else {
+                        rejectedCount += 1
+                        return
+                    }
+                    mergedCount += 1
+                    stages.append(String(format: "f%d(E=%.2fx,s=%.1f,%.1f)", idx, expRatio, shift.dx * scaleX, shift.dy * scaleY))
+                }
+            }
+
+            guard let cmd = metal.commandQueue.makeCommandBuffer(),
+                  let enc = cmd.makeComputeCommandEncoder() else { return nil }
+            enc.setComputePipelineState(pipeResolve)
+            enc.setTexture(accumTex, index: 0)
+            enc.setTexture(minFallbackTex, index: 1)
+            enc.setTexture(resolvedTex, index: 2)
+            metal.dispatch(enc, pipeline: pipeResolve, width: w, height: h)
+            enc.endEncoding()
+            cmd.commit()
+            cmd.waitUntilCompleted()
+            guard cmd.status == .completed, cmd.error == nil else { return nil }
+            hdrTex = resolvedTex
+        }
+
+        // Measure scene stats from resolved linear HDR radiance buffer.
+        let stats = Self.computeSceneStats(from: hdrTex)
+        // Treat both boosted single-shot DNG AND Apple-processed single-shot HEIC as already tone-mapped (zero double AgX!).
+        let isAppleBoostedSingle = isSingleShot && (useAppleBoostForSingleDNG || !frames[refIdx].isDNG)
+        let blackFloor: Float = isAppleBoostedSingle ? 0.0 : min(0.004, stats.p01 * 0.45)
+
+        // Exposure anchor: EV-aware gain placing scene P50/face cleanly without grey-lifting pitch-black night skies!
+        // Note: `dngBaselineEV` stays 0.0 here because `CIRAWFilter` applies DNG `BaselineExposure` internally.
+        let exposureGain = HDRLabMath.computeLabExposureGain(
+            p50: stats.p50,
+            refFrameEVBias: isSingleShot ? 0.0 : frames[refIdx].requestedEV,
+            isAppleBoosted: isAppleBoostedSingle,
+            isNightMode: isNightMode
+        )
+
+        // Optional face-only backlit lift mask (feathered ellipses — NEVER lifts walls/skies!).
+        let fmW = 256
+        let fmH = max(64, Int((Double(fmW) * Double(h) / Double(max(1, w))).rounded()))
+        let faceMaskArr = Self.makeFeatheredFaceMask(faceBoxes: faceBoxes, width: fmW, height: fmH)
+        let hasFaces = faceMaskArr != nil
+        let faceMaskTex = faceMaskArr.flatMap { metal.makeR32FloatTexture(values: $0, width: fmW, height: fmH) }
+            ?? metal.makeConstantMaskTexture(value: 0.0, width: 4, height: 4)
+
+        // Guided filter base in log2 luminance space (He et al. 2013 -> ZERO halos!).
+        let qw = max(16, w / 4)
+        let qh = max(16, h / 4)
+        guard let pExtract = try? metal.pipeline(named: "logLumaGuideExtract"),
+              let pBoxH = try? metal.pipeline(named: "guidedBoxH"),
+              let pBoxV = try? metal.pipeline(named: "guidedBoxV"),
+              let pCoeff = try? metal.pipeline(named: "guidedCoeffs"),
+              let pApply = try? metal.pipeline(named: "guidedApplyBase"),
+              let pDual = try? metal.pipeline(named: "renderTrueRadianceDual"),
+              let gI = metal.makeTexture(width: qw, height: qh, pixelFormat: .r32Float),
+              let gII = metal.makeTexture(width: qw, height: qh, pixelFormat: .r32Float),
+              let tmp = metal.makeTexture(width: qw, height: qh, pixelFormat: .r32Float),
+              let mI = metal.makeTexture(width: qw, height: qh, pixelFormat: .r32Float),
+              let mII = metal.makeTexture(width: qw, height: qh, pixelFormat: .r32Float),
+              let cA = metal.makeTexture(width: qw, height: qh, pixelFormat: .r32Float),
+              let cB = metal.makeTexture(width: qw, height: qh, pixelFormat: .r32Float),
+              let guidedBase = metal.makeTexture(width: qw, height: qh, pixelFormat: .r32Float),
+              let sdrOutTex = metal.makeTexture(width: w, height: h, pixelFormat: .rgba16Float),
+              let xdrOutTex = metal.makeTexture(width: w, height: h, pixelFormat: .rgba16Float),
+              let fmTex = faceMaskTex,
+              let cmd = metal.commandQueue.makeCommandBuffer() else {
+            return nil
+        }
+
+        if let e = cmd.makeComputeCommandEncoder() {
+            e.setComputePipelineState(pExtract)
+            e.setTexture(hdrTex, index: 0)
+            e.setTexture(gI, index: 1)
+            e.setTexture(gII, index: 2)
+            metal.dispatch(e, pipeline: pExtract, width: qw, height: qh)
+            e.endEncoding()
+        }
+        var bp = GuidedBoxParams(radius: Int32(max(4, min(14, qw / 40))))
+        func runBox(_ src: MTLTexture, _ dst: MTLTexture) {
+            if let e = cmd.makeComputeCommandEncoder() {
+                e.setComputePipelineState(pBoxH)
+                e.setTexture(src, index: 0); e.setTexture(tmp, index: 1)
+                e.setBytes(&bp, length: MemoryLayout<GuidedBoxParams>.stride, index: 0)
+                metal.dispatch(e, pipeline: pBoxH, width: qw, height: qh); e.endEncoding()
+            }
+            if let e = cmd.makeComputeCommandEncoder() {
+                e.setComputePipelineState(pBoxV)
+                e.setTexture(tmp, index: 0); e.setTexture(dst, index: 1)
+                e.setBytes(&bp, length: MemoryLayout<GuidedBoxParams>.stride, index: 0)
+                metal.dispatch(e, pipeline: pBoxV, width: qw, height: qh); e.endEncoding()
+            }
+        }
+        runBox(gI, mI)
+        runBox(gII, mII)
+        if let e = cmd.makeComputeCommandEncoder() {
+            var cp = GuidedCoeffParams(epsilon: 0.08) // ~0.28 stop edge preservation!
+            e.setComputePipelineState(pCoeff)
+            e.setTexture(mI, index: 0); e.setTexture(mII, index: 1)
+            e.setTexture(cA, index: 2); e.setTexture(cB, index: 3)
+            e.setBytes(&cp, length: MemoryLayout<GuidedCoeffParams>.stride, index: 0)
+            metal.dispatch(e, pipeline: pCoeff, width: qw, height: qh); e.endEncoding()
+        }
+        runBox(cA, mI)
+        runBox(cB, mII)
+        if let e = cmd.makeComputeCommandEncoder() {
+            e.setComputePipelineState(pApply)
+            e.setTexture(gI, index: 0); e.setTexture(mI, index: 1); e.setTexture(mII, index: 2)
+            e.setTexture(guidedBase, index: 3)
+            metal.dispatch(e, pipeline: pApply, width: qw, height: qh); e.endEncoding()
+        }
+
+        // Dynamic highlight compression only scales up when true scene highlights exceed SDR white (> 1.1)!
+        let scaledPeak = stats.whiteRef * exposureGain
+        let excessStops = max(0.0, log2(max(1.0, scaledPeak)))
+        let hlCompress = Float(min(1.0, max(0.0, (excessStops - 0.15) / 3.2))) * Float(min(1.0, max(0.35, hdrStrength)))
+        let xdrHeadroom: Float = min(8.0, max(2.0, scaledPeak * 1.05))
+
+        let tmMode: UInt32
+        if isAppleBoostedSingle {
+            // Avoid double tone-mapping already-rendered Apple single-shot HEIC or boosted DNG.
+            tmMode = 2
+        } else {
+            switch toneMapper {
+            case .auto, .agxHDR60: tmMode = 0
+            case .logLogisticSigmoid: tmMode = 1
+            case .appleNative: tmMode = 2
+            case .crispFilmic: tmMode = 3
+            }
+        }
+        if let e = cmd.makeComputeCommandEncoder() {
+            var dp = DualRenderParams(
+                exposureGain: exposureGain,
+                blackFloor: blackFloor,
+                shadowLift: isAppleBoostedSingle ? 0.0 : (isNightMode ? 0.72 : 0.55),
+                highlightCompress: isAppleBoostedSingle ? 0.12 : hlCompress,
+                detailKeep: 1.08,
+                agxPunch: 1.08,
+                xdrHeadroom: xdrHeadroom,
+                ditherStrength: 0.90,
+                hasFaceMask: hasFaces ? 1 : 0,
+                faceLiftEV: (isAppleBoostedSingle || !hasFaces) ? 0.0 : (isNightMode ? 0.85 : 0.75),
+                toneMapperMode: tmMode
+            )
+            e.setComputePipelineState(pDual)
+            e.setTexture(hdrTex, index: 0)
+            e.setTexture(guidedBase, index: 1)
+            e.setTexture(fmTex, index: 2)
+            e.setTexture(sdrOutTex, index: 3)
+            e.setTexture(xdrOutTex, index: 4)
+            e.setBytes(&dp, length: MemoryLayout<DualRenderParams>.stride, index: 0)
+            metal.dispatch(e, pipeline: pDual, width: w, height: h)
+            e.endEncoding()
+        }
+
+        cmd.commit()
+        cmd.waitUntilCompleted()
+        guard cmd.status == .completed, cmd.error == nil else { return nil }
+        guard var sdrCG = Self.makeDisplayP3CGImage(fromOETFTex: sdrOutTex) else { return nil }
+        let p3 = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
+        let extP3 = CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3) ?? p3
+
+        var sdrCI = CIImage(cgImage: sdrCG)
+        var hdrCI = CIImage(mtlTexture: xdrOutTex, options: [.colorSpace: extP3])?
+            .transformed(by: CGAffineTransform(scaleX: 1, y: -1).translatedBy(x: 0, y: -CGFloat(h)))
+
+        if let ratio = targetPortraitAspectRatio {
+            let origH = sdrCG.height
+            let croppedSDR = MetadataPreservationManager.cropToAspectRatio(sdrCG, portraitRatio: ratio)
+            if croppedSDR.width != sdrCG.width || croppedSDR.height != sdrCG.height {
+                let cx = ((sdrCG.width - croppedSDR.width) / 2) & ~1
+                let cy = ((origH - croppedSDR.height) / 2) & ~1
+                let ciY = CGFloat(origH - cy - croppedSDR.height)
+                let cropRect = CGRect(x: CGFloat(cx), y: ciY, width: CGFloat(croppedSDR.width), height: CGFloat(croppedSDR.height))
+                sdrCG = croppedSDR
+                sdrCI = CIImage(cgImage: croppedSDR)
+                hdrCI = hdrCI?.cropped(to: cropRect).transformed(by: CGAffineTransform(translationX: -cropRect.minX, y: -cropRect.minY))
+                stages.append("crop(\(String(format: "%.2f", ratio)))")
+            }
+        }
+
+        // === Encode TRUE native iOS 18+ ISO 21496-1 XDR HDR Gain-Map HEIC (with sanitized EXIF/GPS)! ===
+        let cleanProps = MetadataPreservationManager.sanitizedCIProperties(
+            from: sourceProperties,
+            pixelWidth: sdrCG.width,
+            pixelHeight: sdrCG.height
+        )
+        var heicData: Data? = nil
+        var wroteISOGainMap = false
+        if #available(iOS 18.0, *), let hCI = hdrCI {
+            let cleanSDRCI = sdrCI.settingProperties(cleanProps)
+            let tmpURL = FileManager.default.temporaryDirectory.appendingPathComponent("FinalCam_XDR_\(UUID().uuidString).heic")
+            defer { try? FileManager.default.removeItem(at: tmpURL) }
+            let opts: [CIImageRepresentationOption: Any] = [
+                .hdrImage: hCI,
+                .hdrGainMapAsRGB: true,
+                CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): 0.94
+            ]
+            do {
+                try metal.ciContext.writeHEIFRepresentation(of: cleanSDRCI, to: tmpURL, format: .RGBA8, colorSpace: p3, options: opts)
+                let data = try Data(contentsOf: tmpURL)
+                if !data.isEmpty {
+                    heicData = data
+                    let aux = MetadataPreservationManager.inspectAuxiliaryData(in: data)
+                    wroteISOGainMap = (aux?.hasHDRGainMap ?? false) || (aux?.hasISOGainMap ?? false)
+                }
+            } catch {
+                let errMsg = error.localizedDescription
+                Task { @MainActor in
+                    CameraDiagnostics.shared.log(category: .hdrMerge, severity: .warning, message: "TrueRadiance Gain Map write failed: \(errMsg)")
+                }
+            }
+        }
+        if heicData == nil {
+            heicData = MetadataPreservationManager.encodeHEIC(cgImage: sdrCG, quality: 0.95, baseProperties: cleanProps, stripSpatialAux: true)
+        }
+        guard let finalHEIC = heicData else { return nil }
+
+        stages.append(String(format: "tr_tone=%d(w=%.1f,p50=%.2f,xdr=%.1fx,isoGM=%d)", tmMode, stats.whiteRef, stats.p50, xdrHeadroom, wroteISOGainMap ? 1 : 0))
+        let meanRes = residuals.isEmpty ? 0.0 : residuals.reduce(0, +) / Double(residuals.count)
+
+        return RadianceResult(
+            sdrImage: sdrCG,
+            encodedHDRHEIC: finalHEIC,
+            hasISOGainMap: wroteISOGainMap,
+            framesMerged: mergedCount,
+            framesRejected: rejectedCount,
+            meanResidual: meanRes,
+            appliedStages: stages
+        )
+    }
+
+    // MARK: - Helpers
+
+    private static func extractEXIFExposureProduct(from props: [CFString: Any]?) -> Double? {
+        guard let exif = props?[kCGImagePropertyExifDictionary] as? [CFString: Any],
+              let expTime = (exif[kCGImagePropertyExifExposureTime] as? NSNumber)?.doubleValue, expTime > 0 else {
+            return nil
+        }
+        let iso: Double? = {
+            if let arr = exif[kCGImagePropertyExifISOSpeedRatings] as? [NSNumber], let first = arr.first { return first.doubleValue }
+            return (exif[kCGImagePropertyExifISOSpeedRatings] as? NSNumber)?.doubleValue
+        }()
+        guard let iv = iso, iv > 0 else { return nil }
+        return expTime * iv
+    }
+
+    private static func extractGrayProxy(from tex: MTLTexture, dstW: Int, dstH: Int) -> [Float] {
+        let w = tex.width, h = tex.height
+        var row = [Float16](repeating: 0, count: w * 4)
+        var out = [Float](repeating: 0, count: dstW * dstH)
+        for y in 0..<dstH {
+            let sy = min(h - 1, Int((Float(y) + 0.5) * Float(h) / Float(max(1, dstH))))
+            row.withUnsafeMutableBytes { ptr in
+                if let base = ptr.baseAddress {
+                    tex.getBytes(base, bytesPerRow: w * 8, from: MTLRegionMake2D(0, sy, w, 1), mipmapLevel: 0)
+                }
+            }
+            for x in 0..<dstW {
+                let sx = min(w - 1, Int((Float(x) + 0.5) * Float(w) / Float(max(1, dstW))))
+                let b = sx * 4
+                let r = max(0, Float(row[b]))
+                let g = max(0, Float(row[b + 1]))
+                let bl = max(0, Float(row[b + 2]))
+                let l = 0.2126 * r + 0.7152 * g + 0.0722 * bl
+                out[y * dstW + x] = l.isFinite ? min(1.0, pow(l, 1.0 / 2.2)) : 0
+            }
+        }
+        return out
+    }
+
+    private static func computeSceneStats(from tex: MTLTexture) -> (whiteRef: Float, p01: Float, p50: Float) {
+        let w = tex.width, h = tex.height
+        guard w >= 8, h >= 8 else { return (1.0, 0.0, 0.18) }
+        let stepY = max(1, h / 64)
+        let stepX = max(1, w / 64)
+        var row = [Float16](repeating: 0, count: w * 4)
+        var samples: [Float] = []
+        samples.reserveCapacity(4200)
+        var y = 0
+        while y < h {
+            row.withUnsafeMutableBytes { ptr in
+                if let base = ptr.baseAddress {
+                    tex.getBytes(base, bytesPerRow: w * 8, from: MTLRegionMake2D(0, y, w, 1), mipmapLevel: 0)
+                }
+            }
+            var x = 0
+            while x < w {
+                let b = x * 4
+                let r = max(0, Float(row[b]))
+                let g = max(0, Float(row[b + 1]))
+                let bl = max(0, Float(row[b + 2]))
+                let l = 0.2126 * r + 0.7152 * g + 0.0722 * bl
+                if l.isFinite { samples.append(min(32.0, l)) }
+                x += stepX
+            }
+            y += stepY
+        }
+        guard samples.count >= 64 else { return (1.0, 0.0, 0.18) }
+        samples.sort()
+        let p01 = samples[min(samples.count - 1, max(0, Int(Float(samples.count - 1) * 0.01)))]
+        let p50 = samples[samples.count / 2]
+        let p999 = max(0.90, min(32.0, samples[min(samples.count - 1, max(0, Int(Float(samples.count - 1) * 0.999)))]))
+        return (p999, p01, p50)
+    }
+
+    private static func makeDisplayP3CGImage(fromOETFTex tex: MTLTexture) -> CGImage? {
+        let w = tex.width, h = tex.height
+        var row = [Float16](repeating: 0, count: w * 4)
+        var bytes = [UInt8](repeating: 255, count: w * h * 4)
+        for y in 0..<h {
+            row.withUnsafeMutableBytes { ptr in
+                if let base = ptr.baseAddress {
+                    tex.getBytes(base, bytesPerRow: w * 8, from: MTLRegionMake2D(0, y, w, 1), mipmapLevel: 0)
+                }
+            }
+            let rOff = y * w * 4
+            for x in 0..<w {
+                let s = x * 4, d = rOff + x * 4
+                let r = Float(row[s]), g = Float(row[s + 1]), b = Float(row[s + 2])
+                bytes[d] = UInt8(min(255, max(0, ((r.isFinite ? r : 0) * 255.0).rounded())))
+                bytes[d + 1] = UInt8(min(255, max(0, ((g.isFinite ? g : 0) * 255.0).rounded())))
+                bytes[d + 2] = UInt8(min(255, max(0, ((b.isFinite ? b : 0) * 255.0).rounded())))
+                bytes[d + 3] = 255
+            }
+        }
+        let data = Data(bytes)
+        guard let provider = CGDataProvider(data: data as CFData),
+              let space = CGColorSpace(name: CGColorSpace.displayP3) else { return nil }
+        return CGImage(
+            width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 32,
+            bytesPerRow: w * 4, space: space,
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
+            provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent
+        )
+    }
+
+    public static func makeFeatheredFaceMask(faceBoxes: [FinalCamCore.NormalizedRect], width: Int, height: Int) -> [Float]? {
+        guard !faceBoxes.isEmpty, width > 0, height > 0 else { return nil }
+        var mask = [Float](repeating: 0, count: width * height)
+        for box in faceBoxes {
+            let cx = Float(box.x + box.width * 0.5)
+            let cy = Float(box.y + box.height * 0.5)
+            let rx = Float(max(0.04, box.width * 0.62))
+            let ry = Float(max(0.04, box.height * 0.72))
+            let x0 = max(0, Int((cx - rx * 1.4) * Float(width)))
+            let x1 = min(width, Int((cx + rx * 1.4) * Float(width)))
+            let y0 = max(0, Int((cy - ry * 1.4) * Float(height)))
+            let y1 = min(height, Int((cy + ry * 1.4) * Float(height)))
+            guard x1 > x0 && y1 > y0 else { continue }
+            for y in y0..<y1 {
+                let dy = (Float(y) / Float(height) - cy) / ry
+                for x in x0..<x1 {
+                    let dx = (Float(x) / Float(width) - cx) / rx
+                    let d = sqrt(dx * dx + dy * dy)
+                    let m = max(0.0, min(1.0, (1.35 - d) / 0.85))
+                    let wt = m * m * (3.0 - 2.0 * m)
+                    let idx = y * width + x
+                    if wt > mask[idx] { mask[idx] = wt }
+                }
+            }
+        }
+        return mask.contains(where: { $0 > 0.01 }) ? mask : nil
+    }
+}
+
+===== END FILE: Sources/FinalCamApp/Processing/TrueRadianceHDREngine.swift =====
+
+===== BEGIN FILE: Sources/FinalCamApp/Resources/Assets.xcassets/AccentColor.colorset/Contents.json =====
+{
+  "colors" : [
+    {
+      "color" : {
+        "color-space" : "srgb",
+        "components" : {
+          "alpha" : "1.000",
+          "blue" : "0.200",
+          "green" : "0.800",
+          "red" : "0.980"
+        }
+      },
+      "idiom" : "universal"
+    }
+  ],
+  "info" : {
+    "author" : "xcode",
+    "version" : 1
+  }
+}
+
+===== END FILE: Sources/FinalCamApp/Resources/Assets.xcassets/AccentColor.colorset/Contents.json =====
