@@ -224,7 +224,10 @@ jobs:
           echo "c6748b1253a99067ef71f7e26ca71096cd449baefa8f101900ea23016507e0e0  $APP_PATH/Frameworks/StylePortCore.framework/Models/selfie_multiclass_256x256.tflite" | sha256sum -c -
           ls -la "$APP_PATH/Frameworks/StylePortCore.framework/Models"
           ls -lh "$APP_PATH/Frameworks/StylePortCore.framework/StylePortCore"
-          strings "$APP_PATH/Frameworks/StylePortCore.framework/StylePortCore" | grep -E "MPPImageSegmenter|MPPFaceLandmarker|MediaPipeTasksVision" | head -n 10 || { echo "ERROR: MediaPipe symbols missing from StylePortCore binary"; exit 1; }
+          SPC_STRINGS="$(mktemp)"
+          strings "$APP_PATH/Frameworks/StylePortCore.framework/StylePortCore" > "$SPC_STRINGS"
+          grep -m 10 -E "MPPImageSegmenter|MPPFaceLandmarker|MediaPipeTasksVision" "$SPC_STRINGS" || { rm -f "$SPC_STRINGS"; echo "ERROR: MediaPipe symbols missing from StylePortCore binary"; exit 1; }
+          rm -f "$SPC_STRINGS"
 
           echo "=== Verify Apple Depth Anything V2 Small model bundled ==="
           test -f "$APP_PATH/DepthAnythingV2SmallF16.mlpackage/Manifest.json"
