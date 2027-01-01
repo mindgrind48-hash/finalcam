@@ -1188,11 +1188,12 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                 }
             }
             // Allow autofocus/autoexposure to converge on the tapped point before locking (FC-BUG-0079).
+            let lockedDeviceID = device.uniqueID
             self.sessionQueue.asyncAfter(deadline: .now() + 0.30) { [weak self] in
                 Task { @MainActor [weak self] in
                     guard let self, self.isAEAFLocked else { return }
                     self.sessionQueue.async { [weak self] in
-                        guard let dev = self?.activeDevice, dev === device else { return }
+                        guard let dev = self?.activeDevice, dev.uniqueID == lockedDeviceID else { return }
                         do {
                             try dev.lockForConfiguration()
                             if dev.isFocusModeSupported(.locked) { dev.focusMode = .locked }
@@ -1262,6 +1263,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
             default: return nil
             }
         }()
+        let targetDeviceID = device.uniqueID
         do {
             try device.lockForConfiguration()
             device.setDynamicAspectRatio(chosen) { [weak self] _, error in
@@ -1275,7 +1277,7 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                     }
                 } else if let r = updatedRatio {
                     Task { @MainActor [weak self] in
-                        guard let self, self.activeCaptureDevice === device else { return }
+                        guard let self, self.activeCaptureDevice?.uniqueID == targetDeviceID else { return }
                         self.activeSensorAspectRatio = r
                     }
                 }
@@ -1354,14 +1356,15 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
               let rec = device.smartFramingMonitor?.recommendedFraming else { return }
         let targetAspect = rec.aspectRatio
         let targetZoom = CGFloat(rec.zoomFactor)
+        let targetDeviceID = device.uniqueID
         sessionQueue.async { [weak self] in
-            guard let self, self.activeDevice === device else { return }
+            guard let self, let device = self.activeDevice, device.uniqueID == targetDeviceID else { return }
             do {
                 try device.lockForConfiguration()
                 if device.activeFormat.supportedDynamicAspectRatios.contains(targetAspect) {
                     device.setDynamicAspectRatio(targetAspect) { [weak self] _, _ in
                         Task { @MainActor [weak self] in
-                            guard let self, self.activeCaptureDevice === device else { return }
+                            guard let self, self.activeCaptureDevice?.uniqueID == targetDeviceID else { return }
                             let r: Double? = {
                                 switch targetAspect {
                                 case .ratio1x1: return 1.0
@@ -1380,9 +1383,10 @@ public final class CameraCaptureEngine: NSObject, ObservableObject {
                 device.videoZoomFactor = clamped
                 device.unlockForConfiguration()
                 Task { @MainActor [weak self] in
+                    guard let self, let activeDev = self.activeCaptureDevice, activeDev.uniqueID == targetDeviceID else { return }
                     let teleMult = Self.teleNominalFactor(from: self.capabilityMatrix)
                     self.zoomFactor = clamped
-                    self.displayZoomFactor = Self.computeDisplayZoom(device: device, rawZoom: clamped, teleNominalMultiplier: teleMult)
+                    self.displayZoomFactor = Self.computeDisplayZoom(device: activeDev, rawZoom: clamped, teleNominalMultiplier: teleMult)
                 }
             } catch {
                 let msg = error.localizedDescription

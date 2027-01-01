@@ -131,7 +131,7 @@ struct GalleryView: View {
                     baseURL: baseURL, assetLayout: bundle, recipe: r,
                     focalLengthMM: focalMM, existingDepthSource: depthSrc,
                     rawURL: rawURL, maxDimension: 1200
-                )?.heicData
+                )?.encodedHEICData
             }.value
             if let d = renderedData {
                 try? assetManager.updateRecord(updated, renderedPreviewData: d)

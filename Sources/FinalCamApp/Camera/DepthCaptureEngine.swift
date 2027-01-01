@@ -68,12 +68,12 @@ public enum DepthCaptureEngine {
             } catch {}
         }
 
+        // Note: AVSemanticSegmentationMatte.MatteType provides skin, hair, teeth, and glasses only (no public `.sky` matte in iOS SDK; sky segmentation is generated via Vision).
         let mattePairs: [(AVSemanticSegmentationMatte.MatteType, String, URL)] = [
             (.skin, "skin", bundle.skinMatteURL),
             (.hair, "hair", bundle.hairMatteURL),
             (.teeth, "teeth", bundle.teethMatteURL),
-            (.glasses, "glasses", bundle.glassesMatteURL),
-            (.sky, "sky", bundle.skyMatteURL)
+            (.glasses, "glasses", bundle.glassesMatteURL)
         ]
 
         for (matteType, name, url) in mattePairs {
